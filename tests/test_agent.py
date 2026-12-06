@@ -39,7 +39,7 @@ from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
-from zeta.accounts import AccountCredentialLockTimeoutError
+from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
 from zeta.agent._delivery_notifications import _notification_message
 from zeta.agent.adoption import adopt_agent_children
 from zeta.agent.background_lifecycle import (
@@ -89,7 +89,6 @@ from zeta.protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
-    assistant_text,
     with_message_origin,
 )
 from zeta.providers.codex import CodexStreamError
@@ -10162,52 +10161,57 @@ def test_resolve_child_backend_guards_bad_models(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_child_turn_retries_after_credential_lock_timeout(
+async def test_child_start_refuses_busy_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from zeta.agent.child_context import resolve_child_backend
+    attempts = []
+    builds = []
 
     class LockedCredentials(_FakeCredentials):
         def read(self) -> object | None:
-            raise AccountCredentialLockTimeoutError()
+            attempts.append("read")
+            raise AccountCredentialLockTimeoutError(AccountId("codex", "private-name"))
 
     child = FakeBackend([ScriptedTurn([TextContent("done")])])
-    parent = FakeBackend([])
-    loop = AgentLoop(
-        parent, ConversationStore(tmp_path / "parent"), skill_catalog=SkillCatalog.empty()
+    call = _agent_call()
+    call.arguments.update(model="gpt-5.6-luna", background=False)
+    parent = FakeBackend(
+        [ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("complete")])]
     )
+    store = ConversationStore(tmp_path / "parent")
+    loop = AgentLoop(parent, store, max_turns=1, skill_catalog=SkillCatalog.empty())
     monkeypatch.setattr(
         "zeta.agent.child_context.credential_store",
         lambda provider, **kwargs: LockedCredentials(None),
     )
-    monkeypatch.setattr(
-        "zeta.agent.child_context.build_backend",
-        lambda provider, model, **kwargs: (child, model),
-    )
 
-    try:
-        backend, error = resolve_child_backend(loop, "gpt-5.6-luna")
-    except AccountCredentialLockTimeoutError as exc:
-        backend, error = None, str(exc)
-    assert error is None, "child setup died instead of entering the turn retry loop"
-    assert backend is child
+    def build(provider, model, **kwargs):
+        builds.append(provider)
+        return child, model
 
-    store = ConversationStore(tmp_path / "child")
-    child_loop = AgentLoop(
-        child, store, max_turns=1, skill_catalog=SkillCatalog.empty()
-    )
+    monkeypatch.setattr("zeta.agent.child_context.build_backend", build)
     try:
-        await _collect(child_loop.run_turn("finish", origin=MessageOrigin.USER))
-        assert [
-            assistant_text(message)
-            for message in branch_messages(store)
-            if message.role is MessageRole.ASSISTANT
-        ] == ["done"]
+        events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        completed = next(
+            event for event in events
+            if event.tool_result is not None and event.tool_result.tool_call_id == call.id
+        )
+        assert not builds, "a contended account reached backend construction"
+        assert attempts == ["read"]
+        assert child.calls == []
+        assert not store.agent_children()
+        assert not (store.session_dir / "agents").exists()
+        result = completed.tool_result
+        assert result.is_error
+        assert "credentials are busy; retry starting the child" in result.content
+        assert "private-name" not in result.content
+        assert "zeta login" not in result.content
+        output = StringIO()
+        Console(file=output, width=120).print(agent_card_module.render_agent_receipt(completed))
+        assert "retry starting the child" in output.getvalue()
     finally:
-        await child_loop.close()
         await loop.close()
         store.close()
-        loop.store.close()
 
 
 def test_resolve_child_backend_accepts_bootstrapped_login(

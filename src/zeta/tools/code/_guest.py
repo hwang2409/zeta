@@ -226,7 +226,8 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
         try:
             api["invoke"](store, ptr, length, 0, 0, 0)
         except wasm.Trap as exc:
-            diagnostic = bridge.stderr.decode(errors="replace").partition("\n")[0].rstrip()
+            # After a tool call, guest stderr may contain private tool output.
+            diagnostic = "" if bridge.calls else bridge.stderr.decode(errors="replace").partition("\n")[0].rstrip()
             reason = exc.trap_code
             if not diagnostic:
                 diagnostic = "script execution stopped" if reason is None else f"script execution stopped: {reason.name}"

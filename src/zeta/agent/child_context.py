@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from ..accounts import AccountCredentialLockTimeoutError
 from ..core.project_context import (
     ProjectContext,
     discover_project,
@@ -40,6 +41,7 @@ from ..runtime.prompt import (
     replace_owned_fragment,
 )
 from ..tools import ToolRegistry
+from .child_run_owner import ChildControlError
 from .presets import AgentPreset, compose_system_prompt
 from .receipt import MAX_AGENT_RESULT_BYTES
 from .run_consumer import consume_run as consume_follow_up_run
@@ -76,8 +78,8 @@ async def consume_run(
 
 def resolve_child_backend(
     loop: AgentLoop, model: object, *, pinned_context: Any = None
-) -> tuple[CompletionBackend | None, str | None]:
-    """Give composed child loops a distinct backend owner."""
+) -> tuple[CompletionBackend | None, str | ChildControlError | None]:
+    """Resolve a distinct backend owner, or refuse before construction."""
     provider = None
     if model is None:
         if not is_owned_completion_backend(loop.backend):
@@ -92,10 +94,15 @@ def resolve_child_backend(
         except ValueError as exc:
             return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
-    account_kwargs = context.backend_kwargs(provider) if context is not None else {}
-    store = credential_store(provider, **account_kwargs)
-    if (error := child_credential_error(store, provider)) is not None:
-        return None, error
+    try:
+        account_kwargs = context.backend_kwargs(provider) if context is not None else {}
+        store = credential_store(provider, **account_kwargs)
+        if (error := child_credential_error(store, provider)) is not None:
+            return None, error
+    except AccountCredentialLockTimeoutError:
+        return None, ChildControlError(
+            "operation_busy", detail="agent error: credentials are busy; retry starting the child"
+        )
     try:
         child_budget = effective_budget_for_model(
             provider, model, loop.context_assembler.token_budget
