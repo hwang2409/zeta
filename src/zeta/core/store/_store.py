@@ -70,6 +70,7 @@ from ..transcript_recovery import (
     RepairTarget,
     repair_target_for_session_dir,
 )
+from ..transcript_recovery.stream import TranscriptObservation
 from ._approval_display import ApprovalAuditRequest, normalize_approval_requests
 from ._approval_history import ApprovalHistoryStoreMixin
 from ._async_writes import AsyncDurableWritesMixin, _AppendMessageCommand
@@ -160,6 +161,7 @@ class ConversationStore(
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
+        _transcript_observation: TranscriptObservation | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
         # Descendant lifecycle lookups reuse this absolute root without querying cwd.
@@ -193,6 +195,11 @@ class ConversationStore(
                 raise ValueError("observer snapshots must be read-only")
             self._read_only = _read_only
             self._observer_snapshot = _observer_snapshot
+            self._transcript_observation = _transcript_observation
+            if _transcript_observation is not None and (
+                not _read_only or _observer_snapshot or _history_index is not None
+            ):
+                raise ValueError("transcript observation requires a fresh read-only store")
             self._must_exist = _must_exist
             self._mutation_target = _mutation_target
             self._repair_explicit = _repair_explicit
@@ -264,7 +271,12 @@ class ConversationStore(
                     lambda: self._reset_generation,
                 )
                 if _read_only:
-                    if _observer_snapshot:
+                    if _transcript_observation is not None:
+                        directory = os.fstat(self.directory_fd)
+                        if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
+                            raise ConversationIntegrityError("session directory changed during observation")
+                        self._load_full()
+                    elif _observer_snapshot:
                         self._sync_observer_snapshot()
                     else:
                         self._load()
@@ -1274,6 +1286,8 @@ class ConversationStore(
         return self._resident_rows.resident_refs()
 
     def entry(self, ref):
+        if self._transcript_observation is not None:
+            return self._transcript_observation.entries[ref.seq + 1]
         return self._resident_rows.entry(ref)
 
     def transcript_rows(self, refs) -> TranscriptRows:
