@@ -17,6 +17,7 @@ from tests.support.server_client import event as server_event
 from tests.support.server_client import request as server_request
 from tests.support.sockets import short_socket_path as _socket_path
 from zeta.codex import CodexCredentialDriver
+from zeta.context_eviction.token_estimates import estimated_text_tokens
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -688,6 +689,69 @@ async def test_rejected_entry_reconciliation_advances_without_publishing_or_retr
     runner.activity(2)
     await runner.drain()
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    positions: list[dict[str, object]] = []
+
+    def position() -> dict[str, object]:
+        return json.loads(runner.position_path.read_text(encoding="utf-8"))
+
+    async def invoke(prompt: str, budget) -> str:
+        if prompts:
+            positions.append(position())
+        prompts.append(prompt)
+        return '{"operations": []}'
+
+    runner, _, _, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        token_threshold=1, minimum_interval=0,
+    )
+    path = runner.session_dir / "conversation.jsonl"
+
+    # Two rows fit in one scan, but not in one format-2 request.
+    rows = [
+        json.dumps({
+            "seq": seq, "type": "message",
+            "data": {"message": {"role": "user", "content": [
+                {"type": "text", "text": f"evidence-{seq}: " + "é" * 8_000},
+            ]}},
+        }, ensure_ascii=False) + "\n"
+        for seq in range(1, 4)
+    ]
+    try:
+        # Warm the incremental scan before writing the two rows.
+        runner.activity()
+        await runner.drain()
+        path.write_text("".join(rows[:2]), encoding="utf-8")
+        runner.activity(2)
+        await runner.drain()
+        positions.append(position())
+
+        first = positions[0]
+        assert first["seq"] == 1
+        assert first["transcript_bytes"] == len(rows[0].encode("utf-8"))
+        assert first["transcript_tokens"] == estimated_text_tokens(rows[0])
+
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(rows[2])
+        runner.activity(3)
+        await runner.drain()
+
+        assert len(prompts) == 3
+        for seq, prompt in enumerate(prompts, 1):
+            assert f"evidence-{seq}:" in prompt
+        final = position()
+        assert final["seq"] == 3
+        assert final["transcript_bytes"] == path.stat().st_size
+        assert final["transcript_tokens"] == sum(map(estimated_text_tokens, rows))
+        assert final["completed_ranges"] == final["pending_failures"] == []
+        assert runner.last_failure is runner.scanner_failure is None
+        assert runner.terminal_receipts() == ()
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio
@@ -1661,24 +1725,36 @@ async def test_entry_repair_request_too_large_is_terminal(tmp_path: Path) -> Non
         calls += 1
         if calls == 1:
             return ReconciliationResponse("not json", {})
-        raise RequestTooLargeError("request too large")
+        if calls == 2:
+            raise RequestTooLargeError("request too large")
+        return ReconciliationResponse('{"operations": []}', {})
 
     runner, _registry, _project_id, _notices = await asyncio.to_thread(
         _runner,
         tmp_path,
         invoke,
         entry_format=True,
-        transcript_count=1,
+        transcript_count=2,
         minimum_interval=0,
         retry_backoff_seconds=60,
     )
-    runner.before_eviction(1, 1)
-    await runner.drain()
+    try:
+        runner.before_eviction(1, 2)
+        await runner.drain()
 
-    assert calls == 2
-    assert runner.last_failure is not None
-    assert runner.last_failure.terminal is True
-    assert len(runner.terminal_receipts()) == 1
+        assert calls == 3
+        assert runner.last_failure is not None
+        assert runner.last_failure.terminal is True
+        assert len(runner.terminal_receipts()) == 1
+        position = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        receipt = position["terminal_receipts"][0]
+        path = runner.session_dir / "conversation.jsonl"
+        first_row = path.read_bytes().splitlines(keepends=True)[0]
+        assert receipt["seq_end"] == 1
+        assert receipt["end_offset"] == len(first_row)
+        assert receipt["end_tokens"] == estimated_text_tokens(first_row.decode("utf-8"))
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio
@@ -2139,7 +2215,7 @@ def test_transcript_chunk_validates_durable_offset_after_rewrite(
         path.write_bytes(replacement)
 
     runner._transcript_state()
-    rows, _end_offset, _end_tokens, _scanned_end = runner._transcript_chunk(2, 4)
+    rows, _, _ = runner._transcript_chunk(2, 4)
     assert [row["seq"] for row in rows] == [2, 3, 4]
 
 
@@ -2190,7 +2266,7 @@ def test_transcript_chunk_starts_at_reconciled_cursor(
 
     monkeypatch.setattr("zeta.memory.auto.json.loads", counting_loads)
 
-    _rows, _end_offset, _end_tokens, scanned_end = runner._transcript_chunk(21, 21)
+    _, _, scanned_end = runner._transcript_chunk(21, 21)
     assert parsed == 1
     assert scanned_end == 21
 
@@ -2270,8 +2346,9 @@ def test_transcript_chunk_skips_delivery_rows_but_advances_offset(tmp_path: Path
     runner, _registry, _project_id, _ = _runner(tmp_path, transcript_count=1)
     path = runner.session_dir / "conversation.jsonl"
     rows = [
+        {"seq": 1, "type": "message", "data": {"text": "visible"}},
         {
-            "seq": 1,
+            "seq": 2,
             "type": "client_delivery",
             "data": {
                 "delivery_id": "private-id",
@@ -2280,16 +2357,17 @@ def test_transcript_chunk_skips_delivery_rows_but_advances_offset(tmp_path: Path
                 "outcome": {"accepted": True},
             },
         },
-        {"seq": 2, "type": "message", "data": {"text": "visible"}},
     ]
     path.write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
 
-    projected, end_offset, _tokens, scanned_end = runner._transcript_chunk(1, 2)
+    projected, positions, scanned_end = runner._transcript_chunk(1, 2)
 
-    assert [row["seq"] for row in projected] == [2]
-    assert end_offset == path.stat().st_size
+    assert [row["seq"] for row in projected] == [1]
+    first_row = path.read_bytes().splitlines(keepends=True)[0]
+    assert positions[1][0] == len(first_row)
+    assert positions[scanned_end][0] == path.stat().st_size
     assert scanned_end == 2
 
 
