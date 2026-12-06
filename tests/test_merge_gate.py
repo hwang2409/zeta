@@ -675,16 +675,18 @@ def test_unrefreshed_hold_leaves_the_queue_and_unrenewed_hold_releases(gate: Har
     go = hold_pending(gate, 12, h12)
     a = gate.start("run", "12", "--lane", "a")
     a.wait_for("#12 took the merge lock")
-    assert gate.run("take", "14", "d", queue_grace_seconds=0.3)[0] == 1
+    assert gate.run("take", "14", "d", queue_grace_seconds=60)[0] == 1
     c = gate.start("run", "15", "--lane", "e")
     c.wait_for("#15 is #2 in the queue")
-    c.wait_for("#15 is #1 in the queue")  # the idle hold of #14 left
+    # the idle clock of a hold is the mtime of its last take; set it back past the window
+    os.utime(gate.state / "hold-14.seen", (0, 0))
+    c.wait_for("#15 is #1 in the queue")
     assert "#14 not refreshed by take; left the queue" in (gate.state / "hold-14.log").read_text()
-    assert gate.run("take", "16", "f", hold_seconds=0.3)[0] == 1
+    assert gate.run("take", "16", "f", hold_seconds=60)[0] == 1
     go.touch()
     assert [a.finish(), c.finish()] == [0, 0], c.output
-    # #16 took the lock after #15, then gave it up unrenewed
+    gate.until("status", done=lambda out: out.startswith("held: 16 f "))
+    os.utime(gate.state / "hold-16.seen", (0, 0))
     gate.until("status", done=lambda out: out == "held: free\nqueue:\n")
-    log = (gate.state / "hold-16.log").read_text()
-    assert "#16 took the merge lock" in log and "#16 not renewed" in log, log
+    assert "#16 not renewed" in (gate.state / "hold-16.log").read_text()
     assert [argv[2] for argv in gate.merges()] == ["12", "15"]
