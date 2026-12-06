@@ -68,6 +68,7 @@ class _UnixSocketListener:
         accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
     ) -> _UnixSocketListener:
         await asyncio.to_thread(prepare_socket_directory, path.parent)
+        # async-blocking: one local lock-file open at serve startup, moved unchanged from server.py
         lock_fd = os.open(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -84,6 +85,7 @@ class _UnixSocketListener:
             identity: tuple[int, int] | None = None
             try:
                 unix_socket.bind(str(path))
+                # async-blocking: one lstat of the socket just bound, moved unchanged from server.py
                 socket_stat = path.lstat()
                 identity = (socket_stat.st_dev, socket_stat.st_ino)
                 os.chmod(path, 0o600)
