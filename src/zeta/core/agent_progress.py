@@ -67,7 +67,7 @@ def publish_child_started(
 
     run_id = str(data["run_id"])
     session_id, parent_run_id = run_row_identity(run_id)
-    row = project_child_run_row({"handle": run_id, "description": data.get("task"), "agent_type": data.get("name") or "general", "state": "running", "turns_used": 0, "tool_calls": 0, "current_step": "starting", "started_at": data.get("started_at"), "finished_at": None, "elapsed": 0.0}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=accepts_follow_ups)
+    row = project_child_run_row({"handle": run_id, "description": data.get("task"), "agent_type": data.get("name") or "general", "state": "running", "turns_used": 0, "tool_calls": 0, "current_step": "starting", "started_at": data.get("started_at"), "last_progress_at": data.get("started_at"), "finished_at": None, "elapsed": 0.0}, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=accepts_follow_ups)
     with _lock:
         for sink in tuple(_sinks):
             sink("started", run_id, row, sequence, None)
@@ -121,7 +121,7 @@ def overlay_agent_progress(
         return durable
     return {
         **durable,
-        **{key: live[key] for key in ("state", "current_step", "turns_used", "tool_calls") if key in live},
+        **{key: live[key] for key in ("state", "current_step", "turns_used", "tool_calls", "last_progress_at") if key in live},
     }
 
 

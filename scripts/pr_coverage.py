@@ -1,8 +1,9 @@
-"""Decide whether a push to main may skip the Ubuntu pytest shards (ZETA-159).
+"""Decide whether a push to main may skip the Ubuntu py3.14 pytest shards (ZETA-159).
 
 The skip is allowed only when the main merge commit M has the same tree and the
 same parents as the pull-request merge commit that one CI run tested, and every
-Ubuntu shard of that run's latest attempt passed. The PR run records the merge
+py3.14 shard of that run's latest attempt passed. Python 3.12 runs only on main
+(ci-py312.yml) and never depends on this decision. The PR run records the merge
 commit it tested as an artifact named ``tested-merge-<sha>``. Anything that does
 not match, cannot be proven, or raises means "run the shards".
 """
@@ -16,9 +17,7 @@ import sys
 import urllib.request
 from collections.abc import Callable
 
-SHARDS = frozenset(
-    f"pytest (ubuntu-latest, py{version}, shard {shard}/4)" for version in ("3.12", "3.14") for shard in range(1, 5)
-)
+SHARDS = frozenset(f"pytest (ubuntu-latest, py3.14, shard {shard}/8)" for shard in range(1, 9))
 RECORD = "tested-merge-"
 PR_MERGE = re.compile(r"Merge pull request #(\d+) from ")
 
@@ -55,7 +54,7 @@ def _decide(sha: str, get: Callable[[str], dict], found: dict) -> dict:
     jobs = get(f"actions/runs/{found['run_id']}/jobs?filter=latest&per_page=100")["jobs"]
     shard_jobs = [job for job in jobs if job["name"] in SHARDS]
     if {job["name"] for job in shard_jobs} != SHARDS or any(job["conclusion"] != "success" for job in shard_jobs):
-        return run("not every Ubuntu shard of the PR run passed")
+        return run("not every py3.14 shard of the PR run passed")
 
     artifacts = get(f"actions/runs/{found['run_id']}/artifacts?per_page=100")["artifacts"]
     tested = {a["name"].removeprefix(RECORD) for a in artifacts if a["name"].startswith(RECORD)}
@@ -73,7 +72,7 @@ def _decide(sha: str, get: Callable[[str], dict], found: dict) -> dict:
 
 def summary(result: dict) -> str:
     verdict = "skipped: covered by the PR run" if result["covered"] else "run"
-    lines = [f"### Ubuntu pytest shards on main: {verdict}", "", f"- reason: {result['reason']}"]
+    lines = [f"### Ubuntu py3.14 pytest shards on main: {verdict}", "", f"- reason: {result['reason']}"]
     labels = (
         ("pr", "PR"),
         ("run_id", "PR CI run id"),

@@ -17,7 +17,8 @@ open file: a killed process frees it, and nothing takes over a live holder.
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
-main's required checks and `pytest (macos-latest)` finish on that commit.
+main's required checks, `pytest (macos-latest)`, and the main-only Python 3.12
+check `pytest (ubuntu-latest)` finish on that commit.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
@@ -74,6 +75,8 @@ REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
 RECEIPT_STATES = ("merging", "verifying", "green", "red")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
+# Python 3.12 runs on main pushes only (ZETA-70), so it is not required, but a red one is the merging lane's.
+MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
 MAX_CANCELLED_RERUNS = 2
@@ -756,7 +759,7 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
 def wait_main(gate: Gate, receipts: dict[str, dict], states: dict[str, str | None]) -> None:
     """Poll until every verifying receipt is green or red, updating states as each one settles."""
     pending = [sha for sha, state in states.items() if state == "verifying"]
-    names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK])) if pending else []
+    names = list(dict.fromkeys([*required_checks(gate), MACOS_CHECK, MAIN_PY312_CHECK])) if pending else []
     while pending:
         for sha in list(pending):
             states[sha] = poll_once(gate, sha, receipts[sha], names) or "verifying"

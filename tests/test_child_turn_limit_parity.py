@@ -256,6 +256,7 @@ async def _unset_child_snapshot(
                         "cwd",
                         "elapsed",
                         "finished_at",
+                        "last_progress_at",
                         "started_at",
                     }
                 },
@@ -334,6 +335,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "description": "unset child",
             "final_result": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
             "handle": "root:1",
+            "seconds_since_progress": None,
             "state": "completed",
             "tool_calls": 0,
             "turns_used": 6,

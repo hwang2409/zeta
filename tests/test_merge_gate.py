@@ -19,8 +19,9 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts/merge_gate.py"
 GUARD = 20
-REQUIRED = ["pytest (ubuntu-latest)", "ruff"]
+REQUIRED = ["pytest (ubuntu-latest, py3.14)", "ruff"]
 MAC = "pytest (macos-latest)"
+PY312 = "pytest (ubuntu-latest)"  # main only, not required
 
 FAKE_GH = """\
 import fcntl, fnmatch, json, os, sys, time
@@ -137,7 +138,7 @@ def runs_reply(*runs: tuple[str, str, str | None]) -> dict:
     ]}}
 
 
-GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, MAC]])
+GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, MAC, PY312]])
 PENDING = runs_reply(*[(name, "in_progress", None) for name in REQUIRED])
 
 
@@ -849,16 +850,17 @@ def test_failed_merge_call_leaves_a_merging_receipt_that_verify_settles(gate: Ha
         assert "#12 did not merge" in output and gate.receipt(merge_sha(12)) is None
 
 
-@pytest.mark.parametrize("broken", [("ruff", "failure"), (MAC, "cancelled")])
+@pytest.mark.parametrize("broken", [("ruff", "failure"), (MAC, "cancelled"), (PY312, "failure")])
 def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, broken: tuple[str, str]) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     main = merge_sha(12)
     gate.set("GET pulls/12", pr_reply(h12))
     name, conclusion = broken
     # red as soon as one check fails, even with macOS still running
+    others = [(MAC, "in_progress", None)] if name == "ruff" else []
+    others += [(n, "completed", "success") for n in (MAC, PY312) if n != name and name != "ruff"]
     gate.set(f"GET commits/{main}/check-runs", runs_reply(
-        *[(n, "completed", "success") for n in REQUIRED if n != name],
-        (name, "completed", conclusion), *([(MAC, "in_progress", None)] if name != MAC else []),
+        *[(n, "completed", "success") for n in REQUIRED if n != name], (name, "completed", conclusion), *others,
     ))
     code, output = gate.run("run", "12", "--lane", "a")
     assert code == 6 and f"main {main[:12]} (#12) red: {name}" in output, output
