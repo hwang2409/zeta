@@ -422,6 +422,14 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
         # test-contract: seam select the full-screen render target without starting a prompt session
         monkeypatch.setattr(tui, "_full_screen_active", lambda: True)
         release = tmp_path / "release-prompt"
+        painted = asyncio.Event()
+
+        def invalidate() -> None:
+            tui._invalidate_background_prompt()
+            painted.set()
+
+        # The runtime's own child watch, with no spinner refresh: the parent turn is idle while the child runs.
+        stop_watch = tui._presenter.watch_child_activity(session_id, invalidate)
         try:
             async with aclosing(loop.run_turn("delegate", origin=MessageOrigin.USER)) as events:
                 async for event in events:
@@ -443,11 +451,16 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
             history = await client.request(6, "child_run_history", {**scope, "run_id": run_id})
             assert task in json.dumps(history["result"]["messages"])
 
-            await tui._presenter.refresh_active_agent_transcripts()
-            rendered = Text.from_ansi(tui._transcript.render(160)).plain
-            assert row["current_step"] in rendered, rendered
-            assert model in rendered
-            assert task in rendered
+            def card() -> list[str]:
+                lines = [line.strip(" │") for line in Text.from_ansi(tui._transcript.render(160)).plain.splitlines()]
+                header = next((i for i, line in enumerate(lines) if line.endswith(f"{model} · running")), None)
+                return [] if header is None else lines[header + 1:header + 5]
+
+            body = [row["current_step"], "user: Offline fixture.", "user:", f"user: {task}"]
+
+            while card() != body:
+                painted.clear()
+                await await_or_fail(painted.wait(), what=lambda: f"running card body {body}, got {card()}")
 
             release.touch()
             ended = await client.event("child_ended", {"run_id": run_id})
@@ -455,6 +468,7 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
             assert task in ended["child"]["final_result"]
         finally:
             release.touch()
+            stop_watch()
             await close_owned_app(tui)
 
 
