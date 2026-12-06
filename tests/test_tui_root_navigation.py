@@ -7,6 +7,7 @@ assertion reads the rows the renderer last drew for the root transcript window.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -92,8 +93,7 @@ class RootHome:
     session_id: str
 
 
-@pytest.fixture(scope="module")
-def root_home(tmp_path_factory: pytest.TempPathFactory) -> RootHome:
+def _write_root_home(home: Path) -> RootHome:
     """Write a ~3,600-row root session with the shape of a real long session.
 
     Each turn has an agent notification that the TUI already presented (a row
@@ -102,7 +102,7 @@ def root_home(tmp_path_factory: pytest.TempPathFactory) -> RootHome:
     holds only a few rows.
     """
 
-    home = tmp_path_factory.mktemp("root-nav")
+    home.mkdir()
     store = ConversationStore(home / "sessions")
     store.append_message(
         Message(
@@ -199,6 +199,72 @@ def root_home(tmp_path_factory: pytest.TempPathFactory) -> RootHome:
             )
     return RootHome(home, root, session_id)
 
+
+def _content(home: Path) -> dict[str, bytes | None]:
+    """Every path under ``home`` with the hash of its bytes (None for a directory)."""
+
+    def digest(path: Path) -> bytes | None:
+        if path.is_dir():
+            return None
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").digest()
+
+    return {str(path.relative_to(home)): digest(path) for path in home.rglob("*")}
+
+
+@dataclass
+class SharedRootHome:
+    """One root home for the module, written again whenever a case changed it.
+
+    Writing the ~3,600-row home is fast; a copy is not, because the history
+    index is keyed to the log file's inode, so every copy rebuilt the index.
+    """
+
+    path: Path
+    home: RootHome | None = None
+    content: dict[str, bytes | None] | None = None
+
+    async def clean(self) -> RootHome:
+        if self.home is None or await asyncio.to_thread(_content, self.path) != self.content:
+            await asyncio.to_thread(shutil.rmtree, self.path, ignore_errors=True)
+            self.home = await asyncio.to_thread(_write_root_home, self.path)
+            # The first startup writes the history index and output archive: the
+            # files every later startup keeps unchanged.
+            async with running_tui(self.home):
+                pass
+            self.content = await asyncio.to_thread(_content, self.path)
+        return self.home
+
+
+@pytest.fixture(scope="module")
+def shared_root_home(tmp_path_factory: pytest.TempPathFactory) -> SharedRootHome:
+    return SharedRootHome(tmp_path_factory.mktemp("root-nav") / "home")
+
+
+@pytest.fixture
+async def root_home(shared_root_home: SharedRootHome) -> RootHome:
+    """The module's root home, byte for byte as no case has touched it.
+
+    A case may write to it (a prompt, a draft, children); the next case then
+    gets a newly written home, so no case sees another case's writes.
+    """
+
+    return await shared_root_home.clean()
+
+
+
+@pytest.mark.asyncio
+async def test_a_write_to_the_root_home_is_gone_for_the_next_case(
+    shared_root_home: SharedRootHome,
+) -> None:
+    home = await shared_root_home.clean()
+    draft = home.root / home.session_id / "draft"
+    draft.write_text("typed by an earlier case")
+    _add_running_children(home, 1)
+    home = await shared_root_home.clean()
+    assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
+        "the next case saw the earlier case's draft or child"
+    )
 
 @dataclass
 class Driver:
@@ -853,24 +919,16 @@ LETTERS_TO_COMPOSER = {"/model", "/accounts", "/remote"}
 MISS = "zzsettled"
 
 
-async def _own_home_with_held_startup(
-    root_home: RootHome,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    before_first_page: bool = False,
-) -> tuple[RootHome, asyncio.Event]:
-    """A copy of the home whose startup waits until the returned event is set.
+def _hold_startup(
+    monkeypatch: pytest.MonkeyPatch, *, before_first_page: bool = False
+) -> asyncio.Event:
+    """Make the next startup wait until the returned event is set.
 
     The wait is after the first history page is drawn (MCP servers start), or
     with ``before_first_page`` before it: the slowest part of a long session's
     startup, whose draw clears the transcript.
     """
 
-    home = tmp_path / "home"
-    # Own copy: on a failure the typed keys land in the session as a prompt.
-    await asyncio.to_thread(shutil.copytree, root_home.home, home)
-    copy = RootHome(home, home / root_home.root.relative_to(root_home.home), root_home.session_id)
     startup = asyncio.Event()
     owner, name = (
         (TUIApp, "_rebuild_transcript_async")
@@ -884,7 +942,7 @@ async def _own_home_with_held_startup(
         return await step(self, *args, **kwargs)
 
     monkeypatch.setattr(owner, name, held_startup)
-    return copy, startup
+    return startup
 
 
 OPENER_CASES = [
@@ -900,7 +958,6 @@ OPENER_CASES = [
 @pytest.mark.parametrize(("opener", "phase", "burst"), OPENER_CASES)
 async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
     root_home: RootHome,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     opener: Opener,
     phase: str,
@@ -908,13 +965,11 @@ async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
 ) -> None:
     # The opener and the keys after it arrive in one write, before the overlay's
     # first paint: they must reach the overlay, never composer submit.
-    copy, startup = await _own_home_with_held_startup(
-        root_home, tmp_path, monkeypatch, before_first_page=phase == "before-first-page"
-    )
+    startup = _hold_startup(monkeypatch, before_first_page=phase == "before-first-page")
     if phase == "settled":
         startup.set()
     backend = FakeBackend([])
-    async with running_tui(copy, backend, painted=phase != "before-first-page") as driver:
+    async with running_tui(root_home, backend, painted=phase != "before-first-page") as driver:
         app = driver.app
         opener.setup(app, monkeypatch)
         if phase != "settled":
@@ -1048,13 +1103,13 @@ async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
 
 @pytest.mark.asyncio
 async def test_a_prompt_queued_before_a_panel_command_is_still_sent(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The panel opens from its Enter during startup; the prompt typed before it
     # still waits for startup and is sent, and only it.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("hi")])])
-    async with running_tui(copy, backend) as driver:
+    async with running_tui(root_home, backend) as driver:
         app = driver.app
         panel_drawn = asyncio.Event()
         persisted = asyncio.Event()
@@ -1097,15 +1152,15 @@ async def test_a_prompt_queued_before_a_panel_command_is_still_sent(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/model", "/accounts", "/remote"])
 async def test_a_prompt_queued_before_a_picker_command_closes_the_picker_when_sent(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     # The picker opens from its Enter during startup, over the prompt typed
     # before it. When startup ends the prompt is sent, and never with a picker
     # on screen.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     _fake_remote_hosts(None, monkeypatch)
     backend = FakeBackend([])
-    async with running_tui(copy, backend) as driver:
+    async with running_tui(root_home, backend) as driver:
         app = driver.app
         account_context = getattr(app.loop, "account_context", None)
         _fake_accounts(app, monkeypatch)
@@ -1146,9 +1201,9 @@ async def test_a_prompt_queued_before_a_picker_command_closes_the_picker_when_se
 
 @pytest.mark.asyncio
 async def test_esc_while_a_picker_loads_stops_it(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     _fake_remote_hosts(None, monkeypatch)
     loaded = RemoteSessionClient.discover
@@ -1159,7 +1214,7 @@ async def test_esc_while_a_picker_loads_stops_it(
         return await loaded(client, hosts)
 
     monkeypatch.setattr(RemoteSessionClient, "discover", held_discover)
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         app = driver.app
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
         await driver.settle("settled screen before /remote")
@@ -1194,15 +1249,15 @@ def _hold_remote_discovery(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["\x03", "\x04"], ids=["ctrl+c", "ctrl+d"])
 async def test_interrupt_and_exit_act_while_a_picker_loads(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     # A loading picker drops typed keys, but never the keys that stop zeta:
     # ctrl+c stops the load (as on main, where it stopped the slash command),
     # and ctrl+d exits.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     gate = _hold_remote_discovery(monkeypatch)
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         app = driver.app
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
         await driver.settle("settled screen before /remote")
@@ -1226,14 +1281,14 @@ async def test_interrupt_and_exit_act_while_a_picker_loads(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/model", "/accounts", "/remote"])
 async def test_an_open_picker_is_one_card_across_history_redraws(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     # PageUp loads older pages and redraws the history: the open picker stays
     # one card, never a history row, and none is left after Esc.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     _fake_remote_hosts(None, monkeypatch)
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         app = driver.app
         _fake_accounts(app, monkeypatch)
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
@@ -1278,7 +1333,6 @@ async def test_an_open_picker_is_one_card_across_history_redraws(
 @pytest.mark.parametrize("close", ["j+enter", "esc"])
 async def test_a_picker_opened_before_the_first_page_leaves_no_card_behind(
     root_home: RootHome,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     close: str,
@@ -1286,12 +1340,10 @@ async def test_a_picker_opened_before_the_first_page_leaves_no_card_behind(
     # The first page draws while the picker is open. Then exactly one card shows,
     # and once the picker closes none is left: not on screen, not in the history,
     # not in the finder's preview rows, and never under a sent prompt.
-    copy, startup = await _own_home_with_held_startup(
-        root_home, tmp_path, monkeypatch, before_first_page=True
-    )
+    startup = _hold_startup(monkeypatch, before_first_page=True)
     _fake_remote_hosts(None, monkeypatch)
     backend = FakeBackend([])
-    async with running_tui(copy, backend, painted=False) as driver:
+    async with running_tui(root_home, backend, painted=False) as driver:
         app = driver.app
         account_context = getattr(app.loop, "account_context", None)
         _fake_accounts(app, monkeypatch)
@@ -1374,7 +1426,6 @@ LONG_PICKERS = (
 @pytest.mark.parametrize(("command", "count", "size", "children"), LONG_PICKERS)
 async def test_every_row_of_a_long_picker_shows_with_its_hint_and_border(
     root_home: RootHome,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     count: int,
@@ -1385,8 +1436,8 @@ async def test_every_row_of_a_long_picker_shows_with_its_hint_and_border(
     # border show on each step, at every screen size (6 accounts is henry's
     # real count), with and without the agent list. Enter must never act on a
     # row the user cannot see.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
-    _add_running_children(copy, children)
+    startup = _hold_startup(monkeypatch)
+    _add_running_children(root_home, children)
     startup.set()
     sessions = tuple(
         RemoteSession("lab", f"s{index}", f"session-{index:02d}", None) for index in range(count)
@@ -1396,7 +1447,7 @@ async def test_every_row_of_a_long_picker_shows_with_its_hint_and_border(
         return sessions, ()
 
     monkeypatch.setattr(RemoteSessionClient, "discover", discover)
-    async with running_tui(copy, size=size) as driver:
+    async with running_tui(root_home, size=size) as driver:
         app = driver.app
         _fake_accounts(app, monkeypatch, count=min(count, 6))
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
@@ -1458,7 +1509,6 @@ async def test_every_row_of_a_long_picker_shows_with_its_hint_and_border(
 )
 async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
     root_home: RootHome,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     state: str,
@@ -1466,7 +1516,7 @@ async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
     # While its rows load, a picker owns every key: `j` and Enter do nothing.
     # Once shown, the first letter closes it and goes to the composer, so the
     # Enter after it sends only `j`, with no picker on screen.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     gate = asyncio.Event()
     if state == "shown":
@@ -1481,7 +1531,7 @@ async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
 
         monkeypatch.setattr(RemoteSessionClient, "discover", held_discover)
     backend = FakeBackend([])
-    async with running_tui(copy, backend) as driver:
+    async with running_tui(root_home, backend) as driver:
         app = driver.app
         account_context = getattr(app.loop, "account_context", None)
         if command == "/accounts":
@@ -1552,11 +1602,11 @@ async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
 
 @pytest.mark.asyncio
 async def test_a_panel_behind_a_running_slash_command_owns_its_keys(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # /compact holds the slash lock; /tasks only shows information, so it opens
     # from its Enter and the keys after it never wait in the composer as a prompt.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     gate = asyncio.Event()
 
@@ -1566,7 +1616,7 @@ async def test_a_panel_behind_a_running_slash_command_owns_its_keys(
 
     monkeypatch.setattr(TUIApp, "slash_compact", held_compact)
     backend = FakeBackend([])
-    async with running_tui(copy, backend) as driver:
+    async with running_tui(root_home, backend) as driver:
         app = driver.app
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
         await driver.settle("settled screen before /compact")
@@ -1598,12 +1648,12 @@ async def test_a_panel_behind_a_running_slash_command_owns_its_keys(
 
 @pytest.mark.asyncio
 async def test_a_second_picker_command_replaces_the_one_still_loading(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     gate = asyncio.Event()
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         app = driver.app
         _fake_accounts(app, monkeypatch)
         listed = app.loop.account_context.list_snapshot
@@ -1636,11 +1686,11 @@ async def test_a_second_picker_command_replaces_the_one_still_loading(
 
 @pytest.mark.asyncio
 async def test_esc_while_remote_attaches_lets_the_attach_finish(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # One remote session: /remote attaches without a picker. Esc then must not
     # cancel the attach halfway and leave the client attached with no view.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
     row = RemoteSession("lab", "a1", "alpha", None)
     started, gate = asyncio.Event(), asyncio.Event()
@@ -1660,7 +1710,7 @@ async def test_esc_while_remote_attaches_lets_the_attach_finish(
     monkeypatch.setattr(RemoteSessionClient, "discover", discover)
     monkeypatch.setattr(RemoteSessionClient, "attach", attach)
     monkeypatch.setattr(RemoteSessionClient, "next_event", next_event)
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         app = driver.app
         await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
         await driver.settle("settled screen before /remote")
@@ -1681,13 +1731,11 @@ async def test_esc_while_remote_attaches_lets_the_attach_finish(
 
 @pytest.mark.asyncio
 async def test_a_remote_row_chosen_during_startup_attaches_after_it(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The attach would replace the view that startup still draws: Enter on a
     # row waits for startup to end, with the picker still open.
-    copy, startup = await _own_home_with_held_startup(
-        root_home, tmp_path, monkeypatch, before_first_page=True
-    )
+    startup = _hold_startup(monkeypatch, before_first_page=True)
     _fake_remote_hosts(None, monkeypatch)
     attached: list[str] = []
 
@@ -1699,7 +1747,7 @@ async def test_a_remote_row_chosen_during_startup_attaches_after_it(
 
     monkeypatch.setattr(RemoteSessionClient, "attach", attach)
     monkeypatch.setattr(RemoteSessionClient, "next_event", next_event)
-    async with running_tui(copy, painted=False) as driver:
+    async with running_tui(root_home, painted=False) as driver:
         app = driver.app
         await driver.send("/remote" + ENTER)
         await driver.until(lambda: app.remote_picker_active, what="/remote opened no picker")
@@ -2019,13 +2067,11 @@ async def test_finder_shows_no_matches_once_old_history_finds_nothing(
 
 @pytest.mark.asyncio
 async def test_finder_escape_returns_the_composer_to_insert_mode(
-    root_home: RootHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Own copy: the typed text stays as a draft, which the shared session would
-    # restore into the composer of every later test.
-    copy, startup = await _own_home_with_held_startup(root_home, tmp_path, monkeypatch)
+    startup = _hold_startup(monkeypatch)
     startup.set()
-    async with running_tui(copy) as driver:
+    async with running_tui(root_home) as driver:
         await driver.send(CTRL_F)
         await driver.until(driver.finder_drawn, what="ctrl+f did not draw the finder")
         await driver.send(OLD_WORDS[40])
@@ -2142,16 +2188,6 @@ async def test_ctrl_f_after_an_accepted_match_opens_a_new_search(
         )
 
 
-async def _home_with_a_child(root_home: RootHome, tmp_path: Path) -> RootHome:
-    """A copy of the home whose root session has one running child: the same history."""
-
-    home = tmp_path / "home"
-    await asyncio.to_thread(shutil.copytree, root_home.home, home)
-    copy = RootHome(home, home / root_home.root.relative_to(root_home.home), root_home.session_id)
-    _add_running_children(copy, 1)
-    return copy
-
-
 def _add_running_children(home: RootHome, count: int) -> None:
     """Give the root session ``count`` running children with its own history."""
 
@@ -2201,14 +2237,15 @@ async def _enter_the_child(driver: Driver) -> None:
 @pytest.mark.parametrize("view", ["root", "child"])
 @pytest.mark.parametrize("last_key", ["a", BACKSPACE], ids=["miss", "cleared"])
 async def test_finder_typed_one_key_per_frame_searches_the_view_it_opened_on(
-    root_home: RootHome, tmp_path: Path, last_key: str, view: str
+    root_home: RootHome, last_key: str, view: str
 ) -> None:
     # "q" alone matches only turn 3's quokka, far behind the tail, so its search
     # replaces the pages. The next key must not leave the finder ranking those
     # pages: "qa" fuzzy-matches quokka but no text holds "qa", and a burst of the
     # same keys finds nothing.
-    home = root_home if view == "root" else await _home_with_a_child(root_home, tmp_path)
-    async with running_tui(home) as driver:
+    if view == "child":
+        _add_running_children(root_home, 1)
+    async with running_tui(root_home) as driver:
         if view == "child":
             await _enter_the_child(driver)
         await driver.settle("settled tail before the finder")
