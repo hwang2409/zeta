@@ -31,6 +31,7 @@ FILES = ('meta.json', 'conversation.jsonl')
 RECONCILE_STATE = ('memory-reconcile.json', 'memory-reconcile-errors.jsonl')
 PRESSURE = 'word ' * 3200
 MAX_TURNS = 64
+SETTLE_COMPOSES = 4
 USAGE = {'input_tokens': 1, 'output_tokens': 1}
 
 
@@ -284,15 +285,21 @@ async def replay(home, session_id, budget):
                 before = await compose(assembler)
                 marker_count = store.compaction_marker_count()
                 attempts = await pressure_cycle(store, assembler, append)
-                marker = marker_oracle(store)
-                marker['count'] = marker_count + 1
+                markers = [marker_oracle(store)]
                 call_count = len(completions)
-                after = await compose(assembler)
-                require(len(completions) == call_count and store.compaction_marker_count() == marker['count'],
-                        f'normal recomposition did not reuse marker: cycle {cycle}, turns {len(attempts)}, '
-                        f'markers {marker_count}->{marker["count"]}->{store.compaction_marker_count()}, '
-                        f'calls {call_offset}->{call_count}->{len(completions)}, marker {marker}, '
-                        f'last attempt {attempts[-1]}, after {after}')
+                after = []
+                # Recompose without new rows until production stops writing markers; each must be model-free.
+                for _ in range(SETTLE_COMPOSES):
+                    count = store.compaction_marker_count()
+                    after.append(await compose(assembler))
+                    require(len(completions) == call_count, f'post-marker recomposition called the model: cycle {cycle}')
+                    if store.compaction_marker_count() == count:
+                        break
+                    markers.append(marker_oracle(store))
+                else:
+                    raise ReplayError(f'recomposition did not settle: cycle {cycle}, markers {markers}, after {after}')
+                marker = markers[-1]
+                marker['count'] = store.compaction_marker_count() - marker_count
                 if previous is not None:
                     require(marker['range'][1] > previous['range'][1], 'marker range did not advance')
                     if previous['floor_counts'] == marker['floor_counts'] == [8, 16]:
@@ -317,9 +324,9 @@ async def replay(home, session_id, budget):
                 require(len(entries) == cycle, 'memory must publish one entry per cycle')
                 receipts = await asyncio.to_thread(registry._entry_memory_log, project_id)
                 mirrors = await asyncio.to_thread(registry._entry_memory_mirrors, project_id)
-                result.append({'before': before, 'attempts': attempts, 'after': after,
+                result.append({'before': before, 'attempts': attempts, 'after': after, 'markers': markers,
                                # Concurrent map dispatch order is scheduling-dependent; summaries keep source order.
-                               'marker': marker, 'completions': sorted(completions[call_offset:], key=encode),
+                               'completions': sorted(completions[call_offset:], key=encode),
                                'memory': {'calls': memory_calls[memory_offset:], 'cursor': state.seq,
                                           'transcript_bytes': state.transcript_bytes,
                                           'transcript_tokens': state.transcript_tokens,

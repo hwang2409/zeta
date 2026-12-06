@@ -112,5 +112,5 @@ def test_synthetic_production_replay(tmp_path):
     semantic, timings = asyncio.run(asyncio.wait_for(replay.replay(tmp_path, session_id, 32_000), 10))
     assert len(semantic['cycles']) == len(timings) == 3
     for cycle in semantic['cycles']:
-        assert cycle['after']['estimated_tokens'] <= 32_000
-        assert cycle['marker']['seq'] == cycle['memory']['cursor']
+        assert all(after['estimated_tokens'] <= 32_000 for after in cycle['after'])
+        assert cycle['markers'][-1]['seq'] == cycle['memory']['cursor']
