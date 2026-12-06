@@ -754,12 +754,12 @@ async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Pa
         await runner.close()
 
 
-def _skill_row(seq: int, text: str) -> str:
+def _skill_row(seq: int, text: str, origin: str = "skill_expansion") -> str:
     return json.dumps({
         "seq": seq, "type": "message",
         "data": {"message": {
             "role": "user",
-            "metadata": {"zeta.origin": "skill_expansion"},
+            "metadata": {"zeta.origin": origin},
             "content": [{"type": "text", "text": text}],
         }},
     }) + "\n"
@@ -860,11 +860,11 @@ async def test_retry_of_terminal_receipt_held_behind_cursor_settles(
         token_threshold=1, minimum_interval=0,
     )
     path = runner.session_dir / "conversation.jsonl"
-    # seq 2 holds the cursor, so terminal seq 3 completes out of order.
+    # seq 2 holds the cursor, so terminal user-authored seq 3 completes out of order.
     rows = [
-        _skill_row(seq, f"evidence-{seq}: " + ("y" * 36_000 if seq == 3 else "é" * 8_000))
-        for seq in range(1, 5)
+        _skill_row(seq, f"evidence-{seq}: " + "é" * 8_000) for seq in (1, 2, 4)
     ]
+    rows.insert(2, _skill_row(3, "evidence-3: " + "y" * 36_000, origin="user"))
     try:
         path.write_text("".join(rows), encoding="utf-8")
         runner.activity(4)

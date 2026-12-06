@@ -562,6 +562,9 @@ class AutoMemoryReconciler:
                         )
             if self._pending:
                 item = self._pending.pop(0)
+                # before_eviction can fire during the interval sleep or mid-request;
+                # the item covers its range.
+                self._in_flight = (item.start, item.end)
                 if item.key is not None:
                     self._retry_attempts_in_cycle[item.key] = (
                         self._retry_attempts_in_cycle.get(item.key, 0) + 1
@@ -572,13 +575,12 @@ class AutoMemoryReconciler:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 if self._closing:
+                    self._in_flight = None
                     self._add_pending(item.start, item.end, *item.reasons)
                     self._drained.set()
                     return
                 self._busy = True
                 try:
-                    # before_eviction can fire mid-request; the item covers its range.
-                    self._in_flight = (item.start, item.end)
                     try:
                         await self._reconcile_range(item)
                     finally:

@@ -608,7 +608,7 @@ class ReconciliationState:
         return True
 
     def uncovered_ranges(
-        self, start: int, end: int, *, in_flight: tuple[int, int] | None = None
+        self, start: int, end: int, *, in_flight: tuple[int, int] | None
     ) -> tuple[tuple[int, int], ...]:
         """Return ranges not in flight, pending, completed out of order, or terminal."""
         covered: list[tuple[int, int]] = [] if in_flight is None else [in_flight]
