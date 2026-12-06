@@ -167,10 +167,12 @@ def run():
     assert prompt["params"]["prompt"] == [{"type": "text", "text": prompt["params"]["prompt"][0]["text"]}]
     task = prompt["params"]["prompt"][0]["text"]
     if SCENARIO == "first-use":
-        if task == "first-use-agy-cancel-task":
+        # A fresh one-shot child has a profile body and task, but no queued delivery suffix.
+        prefix = "Run the one-shot offline task.\n\nfirst-use-agy-"
+        if task == prefix + "cancel-task":
             update("agent_thought_chunk", "waiting for cancellation")
         else:
-            assert task == "first-use-agy-complete-task"
+            assert task == prefix + "complete-task", "unexpected first-use child prompt"
             update("agent_thought_chunk", "preparing offline result")
             while not Path("release-first-use").exists():
                 time.sleep(0.01)  # test-contract: latency wait for the runner's observed progress gate

@@ -847,25 +847,30 @@ class ServeObserver:
                 for row in rows:
                     result = row.get("tool_result")
                     content = result.get("structured_content") if isinstance(result, dict) else None
-                    if isinstance(content, dict) and content.get("handle") == run_id:
-                        if content.get("status") != "cancellation_confirmed":
-                            raise RunnerError(f"agent_cancel result: {content}")
-                        if not exact_tool:
-                            return self._runtime.observe(history.source, content)
-                        call_id = result.get("tool_call_id")
-                        calls = [call for message in rows if message.get("role") == "assistant"
-                                 and isinstance(blocks := message.get("content"), list)
-                                 for block in blocks if isinstance(block, dict) and block.get("type") == "tool_use"
-                                 and isinstance(call := block.get("tool_call"), dict) and call.get("id") == call_id]
-                        if (row.get("role") != "tool" or result.get("is_error") is not False
-                                or result.get("is_canceled", False) is not False
-                                or result.get("content") != f"agent cancellation confirmed: {run_id}"
-                                or not isinstance(call_id, str) or not call_id or len(calls) != 1
-                                or calls[0].get("name") != "agent_cancel"
-                                or calls[0].get("arguments") != {"handle": run_id}):
-                            raise RunnerError("invalid agent_cancel confirmation")
-                        return self._runtime.observe(history.source, {"call": calls[0], "result": row})
+                    if not isinstance(content, dict) or content.get("handle") != run_id:
+                        continue
+                    if content.get("status") != "cancellation_confirmed":
+                        raise RunnerError(f"agent_cancel result: {content}")
+                    value = _exact_cancel_confirmation(rows, row, result, run_id) if exact_tool else content
+                    return self._runtime.observe(history.source, value)
                 await self._runtime.retry()
+
+
+def _exact_cancel_confirmation(rows: list[dict[str, Any]], row: dict[str, Any], result: dict[str, Any],
+                               run_id: str) -> dict[str, Any]:
+    call_id = result.get("tool_call_id")
+    if (row.get("role") != "tool" or result.get("is_error") is not False
+            or result.get("is_canceled", False) is not False
+            or result.get("content") != f"agent cancellation confirmed: {run_id}"
+            or not isinstance(call_id, str) or not call_id):
+        raise RunnerError("invalid agent_cancel confirmation")
+    calls = [call for message in rows if message.get("role") == "assistant"
+             and isinstance(blocks := message.get("content"), list)
+             for block in blocks if isinstance(block, dict) and block.get("type") == "tool_use"
+             and isinstance(call := block.get("tool_call"), dict) and call.get("id") == call_id]
+    if len(calls) != 1 or calls[0].get("name") != "agent_cancel" or calls[0].get("arguments") != {"handle": run_id}:
+        raise RunnerError("invalid agent_cancel confirmation")
+    return {"call": calls[0], "result": row}
 
 
 def _run_row(rows: list[dict], run_id: str) -> dict | None:
@@ -1444,6 +1449,7 @@ _TUI_CAPTURES = {
 }
 _AGY_MODEL = "gemini-4-neon-high"
 _AGY_PRESET = "agy-first-use"
+_AGY_PROFILE_BODY = "Run the one-shot offline task."
 _AGY_STEP = "turn 1: thinking"
 _AGY_RESULT = "offline agy result"
 _AGY_CANCELED = "background child canceled"
@@ -1455,6 +1461,10 @@ class _AgyChild:
     terminal: Terminal
     description: str
     task: str
+
+    @property
+    def initial_prompt(self) -> str:
+        return f"{_AGY_PROFILE_BODY}\n\n{self.task}"
 
 
 _AGY_COMPLETE = _AgyChild(Terminal.COMPLETED, "agy complete", "first-use-agy-complete-task")
@@ -1524,7 +1534,7 @@ def _require_agy_history(obs: Observation, child: _AgyChild, *, completed: bool 
     page = _agy_dict(obs, Source.CHILD_HISTORY)
     try:
         messages = _rows(page, "messages")
-        expected = [("user", child.task)]
+        expected = [("user", child.initial_prompt)]
         if completed:
             expected.append(("assistant", _AGY_RESULT))
         if len(messages) != len(expected):
@@ -1546,19 +1556,19 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str) -> bo
     if obs.source is not Source.TUI or not isinstance(obs.value, str):
         return False
     running = state == "running"
+    user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines()]
     title = re.escape(child.description)
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
         header = rf"{title} · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
-        body = [_AGY_STEP, f"user: {child.task}"]
+        body = [_AGY_STEP, *user]
     else:
         _, separator, leaf = run_id.partition(":")
         if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
             return False
         short = f":{leaf}"
         header = rf"{title} {short} · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
-        body = ([f"user: {child.task}", f"assistant: {_AGY_RESULT}"] if state == Terminal.COMPLETED
-                else [_AGY_CANCELED, f"user: {child.task}"])
+        body = ([*user, f"assistant: {_AGY_RESULT}"] if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
     for card in re.findall(r"(?ms)^ *╭[^\n]*╮ *\n(.*?)^ *╰[^\n]*╯ *$", obs.value):
         lines = card.splitlines()
         if not all(re.fullmatch(r" *│[^\n]*│ *", line) for line in lines):
@@ -1611,7 +1621,7 @@ def _prepare_agy(ctx: RunContext) -> None:
         raise RunnerError("unsafe agy fixture, Python, or disposable project path")
     ctx.prepare_file("zeta", f"agents/{_AGY_PRESET}.md", (
         f"---\nname: {_AGY_PRESET}\ndescription: offline external profile\nharness: agy\n"
-        "accepts_follow_ups: false\n---\nRun the one-shot offline task.\n"
+        f"accepts_follow_ups: false\n---\n{_AGY_PROFILE_BODY}\n"
     ))
     ctx.prepare_file("zeta", "acp.json", json.dumps({"agents": {
         "agy": {"command": str(python), "args": [str(fixture), "first-use"]},
