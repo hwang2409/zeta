@@ -33,7 +33,7 @@ from ..runtime.offload import await_joined_offload
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
-    from .server import ZetaServer
+    from .server import ZetaServer, _Client
 
 _UPGRADE_TIMEOUT = 5
 _LOGGER = logging.getLogger("zeta.server.websocket")
@@ -106,7 +106,7 @@ class TcpDiscovery:
         self.token: str | None = None
         self._warn = warn
         # Unauthenticated clients, oldest first; none of them holds a registry slot.
-        self._handshakes: dict[Any, None] = {}
+        self._handshakes: dict[_Client, None] = {}
         self._admitting = True
 
     def stop_admission(self) -> None:
@@ -115,7 +115,7 @@ class TcpDiscovery:
         for client in self._handshakes:
             client.writer.close()
 
-    async def handshake(self, client: Any, timeout: float) -> dict[str, Any] | None:
+    async def handshake(self, client: _Client, timeout: float) -> dict[str, Any] | None:
         """Return the client's first frame if it is a hello with this token; else close it."""
         if not self._admitting:
             client.writer.close()
@@ -131,31 +131,22 @@ class TcpDiscovery:
         finally:
             self._handshakes.pop(client, None)
 
-    async def _authenticate(self, client: Any, timeout: float) -> dict[str, Any] | None:
+    async def _authenticate(self, client: _Client, timeout: float) -> dict[str, Any] | None:
+        line = await client.read_first_frame(timeout)
+        if line is None or client.writer.is_closing():  # closing: evicted or stopped after the read finished
+            await client.refuse(None)
+            return None
         try:
-            async with asyncio.timeout(timeout):
-                line = await client._read_frame()
-        except TimeoutError:
-            self._warn("closing serve connection: hello deadline expired")
-            line = None
-        if line:
-            client._last_frame_at = time.monotonic()
-            try:
-                request = client.codec.parse_request(line)
-            except ProtocolError:
-                request = None
-            if request is not None and request["method"] == "hello" and token_matches(
-                request["params"].pop("token", None), self.token
-            ):
-                return request
-            with contextlib.suppress(OSError):
-                await client._write_physical(client.codec.error_response(
-                    None, ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token"
-                ))
-        client._cancel_pending_read()
-        client.writer.close()
-        with contextlib.suppress(OSError):
-            await client.writer.wait_closed()
+            request = client.codec.parse_request(line)
+        except ProtocolError:
+            request = None
+        if request is not None and request["method"] == "hello" and token_matches(
+            request["params"].pop("token", None), self.token
+        ):
+            return request
+        await client.refuse(
+            ProtocolError(ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token")
+        )
         return None
 
     async def start(self, server: asyncio.Server) -> None:

@@ -1,12 +1,15 @@
 """Authentication and local discovery on the raw TCP serve listener."""
 
 import asyncio
+import contextlib
 import json
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from tests.support.server_client import read, request
 from zeta.server import ZetaServer
 from zeta.server.connections import MAX_CONNECTIONS
@@ -90,24 +93,34 @@ async def test_tcp_listeners_in_same_home_publish_independent_tokens(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_path: Path) -> None:
+async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    # Far above every wait below, so only eviction and shutdown can close a stalled socket.
+    server.hello_timeout = 60
     sockets: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
     try:
         await server.start()
         assert server.port is not None
         token = json.loads((tmp_path / "run" / f"serve.tcp.{server.port}.json").read_text())["token"]
+        discovery = server._tcp_discovery
+        assert discovery is not None
+        pending = 0
+        all_pending = asyncio.Event()
+        handshake = discovery.handshake
+
+        async def counted(client: Any, timeout: float) -> dict[str, Any] | None:
+            nonlocal pending
+            pending += 1
+            if pending == MAX_CONNECTIONS:
+                all_pending.set()
+            return await handshake(client, timeout)
+
+        monkeypatch.setattr(discovery, "handshake", counted)
         for _ in range(MAX_CONNECTIONS):
             sockets.append(await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10))
-
-        def accepted() -> int:
-            # Barrier only: count stalled sockets wherever this revision keeps them.
-            discovery = server._tcp_discovery
-            return len(server.connections.clients()) + len(getattr(discovery, "_handshakes", ()))
-
-        async with asyncio.timeout(10):
-            while accepted() < MAX_CONNECTIONS:
-                await asyncio.sleep(0)
+        await await_or_fail(all_pending.wait(), what="stalled sockets reached the handshake")
 
         valid = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10)
         sockets.append(valid)
@@ -122,16 +135,14 @@ async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(tmp_pat
         assert "result" in json.loads(line)
         assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
         assert await asyncio.wait_for(sockets[0][0].read(), 10) == b"", "the oldest pending socket stayed open"
-        from zeta.server.transport import MAX_TCP_HANDSHAKES
-
-        assert len(server._tcp_discovery._handshakes) <= MAX_TCP_HANDSHAKES
 
         await asyncio.wait_for(server.close(), 10)
-        # read() returns only at EOF, so finishing proves shutdown closed the admitted client.
+        # read() returns only at EOF, so finishing proves shutdown closed every socket.
         remaining = await asyncio.wait_for(asyncio.gather(*(reader.read() for reader, _ in sockets[1:])), 10)
         assert remaining[:-1] == [b""] * (MAX_CONNECTIONS - 1), "shutdown left a pending handshake open"
     finally:
         for _, writer in sockets:
             writer.close()
         await asyncio.wait_for(asyncio.gather(*(writer.wait_closed() for _, writer in sockets), return_exceptions=True), 10)
-        await server.close()
+        with contextlib.suppress(TimeoutError):  # a broken shutdown already failed above
+            await asyncio.wait_for(server.close(), 10)

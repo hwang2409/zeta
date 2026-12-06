@@ -773,7 +773,7 @@ class _Client:
         self._closed = False
         self._local_close = False
         self._controller_release: asyncio.Future[object] | None = None
-        self._transport_failed = False
+        self._transport_failed = False  # the peer or a write failed: close skips the flush
         self._read_buffer = bytearray()
         # the request this connection runs now (method, id, monotonic start), its
         # handler task, and the one pending socket read; used to detect loss
@@ -800,46 +800,17 @@ class _Client:
         return None
 
     async def run(self, hello: dict[str, Any] | None = None) -> None:
-        graceful = True
         try:
-            while not self.connections.frozen and not (
-                self._local_close and "multi_controller" in self.features
-            ):
-                if hello is not None:
-                    request, hello = hello, None
-                else:
-                    try:
-                        async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
-                            line = await self._read_frame()
-                    except TimeoutError:
-                        if self.handshaken:
-                            raise
-                        self.server._warn_connection("closing serve connection: hello deadline expired")
-                        graceful = False
-                        break
-                    if self.connections.frozen:
-                        break
-                    if not line:
-                        self._release_dead_connection()
-                        graceful = False
-                        break
-                    self._last_frame_at = time.monotonic()
-                    try:
-                        request = self.codec.parse_request(line)
-                    except ProtocolError as exc:
-                        await self._write(
-                            self.codec.error_response(
-                                exc.request_id, exc.descriptor, exc.message, exc.data
-                            )
-                        )
-                        if not self.handshaken:
-                            break
-                        continue
+            while self._accepting_requests():
+                request = hello if hello is not None else await self._next_request()
+                hello = None
+                if request is None:
+                    break
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):
                     await self._handle_loss(handling)
-                    graceful = False
+                    self._transport_failed = True
                     break
                 self._run_task = None
                 if not self.handshaken and not handling.result():
@@ -854,7 +825,41 @@ class _Client:
                     await handler
             self._cancel_pending_read()
             if not self.connections.frozen:
-                await self.close(graceful=graceful and not self._transport_failed)
+                await self.close(graceful=not self._transport_failed)
+
+    def _accepting_requests(self) -> bool:
+        return not self.connections.frozen and not (
+            self._local_close and "multi_controller" in self.features
+        )
+
+    async def _next_request(self) -> dict[str, Any] | None:
+        """Read and parse the next request; None ends the connection."""
+        while self._accepting_requests():
+            try:
+                async with asyncio.timeout(None if self.handshaken else self.server.hello_timeout):
+                    line = await self._read_frame()
+            except TimeoutError:
+                if self.handshaken:
+                    raise
+                self.server._warn_connection("closing serve connection: hello deadline expired")
+                self._transport_failed = True
+                return None
+            if self.connections.frozen:
+                return None
+            if not line:
+                self._release_dead_connection()
+                self._transport_failed = True
+                return None
+            self._last_frame_at = time.monotonic()
+            try:
+                return self.codec.parse_request(line)
+            except ProtocolError as exc:
+                await self._write(
+                    self.codec.error_response(exc.request_id, exc.descriptor, exc.message, exc.data)
+                )
+                if not self.handshaken:
+                    return None
+        return None
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
         """Run one request to completion while reading the socket ahead.
@@ -1066,6 +1071,31 @@ class _Client:
                 self._read_buffer.clear()
                 return line
             self._read_buffer.extend(chunk)
+
+    async def read_first_frame(self, timeout: float) -> bytes | None:
+        """Read the first frame of a connection outside the registry; None at the deadline or EOF."""
+        try:
+            async with asyncio.timeout(timeout):
+                line = await self._read_frame()
+        except TimeoutError:
+            self.server._warn_connection("closing serve connection: hello deadline expired")
+            return None
+        if not line:
+            return None
+        self._last_frame_at = time.monotonic()
+        return line
+
+    async def refuse(self, error: ProtocolError | None) -> None:
+        """Close a connection outside the registry, sending ``error`` first when given."""
+        if error is not None:
+            with contextlib.suppress(OSError):
+                await self._write_physical(
+                    self.codec.error_response(error.request_id, error.descriptor, error.message, error.data)
+                )
+        self._cancel_pending_read()
+        self.writer.close()
+        with contextlib.suppress(OSError):
+            await self.writer.wait_closed()
 
     def _ensure_chunk_read(self) -> asyncio.Task[bytes]:
         """One pending socket read, shared by the run loop and read-ahead so a
