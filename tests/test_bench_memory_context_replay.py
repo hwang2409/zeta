@@ -109,8 +109,15 @@ def test_synthetic_production_replay(tmp_path):
     shape = replay.prepare(session)
     assert not (session / 'memory-reconcile.json').exists()
     assert shape['rows'] == 1 and set(shape['sha256']) == set(replay.FILES)
-    semantic, timings = asyncio.run(asyncio.wait_for(replay.replay(tmp_path, session_id, 32_000), 10))
+    src = Path(sys.modules['zeta'].__file__).parents[1]
+    with replay.Sampler(src) as sampler:
+        semantic, timings = asyncio.run(asyncio.wait_for(replay.replay(tmp_path, session_id, 32_000, sampler), 10))
     assert len(semantic['cycles']) == len(timings) == 3
+    profile = sampler.report()
+    assert profile and set(profile) <= {None, 'bootstrap', 'cycle1', 'cycle2', 'cycle3', 'oracle'}
+    names = [name for phase in profile.values() for name, _, _ in phase['cumulative']]
+    # Profile keys are source-relative function names only.
+    assert any(name.startswith('zeta/') for name in names) and not any(name.startswith('/') for name in names)
     for cycle in semantic['cycles']:
         assert all(after['estimated_tokens'] <= 32_000 for after in cycle['after'])
         assert cycle['markers'][-1]['seq'] == cycle['memory']['cursor']

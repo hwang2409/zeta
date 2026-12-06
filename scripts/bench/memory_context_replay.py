@@ -29,9 +29,10 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from itertools import pairwise
 from pathlib import Path
 
@@ -82,6 +83,74 @@ def stable_digest(value):
 def file_digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+# Leaf frames of a thread that waits for work: the event loop in select, a pool worker on its queue.
+IDLE_LEAVES = {('selectors.py', 'KqueueSelector.select'), ('selectors.py', 'EpollSelector.select'),
+               ('thread.py', '_worker'), ('threading.py', 'Condition.wait')}
+PROFILE_TOP = 40
+
+
+class Sampler:
+    """Payload-free wall-clock stack sampler over all threads, bucketed by journey phase.
+
+    cProfile on 3.12 hooks every thread through one call stack (sys.monitoring), so to_thread
+    work corrupts its times. Each tick counts a function once if it is on any working stack
+    (cumulative) or is the leaf of one (self). Keys are file and qualname only, never values.
+    """
+
+    INTERVAL = 0.002
+
+    def __init__(self, src):
+        self.src = str(src) + os.sep
+        self.phases = {}
+        self.phase = None
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, name='replay-sampler', daemon=True)
+
+    def key(self, code):
+        name = code.co_filename
+        name = name[len(self.src):] if name.startswith(self.src) else '/'.join(Path(name).parts[-2:])
+        return f'{name}:{code.co_qualname}'
+
+    def run(self):
+        own = threading.get_ident()
+        while not self.stopped.wait(self.INTERVAL):
+            bucket = self.phases.setdefault(self.phase, {'ticks': 0, 'idle': 0, 'cum': {}, 'self': {}})
+            bucket['ticks'] += 1
+            leaves, seen = set(), set()
+            for ident, frame in sys._current_frames().items():
+                leaf = frame.f_code
+                if ident == own or (Path(leaf.co_filename).name, leaf.co_qualname) in IDLE_LEAVES:
+                    continue
+                leaves.add(self.key(leaf))
+                while frame is not None:
+                    seen.add(self.key(frame.f_code))
+                    frame = frame.f_back
+            if not leaves:
+                bucket['idle'] += 1
+            for name in seen:
+                bucket['cum'][name] = bucket['cum'].get(name, 0) + 1
+            for name in leaves:
+                bucket['self'][name] = bucket['self'].get(name, 0) + 1
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stopped.set()
+        self.thread.join()
+
+    def report(self):
+        def top(counts, ticks):
+            ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:PROFILE_TOP]
+            return [[name, count, round(100 * count / ticks, 2)] for name, count in ranked]
+
+        return {phase: {'interval_ms': self.INTERVAL * 1000, 'ticks': b['ticks'],
+                        'idle_pct': round(100 * b['idle'] / b['ticks'], 2),
+                        'cumulative': top(b['cum'], b['ticks']), 'self': top(b['self'], b['ticks'])}
+                for phase, b in self.phases.items() if b['ticks']}
 
 
 def prepare(session_dir):
@@ -292,7 +361,7 @@ def failure_shape(failure):
                         digest(failure.message)]
 
 
-async def replay(home, session_id, budget):
+async def replay(home, session_id, budget, sampler=None):
     from zeta.core.context import ContextAssembler
     from zeta.core.session import SessionManager
     from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -408,11 +477,15 @@ async def replay(home, session_id, budget):
         assembler._plan_eviction = observed_plan
         try:
             require(reconciler.state.seq == 0, 'reconciliation state must start fresh')
+            if sampler:
+                sampler.phase = 'bootstrap'
             bootstrap = await compose(assembler)
             previous = None
             result = []
             elapsed = []
             for cycle in range(1, 4):
+                if sampler:
+                    sampler.phase = f'cycle{cycle}'
                 start = time.perf_counter_ns()
                 call_offset = len(completions)
                 memory_offset = len(memory_calls)
@@ -457,6 +530,8 @@ async def replay(home, session_id, budget):
                                       f'prompt gaps {range_gaps(ranges)[:5]}, rows after cursor '
                                       f'{row_kinds(store, reconciler.state.seq + 1, 12)}') from None
                 elapsed.append((time.perf_counter_ns() - start) / 1e6)
+                if sampler:
+                    sampler.phase = 'oracle'
                 state = reconciler.state
                 # Oversized real rows end as durable terminal receipts; the cursor still has to pass them.
                 terminal = [[r.seq_start, r.seq_end, r.attempt_count, r.validation_summary]
@@ -542,16 +617,21 @@ def run_one(args):
             meta = json.loads((session_dir / FILES[0]).read_bytes())
             shape['system_prompt_tokens'] = estimated_text_tokens(meta.get('system_prompt') or '')
             phase = 'production journey'
-            start = time.perf_counter_ns()
-            semantic, timings = asyncio.run(replay(home, args.session, args.budget))
-            journey_ms = (time.perf_counter_ns() - start) / 1e6
+            with Sampler(tree / 'src') if args.profile else nullcontext() as sampler:
+                if sampler:
+                    sampler.phase = 'setup'
+                start = time.perf_counter_ns()
+                semantic, timings = asyncio.run(replay(home, args.session, args.budget, sampler))
+                journey_ms = (time.perf_counter_ns() - start) / 1e6
             require(not guard.attempts, 'production attempted forbidden access')
+            profile = {'profile': sampler.report()} if args.profile else {}
             output.write(encode({'budget': args.budget, **provenance, 'import': str(imported),
                                  'session': args.session, 'input': shape,
                                  'pressure_bytes': len(PRESSURE), 'oracle': semantic,
                                  'resources': {'journey_ms': journey_ms, 'cycle_ms': timings, 'load1': os.getloadavg()[0],
                                                'rss_high_water': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                                               'final_transcript_bytes': (session_dir / FILES[1]).stat().st_size}}) + b'\n')
+                                               'final_transcript_bytes': (session_dir / FILES[1]).stat().st_size,
+                                               **profile}}) + b'\n')
         except Exception as exc:  # noqa: BLE001 - every failure becomes one payload-free result row
             frames = [(Path(f.filename).name, f.name, f.lineno)
                       for f in traceback.extract_tb(exc.__traceback__)]
@@ -645,7 +725,8 @@ def run_pairs(args):
                 start = time.perf_counter_ns()
                 child = subprocess.run([str(tree / '.venv' / 'bin' / 'python'), '-I', '-S', str(Path(__file__).resolve()),
                                         '--tree', str(tree), '--sha', shas[label], '--session', args.session,
-                                        '--budget', str(args.budget)], stdout=subprocess.PIPE, check=False)
+                                        '--budget', str(args.budget), *['--profile'] * args.profile],
+                                       stdout=subprocess.PIPE, check=False)
                 wall_ms = (time.perf_counter_ns() - start) / 1e6
                 lines = child.stdout.splitlines()
                 row = json.loads(lines[-1]) if lines else {}
@@ -667,6 +748,8 @@ def main():
     parser.add_argument('--base', type=Path, help='pristine base production worktree')
     parser.add_argument('--candidate', type=Path, help='pristine candidate production worktree')
     parser.add_argument('--output', type=Path, help='new private JSONL result file')
+    parser.add_argument('--profile', action='store_true',
+                        help='add a payload-free stack-sample profile per phase (perturbs timing; not for A/B)')
     parser.add_argument('--tree', type=Path, help=argparse.SUPPRESS)  # child run, started by the outer loop
     parser.add_argument('--sha', help=argparse.SUPPRESS)
     args = parser.parse_args()
