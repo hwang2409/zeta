@@ -1,0 +1,43 @@
+name: CI py3.12
+
+# Python 3.12 runs in full on every push to main and never on a pull request
+# (ZETA-70): pull requests test Python 3.14 only (ci.yml), so a separate
+# workflow keeps any py3.12 check, even a skipped one, off the PR. It never
+# depends on pr-coverage, and `pytest (ubuntu-latest)` is not a required check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-py312-shards:
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/workflows/pytest
+        with:
+          python-version: ${{ matrix.python-version }}
+          shard: ${{ matrix.shard }}
+          shard-count: 4
+
+  ubuntu-py312:
+    name: pytest (ubuntu-latest)
+    needs: ubuntu-py312-shards
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.ubuntu-py312-shards.result }}
+        run: test "$SHARD_RESULT" = success

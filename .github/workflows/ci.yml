@@ -1,8 +1,12 @@
 name: CI
 
-# Runs on pull requests AND on every push to main. A push to main skips the
-# Ubuntu pytest shards only when scripts/pr_coverage.py proves a green PR run
-# tested the same tree and parents (ZETA-159); everything else still runs.
+# Runs on pull requests AND on every push to main. Ubuntu pytest here is
+# Python 3.14 in 8 shards; Python 3.12 runs in full on main pushes only, in
+# ci-py312.yml (ZETA-70), so a pull request reports no py3.12 check. A push to
+# main skips the py3.14 shards only when scripts/pr_coverage.py proves a green
+# PR run tested the same tree and parents (ZETA-159); everything else still
+# runs. Required checks on main: `pytest (ubuntu-latest, py3.14)`, `ruff`,
+# `browser`.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -37,18 +41,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/pr_coverage.py
 
-  ubuntu-py312-shards:
+  ubuntu-py314-shards:
     needs: pr-coverage
     if: ${{ always() && !cancelled() && needs.pr-coverage.outputs.covered != 'true' }}
-    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12"]
-        shard: [1, 2, 3, 4]
-    steps: &ubuntu-pytest
+        python-version: ["3.14"]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -56,32 +60,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           shard: ${{ matrix.shard }}
-          shard-count: 4
+          shard-count: 8
 
-  ubuntu-py314-shards:
-    needs: pr-coverage
-    if: ${{ always() && !cancelled() && needs.pr-coverage.outputs.covered != 'true' }}
-    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.14"]
-        shard: [1, 2, 3, 4]
-    steps: *ubuntu-pytest
-
-  ubuntu-py312:
-    name: pytest (ubuntu-latest)
-    needs: [pr-coverage, ubuntu-py312-shards]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          SHARD_RESULT: ${{ needs.ubuntu-py312-shards.result }}
-          COVERED: ${{ needs.pr-coverage.outputs.covered }}
-        run: test "$SHARD_RESULT" = success || { test "$SHARD_RESULT" = skipped && test "$COVERED" = true; }
-
+  # Required check. Skipped shards pass only when pr-coverage, which runs on
+  # main pushes alone, proved coverage; on a pull request they always fail it.
   ubuntu-py314:
     name: pytest (ubuntu-latest, py3.14)
     needs: [pr-coverage, ubuntu-py314-shards]
