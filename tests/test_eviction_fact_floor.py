@@ -702,10 +702,12 @@ async def test_eviction_records_summary_marker_once_at_its_seq(tmp_path: Path) -
             if cycle == 0:
                 assert marker.data["replaces"] == [summary.id]
                 by_seq = {item["seq"]: item["message"] for item in view}
-                # The pin keeps its row; header and summary are one record.
+                # The pin keeps its row; the summary is one record at its own
+                # seq, and a later eviction may receipt it like a message row.
                 assert by_seq[ask.seq]["content"][0]["text"] == "pinned ask"
+                assert [item["seq"] for item in view].count(summary.seq) == 1
                 assert [
                     block["text"] for block in by_seq[summary.seq]["content"]
-                ] == ["[compaction marker: entries 1–3]", "SUMMARY of old work"]
+                ] == [f"[assistant text evicted · seq {summary.seq}]"]
     finally:
         store.close()

@@ -3209,13 +3209,12 @@ def test_evict_replaces_edit_write_arguments_with_call_receipts(tmp_path: Path) 
     evicted = evict_messages(records, fixed_tokens=0, target_tokens=1)
 
     calls = {call.id: call for call in _tool_calls_for_test(evicted.messages)}
-    for call_id in ("write-1", "edit-1"):
+    for call_id in ("write-1", "edit-1", "write-failed"):
         assert calls[call_id].arguments["eviction_receipt"]["source_seq"] in {
             1,
             3,
             5,
         }
-    assert calls["write-failed"].arguments["content"] == "failed payload stays"
     results = {
         result.tool_call_id: result.content
         for message in evicted.messages
@@ -3846,7 +3845,7 @@ async def test_eviction_validates_replay_view_before_persisting(tmp_path: Path) 
     store = ConversationStore(sessions, session_id="metadata-budget")
     for index in range(12):
         store.append_message(with_message_origin(text(MessageRole.USER, f"u{index}"), MessageOrigin.USER))
-    call, result = tool_pair("read", "read-1", "x" * 700)
+    call, result = tool_pair("read", "read-1", "x" * 1400)
     store.append_message(call)
     store.append_message(result)
     store.append_message(text(MessageRole.ASSISTANT, "Read result consumed."))
