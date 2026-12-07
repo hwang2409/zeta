@@ -400,6 +400,47 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
 
 
 @pytest.mark.asyncio
+async def test_external_spawn_names_missing_dependency_and_fix(tmp_path, monkeypatch):
+    from importlib import metadata
+
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "agy-fixture.md").write_text(
+        "---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
+    )
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {"agy": {"command": "false", "args": []}}}))
+    # test-contract: seam a tool env installed before pyproject gained agent-client-protocol
+    for name in ["acp", *(name for name in sys.modules if name.startswith("acp."))]:
+        monkeypatch.setitem(sys.modules, name, None)
+    for name in ("zeta.acp.client", "zeta.acp.session"):
+        monkeypatch.delitem(sys.modules, name)
+    version = metadata.version
+
+    def installed(name):
+        if name == "agent-client-protocol":
+            raise metadata.PackageNotFoundError(name)
+        return version(name)
+
+    monkeypatch.setattr(metadata, "version", installed)
+    async with _session(tmp_path, FakeBackend([])) as (server, client, session_id):
+        loop = server.controllers.attached().runtime.loop
+        scope = {"session_id": session_id}
+        joined = await client.request(3, "session_history_and_subscribe", scope)
+        assert "result" in joined, joined
+        spawned = await client.request(4, "child_run_spawn", {
+            **scope, "agent_type": "agy-fixture", "model": "gemini-4-neon-high", "task": "probe", "cwd": str(tmp_path),
+        })
+        assert "result" in spawned, spawned
+        ended = await client.event("child_ended", {"run_id": spawned["result"]["data"]["run_id"]})
+        fix = f"uv pip install --python {sys.executable} 'agent-client-protocol==1.1.0'"
+        assert fix in ended["child"]["final_result"], ended
+        [notice] = loop.store.agent_notifications(pending_only=False)
+        card = StringIO()
+        Console(file=card, width=400).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)))
+        assert fix in card.getvalue(), card.getvalue()
+
+
+@pytest.mark.asyncio
 async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, monkeypatch):
     profiles = tmp_path / "agents"
     profiles.mkdir()
