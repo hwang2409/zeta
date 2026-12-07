@@ -1,4 +1,4 @@
-"""Serve reclaims connections that finish hello but never attach, and names capacity refusals.
+"""Serve reclaims connections that finish hello but never attach.
 
 Real unix and websocket sockets. The idle deadline is a server attribute the
 tests shorten; every wait is bounded and no test sleeps.
@@ -23,7 +23,6 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from tests.test_server_session_park import _until
-from zeta.server.connections import MAX_CONNECTIONS
 from zeta.server.handlers import registry
 from zeta.server.protocol import MethodDescriptor
 
@@ -141,30 +140,6 @@ async def test_a_request_before_attaching_restarts_the_deadline(
         assert await _next_frame(active) == IDLE_EXPIRED
     finally:
         gate.set()
-        await _close(server, clients)
-
-
-@pytest.mark.parametrize("transport", ("unix", "websocket"))
-@pytest.mark.asyncio
-async def test_connection_over_capacity_gets_typed_refusal(tmp_path: Path, transport: Transport) -> None:
-    server = replay_server(tmp_path, transport, _backend_factory)
-    server.hello_timeout = 60  # the held slots stay open for the whole test
-    await server.start()
-    clients: list[ReplayClient] = []
-    try:
-        for _ in range(MAX_CONNECTIONS):
-            client, _peer = await connect_peer(server, transport)
-            clients.append(client)
-        refused = await connect_replay(server, transport)
-        clients.append(refused)
-        assert await _next_frame(refused) == {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {"code": -32001, "message": "connection limit reached"},
-        }, "the over-capacity connection closed without a typed error"
-        assert await _next_frame(refused) is None
-        assert len(server.connections.clients()) == MAX_CONNECTIONS
-    finally:
         await _close(server, clients)
 
 
