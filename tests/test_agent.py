@@ -21188,6 +21188,7 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
     monkeypatch.setitem(
         AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
     )
+    real_deadline = pending_delivery_module.AGENT_SEND_COMMIT_TIMEOUT_SECONDS
     if commit_deadline is not None:
         monkeypatch.setattr(
             pending_delivery_module, "AGENT_SEND_COMMIT_TIMEOUT_SECONDS", commit_deadline
@@ -21223,11 +21224,10 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
         await asyncio.wait_for(
             asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
         )
-        if outcome == "delivered":
-            # test-contract: latency the child's store lock stays held past the old 1.0 s commit deadline
-            release = asyncio.get_running_loop().call_later(
-                1.25, fcntl.flock, lock_fd, fcntl.LOCK_UN
-            )
+        # test-contract: latency the child's store lock stays held past the commit deadline
+        release = asyncio.get_running_loop().call_later(
+            1.25 if outcome == "delivered" else 0.5, fcntl.flock, lock_fd, fcntl.LOCK_UN
+        )
         backend.child_idle.clear()
         sent = await loop.tool_registry.execute(
             ToolCall(
@@ -21244,13 +21244,21 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
             assert "timed out before the queue could be changed" in (
                 sent["content"][0]["text"]
             )
-            # The tool returned only after the commit thread finished, so a late
-            # append would already be on disk once the lock is free.
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            await asyncio.wait_for(
-                asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
+            # A second send queues behind any late append of the first, so once
+            # it is committed the child's log shows whether the first was written.
+            monkeypatch.setattr(
+                pending_delivery_module, "AGENT_SEND_COMMIT_TIMEOUT_SECONDS", real_deadline
             )
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            backend.child_idle.clear()
+            settled = await loop.tool_registry.execute(
+                ToolCall(
+                    "settle",
+                    "agent_send",
+                    {"child_instance_id": child_handle, "message": "settle"},
+                )
+            )
+            assert settled["isError"] is False, settled["content"]
+            await asyncio.wait_for(backend.child_idle.wait(), 10)
             child_store = ConversationStore(
                 child_path.parent, session_id=child_path.name, _read_only=True
             )
@@ -21259,7 +21267,7 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
                     entry.data["text"]
                     for entry in resident_entries(child_store)
                     if entry.type == "pending_prompt"
-                ] == []
+                ] == ["settle"]
             finally:
                 child_store.close()
             assert not backend.follow_up_seen.is_set()
