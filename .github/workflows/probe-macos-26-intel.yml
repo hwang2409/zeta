@@ -1,0 +1,38 @@
+# Temporary ZETA-283 probe: measure queue time, run time, and
+# "not acquired by Runner" cancels on the macos-26-intel pool. Never merge.
+# One workflow file per label because the shared pytest action names its
+# owner-counts artifact by runner.os, which would collide inside one run.
+name: probe macos-26-intel
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/probe-*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  shards:
+    name: probe (macos-26-intel, shard ${{ matrix.shard }}/2)
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Runner architecture
+        run: uname -m && sw_vers
+      - uses: ./.github/workflows/pytest
+        with:
+          python-version: "3.12"
+          shard: ${{ matrix.shard }}
+          shard-count: 2
+      - name: Start fresh zeta on old home
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: python scripts/smoke_old_home.py
