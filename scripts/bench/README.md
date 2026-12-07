@@ -84,3 +84,19 @@ results go under `~/.zeta/scratch/perf/store/`; profiles go under
 lockf -k ~/.zeta/scratch/perf/bench.lock \
   uv run python scripts/bench/store_probes.py open --session phoebe
 ```
+
+## `replay_session.py`
+
+`replay_session.py` runs one trusted command against copies of named, closed
+sessions in its own temporary `ZETA_HOME`, and deletes that home on exit:
+
+```sh
+uv run python scripts/bench/replay_session.py --session <id> -- <command>
+```
+
+it copies each named root session, the storage format, and linked project
+context. it does not copy the session's child-agent tree (`agents/`), which is
+often most of a long session's size (6.9 of 7.0 GB for one retained session).
+add `--with-children` only when the command reads child stores. it refuses live
+sessions, needs 20 GiB free before each copy, and checks that every copied file
+has one link.
