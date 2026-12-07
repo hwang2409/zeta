@@ -228,6 +228,8 @@ class ExternalTreeUnproven(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class ExternalProcessRecord:
+    """Durable launch record. ``birth`` is evidence only; it never authorizes a signal."""
+
     run_id: str
     harness: str
     pid: int

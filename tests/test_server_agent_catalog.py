@@ -73,6 +73,7 @@ async def test_observer_catalog_pages_without_attaching_a_session(formatted_home
             "execution_kind": "native", "harness": None, "model": None,
             "agent_type": "worker", "status": "completed", "accepts_follow_ups": False,
             "turns_used": 2, "tool_count": 1, "current_step": "completed", "elapsed_seconds": 2,
+            "last_progress_at": None, "seconds_since_progress": None,
             "started_at": "2026-11-19T00:00:00+00:00", "finished_at": "2026-11-19T00:00:02+00:00",
         }]
         cursor = first["data"]["next_cursor"]

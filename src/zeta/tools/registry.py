@@ -1386,7 +1386,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
             nested_tool_executor=_nested_tool_executor,
-            session_cwd=str(self.cwd), stream_sink=_stream_sink,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(

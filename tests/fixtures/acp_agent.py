@@ -10,6 +10,7 @@ from pathlib import Path
 
 SCENARIO, = sys.argv[1:]
 LEDGER = Path("wire.jsonl")
+Path("exec.marker").touch()  # proves exec happened, before any wire frame
 SECRET = "untrusted-wire-marker"
 SID = (
     "fake-recovery" if SCENARIO.startswith("recover-") or SCENARIO in {"fixture-cycle", "controls-restart"}

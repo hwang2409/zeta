@@ -58,6 +58,18 @@ def agent(tmp_path):
     return lambda scenario: Agent(tmp_path.resolve(), scenario)
 
 
+async def exec_seen_while_held(cwd: Path) -> bool:
+    """Hold a commit long enough for an early exec'd fake agent to touch its marker."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.5
+    while loop.time() < deadline:
+        if (cwd / "exec.marker").exists():
+            return True
+        # test-contract: latency an exec that must not happen has no event; a held window is the only observation
+        await asyncio.sleep(0.02)
+    return False
+
+
 async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
     owner_thread = threading.get_ident()
     operations = []
@@ -77,16 +89,20 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
     monkeypatch.setattr(processes.ExternalLaunch, "__exit__", close_record)
     fake = agent("normal")
     committing, release = asyncio.Event(), asyncio.Event()
+    exec_seen = []
 
     async def commit(record):
         data = json.loads((fake.cwd / "external-process.lock").read_text())
         assert processes.ExternalProcessRecord.parse(data) == record
+        exec_seen.append(await exec_seen_while_held(fake.cwd))
         committing.set()
         await asyncio.wait_for(release.wait(), 10)
 
     task = asyncio.create_task(fake.start(commit))
     try:
         await asyncio.wait_for(committing.wait(), 10)
+        assert exec_seen == [False], "agent exec'd before the launch record committed"
+        assert not (fake.cwd / "exec.marker").exists(), "agent exec'd before the launch record committed"
         assert not (fake.cwd / "wire.jsonl").exists()
         release.set()
         await asyncio.wait_for(task, 10)
@@ -166,8 +182,10 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
 async def test_cancelled_launch_never_execs(agent, checkpoint):
     fake = agent("normal")
     committing, release = asyncio.Event(), asyncio.Event()
+    exec_seen = []
 
     async def commit(_record):
+        exec_seen.append(await exec_seen_while_held(fake.cwd))
         committing.set()
         if checkpoint:
             await asyncio.wait_for(release.wait(), 10)
@@ -180,6 +198,8 @@ async def test_cancelled_launch_never_execs(agent, checkpoint):
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
+        assert exec_seen == [False], "agent exec'd before the launch record committed"
+        assert not (fake.cwd / "exec.marker").exists(), "cancelled launch exec'd the agent"
         assert not (fake.cwd / "wire.jsonl").exists()
         assert not (fake.cwd / "external-process.lock").exists()
     finally:
