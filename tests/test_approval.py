@@ -852,34 +852,38 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
     loop = AgentLoop(
         FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
     )
+    try:
 
-    event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
-    approval_events = [await anext(event_stream), await anext(event_stream)]
-    assert {event.tool_call.id for event in approval_events if event.tool_call} == {
-        call.id for call in calls
-    }
-    assert all(
-        event.type is StreamEventType.TOOL_APPROVAL_START
-        for event in approval_events
-    )
-    assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
-        call.id for call in calls
-    }
+        event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
+        approval_events = [await anext(event_stream), await anext(event_stream)]
+        assert {event.tool_call.id for event in approval_events if event.tool_call} == {
+            call.id for call in calls
+        }
+        assert all(
+            event.type is StreamEventType.TOOL_APPROVAL_START
+            for event in approval_events
+        )
+        assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
+            call.id for call in calls
+        }
 
-    registry.abort()
+        registry.abort()
 
-    events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
-    results = [
-        event.tool_result
-        for event in events
-        if event.type is StreamEventType.TOOL_EXECUTION_END
-    ]
-    assert [result.content for result in results if result is not None] == [
-        "tool execution canceled",
-        "tool execution canceled",
-    ]
-    assert all(result is not None and result.is_error for result in results)
-    assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+        events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
+        results = [
+            event.tool_result
+            for event in events
+            if event.type is StreamEventType.TOOL_EXECUTION_END
+        ]
+        assert [result.content for result in results if result is not None] == [
+            "tool execution canceled",
+            "tool execution canceled",
+        ]
+        assert all(result is not None and result.is_error for result in results)
+        assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
