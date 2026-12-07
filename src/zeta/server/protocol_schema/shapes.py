@@ -155,7 +155,7 @@ NOTICES: dict[str, dict[str, object]] = {
     "child_hold": _notice("child_hold", {
         **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum("rate_limit", "subscription_limit"),
         "until": _TEXT, "provider": _TEXT, "account": _nullable(STRING), "retry_after": {"type": "number"},
-    }),
+    }, {"provider_switch": OBJECT}),
     "task_exit_notification": _notice(
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING},

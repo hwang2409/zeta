@@ -2538,6 +2538,9 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "provider_switch": {
+                "type": "object"
+              },
               "reason": {
                 "enum": [
                   "rate_limit",
@@ -4246,6 +4249,9 @@
                   "provider": {
                     "minLength": 1,
                     "type": "string"
+                  },
+                  "provider_switch": {
+                    "type": "object"
                   },
                   "reason": {
                     "enum": [

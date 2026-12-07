@@ -28,6 +28,7 @@ from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
+    CODEX_OUTPUT_ITEMS_METADATA,
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     ErrorInfo,
@@ -142,7 +143,7 @@ def session_replay_provider(path: Path) -> str | None:
 def replay_provider(message: Message, *, provider: str | None = None) -> str | None:
     """Resolve the provider that owns one persisted thought block."""
 
-    if "codex_output_items" in message.metadata:
+    if CODEX_OUTPUT_ITEMS_METADATA in message.metadata:
         return "codex"
     return provider if provider in {"claude", "codex"} else None
 

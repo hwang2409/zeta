@@ -1153,6 +1153,8 @@ class AgentLoop(
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     await completion.aclose()  # type: ignore[union-attr]
+                    if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
+                        redispatch = "account"
                     if reload_child_profile:
                         redispatch = redispatch or "account"
                     else:
