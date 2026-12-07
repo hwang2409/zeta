@@ -26,6 +26,7 @@ from .receipt_constructors import (
     _assistant_receipt,
     _collapsed_assistant_receipt,
     _generic_result_receipt,
+    _is_plain_assistant_text,
     _notification_receipt_from_fields,
     _one_line,
     _semantic_result_receipt,
@@ -293,13 +294,7 @@ def _evict_deterministic(
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
-        if (
-            not eligibility.allows(seq)
-            or message.role is not MessageRole.ASSISTANT
-            or message.tool_result is not None
-            or any(isinstance(block, ToolUseContent) for block in message.content)
-            or message.metadata.get("context_evicted")
-        ):
+        if not eligibility.allows(seq) or not _is_plain_assistant_text(message):
             continue
         replace(index, _assistant_receipt(seq, "assistant text"))
         if target_reached():

@@ -213,6 +213,15 @@ def _tool_call_receipt(
     )
 
 
+def _is_plain_assistant_text(message: Message) -> bool:
+    """An assistant row with no tool use that no eviction pass has replaced yet."""
+    return (
+        message.role is MessageRole.ASSISTANT
+        and not message.metadata.get("context_evicted")
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
+    )
+
+
 def _assistant_receipt(
     seq: int,
     kind: str,
