@@ -25,6 +25,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
+from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.render import render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
 
@@ -1081,3 +1082,38 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
             with ExitStack() as closes:
                 for store in (grandchild, child, root):
                     closes.callback(store.close)
+
+
+def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None:
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript, Console(file=StringIO()), lambda: True, transcript.append
+    )
+    spawn = ToolCall("spawn", "agent", {"prompt": "fix", "description": "retry worker"})
+    send = ToolCall(
+        "send",
+        "agent_send",
+        {"child_instance_id": "root:3", "message": "check the retry"},
+    )
+    started = ToolResult(
+        spawn.id,
+        "started",
+        structured_content={"child_instance_id": "root:3", "description": "retry worker"},
+    )
+    tool_calls: dict[str, ToolCall] = {}
+    for message in (
+        Message(MessageRole.ASSISTANT, [ToolUseContent(spawn)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=started),
+        Message(MessageRole.ASSISTANT, [ToolUseContent(send)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(send.id, "queued")),
+    ):
+        render_replayed_message(
+            message,
+            presenter=presenter,
+            print_unit=presenter.print_unit,
+            tool_calls=tool_calls,
+        )
+
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert "send → retry worker :3 · queued" in output

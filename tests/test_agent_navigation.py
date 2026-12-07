@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.buffer import Buffer
@@ -29,7 +30,12 @@ from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    FAILED_TURN_ERROR,
+    FAILED_TURN_MARKER,
+    MESSAGE_ORIGIN_METADATA,
+    ErrorInfo,
     Message,
+    MessageOrigin,
     MessageRole,
     StreamEvent,
     StreamEventType,
@@ -38,6 +44,7 @@ from zeta.protocol.types import (
     ToolCall,
     ToolResult,
     ToolUseContent,
+    harness_notice,
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -55,6 +62,7 @@ from zeta.tui.app import FullScreenPromptSession, TUIApp
 from zeta.tui.cards import agent as agent_runtime
 from zeta.tui.cards.agent_sync import AgentTodoSource
 from zeta.tui.checkpoints import render_replayed_message
+from zeta.tui.render import render_event
 from zeta.tui.todo import TodoWidget
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -1998,7 +2006,7 @@ def test_replay_defaults_keep_main_transcript_presentation() -> None:
     )
     render_replayed_message(
         result,
-        presenter=object(),
+        presenter=SimpleNamespace(render_event=render_event),
         print_unit=units.append,
         tool_calls=tool_calls,
     )
@@ -2434,6 +2442,50 @@ async def test_subagent_view_follows_tail_when_at_bottom(tmp_path: Path) -> None
 
     assert "new live output" in visible
     assert control.transcript.follow_tail
+
+
+@pytest.mark.asyncio
+async def test_subagent_view_renders_stored_non_message_rows_like_root(
+    tmp_path: Path,
+) -> None:
+    root = ConversationStore(tmp_path / "sessions", session_id="root")
+    child = _child(root, 1, description="Rows")
+    store = ConversationStore(child.parent, session_id=child.name)
+    try:
+        store.append_message(
+            Message(
+                MessageRole.USER,
+                [TextContent("do the work")],
+                metadata={MESSAGE_ORIGIN_METADATA: MessageOrigin.USER.value},
+            )
+        )
+        store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [],
+                metadata={
+                    FAILED_TURN_MARKER: True,
+                    FAILED_TURN_ERROR: ErrorInfo("auth_error", "login expired").to_dict(),
+                },
+            )
+        )
+        store.append_message(harness_notice("budget", "half the budget is used", event="budget"))
+        store.append_task_notification(task_id="t1", command="sleep 9", exit_code=0)
+        await store.append_turn_end_async("0" * 32, "user_stop")
+    finally:
+        store.close()
+    control = agent_card.AgentTranscriptControl()
+    load = control.activate(child)
+    assert load is not None
+    await await_or_fail(load, what="child transcript activation")
+
+    rendered = Text.from_ansi(control.transcript.render(120)).plain
+
+    assert "do the work" in rendered
+    assert "login expired" in rendered
+    assert "[zeta] budget: half the budget is used" in rendered
+    assert "sleep 9" in rendered
+    assert "turn stopped by the user" in rendered
 
 
 def _replacement_transcript(

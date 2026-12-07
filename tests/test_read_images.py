@@ -696,7 +696,7 @@ def test_tui_resume_renders_receipt_for_corrupt_stored_image(tmp_path: Path) -> 
     app = object.__new__(CheckpointTranscriptMixin)
     printed: list[object] = []
     app.loop = SimpleNamespace(store=reopened)
-    app._presenter = SimpleNamespace(clear=lambda: None)
+    app._presenter = SimpleNamespace(clear=lambda: None, render_event=render_event)
     app._dismiss_model_picker = lambda: None
     app._failed_turn = None
     app._agent_navigation = SimpleNamespace(
