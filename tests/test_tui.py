@@ -198,10 +198,14 @@ from zeta.tui.layout import (
 )
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.render import (
+    BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
+    EVENT_ROWS,
     STREAM_EVENTS_HANDLED_ELSEWHERE,
     STREAM_EVENTS_HIDDEN,
     STREAM_EVENTS_RENDERED,
+    EventRow,
     _render_tool_output,
+    event_row,
     format_status,
     format_thought,
     infer_language,
@@ -2096,6 +2100,31 @@ def test_every_stream_event_has_one_tui_owner() -> None:
 
     assert set().union(*owners) == set(StreamEventType)
     assert sum(len(owner) for owner in owners) == len(set(StreamEventType))
+
+
+def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
+    # TURN_START (wake) and TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
+    rendered = (
+        STREAM_EVENTS_RENDERED
+        | BACKGROUND_EVENTS_RENDERED_IMMEDIATELY
+        | {StreamEventType.TURN_START, StreamEventType.TURN_END}
+    )
+    assert set(EVENT_ROWS) == rendered
+    for kind in rendered:
+        for in_turn in (True, False):
+            assert event_row(StreamEvent(kind), in_turn=in_turn) in set(EventRow), kind
+
+    def row(kind: StreamEventType, *, in_turn: bool = True, **data: object) -> EventRow:
+        return event_row(StreamEvent(kind, data=data), in_turn=in_turn)
+
+    assert row(StreamEventType.MESSAGE_END, truncated=True) is EventRow.NOTICE
+    assert row(StreamEventType.MESSAGE_END) is EventRow.ECHO
+    assert row(StreamEventType.TURN_END, completion="refusal") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END, completion="content_filter") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END) is EventRow.ECHO
+    assert row(StreamEventType.ERROR) is EventRow.ECHO
+    assert row(StreamEventType.ERROR, in_turn=False) is EventRow.NOTICE
+    assert row(StreamEventType.CONFIG_CHANGED, in_turn=False) is EventRow.ECHO
 
 
 def test_rate_limit_hold_renders_as_waiting_text() -> None:

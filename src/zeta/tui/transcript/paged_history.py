@@ -280,6 +280,9 @@ class PagedTranscriptHistory:
         self._live_sequence += 1
         entry_id = f"notice:{self._live_sequence}"
         if after is not None:
+            # shortcut: str() counts a Text row exactly but a card only by its short
+            # repr, as append_live does; the 128-row bound holds for cards. Measure
+            # the rendered card if a card can grow large.
             size = len(str(value).encode("utf-8", errors="replace"))
             self._notices.append((after, TUIHistoryUnit(entry_id, value), size))
             self._notice_bytes += size

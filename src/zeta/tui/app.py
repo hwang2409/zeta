@@ -43,14 +43,14 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import Message
+from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
-from . import overlay, theme
+from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
     AgentRunCommandMixin,
@@ -1295,6 +1295,31 @@ class TUIApp(
                 self._print_unit(renderable, blank_before=blank_before)
         finally:
             self._printing_notice = False
+
+    def _print_event_row(
+        self,
+        event: StreamEvent,
+        rendered: RenderableType | None,
+        *,
+        in_turn: bool,
+        blank_before: bool | None,
+        receipt_id: str | None = None,
+    ) -> None:
+        """Print one rendered event row: ``render.event_row`` picks notice or echo.
+
+        Notices, receipts and background echoes wait out a child view; an in-turn
+        echo does not, because the reload on return paints its stored twin.
+        """
+
+        notice = render.event_row(event, in_turn=in_turn) is render.EventRow.NOTICE
+        if notice or receipt_id is not None or not in_turn:
+            self._root_notices.publish(
+                rendered, receipt_id=receipt_id, blank_before=blank_before, notice=notice
+            )
+        elif blank_before is None:
+            self._print(rendered)
+        else:
+            self._print_unit(rendered, blank_before=blank_before)
 
     def _print(self, renderable: RenderableType | None) -> None:
         if renderable is not None:

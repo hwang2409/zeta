@@ -323,7 +323,9 @@ class TurnConsumerMixin:
                                     retry_message=retry_message,
                                 )
                             else:
-                                self._print(rendered)
+                                self._print_event_row(
+                                    event, rendered, in_turn=True, blank_before=None
+                                )
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
                     self._invalidate_prompt()
@@ -376,10 +378,13 @@ class TurnConsumerMixin:
             return False, None
         visible = projected is not NotificationDisposition.SUPPRESSED
         if visible:
-            self._root_notices.publish(
+            # Not in_turn: the receipt owner holds every notification row during a child view.
+            self._print_event_row(
+                event,
                 projected,
-                receipt_id=notification_id if isinstance(notification_id, str) else None,
+                in_turn=False,
                 blank_before=blank_before,
+                receipt_id=notification_id if isinstance(notification_id, str) else None,
             )
         marker = self._settle_tui_notifications([notification_id]) if durable else None
         return visible, marker
@@ -405,7 +410,7 @@ class TurnConsumerMixin:
         retry_message: Message,
     ) -> bool:
         if not (suppress_errors and event.type is StreamEventType.ERROR):
-            self._print_unit(rendered)
+            self._print_event_row(event, rendered, in_turn=True, blank_before=False)
             if event.type is StreamEventType.ERROR:
                 self._turn_had_visible_output = True
         if event.type is not StreamEventType.ERROR or not is_retryable_error(
@@ -423,14 +428,8 @@ class TurnConsumerMixin:
             message = str(exc).strip() or type(exc).__name__
         except Exception:
             message = "unexpected ui error"
-        self._print_notice(
-            render_event(
-                StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("ui_error", message),
-                )
-            )
-        )
+        event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
+        self._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,7 @@ import re
 import select
 import shutil
 import traceback
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import StringIO
@@ -44,6 +44,7 @@ from zeta.accounts.usage import UsageState
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
+    CompletionBackend,
     ErrorInfo,
     Message,
     MessageOrigin,
@@ -53,8 +54,10 @@ from zeta.protocol.types import (
     TextContent,
     ToolCall,
     ToolResult,
+    ToolSchema,
     ToolUseContent,
 )
+from zeta.providers.completion import owned_completion
 from zeta.remote.client import RemoteSessionClient
 from zeta.remote.discovery import RemoteSession
 from zeta.runtime.loop import AgentLoop
@@ -2414,6 +2417,70 @@ async def test_background_and_remote_notices_come_back_in_place_after_a_reload(
 
 
 @pytest.mark.asyncio
+async def test_a_background_config_change_shows_once_with_its_stored_row_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        # The live config owner shows the change now and stores its harness row at the next boundary.
+        app.loop._live_config_notices.append("skills: zzadded")
+        app._handle_background_event(
+            StreamEvent(StreamEventType.CONFIG_CHANGED, data={"message": "skills: zzadded"})
+        )
+        await app.loop._flush_live_config_notices()
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        shown = [line for line in _lines(driver) if "zzadded" in line]
+        assert len(shown) == 1, f"the config change shown {len(shown)} times:\n{driver.screen()}"
+
+
+class _EarlyCloseOnceBackend(CompletionBackend):
+    """The first stream ends early, so the completion owner retries and says so."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def _completion_wait(self, delay: float) -> None:
+        del delay
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        self.calls += 1
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        if self.calls == 1:
+            return
+        reply = Message(MessageRole.ASSISTANT, [TextContent("answer zz-retry")])
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=reply.content[0])
+        yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_row_of_a_turn_comes_back_in_place_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home, _EarlyCloseOnceBackend()) as driver:  # type: ignore[arg-type]
+        app = driver.app
+        await driver.send("prompt zz-retry" + ENTER)
+        await driver.until(lambda: "answer zz-retry" in driver.screen(), what="the answer")
+        await driver.settle("idle after the turn")
+        assert "retry scheduled" in driver.screen(), driver.screen()
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        lines = _lines(driver)
+        shown = [index for index, line in enumerate(lines) if "retry scheduled" in line]
+        assert len(shown) == 1, f"the retry row shown {len(shown)} times:\n{driver.screen()}"
+        prompt = next(index for index, line in enumerate(lines) if "prompt zz-retry" in line)
+        assert prompt < shown[0] < lines.index("answer zz-retry"), driver.screen()
+
+
+@pytest.mark.asyncio
 async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:
         app = driver.app
@@ -2449,6 +2516,17 @@ async def test_a_checkpoint_result_shows_once_after_a_reload(root_home: RootHome
         # The result echoes the stored checkpoint row; the reload shows that row only.
         shown = [line for line in _lines(driver) if "checkpoint 'zzck'" in line]
         assert len(shown) == 1, f"the checkpoint shows {shown} after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_revealing_a_notice_reveals_the_stored_row_it_follows() -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(10))
+    notice = pager.append_notice("n5", after="e5", position=6)
+    await pager.reveal(notice)
+    resident = _resident(pager)
+    assert resident[resident.index("e5") + 1] == notice, resident
 
 
 def test_kept_notices_hold_the_newest_128_rows_and_1_mib() -> None:

@@ -180,13 +180,10 @@ def surface_shutdown_notifications(app: Any, pending_before: set[str]) -> None:
             or entry.data.get("background_phase") != "session_shutdown"
         ):
             continue
-        data = dict(entry.data)
+        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=dict(entry.data))
         try:
-            app._print_unit(
-                render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
-                ),
-                blank_before=True,
+            app._print_event_row(
+                event, render_event(event), in_turn=False, blank_before=True, receipt_id=entry.id
             )
         except (ValueError, BrokenPipeError, OSError):
             continue

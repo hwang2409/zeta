@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Literal
@@ -555,6 +556,56 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
     StreamEventType.AGENT_END,
 })
 STREAM_EVENTS_HIDDEN = frozenset()
+
+
+class EventRow(Enum):
+    """Whether a reload repaints a live event row from the store."""
+
+    ECHO = "echo"  # history renders a stored twin of the row
+    NOTICE = "notice"  # the store holds no twin; the pager keeps the live row
+
+
+def _message_end_row(event: StreamEvent, in_turn: bool) -> EventRow:
+    # History renders the stored reply, never the truncation note.
+    return EventRow.NOTICE if event.data.get("truncated") else EventRow.ECHO
+
+
+def _turn_end_row(event: StreamEvent, in_turn: bool) -> EventRow:
+    # Only a refusal or content-filter note renders; no stored row repeats it.
+    return EventRow.NOTICE if event.data.get("completion") in ("refusal", "content_filter") else EventRow.ECHO
+
+
+def _error_row(event: StreamEvent, in_turn: bool) -> EventRow:
+    # A turn error has the failed-turn row; a background error (storage) has none.
+    return EventRow.ECHO if in_turn else EventRow.NOTICE
+
+
+# The one owner of echo versus notice for every event row render_event or the
+# notification projection prints. Keep it exhaustive over the rendered sets.
+EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], EventRow]] = {
+    StreamEventType.MESSAGE_END: _message_end_row,
+    StreamEventType.TURN_END: _turn_end_row,
+    StreamEventType.ERROR: _error_row,
+    # wake turn_start row
+    StreamEventType.TURN_START: EventRow.ECHO,
+    # the deferred `[zeta] skill refresh` harness row
+    StreamEventType.CONFIG_CHANGED: EventRow.ECHO,
+    # the notification row (a one-shot durable receipt)
+    StreamEventType.AGENT_NOTIFICATION: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_START: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_UPDATE: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_END: EventRow.ECHO,
+    StreamEventType.RETRY: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
+    StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
+    StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+}
+
+
+def event_row(event: StreamEvent, *, in_turn: bool) -> EventRow:
+    row = EVENT_ROWS[event.type]
+    return row if isinstance(row, EventRow) else row(event, in_turn)
 
 
 class NotificationDisposition(Enum):
