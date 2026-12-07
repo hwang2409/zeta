@@ -277,22 +277,22 @@ class PromptRuntimeMixin:
 
     def _present_startup_output(self) -> None:
         for warning in self._startup_warnings:
-            self._print_unit(Text(warning, style=theme.WARNING))
+            self._print_notice(Text(warning, style=theme.WARNING))
         # After the MCP mount so dropped argument-scoped rules report too (ZETA-86).
         if self._approval_policy is not None:
             for notice in self._approval_policy.notices:
-                self._print_unit(Text(notice, style=theme.WARNING))
+                self._print_notice(Text(notice, style=theme.WARNING))
         for alert in self._startup_alerts:
-            self._print_unit(Text(alert, style=theme.COMMAND))
+            self._print_notice(Text(alert, style=theme.COMMAND))
         for notice in self._startup_notices:
-            self._print_unit(Text(notice, style=theme.DIM))
+            self._print_notice(Text(notice, style=theme.DIM))
         for notice in self._slash_commands.notices:
             style = (
                 theme.COMMAND
                 if notice in self._slash_commands.warning_notices
                 else theme.DIM
             )
-            self._print_unit(Text(f"command · {notice}", style=style))
+            self._print_notice(Text(f"command · {notice}", style=style))
         header = self.fork_header_notice
         if header is not None:
-            self._print_unit(Text(header, style=theme.DIM))
+            self._print_notice(Text(header, style=theme.DIM))

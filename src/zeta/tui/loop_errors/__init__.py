@@ -124,7 +124,7 @@ async def run_prompt_toolkit(
             message = "unexpected ui error"
             stack = message
         message = f"{message} (details in {log_path})"
-        app._print_unit(
+        app._print_notice(
             render_event(
                 StreamEvent(
                     StreamEventType.ERROR,

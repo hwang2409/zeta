@@ -680,23 +680,10 @@ class CheckpointTranscriptMixin:
                 endpoint_id=self.loop.store.active_branch_head_id()
             )
         transcript = self._viewed_transcript()
-        pager = self._agent_navigation.transcript_control.history_pager
-        anchor = transcript.durable_scroll_anchor
-        page = None
-        if (
-            not reset
-            and direction == "older"
-            and anchor is not None
-            and not anchor[0].startswith("live:")
-            and anchor[0] not in {
-                unit.entry_id for resident in pager.pages for unit in resident.units
-            }
-        ):
-            # The view shows rows the pager evicted: read the rows around them,
-            # not the page before the pager's oldest row, or the repaint loses the view.
-            page = await pager.reveal(anchor[0])
-        if page is None or not page.segments:
-            page = await pager.load(direction)
+        anchor = None if reset else transcript.durable_scroll_anchor
+        page = await self._agent_navigation.transcript_control.history_pager.load_past(
+            direction, anchor and anchor[0]
+        )
         if not page.units or self._exit_requested:
             return
         # The place shown now, not at the read's start: a move during the read wins.
@@ -714,35 +701,33 @@ class CheckpointTranscriptMixin:
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
-        pages = self._agent_navigation.transcript_control.history_pager.pages
-        entries = tuple(
-            unit.value
-            for page in pages
-            for unit in page.units
-            if hasattr(unit.value, "type")
-        )
-        live_units = tuple(
+        units = tuple(
             unit
-            for page in pages
+            for page in self._agent_navigation.transcript_control.history_pager.pages
             for unit in page.units
-            if not hasattr(unit.value, "type")
         )
+        entries = tuple(unit.value for unit in units if hasattr(unit.value, "type"))
         held_receipts = self._root_notices.pending_receipt_ids()
+        rendered = self._render_history_entries(entries, settled_notifications, held_receipts)
         self._rendering_history = True
         try:
-            for _ in self._render_history_entries(
-                entries, settled_notifications, held_receipts
-            ):
+            # Printed rows paint in page order: a notice right after its stored row.
+            for unit in units:
+                if hasattr(unit.value, "type"):
+                    next(rendered)
+                    continue
+                # A printed row keeps its identity, so the view can be restored to
+                # it after the next repaint; a provisional echo has none, not even
+                # the stored row painted before it.
+                self._transcript.end_history_entry()
+                if not unit.entry_id.startswith("live:"):
+                    self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+                self._transcript.adopt_units((unit.value,))
+                self._transcript.end_history_entry()
+            for _ in rendered:
                 pass
         finally:
             self._rendering_history = False
-        for unit in live_units:
-            # A printed row of a stored entry keeps its identity, so the view can
-            # be restored to it after the next repaint; notices have none.
-            if not unit.entry_id.startswith("live:"):
-                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
-            self._transcript.adopt_units((unit.value,))
-            self._transcript.end_history_entry()
         # The root pager is bound again; publish held rows in delivery order.
         self._root_notices.replay()
         self._settle_tui_notifications(settled_notifications)

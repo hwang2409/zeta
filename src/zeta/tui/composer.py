@@ -291,7 +291,7 @@ class TurnConsumerMixin:
                         if not turn_failed:
                             self._failed_turn = None
                         if not self._turn_had_visible_output and not notification:
-                            self._print_unit(Text("no response", style=theme.CHROME))
+                            self._print_notice(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
                     if event.type is StreamEventType.AGENT_NOTIFICATION:
                         _, marker = self._present_agent_notification(event, blank_before=True)
@@ -422,7 +422,7 @@ class TurnConsumerMixin:
             message = str(exc).strip() or type(exc).__name__
         except Exception:
             message = "unexpected ui error"
-        self._print_unit(
+        self._print_notice(
             render_event(
                 StreamEvent(
                     StreamEventType.ERROR,
@@ -722,7 +722,7 @@ class ComposerAttachmentMixin:
                 or self._loop_state
                 not in {"streaming", "compacting", "tool-running", "approval"}
             ):
-                self._print_unit(
+                self._print_notice(
                     Text("undo unavailable: turn already completed", style=theme.DIM)
                 )
                 return

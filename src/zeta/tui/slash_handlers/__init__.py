@@ -645,7 +645,7 @@ class SlashHandlerMixin:
             self._account_switch_task = None
         self._dismiss_accounts_picker()
         if context.account_state_unknown:
-            self._presenter.print_unit(
+            self._print_notice(
                 render_event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN))
             )
         else:
@@ -700,12 +700,12 @@ class SlashHandlerMixin:
                 retention_status, home, self.loop.store._storage_lease
             )
             if history:
-                self._presenter.print_unit(render_retention_card(history[-1]))
+                self._print_notice(render_retention_card(history[-1]))
             return message
         if command == "disarm":
             result = await asyncio.to_thread(disarm_retention, home, self.loop.store._storage_lease)
             if result.projection["mode"] != "none" or result.projection["errors"]:
-                self._presenter.print_unit(render_retention_card(result.projection))
+                self._print_notice(render_retention_card(result.projection))
             return result.message
         if command == "arm":
             result = await asyncio.to_thread(
@@ -713,7 +713,7 @@ class SlashHandlerMixin:
                 days=lambda: load_settings(home=home).settings.retention_days,
             )
             if result.projection["mode"] != "none" or result.projection["errors"]:
-                self._presenter.print_unit(render_retention_card(result.projection))
+                self._print_notice(render_retention_card(result.projection))
             owner = getattr(self, "_retention_owner", None)
             if result.applied and result.projection["mode"] == "armed" and owner is not None:
                 owner.wake(result.projection)
