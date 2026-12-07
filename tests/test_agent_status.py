@@ -310,14 +310,14 @@ async def test_parent_ownership_survives_lifecycle_start_crash(
     )
     store = ConversationStore(tmp_path)
 
-    def crash_before_lifecycle(*args: object, **kwargs: object) -> None:
+    def crash_recording_lifecycle(*args: object, **kwargs: object) -> None:
         del args, kwargs
         raise RuntimeError("lifecycle start crashed")
 
     monkeypatch.setattr(
         ConversationStore,
-        "start_agent_lifecycle",
-        crash_before_lifecycle,
+        "record_agent_lifecycle_start",
+        crash_recording_lifecycle,
     )
     loop = AgentLoop(
         FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()

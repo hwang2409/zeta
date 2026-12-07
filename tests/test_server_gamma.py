@@ -24,6 +24,7 @@ from tests.support.live_home import files_containing
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.serve_contract import SCHEMA_BUNDLE, check_schema
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import (
     TIMEOUT,
@@ -42,7 +43,6 @@ from zeta.providers.codex_payload import build_responses_payload
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers import send_images, settings
-from zeta.server.protocol import FEATURES as SERVER_FEATURES
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -1284,24 +1284,10 @@ async def test_extensions_report_missing_session_id_as_invalid_params(
 # Finding 5: documented SessionMetadata matches the serializer.
 
 
-def _schema_fields(name: str) -> tuple[set[str], set[str]]:
-    protocol = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text(
-        encoding="utf-8"
-    )
-    block = re.search(
-        rf"^{name} = \{{\n(.*?)\n\}}$", protocol, re.MULTILINE | re.DOTALL
-    )
-    assert block is not None, f"{name} schema block is missing"
-    sections = dict(
-        re.findall(r"(required|optional): \{(.*?)\}", block.group(1), re.DOTALL)
-    )
-    required = set(re.findall(r"(\w+):", sections.get("required", "")))
-    optional = set(re.findall(r"(\w+):", sections.get("optional", "")))
-    return required, optional
-
-
 def test_documented_session_metadata_matches_the_serializer() -> None:
-    required, optional = _schema_fields("SessionMetadata")
+    schema = SCHEMA_BUNDLE["$defs"]["SessionMetadata"]
+    required = set(schema["required"])
+    optional = set(schema["properties"]) - required
     common = {
         "session_id": "a" * 32,
         "provider": "codex",
@@ -1322,6 +1308,8 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
         {**project, "relay_address": address}, path=Path("meta.json")
     ).to_dict()
     assert joined["relay_address"] == address
+    for value in (plain, project, joined):
+        check_schema(value, "/$defs/SessionMetadata")
     assert required == set(plain)
     assert set(joined) - set(plain) <= optional
     assert optional == (set(joined) - set(plain)) | {
@@ -1437,24 +1425,6 @@ async def test_ping_answers_before_a_session_and_during_a_turn(tmp_path: Path) -
         await _event(reader, "agent_end")
     finally:
         await close_serve(server, writer)
-
-
-def _documented_features() -> list[str]:
-    doc = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-    table = doc.split("| feature | effect |", 1)[1].split("\n\n", 1)[0]
-    rows = [line for line in table.splitlines() if line.startswith("| `")]
-    families = doc.split("\n## resource families\n", 1)[1]
-    families = re.split(r"^## ", families, maxsplit=1, flags=re.MULTILINE)[0]
-    headings = re.findall(r"^### .+ \(`([^`\n]+)` feature\)$", families, re.MULTILINE)
-    return [row.split("`", 2)[1] for row in rows] + headings
-
-
-def test_every_advertised_feature_is_documented_and_every_documented_one_exists() -> (
-    None
-):
-    # A feature name is a promise to clients: advertise only what works, and
-    # document everything advertised.
-    assert sorted(_documented_features()) == sorted(SERVER_FEATURES)
 
 
 @pytest.mark.asyncio

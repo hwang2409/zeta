@@ -14,7 +14,6 @@ from .. import event_contract
 from ..handlers import validation
 from ..handlers.history import replay_history
 from ..protocol import (
-    EVENT_ACCESS,
     Access,
     ErrorDescriptor,
     EventDescriptor,
@@ -69,7 +68,7 @@ class ReplayOutput:
         feature_fields: event_contract.FeatureFields | None = None,
         released: bool = False,
     ) -> None:
-        replay_allowed = EVENT_ACCESS.get(event, Access.READ) is Access.READ
+        replay_allowed = event.access is Access.READ
         if not replay_allowed and not legacy_observers:
             return
         for state in tuple(self._connections.values()):

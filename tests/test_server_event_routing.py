@@ -15,7 +15,6 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType
-from zeta.server.connections import EVENT_FEATURES
 from zeta.server.protocol import EventDescriptor
 
 
@@ -28,8 +27,8 @@ from zeta.server.protocol import EventDescriptor
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert set(EVENT_FEATURES) == set(EventDescriptor) and len(EVENT_FEATURES) == 49
-    assert Counter(route.destination for route in EVENT_FEATURES.values()) == {
+    assert len(EventDescriptor) == 49
+    assert Counter(event.destination for event in EventDescriptor) == {
         "session": 45, "connection": 2, "global": 2,
     }
     server = replay_server(tmp_path, transport, _backend_factory)

@@ -6,6 +6,11 @@ transports use newline-delimited UTF-8 JSON, with one JSON-RPC 2.0 object per
 line. WebSocket transport uses one JSON-RPC object per text message, without a
 newline. Messages are limited to 1 MiB on every transport.
 
+The method, error, event, and feature tables between `<!-- generated:... -->`
+markers are generated from the descriptors in `src/zeta/server/protocol.py`.
+Do not edit them by hand; change the descriptor, then run
+`uv run python -m zeta.server.protocol_schema --write`.
+
 ## version history
 
 - `1.2` adds explicit wire event names for known durable notification kinds.
@@ -474,87 +479,120 @@ Example response:
 
 ## method table
 
-The server declares each request method once. `since` is the first protocol version
-that advertises the method. A feature value means the client must negotiate that
-feature. Observer connections receive only methods with `read` access.
+The server declares each request method once, including every resource family
+method. `since` is the first protocol version that advertises the method. A
+feature value means the client must negotiate that feature. Observer connections
+receive only methods with `read` access. A `control lane` method starts while an
+ordinary request on the same connection runs (see "ordering and lifecycle rules").
 
-| method | since | feature | access |
-| --- | --- | --- | --- |
-| `list_sessions` | `1.0` | `none` | `read` |
-| `new_session` | `1.0` | `none` | `controller_write` |
-| `resume` | `1.0` | `none` | `controller_write` |
-| `send` | `1.0` | `none` | `delivery` |
-| `steer` | `1.0` | `none` | `delivery` |
-| `approve` | `1.0` | `none` | `session_mutation` |
-| `deny` | `1.0` | `none` | `session_mutation` |
-| `abort` | `1.0` | `none` | `session_mutation` |
-| `status` | `1.0` | `none` | `read` |
-| `rename_session` | `1.1` | `none` | `session_mutation` |
-| `delete_session` | `1.1` | `none` | `controller_write` |
-| `repair_transcript` | `1.1` | `none` | `session_mutation` |
-| `session_tree` | `1.1` | `none` | `read` |
-| `session_history` | `1.1` | `none` | `read` |
-| `session_history_and_subscribe` | `1.1` | `session_replay_seq` | `read` |
-| `child_run_history` | `1.1` | `child_run_history` | `read` |
-| `child_run_events` | `1.1` | `child_run_events` | `read` |
-| `content_read` | `1.1` | `content_read` | `read` |
-| `switch_branch` | `1.1` | `none` | `session_mutation` |
-| `fork_message` | `1.1` | `none` | `session_mutation` |
-| `model_catalog` | `1.1` | `none` | `read` |
-| `session_settings` | `1.1` | `none` | `read` |
-| `set_settings` | `1.1` | `none` | `session_mutation` |
-| `set_compaction` | `1.1` | `none` | `session_mutation` |
-| `send_images` | `1.1` | `none` | `delivery` |
-| `path_complete` | `1.0` | `path_completion` | `controller_read` |
-| `slash_list` | `1.1` | `none` | `controller_read` |
-| `slash_run` | `1.1` | `none` | `session_mutation` |
-| `account_list` | `1.1` | `none` | `controller_read` |
-| `account_logout` | `1.1` | `none` | `controller_write` |
-| `account_refresh` | `1.1` | `none` | `controller_write` |
-| `account_switch` | `1.1` | `none` | `controller_write` |
-| `login_start` | `1.1` | `none` | `controller_write` |
-| `login_status` | `1.1` | `none` | `controller_read` |
-| `login_cancel` | `1.1` | `none` | `controller_write` |
-| `login_providers` | `1.1` | `none` | `controller_read` |
-| `ping` | `1.1` | `ping` | `read` |
-| `set_turn_context` | `1.1` | `turn_context` | `session_mutation` |
-| `list_projects` | `1.1` | `projects` | `controller_read` |
-| `project_show` | `1.1` | `projects` | `controller_read` |
-| `project_memory_log` | `1.1` | `projects` | `controller_read` |
-| `project_inbox` | `1.1` | `projects` | `controller_read` |
-| `clear_steering` | `1.0` | `abort_scope` | `session_mutation` |
-| `delivery_status` | `1.0` | `delivery_id` | `read` |
-| `session_grants` | `1.1` | `session_grants` | `read` |
-| `revoke_session_grants` | `1.1` | `session_grants` | `session_mutation` |
-| `run_work_list` | `1.0` | `run_work` | `controller_read` |
-| `background_task_cancel` | `1.0` | `run_work` | `session_mutation` |
-| `child_run_list` | `1.0` | `child_runs` | `read` |
-| `child_run_send` | `1.0` | `child_runs` | `controller_write` |
-| `mcp_refresh_tools` | `1.0` | `mcp_refresh_tools` | `session_mutation` |
-| `state_sessions` | `1.0` | `state_read_v1` | `read` |
-| `state_session` | `1.0` | `state_read_v1` | `read` |
-| `state_agents` | `1.0` | `state_read_v1` | `read` |
-| `state_background_tasks` | `1.0` | `state_read_v1` | `read` |
-| `state_catalog` | `1.0` | `state_read_v1` | `read` |
-| `state_projects` | `1.0` | `state_read_v1` | `read` |
-| `state_memory` | `1.0` | `state_read_v1` | `read` |
-| `state_memory_detail` | `1.0` | `state_read_v1` | `controller_read` |
-| `state_inbox` | `1.0` | `state_read_v1` | `read` |
-| `state_inbox_detail` | `1.0` | `state_read_v1` | `controller_read` |
-| `state_attention` | `1.0` | `state_read_v1` | `read` |
-| `state_settings` | `1.0` | `state_read_v1` | `read` |
-| `state_accounts` | `1.0` | `state_read_v1` | `read` |
-| `state_storage` | `1.0` | `state_read_v1` | `read` |
-| `state_retention` | `1.0` | `state_read_v1` | `read` |
-| `telemetry_status` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_sessions` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_trace` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_overview` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_models` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_tools` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_errors` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` |
-| `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` |
+<!-- generated:methods -->
+| method | since | feature | access | control lane |
+| --- | --- | --- | --- | --- |
+| `list_sessions` | `1.0` | `none` | `read` | no |
+| `new_session` | `1.0` | `none` | `controller_write` | no |
+| `resume` | `1.0` | `none` | `controller_write` | no |
+| `send` | `1.0` | `none` | `delivery` | no |
+| `steer` | `1.0` | `none` | `delivery` | no |
+| `approve` | `1.0` | `none` | `session_mutation` | yes |
+| `deny` | `1.0` | `none` | `session_mutation` | yes |
+| `abort` | `1.0` | `none` | `session_mutation` | yes |
+| `status` | `1.0` | `none` | `read` | no |
+| `rename_session` | `1.1` | `none` | `session_mutation` | no |
+| `delete_session` | `1.1` | `none` | `controller_write` | no |
+| `repair_transcript` | `1.1` | `none` | `session_mutation` | no |
+| `session_tree` | `1.1` | `none` | `read` | no |
+| `session_history` | `1.1` | `none` | `read` | no |
+| `session_history_and_subscribe` | `1.1` | `session_replay_seq` | `read` | no |
+| `child_run_history` | `1.1` | `child_run_history` | `read` | no |
+| `child_run_events` | `1.1` | `child_run_events` | `read` | no |
+| `content_read` | `1.1` | `content_read` | `read` | no |
+| `switch_branch` | `1.1` | `none` | `session_mutation` | no |
+| `fork_message` | `1.1` | `none` | `session_mutation` | no |
+| `model_catalog` | `1.1` | `none` | `read` | no |
+| `session_settings` | `1.1` | `none` | `read` | no |
+| `set_settings` | `1.1` | `none` | `session_mutation` | no |
+| `set_compaction` | `1.1` | `none` | `session_mutation` | no |
+| `send_images` | `1.1` | `none` | `delivery` | no |
+| `path_complete` | `1.0` | `path_completion` | `controller_read` | no |
+| `slash_list` | `1.1` | `none` | `controller_read` | no |
+| `slash_run` | `1.1` | `none` | `session_mutation` | no |
+| `account_list` | `1.1` | `none` | `controller_read` | no |
+| `account_logout` | `1.1` | `none` | `controller_write` | no |
+| `account_refresh` | `1.1` | `none` | `controller_write` | no |
+| `account_switch` | `1.1` | `none` | `controller_write` | no |
+| `login_start` | `1.1` | `none` | `controller_write` | no |
+| `login_status` | `1.1` | `none` | `controller_read` | no |
+| `login_cancel` | `1.1` | `none` | `controller_write` | no |
+| `login_providers` | `1.1` | `none` | `controller_read` | no |
+| `ping` | `1.1` | `ping` | `read` | yes |
+| `set_turn_context` | `1.1` | `turn_context` | `session_mutation` | no |
+| `list_projects` | `1.1` | `projects` | `controller_read` | no |
+| `project_show` | `1.1` | `projects` | `controller_read` | no |
+| `project_memory_log` | `1.1` | `projects` | `controller_read` | no |
+| `project_inbox` | `1.1` | `projects` | `controller_read` | no |
+| `clear_steering` | `1.0` | `abort_scope` | `session_mutation` | no |
+| `delivery_status` | `1.0` | `delivery_id` | `read` | no |
+| `session_grants` | `1.1` | `session_grants` | `read` | no |
+| `revoke_session_grants` | `1.1` | `session_grants` | `session_mutation` | no |
+| `run_work_list` | `1.0` | `run_work` | `controller_read` | no |
+| `background_task_cancel` | `1.0` | `run_work` | `session_mutation` | no |
+| `child_run_list` | `1.0` | `child_runs` | `read` | no |
+| `child_run_send` | `1.0` | `child_runs` | `controller_write` | no |
+| `mcp_refresh_tools` | `1.0` | `mcp_refresh_tools` | `session_mutation` | no |
+| `state_sessions` | `1.0` | `state_read_v1` | `read` | no |
+| `state_session` | `1.0` | `state_read_v1` | `read` | no |
+| `state_agents` | `1.0` | `state_read_v1` | `read` | no |
+| `state_background_tasks` | `1.0` | `state_read_v1` | `read` | no |
+| `state_catalog` | `1.0` | `state_read_v1` | `read` | no |
+| `state_projects` | `1.0` | `state_read_v1` | `read` | no |
+| `state_memory` | `1.0` | `state_read_v1` | `read` | no |
+| `state_memory_detail` | `1.0` | `state_read_v1` | `controller_read` | no |
+| `state_inbox` | `1.0` | `state_read_v1` | `read` | no |
+| `state_inbox_detail` | `1.0` | `state_read_v1` | `controller_read` | no |
+| `state_attention` | `1.0` | `state_read_v1` | `read` | no |
+| `state_settings` | `1.0` | `state_read_v1` | `read` | no |
+| `state_accounts` | `1.0` | `state_read_v1` | `read` | no |
+| `state_storage` | `1.0` | `state_read_v1` | `read` | no |
+| `state_retention` | `1.0` | `state_read_v1` | `read` | no |
+| `telemetry_status` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_sessions` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_trace` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_overview` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_models` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_tools` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_errors` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
+| `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
+| `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
+| `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` | no |
+| `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` | no |
+| `mcp_server_list` | `1.0` | `mcp_management_v1` | `read` | no |
+| `mcp_server_add` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_server_remove` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_server_set_enabled` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_server_set_trusted` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_server_test` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_auth_start` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_auth_status` | `1.0` | `mcp_management_v1` | `read` | no |
+| `mcp_auth_cancel` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_auth_logout` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `skill_catalog` | `1.0` | `library_read_v1` | `read` | no |
+| `skill_read` | `1.0` | `library_read_v1` | `read` | no |
+| `agent_profile_catalog` | `1.0` | `library_read_v1` | `read` | no |
+| `agent_profile_read` | `1.0` | `library_read_v1` | `read` | no |
+| `skill_write` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `skill_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `agent_profile_write` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `agent_profile_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `session_history_read` | `1.0` | `session_history_read_v1` | `read` | no |
+| `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` | no |
+| `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` | no |
+| `project_init` | `1.0` | `project_init_v1` | `controller_write` | no |
+| `session_interaction_join` | `1.1` | `shared_session_interaction` | `controller_write` | no |
+| `process_status` | `1.0` | `process_status_v1` | `read` | no |
+<!-- /generated:methods -->
 
 ## common JSON-RPC shapes
 
@@ -2629,13 +2667,10 @@ not a turn completion or an indication that the runtime is idle.
 
 ### Shared session interaction
 
-| Method | Since | Feature | Access |
-|---|---|---|---|
-| `session_interaction_join` | `1.1` | `shared_session_interaction` | `controller_write` |
-
 See [`shared_session_interaction`](#shared_session_interaction) for the exact-id join and replay lifetime.
 
-Each resource family has its own negotiated feature and method table below.
+Each resource family has its own negotiated feature; its methods are in the
+[method table](#method-table).
 Controllers can write; observers can only read. A resource write from an
 observer returns `-32008` with `data.code` and `data.reason` both set to
 `observer_read_only` and `data.method` set to the method name. Resource
@@ -2644,11 +2679,6 @@ Every family returns `-32000` with the fixed message
 `"unexpected server or storage failure"` and no `data` for unexpected failures.
 
 ### child run control (`child_run_control_v1` feature)
-
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` |
-| `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` |
 
 `child_run_spawn {session_id, agent_type, task, cwd?, background?, model?}` starts a
 background child in the attached session when its parent is idle. `agent_type`
@@ -2677,11 +2707,6 @@ detached controller cannot spawn. Without `child_run_control_v1`, the methods
 return `-32601`.
 
 ### home settings (`home_settings_v1` feature)
-
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `home_settings_get` | `1.0` | `home_settings_v1` | `read` |
-| `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` |
 
 The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
 `-32004 operation_busy`) apply to the newer resource families, not to
@@ -2804,10 +2829,6 @@ Errors:
 
 ### agent run catalog (`agent_run_catalog_v1` feature)
 
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` |
-
 `agent_run_catalog` works without an attached session. All fields are optional:
 `limit` (integer 1–100, default 50), `state` (`running`, `idle`, `finishing`,
 `completed`, `failed`, or `canceled`), `root_session_id` (exact top-level session
@@ -2836,19 +2857,6 @@ fits the frame, the method returns `-32007` (`result_too_large`). An
 unnegotiated method returns `-32601`.
 
 ### MCP management (`mcp_management_v1` feature)
-
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `mcp_server_list` | `1.0` | `mcp_management_v1` | `read` |
-| `mcp_server_add` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_server_remove` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_server_set_enabled` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_server_set_trusted` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_server_test` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_auth_start` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_auth_status` | `1.0` | `mcp_management_v1` | `read` |
-| `mcp_auth_cancel` | `1.0` | `mcp_management_v1` | `controller_write` |
-| `mcp_auth_logout` | `1.0` | `mcp_management_v1` | `controller_write` |
 
 `mcp_server_list` accepts `{scope?}` and returns `{revision,data:{items}}`.
 Scope is `user`, `project`, or `effective` (default). The requesting
@@ -3014,13 +3022,6 @@ The unnegotiated methods keep legacy error handling.
 
 ### skills and agent profiles (`library_read_v1` feature)
 
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `skill_catalog` | `1.0` | `library_read_v1` | `read` |
-| `skill_read` | `1.0` | `library_read_v1` | `read` |
-| `agent_profile_catalog` | `1.0` | `library_read_v1` | `read` |
-| `agent_profile_read` | `1.0` | `library_read_v1` | `read` |
-
 All four methods are read-only and available to observers who negotiate the
 feature in `hello`. No events are emitted. This is a serve-only surface; the
 TUI already shows skills and agent profiles.
@@ -3094,13 +3095,6 @@ owner failures return `-32000`. Unnegotiated methods return `-32601`.
 
 ### skill and agent profile writes (`library_write_v1` feature)
 
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `skill_write` | `1.0` | `library_write_v1` | `controller_write` |
-| `skill_delete` | `1.0` | `library_write_v1` | `controller_write` |
-| `agent_profile_write` | `1.0` | `library_write_v1` | `controller_write` |
-| `agent_profile_delete` | `1.0` | `library_write_v1` | `controller_write` |
-
 `skill_write` and `agent_profile_write` take
 `{name,scope,revision?,mutation:{document}}`. `scope` is `home` or `project`
 (the `.zeta` directory under the attached session's project root, the same
@@ -3149,10 +3143,6 @@ observer_read_only` for an observer. Unexpected failures return `-32000`.
 
 ### session history read (`session_history_read_v1` feature)
 
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `session_history_read` | `1.0` | `session_history_read_v1` | `read` |
-
 `session_history_read {session_id, cursor?, direction?, limit?, max_bytes?}`
 returns history rows of another top-level session in the connection's read
 scope (see "Session visibility"). Child-agent sessions are not readable by id. It does
@@ -3190,11 +3180,6 @@ or a read that passes its 10 s deadline; `-32007 result_too_large` when one grou
 never include paths or parser text. An unnegotiated method returns `-32601`.
 
 ### project writes (`project_writes_v1` feature)
-
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` |
-| `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` |
 
 Both methods do exactly what the user can do from the TUI, through the same
 owners. An observer receives `-32008 observer_read_only` before params are
@@ -3278,10 +3263,6 @@ returns `-32601`.
 
 ### project init (`project_init_v1` feature)
 
-| method | version | feature | access |
-| --- | --- | --- | --- |
-| `project_init` | `1.0` | `project_init_v1` | `controller_write` |
-
 `project_init {directory, name?}` registers a directory that is not in a Git
 repository as a project, as `zeta project init` does from a terminal. Sessions
 then started at that directory belong to it. `directory` is an absolute path;
@@ -3334,16 +3315,13 @@ I/O and the Git check run off the event loop.
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
 
-| method | since | feature | access |
-|---|---|---|---|
-| `process_status` | `1.0` | `process_status_v1` | `read` |
-
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
 
 Error descriptors are:
 
+<!-- generated:errors -->
 | name | code | data.code | meaning |
 | --- | ---: | --- | --- |
 | `parse_error` | `-32700` | none | invalid JSON or invalid UTF-8 frame |
@@ -3405,6 +3383,7 @@ Error descriptors are:
 | `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
 | `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
+<!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
 `data` object. With `session_park`, a swap over the park limit returns
@@ -3417,65 +3396,23 @@ its parse error and continues reading frames.
 
 ## normative wire schema
 
-The following schema uses JSON Schema-like notation. `required` lists fields
-that always exist. Other listed fields are optional.
+[`serve-protocol.schema.json`](serve-protocol.schema.json) is the normative
+wire schema, a JSON Schema (draft 2020-12) bundle generated from the protocol
+registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 
-```text
-SessionMetadata = {
-  required: {
-    version: integer, session_id: string, created_at: string,
-    updated_at: string, provider: string, model: string, cwd: string,
-    retained_tail: integer, compaction_budget: integer,
-    override_audit: array[object], system_prompt: string,
-    context_files: array[string], skill_catalog: array[object] or null,
-    agent_catalog: array[object] or null, vim_mode: boolean,
-    budget_pinned: boolean, plan_mode: boolean, name: string,
-    approval_mode: string or null, project_id: string or null,
-    project_role: string or null, parent_session_id: string or null,
-    project_memory_offset: integer or null,
-    project_memory_length: integer or null,
-    project_memory_digest: string or null,
-    prompt_recipe: string or null, prompt_components: object,
-    tool_allow: array[string] or null, tool_deny: array[string],
-    selected_accounts: object, account_switch_sequences: object,
-    native_context_boundaries: object,
-    relay_authority: "information" or "trusted_assignment" (default "information")
-  },
-  optional: {
-    relay_address: string (<slug>/<project_id>/<name>),
-    tool_allow_layers: array[array[string]],
-    first_message_preview: string, in_use: boolean, owner_pid: integer,
-    resident: boolean, in_scope: boolean or null
-  }
-}
-ToolCall = { required: { id: string, name: string, arguments: object } }
-ContentBlock = one of:
-  { required: { type: "text", text: string }, optional: { path: string, size: integer } }
-  { required: { type: "image", data: string, mimeType: string }, optional: { path: string, size: integer } }
-  { required: { type: "thinking", text: string }, optional: { signature: string } }
-  { required: { type: "redacted_thinking", data: string } }
-  { required: { type: "tool_use", tool_call: ToolCall } }
-Message = {
-  required: { role: string, content: array[ContentBlock] },
-  optional: { tool_result: ToolResult, metadata: object }
-}
-ToolResult = {
-  required: { tool_call_id: string, content: string, is_error: boolean },
-  optional: { is_canceled: boolean, content_blocks: array, structured_content: object }
-}
-Approval = {
-  required: { request_id: string, tool_call: ToolCall, delegated: boolean },
-  optional: { agent_instance_id: string (delegated only), label: string (display-only) }
-}
-StatusPendingApproval = {
-  required: { request_id: string, tool_call: ToolCall, delegated: boolean },
-  optional: { agent_instance_id: string (delegated only), label: string (display-only) }
-}
-Attachment = { required: { name: string, mime_type: string, size: integer } }
-Usage = object with provider-defined JSON values
-```
+- `$defs`: the shared types (`SessionMetadata`, `Message`, `ContentBlock`,
+  `ToolCall`, `ToolResult`, `Approval`, `StatusPendingApproval`, `Attachment`,
+  `Usage`, and `EventParams`, the fields every event can carry).
+- `hello.params` and `hello.result`: the handshake.
+- `events.<name>.params`: each event's `params`, with its routing.
+- `errors.<name>.data`: each error's `data`, with its code and data code.
+- `methods` and `features`: the method and feature registry.
 
-`SessionMetadata` is the session serializer output; a test keeps this block
+`required` lists fields that always exist; other listed fields are optional.
+Schemas are open: a server can add fields, and clients must ignore fields they
+do not know.
+
+`SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`
 and `system_prompt` are the snapshot persisted at session start or the last
 resume. A running session refreshes its live skill catalog in memory at turn
@@ -3505,61 +3442,90 @@ requires `data` and `mimeType`. A `resource` block requires `resource` with
 `audience`, `priority`, and `lastModified`. `structured_content` is a recursive
 JSON value.
 
-The event envelope is always:
+Every event frame is `{"jsonrpc": "2.0", "method": "event", "params": {...}}`;
+`params` has `event` and the fields of that event's schema.
 
-```text
-Event = {
-  required: { jsonrpc: "2.0", method: "event", params: { event: string } },
-  optional params: { session_id: string, ...event_fields }
-}
-```
+Event routing is:
 
-Event fields are:
+<!-- generated:events -->
+| event | features | access | destination | legacy observers | gated fields |
+| --- | --- | --- | --- | --- | --- |
+| `agent_start` | none | `read` | session | no | none |
+| `turn_start` | none | `read` | session | no | none |
+| `compaction_start` | none | `read` | session | no | none |
+| `compaction_end` | none | `read` | session | no | none |
+| `message_start` | none | `read` | session | no | none |
+| `assistant_delta` | none | `read` | session | no | none |
+| `assistant_message` | none | `read` | session | no | none |
+| `retry` | none | `read` | session | no | none |
+| `assistant_reset` | none | `read` | session | no | none |
+| `approval_request` | none | `read` | session | no | none |
+| `approval_end` | none | `read` | session | no | none |
+| `tool_start` | none | `read` | session | no | none |
+| `tool_output` | none | `read` | session | no | none |
+| `tool_end` | none | `read` | session | no | none |
+| `sub_agent_receipt` | none | `read` | session | no | none |
+| `child_idle` | none | `read` | session | no | none |
+| `child_recovered` | `child_recovery` | `read` | session | no | none |
+| `child_suspended` | `child_recovery` | `read` | session | no | none |
+| `child_hold` | none | `read` | session | no | none |
+| `task_exit_notification` | none | `read` | session | no | none |
+| `project_inbox_notification` | none | `read` | session | no | none |
+| `project_inbox_health` | none | `read` | session | no | none |
+| `child_question` | none | `read` | session | no | none |
+| `child_question_withdrawn` | none | `read` | session | no | none |
+| `child_message_delivered` | none | `read` | session | no | none |
+| `account_limit` | none | `read` | session | no | none |
+| `account_state_unknown` | none | `read` | session | no | none |
+| `turn_end` | none | `read` | session | no | none |
+| `served_turn_end` | none | `read` | session | no | none |
+| `agent_end` | none | `read` | session | no | none |
+| `error` | none | `read` | session | no | none |
+| `delivery_status` | `session_history_fidelity` | `read` | session | no | none |
+| `memory_updated` | `memory_updated` | `read` | session | no | none |
+| `turn_aborted` | none | `read` | session | no | none |
+| `usage` | none | `read` | session | no | none |
+| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` |
+| `session_grants_changed` | `session_grants` | `read` | session | yes | none |
+| `session_settings_changed` | none | `read` | session | yes | none |
+| `replay_stream_ended` | none | `read` | connection | no | none |
+| `config_changed` | `live_config_changed` | `read` | session | no | none |
+| `child_started` | `child_run_events` | `read` | session | no | none |
+| `child_progress` | `child_run_events` | `read` | session | no | none |
+| `child_ended` | `child_run_events` | `read` | session | no | none |
+| `background_task_updated` | `run_work` | `controller_read` | session | no | none |
+| `session_retention` | `session_retention` | `controller_read` | session | yes | none |
+| `todo_updated` | `run_work` | `controller_read` | session | no | none |
+| `zeta_updated` | `zeta_updated` | `read` | global | no | none |
+| `server_closing` | none | `read` | global | no | none |
+| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none |
+<!-- /generated:events -->
 
-| event | required fields | optional fields |
-| --- | --- | --- |
-| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, `turn_aborted`, `compaction_start`, `compaction_end` | `event` | `session_id`, `data: object` |
-| `served_turn_end` (feature `served_turn_end`) | `event`, `data: {turn_id: string, reason: "completed"|"user_stop"|"error"|"disconnect"}` | `session_id`, `id` (history only), `role` (history only) |
-| `assistant_delta` | `event`, `delta: string`, `kind: string` | `session_id` |
-| `assistant_message` | `event`, `message: Message` | `session_id` |
-| `assistant_reset` (feature `assistant_reset`) | `event` | `session_id`, `data: object` |
-| `account_limit` | `event`, `data: object` | `session_id` |
-| `account_state_unknown` | `event`, `data: object` | `session_id` |
-| `memory_updated` (feature `memory_updated`) | `event`, `session_id: string`, `message: string` | none |
-| `usage` | `event`, `usage: Usage` | `session_id` |
-| `tool_start` | `event`, `tool_call: ToolCall`, `data: object` | `session_id` |
-| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, `data: object` | `session_id` |
-| `tool_end` | `event`, `tool_call: ToolCall`, `tool_result: ToolResult or null`, `data: object` | `session_id` |
-| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only), `harness: string` (external child only) |
-| `approval_end` | `event`, `request_id: string`, `tool_call: ToolCall`, `data: object` | `session_id` |
-| `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
-| `task_exit_notification` | `event`, `data: object` | `session_id` |
-| `project_inbox_notification` | `event`, `data: object` | `session_id` |
-| `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (when stored; see lifecycle notifications above) |
-| `child_question_withdrawn` | `event`, `data: object` | `session_id` |
-| `child_suspended` | `event`, `data: object` | `session_id` |
-| `child_recovered` | `event`, `data: object` | `session_id` |
-| `child_idle` | `event`, `data: object` | `session_id` |
-| `child_hold` | `event`, `data: object` | `session_id` |
-| `child_message_delivered` | `event`, `data: object` | `session_id` |
-| `delivery_status` (features `delivery_id` and `session_history_fidelity`) | `event`, `id: string`, `role: "system"`, `delivery_id: string`, `method: "steer"`, `status: "dropped"`, `content: array[ContentBlock]` | `session_id`, `reason: string` |
-| `retry` | `event`, `data: object` | `session_id` |
-| `error` | `event`, `error: {code: string, message: string}`, `data: object` | `session_id` |
-| `user_message` (feature `user_message_event`) | `event`, `text: string`, `mode: string`, `attachments: array[Attachment]` | `session_id`, `delivery_id: string` (features `user_message_delivery_id` and `delivery_id`) |
-| `session_grants_changed` (feature `session_grants`) | `event`, `data: {change: "grant"|"revoke"|"clear"|"reset", changed: array[string], grants: object}` | `session_id` |
-| `replay_stream_ended` (feature `session_replay_seq`) | `event`, `session_id: string`, `stream_id: string`, `reason: "session_replaced"|"evicted"|"rejoined"` | none; never carries `seq` |
-| `session_settings_changed` | `event`, `data: {model: string, approval_mode: string}` | `session_id` |
-| `config_changed` (feature `live_config_changed`) | `event`, `data: object` | `session_id` |
-| `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
-| `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
-| `zeta_updated` (feature `zeta_updated`) | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: null` |
-| `server_closing` | `event`, `data: {reason: "shutdown", instance_id: string}`; sent once per connection at the start of a clean serve shutdown, best effort, never replayed | none |
-| `parked_session_changed` (feature `session_park`, controller only) | `event`, `session_id: string` (the parked session), `data: {session_id: string, state: "running"|"tool"|"idle"|"closed", pending_approvals: integer, last_turn_outcome: {turn_id: string, reason: string}|null}`; a parked session reports `running` for its whole turn, so `tool` is not sent while a turn runs | none |
-| `session_retention` (feature `session_retention`) | `event`, `data: {timestamp, mode, days, armed_by_zeta_version, preview_id, cutoff, root_ids, count, descendant_count, bytes, skip_counts, progress_counts, errors, disable_pending}` | `session_id` |
+A connection receives an event only if it negotiated every feature in
+`features`. A `controller_read` event is not copied to replay subscribers. A
+`legacy observers` event is also sent to read-only observers while the server
+is not in `multi_controller` mode.
+`destination` is `session` (the session's controller and its replay
+subscribers), `connection` (one connection), or `global` (every connection). A
+gated field is removed unless the connection negotiated every feature it needs.
+Some events also exist only when a feature is negotiated where they are
+produced (for example `served_turn_end` history rows); their sections say so.
+
+Event field notes the schema cannot state:
+
+- `approval_request`: `agent_instance_id` exists only for a delegated request,
+  `label` is display-only, and `harness` names an external child.
+- `served_turn_end` exists only as a `session_history` row (with `id` and
+  `role`); it is never sent live.
+- `replay_stream_ended` never carries `seq`.
+- `project_inbox_health` is sent only on protocol 1.2.
+- `sub_agent_receipt` data can have `terminal_error: TerminalError` on a failed
+  agent completion; `child_question` data has `harness` when it was stored.
+- `server_closing` is sent once per connection at the start of a clean serve
+  shutdown, best effort, and is never replayed.
+- `parked_session_changed` names the parked session in `session_id`; a parked
+  session reports `running` for its whole turn, so `tool` is not sent while a
+  turn runs.
 
 In `session_retention` data, `skip_counts` maps a skip reason to the number of
 sessions kept for that reason. The keys are a closed set: `not old enough`,
@@ -4214,60 +4180,71 @@ The client requests these names in `hello.features`. The server enables only
 the names it echoes in `capabilities.features`. A connection that did not
 negotiate a feature sees the behavior from before the feature existed.
 
-| feature | effect |
-| --- | --- |
-| `otel` | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
-| `session_cwd` | `new_session` accepts `cwd` |
-| `new_session_settings` | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
-| `user_message_event` | `send`, `steer`, and `send_images` emit `user_message` |
-| `user_message_delivery_id` | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
-| `send_images_delivery_id` | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
-| `list_sessions_paging` | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
-| `memory_updated` | automatic reconciliation emits `memory_updated` with a short `message` |
-| `live_config_changed` | live skill and agent-profile reloads emit `config_changed` |
-| `ping` | the `ping` request exists and appears in `capabilities.requests` |
-| `assistant_reset` | enables post-stream provider retry; `assistant_reset` removes failed attempt output before replacement deltas |
-| `model_input_ids` | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |
-| `projects` | adds `list_projects`, `project_show`, `project_memory_log`, and `project_inbox`; `list_sessions` accepts `project_id` |
-| `abort_scope` | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
-| `turn_context` | adds `set_turn_context` for one-shot context on the next server-started turn |
-| `delivery_id` | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
-| `projects-memory-v2` | requires `projects`; `project_show` and `project_memory_log` return the entry-memory views |
-| `account_list_idle_v1` | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
-| `serve_observers` | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
-| `session_grants` | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
-| `approval_history` | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
-| `approval_reconnect` | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
-| `session_history_backward` | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
-| `session_host_commands` | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
-| `mcp_action_revision_v1` | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
-| `session_mcp_bindings` | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
-| `session_history_fidelity` | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
-| `tool_approval_origin` | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
-| `telemetry_read_v1` | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
-| `process_status_v1` | enables the independent live `process_status` snapshot |
-| `state_read_v1` | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
-| `session_replay_seq` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and it implies `session_history_fidelity`, `session_history_backward`, and `user_message_event` (so a replay client receives the live `user_message` echo its history already includes) |
-| `child_recovery` | exposes suspended status and the child recovery notice; requires `child_runs` |
-| `child_run_history` | enables read-only paging of a selected child run's backward transcript history |
-| `child_run_events` | enables the atomic newest-page and live child lifecycle join; the server advertises the feature and request only when the client also requests `session_replay_seq`, `child_run_history`, and `child_runs` |
-| `served_turn_end` | includes one durable whole-turn outcome as `served_turn_end` in `session_history`; distinct from provider-segment `turn_end` |
-| `content_read` | enables `content_read` for inline image rows exposed by negotiated history fidelity; observers must negotiate both `serve_observers` and `content_read` |
-| `path_completion` | adds controller-only `path_complete` using the active session working directory and the TUI path-completion rules |
-| `delivery_session_guard` | advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, and older servers ignore `session_id` on `send` and `steer` |
-| `run_work` | adds `run_work_list` and `background_task_cancel`, plus background task and todo update events |
-| `zeta_updated` | emits one `zeta_updated` event when the running source revision changes; revision values are opaque strings and clients must not parse them |
-| `child_runs` | adds observer-allowed `child_run_list` and controller-only `child_run_send` for inspecting the active session's child runs and sending one safe-point follow-up to a running child (see "child runs") |
-| `approval_restart_reason` | exposes the `server_restarted` abort reason on `approval_end`; a client without this feature still receives the terminal end but never the reason (see "approve and deny") |
-| `session_retention` | enables negotiated live `session_retention` events; durable retention history remains available through `/retention` after reconnect |
-| `mcp_refresh_tools` | adds controller-only `mcp_refresh_tools`, which publishes a forced MCP `tools/list` refresh before a later controller request is admitted |
-| `resume_attach` | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
-| `turn_reconnect` | requires `approval_reconnect`; a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
-| `multi_controller` | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
-| `shared_session_interaction` | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join`; requires `multi_controller` and `session_replay_seq` |
-| `session_in_scope` | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
-| `session_park` | requires `resume_attach`; `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
-| `in_flight_replay` | requires `session_replay_seq`; a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
+<!-- generated:features -->
+| feature | requires | implies | effect |
+| --- | --- | --- | --- |
+| `mcp_action_revision_v1` | none | none | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
+| `otel` | none | none | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
+| `session_cwd` | none | none | `new_session` accepts `cwd` |
+| `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
+| `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
+| `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
+| `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
+| `list_sessions_paging` | none | none | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
+| `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
+| `live_config_changed` | none | none | live skill and agent-profile reloads emit `config_changed` |
+| `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
+| `assistant_reset` | none | none | enables post-stream provider retry; `assistant_reset` removes failed attempt output before replacement deltas |
+| `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |
+| `projects` | none | none | adds `list_projects`, `project_show`, `project_memory_log`, and `project_inbox`; `list_sessions` accepts `project_id` |
+| `projects-memory-v2` | `projects` | none | `project_show` and `project_memory_log` return the entry-memory views |
+| `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
+| `turn_context` | none | none | adds `set_turn_context` for one-shot context on the next server-started turn |
+| `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
+| `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
+| `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
+| `approval_reconnect` | none | none | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
+| `session_history_backward` | none | none | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
+| `session_host_commands` | none | none | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
+| `session_mcp_bindings` | none | none | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
+| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
+| `session_replay_seq` | none | `session_history_backward`, `session_history_fidelity`, `user_message_event` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and its implied features let a replay client receive the live `user_message` echo its history already includes |
+| `child_run_history` | none | none | enables read-only paging of a selected child run's backward transcript history |
+| `child_run_events` | `child_run_history`, `child_runs`, `session_replay_seq` | none | enables the atomic newest-page and live child lifecycle join |
+| `served_turn_end` | none | none | includes one durable whole-turn outcome as `served_turn_end` in `session_history`; distinct from provider-segment `turn_end` |
+| `content_read` | none | none | enables `content_read` for inline image rows exposed by negotiated history fidelity; observers must negotiate both `serve_observers` and `content_read` |
+| `session_grants` | none | none | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
+| `path_completion` | none | none | adds controller-only `path_complete` using the active session working directory and the TUI path-completion rules |
+| `child_runs` | none | none | adds observer-allowed `child_run_list` and controller-only `child_run_send` for inspecting the active session's child runs and sending one safe-point follow-up to a running child (see "child runs") |
+| `child_recovery` | `child_runs` | none | exposes suspended status and the child recovery notice |
+| `delivery_session_guard` | none | none | advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, and older servers ignore `session_id` on `send` and `steer` |
+| `run_work` | none | none | adds `run_work_list` and `background_task_cancel`, plus background task and todo update events |
+| `zeta_updated` | none | none | emits one `zeta_updated` event when the running source revision changes; revision values are opaque strings and clients must not parse them |
+| `approval_restart_reason` | none | none | exposes the `server_restarted` abort reason on `approval_end`; a client without this feature still receives the terminal end but never the reason (see "approve and deny") |
+| `session_retention` | none | none | enables negotiated live `session_retention` events; durable retention history remains available through `/retention` after reconnect |
+| `mcp_refresh_tools` | none | none | adds controller-only `mcp_refresh_tools`, which publishes a forced MCP `tools/list` refresh before a later controller request is admitted |
+| `resume_attach` | none | none | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
+| `turn_reconnect` | `approval_reconnect` | none | a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
+| `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
+| `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
+| `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
+| `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
+| `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
+| `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
+| `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
+| `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
+| `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
+| `library_read_v1` | none | none | enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family |
+| `library_write_v1` | none | none | enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family |
+| `session_history_read_v1` | none | none | enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family |
+| `project_writes_v1` | none | none | enables the [project writes](#project-writes-project_writes_v1-feature) resource family |
+| `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |
+| `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
+| `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
+| `multi_controller` | none | none | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
+<!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
 `client_version: "1.2"` to a 1.1 server negotiates 1.0, so it must continue to

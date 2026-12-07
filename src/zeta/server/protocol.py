@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple, Self
 
+from .protocol_shapes import ERROR_DATA_FIELDS, EVENT_PARAMS
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -197,6 +200,14 @@ class ErrorDescriptor(Enum):
         self.code = code
         self.data_code = data_code
         self.meaning = meaning
+        # JSON Schema of ``error.data``; a declared data code is always ``data.code``
+        fields = ERROR_DATA_FIELDS.get(self._name_, {})
+        self.data_schema: dict[str, object] = {"type": "object"}
+        if data_code is not None:
+            self.data_schema["required"] = ["code"]
+            fields = {"code": {"const": data_code}, **fields}
+        if fields:
+            self.data_schema["properties"] = fields
 
     def data(self, fields: dict[str, object] | None = None) -> dict[str, object] | None:
         if self.data_code is None:
@@ -232,8 +243,117 @@ class ApprovalDecision(StrEnum):
 APPROVAL_SCOPES = frozenset({"once", "always_tool"})
 
 
+class FeatureDescriptor(StrEnum):
+    """One optional feature a client requests in ``hello.features``, in echo order.
+
+    ``requires`` names features hello drops this one without; ``implies`` names
+    features whose history reads and live filters this one also turns on.
+    """
+
+    MCP_ACTION_REVISION_V1 = "mcp_action_revision_v1"
+    OTEL = "otel"
+    SESSION_CWD = "session_cwd"
+    NEW_SESSION_SETTINGS = "new_session_settings"
+    USER_MESSAGE_EVENT = "user_message_event"
+    USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
+    SEND_IMAGES_DELIVERY_ID = "send_images_delivery_id"
+    LIST_SESSIONS_PAGING = "list_sessions_paging"
+    MEMORY_UPDATED = "memory_updated"
+    LIVE_CONFIG_CHANGED = "live_config_changed"
+    PING = "ping"
+    ASSISTANT_RESET = "assistant_reset"
+    MODEL_INPUT_IDS = "model_input_ids"
+    PROJECTS = "projects"
+    PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
+    ABORT_SCOPE = "abort_scope"
+    TURN_CONTEXT = "turn_context"
+    DELIVERY_ID = "delivery_id"
+    SERVE_OBSERVERS = "serve_observers"
+    APPROVAL_HISTORY = "approval_history"
+    APPROVAL_RECONNECT = "approval_reconnect"
+    SESSION_HISTORY_BACKWARD = "session_history_backward"
+    SESSION_HOST_COMMANDS = "session_host_commands"
+    SESSION_MCP_BINDINGS = "session_mcp_bindings"
+    SESSION_HISTORY_FIDELITY = "session_history_fidelity"
+    SESSION_REPLAY_SEQ = (
+        "session_replay_seq", (), ("session_history_fidelity", "session_history_backward", "user_message_event"),
+    )
+    CHILD_RUN_HISTORY = "child_run_history"
+    CHILD_RUN_EVENTS = "child_run_events", ("session_replay_seq", "child_run_history", "child_runs")
+    SERVED_TURN_END = "served_turn_end"
+    CONTENT_READ = "content_read"
+    SESSION_GRANTS = "session_grants"
+    PATH_COMPLETION = "path_completion"
+    CHILD_RUNS = "child_runs"
+    CHILD_RECOVERY = "child_recovery", ("child_runs",)
+    DELIVERY_SESSION_GUARD = "delivery_session_guard"
+    RUN_WORK = "run_work"
+    ZETA_UPDATED = "zeta_updated"
+    APPROVAL_RESTART_REASON = "approval_restart_reason"
+    SESSION_RETENTION = "session_retention"
+    MCP_REFRESH_TOOLS = "mcp_refresh_tools"
+    RESUME_ATTACH = "resume_attach"
+    TURN_RECONNECT = "turn_reconnect", ("approval_reconnect",)
+    IN_FLIGHT_REPLAY = "in_flight_replay", ("session_replay_seq",)
+    SESSION_PARK = "session_park", ("resume_attach",)
+    TOOL_APPROVAL_ORIGIN = "tool_approval_origin"
+    TELEMETRY_READ_V1 = "telemetry_read_v1"
+    STATE_READ_V1 = "state_read_v1"
+    # resource family features, in handlers.resources.FAMILIES order
+    HOME_SETTINGS_V1 = "home_settings_v1"
+    AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
+    CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
+    MCP_MANAGEMENT_V1 = "mcp_management_v1"
+    ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
+    LIBRARY_READ_V1 = "library_read_v1"
+    LIBRARY_WRITE_V1 = "library_write_v1"
+    SESSION_HISTORY_READ_V1 = "session_history_read_v1"
+    PROJECT_WRITES_V1 = "project_writes_v1"
+    PROJECT_INIT_V1 = "project_init_v1"
+    SHARED_SESSION_INTERACTION = "shared_session_interaction", ("multi_controller", "session_replay_seq")
+    PROCESS_STATUS_V1 = "process_status_v1"
+    MULTI_CONTROLLER = "multi_controller"
+    SESSION_IN_SCOPE = "session_in_scope"
+
+    def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
+        member = str.__new__(cls, wire)
+        member._value_ = wire
+        member.requires = frozenset(requires)
+        member.implies = frozenset(implies)
+        return member
+
+
+FEATURES = tuple(item.value for item in FeatureDescriptor)
+if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
+    raise RuntimeError("feature requirements and implications must name declared features")
+
+
+def negotiated_features(offered: Iterable[str]) -> list[str]:
+    """Accept offered features in echo order, dropping any whose requirements are missing."""
+    offered = set(offered)
+    accepted = [item for item in FeatureDescriptor if item in offered]
+    while (kept := [item for item in accepted if item.requires <= set(accepted)]) != accepted:
+        accepted = kept
+    return [item.value for item in accepted]
+
+
+@dataclass(frozen=True)
+class _EventRoute:
+    features: tuple[str, ...] = ()
+    access: Access = Access.READ
+    destination: Literal["session", "connection", "global"] = "session"
+    legacy_observers: bool = False
+    # an optional field dropped unless the connection negotiated every named feature
+    field_features: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+
 class EventDescriptor(StrEnum):
-    """One documented JSON-RPC event name."""
+    """One documented JSON-RPC event and the one owner of its routing.
+
+    A connection receives the event only with every feature in ``features``;
+    non-``read`` events skip read-only replay subscribers; ``destination`` is
+    where it is published; ``legacy_observers`` also copies it to legacy observers.
+    """
 
     AGENT_START = "agent_start"
     TURN_START = "turn_start"
@@ -251,8 +371,8 @@ class EventDescriptor(StrEnum):
     TOOL_END = "tool_end"
     SUB_AGENT_RECEIPT = "sub_agent_receipt"
     CHILD_IDLE = "child_idle"
-    CHILD_RECOVERED = "child_recovered"
-    CHILD_SUSPENDED = "child_suspended"
+    CHILD_RECOVERED = "child_recovered", _EventRoute(("child_recovery",))
+    CHILD_SUSPENDED = "child_suspended", _EventRoute(("child_recovery",))
     CHILD_HOLD = "child_hold"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
@@ -266,97 +386,97 @@ class EventDescriptor(StrEnum):
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
     ERROR = "error"
-    DELIVERY_STATUS = "delivery_status"
-    MEMORY_UPDATED = "memory_updated"
+    DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity",))
+    MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"
     USAGE = "usage"
-    USER_MESSAGE = "user_message"
-    SESSION_GRANTS_CHANGED = "session_grants_changed"
-    SESSION_SETTINGS_CHANGED = "session_settings_changed"
-    REPLAY_STREAM_ENDED = "replay_stream_ended"
-    CONFIG_CHANGED = "config_changed"
-    CHILD_STARTED = "child_started"
-    CHILD_PROGRESS = "child_progress"
-    CHILD_ENDED = "child_ended"
-    BACKGROUND_TASK_UPDATED = "background_task_updated"
-    SESSION_RETENTION = "session_retention"
-    TODO_UPDATED = "todo_updated"
-    ZETA_UPDATED = "zeta_updated"
-    SERVER_CLOSING = "server_closing"
-    PARKED_SESSION_CHANGED = "parked_session_changed"
+    USER_MESSAGE = "user_message", _EventRoute(
+        ("user_message_event",), field_features={"delivery_id": ("delivery_id", "user_message_delivery_id")},
+    )
+    SESSION_GRANTS_CHANGED = "session_grants_changed", _EventRoute(("session_grants",), legacy_observers=True)
+    SESSION_SETTINGS_CHANGED = "session_settings_changed", _EventRoute(legacy_observers=True)
+    REPLAY_STREAM_ENDED = "replay_stream_ended", _EventRoute(destination="connection")
+    CONFIG_CHANGED = "config_changed", _EventRoute(("live_config_changed",))
+    CHILD_STARTED = "child_started", _EventRoute(("child_run_events",))
+    CHILD_PROGRESS = "child_progress", _EventRoute(("child_run_events",))
+    CHILD_ENDED = "child_ended", _EventRoute(("child_run_events",))
+    BACKGROUND_TASK_UPDATED = "background_task_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    SESSION_RETENTION = "session_retention", _EventRoute(
+        ("session_retention",), Access.CONTROLLER_READ, legacy_observers=True,
+    )
+    TODO_UPDATED = "todo_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    ZETA_UPDATED = "zeta_updated", _EventRoute(("zeta_updated",), destination="global")
+    SERVER_CLOSING = "server_closing", _EventRoute(destination="global")
+    PARKED_SESSION_CHANGED = "parked_session_changed", _EventRoute(
+        ("session_park",), Access.CONTROLLER_READ, "connection",
+    )
+
+    def __new__(cls, wire: str, route: _EventRoute | None = None) -> Self:
+        route = route or _EventRoute()
+        member = str.__new__(cls, wire)
+        member._value_ = wire
+        member.features = frozenset(route.features)
+        member.access = route.access
+        member.destination = route.destination
+        member.legacy_observers = route.legacy_observers
+        member.field_features = MappingProxyType(
+            {name: frozenset(names) for name, names in route.field_features.items()}
+        )
+        # JSON Schema of the event's ``params``
+        member.schema = EVENT_PARAMS[wire]
+        return member
+
+
+if any(
+    not item.features.union(*item.field_features.values()) <= set(FEATURES)
+    for item in EventDescriptor
+):
+    raise RuntimeError("event gates must name declared features")
+if EVENT_PARAMS.keys() != set(EventDescriptor):
+    raise RuntimeError("every event needs exactly one params schema")
+if not ERROR_DATA_FIELDS.keys() <= ErrorDescriptor.__members__.keys():
+    raise RuntimeError("error data fields must name declared errors")
 
 
 PROTOCOL_VERSION = "1.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("1.0", "1.1", PROTOCOL_VERSION)
-# Optional 1.1 features. A client opts in through ``hello.features``; the
-# server echoes the supported subset in ``capabilities.features``.
-_LEGACY_FEATURES = (
-    "mcp_action_revision_v1",
-    "otel",
-    "session_cwd",
-    "new_session_settings",
-    "user_message_event",
-    "user_message_delivery_id",
-    "send_images_delivery_id",
-    "list_sessions_paging",
-    "memory_updated",
-    "live_config_changed",
-    "ping",
-    "assistant_reset",
-    "model_input_ids",
-    "projects",
-    "projects-memory-v2",
-    "abort_scope",
-    "turn_context",
-    "delivery_id",
-    "serve_observers",
-    "approval_history",
-    "approval_reconnect",
-    "session_history_backward",
-    "session_host_commands",
-    "session_mcp_bindings",
-    "session_history_fidelity",
-    "session_replay_seq",
-    "child_run_history",
-    "child_run_events",
-    "served_turn_end",
-    "content_read",
-    "session_grants",
-    "path_completion",
-    "child_runs",
-    "child_recovery",
-    "delivery_session_guard",
-    "run_work",
-    "zeta_updated",
-    "approval_restart_reason",
-    "session_retention",
-    "mcp_refresh_tools",
-    "resume_attach",
-    "turn_reconnect",
-    "in_flight_replay",
-    "session_park",
-    "tool_approval_origin",
-    "telemetry_read_v1",
-    "state_read_v1",
-)
+
+
+class _Method(NamedTuple):
+    wire: str
+    since: str | None
+    feature: str | None
+    access: Access
+    unavailable: str | None = None
+    control_lane: bool = False
+
+
+# the version error of the feature-less 1.1 methods names no method
+_V11_REQUEST = "request requires protocol 1.1"
+
 
 class MethodDescriptor(Enum):
-    """Frozen legacy capabilities; new requests belong to resource families."""
+    """Frozen legacy capabilities; new requests belong to resource families.
+
+    ``unavailable`` replaces the default version and feature error message;
+    ``control_lane`` methods start while an ordinary request on the same
+    connection runs.
+    """
 
     LIST_SESSIONS = ("list_sessions", None, None, Access.READ)
     NEW_SESSION = ("new_session", None, None, Access.CONTROLLER_WRITE)
     RESUME = ("resume", None, None, Access.CONTROLLER_WRITE)
     SEND = ("send", None, None, Access.DELIVERY)
     STEER = ("steer", None, None, Access.DELIVERY)
-    APPROVE = ("approve", None, None, Access.SESSION_MUTATION)
-    DENY = ("deny", None, None, Access.SESSION_MUTATION)
-    ABORT = ("abort", None, None, Access.SESSION_MUTATION)
+    APPROVE = _Method("approve", None, None, Access.SESSION_MUTATION, control_lane=True)
+    DENY = _Method("deny", None, None, Access.SESSION_MUTATION, control_lane=True)
+    ABORT = _Method("abort", None, None, Access.SESSION_MUTATION, control_lane=True)
     STATUS = ("status", None, None, Access.READ)
-    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION)
-    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE)
-    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION)
-    SESSION_TREE = ("session_tree", "1.1", None, Access.READ)
-    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ)
+    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SESSION_TREE = ("session_tree", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ, _V11_REQUEST)
     SESSION_HISTORY_AND_SUBSCRIBE = (
         "session_history_and_subscribe",
         "1.1",
@@ -365,54 +485,66 @@ class MethodDescriptor(Enum):
     )
     CHILD_RUN_HISTORY = ("child_run_history", "1.1", "child_run_history", Access.READ)
     CHILD_RUN_EVENTS = ("child_run_events", "1.1", "child_run_events", Access.READ)
-    CONTENT_READ = ("content_read", "1.1", "content_read", Access.READ)
-    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION)
-    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION)
-    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ)
-    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ)
-    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION)
-    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION)
-    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY)
+    CONTENT_READ = (
+        "content_read", "1.1", "content_read", Access.READ,
+        "content_read requires the negotiated content_read feature",
+    )
+    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ, _V11_REQUEST)
+    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY, _V11_REQUEST)
     PATH_COMPLETE = (
         "path_complete",
         None,
         "path_completion",
         Access.CONTROLLER_READ,
     )
-    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ)
-    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION)
-    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ)
-    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_START = ("login_start", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_STATUS = ("login_status", "1.1", None, Access.CONTROLLER_READ)
-    LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE)
-    LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ)
-    PING = ("ping", "1.1", "ping", Access.READ)
+    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    LOGIN_START = ("login_start", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
+    LOGIN_STATUS = ("login_status", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
+    LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
+    LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
+    PING = _Method("ping", "1.1", "ping", Access.READ, "ping requires the negotiated ping feature", control_lane=True)
     SET_TURN_CONTEXT = (
-        "set_turn_context",
-        "1.1",
-        "turn_context",
-        Access.SESSION_MUTATION,
+        "set_turn_context", "1.1", "turn_context", Access.SESSION_MUTATION,
+        "set_turn_context requires negotiated turn_context feature",
     )
-    LIST_PROJECTS = ("list_projects", "1.1", "projects", Access.CONTROLLER_READ)
-    PROJECT_SHOW = ("project_show", "1.1", "projects", Access.CONTROLLER_READ)
+    LIST_PROJECTS = (
+        "list_projects", "1.1", "projects", Access.CONTROLLER_READ,
+        "list_projects requires the negotiated projects feature",
+    )
+    PROJECT_SHOW = (
+        "project_show", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_show requires the negotiated projects feature",
+    )
     PROJECT_MEMORY_LOG = (
-        "project_memory_log",
-        "1.1",
-        "projects",
-        Access.CONTROLLER_READ,
+        "project_memory_log", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_memory_log requires the negotiated projects feature",
     )
-    PROJECT_INBOX = ("project_inbox", "1.1", "projects", Access.CONTROLLER_READ)
+    PROJECT_INBOX = (
+        "project_inbox", "1.1", "projects", Access.CONTROLLER_READ,
+        "project_inbox requires the negotiated projects feature",
+    )
     CLEAR_STEERING = ("clear_steering", None, "abort_scope", Access.SESSION_MUTATION)
-    DELIVERY_STATUS = ("delivery_status", None, "delivery_id", Access.READ)
-    SESSION_GRANTS = ("session_grants", "1.1", "session_grants", Access.READ)
+    DELIVERY_STATUS = (
+        "delivery_status", None, "delivery_id", Access.READ,
+        "delivery_status requires negotiated feature 'delivery_id'",
+    )
+    SESSION_GRANTS = (
+        "session_grants", "1.1", "session_grants", Access.READ,
+        "session grants require the negotiated session_grants feature",
+    )
     REVOKE_SESSION_GRANTS = (
-        "revoke_session_grants",
-        "1.1",
-        "session_grants",
-        Access.SESSION_MUTATION,
+        "revoke_session_grants", "1.1", "session_grants", Access.SESSION_MUTATION,
+        "session grants require the negotiated session_grants feature",
     )
     RUN_WORK_LIST = ("run_work_list", None, "run_work", Access.CONTROLLER_READ)
     BACKGROUND_TASK_CANCEL = (
@@ -455,11 +587,13 @@ class MethodDescriptor(Enum):
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
 
     def __init__(
-        self, wire: str, since: str | None, feature: str | None, access: Access
+        self, wire: str, since: str | None, feature: str | None, access: Access,
+        unavailable: str | None = None, control_lane: bool = False,
     ) -> None:
-        if feature is not None and feature not in _LEGACY_FEATURES:
+        if feature is not None and feature not in FEATURES:
             raise ValueError(f"unknown method feature: {feature}")
         self.wire, self.since, self.feature, self.access = wire, since, feature, access
+        self.unavailable, self.control_lane = unavailable, control_lane
 
     @classmethod
     def for_wire(
@@ -494,10 +628,6 @@ def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
 RESOURCE_METHODS = collect_families()
 _SERVED_METHODS = (*MethodDescriptor, *(item for item in RESOURCE_METHODS if not item.extends_legacy))
 _METHODS_BY_WIRE = {item.wire: item for item in served_methods()}
-# The same-connection control lane: these start while an ordinary request runs.
-CONTROL_METHODS = frozenset(
-    item.wire for item in (MethodDescriptor.ABORT, MethodDescriptor.APPROVE, MethodDescriptor.DENY, MethodDescriptor.PING)
-)
 _METHOD_EXTENSIONS: dict[str, ResourceDescriptor] = {}
 if len(_METHODS_BY_WIRE) != len(served_methods()):
     raise RuntimeError("serve resource methods must have unique names and may not replace legacy methods")
@@ -513,65 +643,8 @@ for _extension in RESOURCE_METHODS:
     ):
         raise RuntimeError("serve method extensions must preserve the legacy version and access")
     _METHOD_EXTENSIONS[_extension.wire] = _extension
-FEATURES = tuple(dict.fromkeys((
-    *_LEGACY_FEATURES,
-    *(item.feature for item in RESOURCE_METHODS),
-    "multi_controller",
-    "session_in_scope",
-)))
-
-
-EVENT_ACCESS = {
-    EventDescriptor.BACKGROUND_TASK_UPDATED: Access.CONTROLLER_READ,
-    EventDescriptor.SESSION_RETENTION: Access.CONTROLLER_READ,
-    EventDescriptor.TODO_UPDATED: Access.CONTROLLER_READ,
-    EventDescriptor.PARKED_SESSION_CHANGED: Access.CONTROLLER_READ,
-}
-
-
-CHILD_RUN_EVENTS_PREREQUISITES = frozenset(
-    descriptor.feature
-    for descriptor in (
-        MethodDescriptor.SESSION_HISTORY_AND_SUBSCRIBE,
-        MethodDescriptor.CHILD_RUN_HISTORY,
-        MethodDescriptor.CHILD_RUN_LIST,
-    )
-    if descriptor.feature is not None
-)
-
-
-_LOGIN_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in ("LOGIN_START", "LOGIN_STATUS", "LOGIN_CANCEL", "LOGIN_PROVIDERS")
-)
-_ERGONOMICS_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in (
-        "RENAME_SESSION",
-        "DELETE_SESSION",
-        "REPAIR_TRANSCRIPT",
-        "SESSION_TREE",
-        "SESSION_HISTORY",
-        "CONTENT_READ",
-        "MODEL_CATALOG",
-        "SESSION_SETTINGS",
-        "SET_SETTINGS",
-        "SET_COMPACTION",
-        "SEND_IMAGES",
-        "SWITCH_BRANCH",
-        "FORK_MESSAGE",
-        "SLASH_LIST",
-        "SLASH_RUN",
-        "ACCOUNT_LIST",
-        "ACCOUNT_LOGOUT",
-        "ACCOUNT_REFRESH",
-        "ACCOUNT_SWITCH",
-    )
-)
-_PROJECT_METHODS = frozenset(
-    MethodDescriptor[name]
-    for name in ("LIST_PROJECTS", "PROJECT_SHOW", "PROJECT_MEMORY_LOG", "PROJECT_INBOX")
-)
+if not {item.feature for item in RESOURCE_METHODS} <= set(FEATURES):
+    raise RuntimeError("serve resource families must use a declared FeatureDescriptor")
 
 
 MAX_FRAME_BYTES = 1_048_576
@@ -799,39 +872,13 @@ def negotiate_protocol_version(requested: object, advertised: object) -> str:
 
 
 def protocol_error(descriptor: MethodDescriptor | ResourceDescriptor) -> ProtocolError:
-    message = {
-        **dict.fromkeys(_LOGIN_METHODS, "login is unavailable on this server"),
-        **dict.fromkeys(_ERGONOMICS_METHODS, "request requires protocol 1.1"),
-        MethodDescriptor.CONTENT_READ: "content_read requires the negotiated content_read feature",
-        MethodDescriptor.PING: "ping requires the negotiated ping feature",
-        MethodDescriptor.SET_TURN_CONTEXT: "set_turn_context requires negotiated turn_context feature",
-        **dict.fromkeys(
-            _PROJECT_METHODS,
-            f"{descriptor.wire} requires the negotiated projects feature",
-        ),
-        MethodDescriptor.SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.REVOKE_SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-    }.get(descriptor, f"{descriptor.wire} requires protocol 1.1")
+    """The negotiated protocol version is older than the method's ``since``."""
+    message = descriptor.unavailable or f"{descriptor.wire} requires protocol {descriptor.since}"
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 
 def feature_error(descriptor: MethodDescriptor | ResourceDescriptor) -> ProtocolError:
-    message = {
-        MethodDescriptor.CLEAR_STEERING: "clear_steering requires the negotiated abort_scope feature",
-        MethodDescriptor.DELIVERY_STATUS: "delivery_status requires negotiated feature 'delivery_id'",
-        MethodDescriptor.SET_TURN_CONTEXT: "set_turn_context requires negotiated turn_context feature",
-        MethodDescriptor.SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.REVOKE_SESSION_GRANTS: "session grants require the negotiated session_grants feature",
-        MethodDescriptor.PING: "ping requires the negotiated ping feature",
-        MethodDescriptor.CONTENT_READ: "content_read requires the negotiated content_read feature",
-        **dict.fromkeys(
-            _PROJECT_METHODS,
-            f"{descriptor.wire} requires the negotiated projects feature",
-        ),
-    }.get(
-        descriptor,
-        f"{descriptor.wire} requires the negotiated {descriptor.feature} feature",
-    )
+    message = descriptor.unavailable or f"{descriptor.wire} requires the negotiated {descriptor.feature} feature"
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 
@@ -1168,7 +1215,6 @@ def bound_reconnect_approvals(
 
 
 __all__ = [
-    "CONTROL_METHODS",
     "FEATURES",
     "MAX_FRAME_BYTES",
     "MAX_NUMERIC_ID_DIGITS",

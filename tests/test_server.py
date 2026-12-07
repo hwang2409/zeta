@@ -140,7 +140,7 @@ from zeta.server.approval_lifecycle import (
 )
 from zeta.server.approval_settlement.approval_grants import GrantPublication
 from zeta.server.approval_settlement.owner import queue_traceback
-from zeta.server.connections import EVENT_FEATURES, Admission
+from zeta.server.connections import Admission
 from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
@@ -827,7 +827,7 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
         expected = [
             ("sub_agent_receipt", kind)
             for kind in NOTIFICATION_KINDS
-            if not EVENT_FEATURES[notification_wire_event(kind, "1.1")].features
+            if not notification_wire_event(kind, "1.1").features
         ]
         assert [
             (frame["params"]["event"], frame["params"]["data"]["kind"])
@@ -4352,15 +4352,12 @@ def test_protocol_schema_documents_all_reviewed_event_contracts() -> None:
         "| `frame_too_large` | `-32007` | none | "
         "outbound frame exceeds the size limit |"
     ) in rows
-    assert (
-        "| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, "
-        "`turn_aborted`, `compaction_start`, `compaction_end` | `event` | "
-        "`session_id`, `data: object` |"
-    ) in rows
-    assert (
-        "| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, "
-        "`data: object` | `session_id` |"
-    ) in rows
+    events = json.loads(
+        (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+    )["events"]
+    assert events["tool_output"]["params"]["required"] == ["data", "event", "output", "tool_call"]
+    for name in ("turn_start", "turn_end", "agent_start", "agent_end", "message_start", "compaction_start", "compaction_end"):
+        assert events[name]["params"]["properties"]["data"]["type"] == "object"
     assert "during tool execution or approval waits" in protocol
 
 

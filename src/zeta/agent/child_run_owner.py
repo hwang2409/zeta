@@ -137,10 +137,10 @@ class ChildRunTransitionOwner:
         self._owned_work = owned_work
         self._delivering_prompt_id = delivering_prompt_id
 
-    async def start(self, initialize: Callable[[], None]) -> None:
+    async def start(self, initialize: Callable[[], Awaitable[None]]) -> None:
         async with self._lock:
             if self._winner is None:
-                await self._store._to_thread_store(initialize)
+                await initialize()
 
     @property
     def history_store(self) -> ConversationStore:
