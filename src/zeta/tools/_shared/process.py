@@ -99,6 +99,8 @@ class BackgroundTaskRegistry:
         self._pending_recovery: dict[str, TaskExitInput] = {}
         # in memory only: task exits whose delivery has not settled yet
         self._exit_deliveries: set[str] = set()
+        # the one owner of exit-delivery persists; close joins these before releasing storage
+        self._exit_delivery_tasks: dict[str, asyncio.Task[None]] = {}
         self._exit_delivery_settled_sink: Callable[[], None] | None = None
         self._records: dict[str, _BackgroundRecord] = {}
         self._owners: dict[str, _BackgroundTaskOwner] = {}
@@ -198,7 +200,7 @@ class BackgroundTaskRegistry:
         self._exit_deliveries.add(task_id)
 
     def _end_exit_delivery(self, task_id: str) -> None:
-        if task_id not in self._exit_deliveries:
+        if task_id not in self._exit_deliveries or task_id in self._exit_delivery_tasks:
             return
         self._exit_deliveries.discard(task_id)
         sink = self._exit_delivery_settled_sink
@@ -218,21 +220,9 @@ class BackgroundTaskRegistry:
         return tuple(self._pending_recovery.values())
 
     async def deliver_recovered_exit(self, item: TaskExitInput) -> None:
-        self._begin_exit_delivery(item.task_id)
-        try:
-            await self._notify_exit(
-                item.task_id,
-                item.command,
-                item.exit_code,
-                item.output_tail,
-                item.log_path,
-                item.note,
-                owner=item.owner,
-                phase=item.phase,
-                tui_presented=item.tui_presented,
-            )
-        finally:
-            self._end_exit_delivery(item.task_id)
+        """Deliver an exit recovered at restart; a delivered exit is not sent again."""
+        if item.task_id in self._pending_recovery:
+            await self._deliver_exit(item)
 
     def bind_session_dir(
         self,
@@ -739,14 +729,16 @@ class BackgroundTaskRegistry:
             for record in notified_records:
                 record.notify_on_exit = True
                 await finish(self._notify_terminal_exit(record))
-        # A task that exited before close can still be delivering its exit; its
-        # receipt persist must finish before the directory descriptor closes.
-        exiting = [
-            owner.lifecycle
-            for owner in self._owners.values()
-            if owner.lifecycle is not None and not owner.lifecycle.done()
-        ]
-        if exiting:
+        # A task that exited before close, or a recovered exit, can still be
+        # delivering; its receipt persist must finish before storage is released.
+        while exiting := [
+            task
+            for task in (
+                *(owner.lifecycle for owner in self._owners.values()),
+                *self._exit_delivery_tasks.values(),
+            )
+            if task is not None and not task.done()
+        ]:
             await finish(asyncio.wait(exiting))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
@@ -919,45 +911,51 @@ class BackgroundTaskRegistry:
     async def _notify_terminal_exit(self, record: _BackgroundRecord) -> None:
         if not record.notify_on_exit:
             return
-        await self._notify_exit(
-            record.task_id,
-            record.command,
-            record.exit_code,
-            output_tail(record.output),
-            None if record.remove_log_on_archive else record.log_path,
-            record.note,
-            owner=record.owner,
-            phase=record.terminal_phase or "natural_exit",
-            tui_presented=record.tui_presented,
+        log_path = None if record.remove_log_on_archive else record.log_path
+        await self._deliver_exit(
+            TaskExitInput(
+                task_id=record.task_id,
+                command=command_headline(record.command),
+                exit_code=record.exit_code,
+                output_tail=output_tail(record.output),
+                log_path=str(log_path) if log_path is not None else None,
+                note=record.note,
+                owner=record.owner,
+                phase=record.terminal_phase or "natural_exit",
+                tui_presented=record.tui_presented,
+            )
         )
 
-    async def _notify_exit(
-        self,
-        task_id: str,
-        command: str,
-        exit_code: int | None,
-        output_tail: str,
-        log_path: str | Path | None,
-        note: str | None = None,
-        *,
-        owner: str = "run_background",
-        phase: str = "natural_exit",
-        tui_presented: bool = False,
-    ) -> None:
+    async def _deliver_exit(self, item: TaskExitInput) -> None:
+        """Run every exit-delivery persist as an owned task that close joins.
+
+        A caller that is cancelled stops waiting, not the delivery. After close
+        nothing is persisted; the receipt stays pending for restart recovery.
+        """
         sink = self._notification_sink
-        if sink is None:
+        if sink is None or self._closed:
             return
-        item = TaskExitInput(
-            task_id=task_id,
-            command=command_headline(command),
-            exit_code=exit_code,
-            output_tail=output_tail,
-            log_path=str(log_path) if log_path is not None else None,
-            note=note,
-            owner=owner,
-            phase=phase,
-            tui_presented=tui_presented,
-        )
+        delivery = self._exit_delivery_tasks.get(item.task_id)
+        if delivery is None:
+            self._begin_exit_delivery(item.task_id)
+            delivery = asyncio.create_task(self._persist_exit(sink, item))
+            self._exit_delivery_tasks[item.task_id] = delivery
+            delivery.add_done_callback(
+                lambda done: self._exit_delivery_done(item.task_id, done)
+            )
+        # test-contract: durability a cancelled caller leaves the persist to its owner
+        await asyncio.shield(delivery)
+
+    def _exit_delivery_done(self, task_id: str, delivery: asyncio.Task[None]) -> None:
+        del self._exit_delivery_tasks[task_id]
+        self._end_exit_delivery(task_id)
+        if not delivery.cancelled() and (error := delivery.exception()) is not None:
+            logger.warning("background task %s exit delivery failed: %s", task_id, error)
+
+    async def _persist_exit(
+        self, sink: Callable[[TaskExitInput], Awaitable[object]], item: TaskExitInput
+    ) -> None:
+        task_id = item.task_id
         try:
             await sink(item)
         except ValueError as exc:
