@@ -530,6 +530,8 @@ class AutoMemoryReconciler:
                     return
             except Exception as exc:  # noqa: BLE001 - one failed step must not end memory for the session
                 await self._record_stall(type(exc).__name__)
+                if self._closing:
+                    return
                 self._wake.clear()
                 try:
                     await self._idle_wait(self._wake, self.config.idle_seconds)
