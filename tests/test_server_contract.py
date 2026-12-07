@@ -97,17 +97,17 @@ async def test_failed_start_reaps_process_and_removes_socket(
 
 
 @pytest.mark.asyncio
-async def test_failed_start_preserves_error_when_kill_fails(
+async def test_failed_start_preserves_error_when_abort_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spawned = _install_wrong_readiness_process(monkeypatch)
-    real_kill = asyncio.subprocess.Process.kill
+    real_send_signal = asyncio.subprocess.Process.send_signal
 
-    def fail_after_kill(process: asyncio.subprocess.Process) -> None:
-        real_kill(process)
-        raise PermissionError("forced process kill failure")
+    def fail_after_abort(process: asyncio.subprocess.Process, signal: int) -> None:
+        real_send_signal(process, signal)
+        raise PermissionError("forced process abort failure")
 
-    monkeypatch.setattr(asyncio.subprocess.Process, "kill", fail_after_kill)
+    monkeypatch.setattr(asyncio.subprocess.Process, "send_signal", fail_after_abort)
     try:
         with pytest.raises(AssertionError, match="wrong readiness marker") as raised:
             await ServeContract.start(tmp_path, "unix")
@@ -118,15 +118,52 @@ async def test_failed_start_preserves_error_when_kill_fails(
             os.kill(process.pid, 0)
         assert not socket_path.exists()
         assert any(
-            "forced process kill failure" in note for note in raised.value.__notes__
+            "forced process abort failure" in note for note in raised.value.__notes__
         )
     finally:
         if spawned:
             process, socket_path = spawned[0]
             if process.returncode is None:
-                real_kill(process)
+                process.kill()
             await process.communicate()
             socket_path.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_start_kills_process_when_abort_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned = _install_wrong_readiness_process(monkeypatch)
+    monkeypatch.setattr(
+        asyncio.subprocess.Process, "send_signal", lambda process, signal: None
+    )
+    # fail the first reap at once instead of waiting out its real 10 s bound
+    real_communicate = asyncio.subprocess.Process.communicate
+
+    async def reap_times_out_once(process: Any, *args: Any) -> Any:
+        monkeypatch.setattr(asyncio.subprocess.Process, "communicate", real_communicate)
+        raise TimeoutError("serve startup reap did not finish")
+
+    monkeypatch.setattr(
+        asyncio.subprocess.Process, "communicate", reap_times_out_once
+    )
+    try:
+        with pytest.raises(AssertionError, match="wrong readiness marker") as raised:
+            await ServeContract.start(tmp_path, "unix")
+
+        process, socket_path = spawned[0]
+        assert process.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
+        assert not socket_path.exists()
+        assert any(
+            note.startswith("process reap failed during cleanup:")
+            and "serve startup reap did not finish" in note
+            for note in raised.value.__notes__
+        )
+    finally:
+        if spawned:
+            await _remove_spawned_process(*spawned[0])
 
 
 @pytest.mark.asyncio
