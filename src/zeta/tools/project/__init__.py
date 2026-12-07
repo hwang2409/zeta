@@ -52,14 +52,28 @@ def _inspect_project_sync(
                     "sessions": links,
                 },
             )
+        kind = arguments.get("kind")
+        offset = arguments.get("offset", 0)
         memory = projects.memory_transactions.read(project.project_id).view(
-            byte_cap=64 * 1024
+            byte_cap=64 * 1024, kind=kind, offset=offset
         )
+        entries = memory.get("entries")
+        if not isinstance(entries, list):
+            return _success_result(
+                text_block(f"read bounded memory for project {project.name}"),
+                structured_content={"project": project.to_dict(), "memory": memory},
+            )
+        next_offset = offset + len(entries) if memory["entries_truncated"] else None
+        label = f"{kind} entries" if kind is not None else "entries"
+        more = f"; more from offset {next_offset}" if next_offset is not None else "; no more"
         return _success_result(
-            text_block(f"read bounded memory for project {project.name}"),
+            text_block(
+                f"read {len(entries)} {label} from offset {offset} of project {project.name}{more}"
+            ),
             structured_content={
                 "project": project.to_dict(),
                 "memory": memory,
+                "next_offset": next_offset,
             },
         )
     except (ProjectRegistryError, OSError, TypeError, ValueError) as exc:
@@ -77,11 +91,25 @@ def register(registry: ToolRegistry) -> None:
         "project",
         _inspect_project,
         binding="shared",
-        description="Read the current project's bounded memory (standard filename-to-text files) or recorded session references.",
+        description=(
+            "Read the current project's bounded memory or recorded session references. "
+            "Memory entries come in 64 KiB pages: pass `kind` to read one entry kind and "
+            "pass the returned `next_offset` as `offset` for the next page. "
+            "Offsets shift if memory changes between calls."
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["inspect", "sessions"]}
+                "action": {"type": "string", "enum": ["inspect", "sessions"]},
+                "kind": {
+                    "type": "string",
+                    "description": "Memory entry kind key, for example state or backlog. Default: every kind.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Index of the first entry to return. Default 0.",
+                },
             },
             "additionalProperties": False,
         },
