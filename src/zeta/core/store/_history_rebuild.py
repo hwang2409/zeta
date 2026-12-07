@@ -72,35 +72,29 @@ def _catch_up_after_unlock(
     store: ConversationStore, index: HistoryIndex, cancel: threading.Event | None
 ) -> bool:
     """Catch the writable store's sidecar up to its log; False sends the
-    caller to the shared background rebuild (also when cancelled).
+    caller to the shared background rebuild.
 
-    Each try snapshots under the append lock and catches up after it, like a
+    Each try snapshots under ``.lock`` and catches up after it, like a
     commit's derived update; a raced try adds only the new suffix next time.
     """
     for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
+        if index._rebuilds_cancelled:
+            return False  # the store is closing
         if cancel is not None and cancel.is_set():
-            return False
-        writer = store._new_persistent_durable_writer()
-        try:
-            with writer._append_lock():
-                facts = store._history_index_facts()
-                generation = index.generation
-                branch = store._resident_rows.lazy_branch()
-        finally:
-            writer.close()
+            break
+        with store._append_excluded():
+            facts = store._history_index_facts()
+            generation = index.generation
+            branch = store._resident_rows.lazy_branch()
         caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
         if caught_up is not None:
             return caught_up
-    # Appends kept racing: one last catch-up under the lock cannot race, and
-    # the suffix left after the tries above is small.
-    writer = store._new_persistent_durable_writer()
-    try:
-        with writer._append_lock():
-            return index.catch_up_validated(
-                store._history_index_facts(), store._resident_rows.lazy_branch()
-            )
-    finally:
-        writer.close()
+    # Appends kept racing, or the reader was cancelled: one catch-up under
+    # .lock cannot race, and the suffix it adds is small.
+    with store._append_excluded():
+        return index.catch_up_validated(
+            store._history_index_facts(), store._resident_rows.lazy_branch()
+        )
 
 
 def history_index_ready(
@@ -121,7 +115,7 @@ def history_index_ready(
             return False
         if not store._read_only and _catch_up_after_unlock(store, index, cancel):
             return True
-        if store._history_rebuild_open:
+        if store._history_rebuild_open and not index._rebuilds_cancelled:
             store._history_rebuild = threading.Thread(
                 target=_run,
                 args=(store,),
@@ -147,12 +141,14 @@ def join_history_index(
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:
-    """Stop scheduling rebuilds, then cancel and join the running one."""
+    """Cancel rebuilds and reader catch-ups, stop scheduling, then join the
+    running rebuild. Cancel comes first: a reader holds the rebuild lock
+    across its catch-up tries and stops at the next one."""
+    store._history_index.cancel_rebuilds()
     with store._history_rebuild_lock:
         store._history_rebuild_open = False
         rebuild = store._history_rebuild
     if rebuild is not None:
-        store._history_index.cancel_rebuilds()
         rebuild.join()
 
 
@@ -403,14 +399,18 @@ class HistoryPageStoreMixin:
                 # A search needs every row, so it has no resident answer.
                 if not join_history_index(self, cancel):
                     return ()
-                facts = self._history_index_facts()
-                result = index.tui_search(query, limit, facts, cancel)
+                result, stored = index.tui_search(query, limit, cancel)
             except (StaleHistorySnapshot, HistoryIndexUnavailableError):
                 index._mark_unavailable()
                 if self._read_only:
                     return ()
                 continue
-            if self._history_index_facts() == facts:
+            # The catch-up above indexed every row that existed when the search
+            # began. Rows appended since only extend the searched sidecar, so
+            # the result stands for that snapshot; any other change retries.
+            if index.extends_to(
+                stored, self._history_index_facts(), self._resident_rows.lazy_branch()
+            ):
                 return result
             index._mark_unavailable()
         return ()

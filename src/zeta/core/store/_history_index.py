@@ -996,20 +996,28 @@ class HistoryIndex:
                     connection.close()
 
     @contextmanager
-    def _tui_read(self, g0: object) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+    def _tui_snapshot(self) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+        """One read of the sidecar and the facts it was built from."""
         with self._lock:
             self._check_open()
             try:
                 with closing(self._connection(write=False)) as connection:
                     stored = history_status.stored_facts(connection)
-                    if stored is None or any(
-                        stored.get(key) != value
-                        for key, value in history_status.facts(g0).items()
-                    ):
+                    if stored is None:
                         raise StaleHistorySnapshot
                     yield connection, stored
             except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
                 raise HistoryIndexUnavailableError("TUI history index read failed") from exc
+
+    @contextmanager
+    def _tui_read(self, g0: object) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+        with self._tui_snapshot() as (connection, stored):
+            if any(
+                stored.get(key) != value
+                for key, value in history_status.facts(g0).items()
+            ):
+                raise StaleHistorySnapshot
+            yield connection, stored
 
     def tui_page(self, request: object, g0: object) -> IndexedHistoryPage:
         with self._tui_read(g0) as (connection, stored):
@@ -1050,11 +1058,24 @@ class HistoryIndex:
         self,
         query: str,
         limit: int,
-        g0: object,
         cancel: threading.Event | None = None,
-    ) -> tuple[tuple[str, int], ...]:
-        with self._tui_read(g0) as (connection, _):
-            return _row_history.search(connection, query, limit, cancel)
+    ) -> tuple[tuple[tuple[str, int], ...], dict[str, object]]:
+        """Search the sidecar as stored; the caller checks the returned facts
+        with ``extends_to``."""
+        with self._tui_snapshot() as (connection, stored):
+            return _row_history.search(connection, query, limit, cancel), stored
+
+    def extends_to(
+        self, stored: Mapping[str, object], facts: object, rows: Sequence[object]
+    ) -> bool:
+        """Whether ``stored`` describes ``facts`` or a prefix that ``rows`` only
+        append to: same log file and repair generation, a byte boundary not past
+        the log's, and a parent-linked suffix whose digest chain reaches the
+        current prefix digest. A rewrite, branch switch, or repair fails it."""
+        expected = history_status.facts(facts)
+        return all(
+            stored.get(key) == value for key, value in expected.items()
+        ) or self._suffix_start(stored, expected, rows) is not None
 
     def user_dependency(
         self, before_seq: int, g0: object
