@@ -478,7 +478,7 @@ class DecisionsMixin:
 
     async def _flush_staged_decisions(self) -> None:
         try:
-            for session_id in self._decisions_session_ids():
+            for session_id in self._decisions_panel.session_ids():
                 outcome = await self._run_attention_operation(
                     self._attention_replies(session_id).flush,
                     self.loop.store.session_id,
@@ -491,9 +491,6 @@ class DecisionsMixin:
         for item in outcome.items:
             if item.status == "broken":
                 self._print_system(f"decision not delivered: {item.detail}")
-
-    def _decisions_session_ids(self) -> tuple[str, ...]:
-        return tuple({item.session_id for item in self._decisions_panel.items})
 
     # -- keyboard -----------------------------------------------------------
 

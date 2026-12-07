@@ -46,9 +46,10 @@ class Agent:
         async def commit(record):
             assert record.pid == record.pgid == record.sid
 
+        tools: list[str] = []
         try:
             await self.start(commit, **kwargs)
-            return await self.session.prompt("world")
+            return await self.session.prompt("world", tools.append), tools
         finally:
             await self.session.close()
 
@@ -106,7 +107,9 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
         assert not (fake.cwd / "wire.jsonl").exists()
         release.set()
         await asyncio.wait_for(task, 10)
-        assert await fake.session.prompt("world") == ("hello world", 1)
+        tools = []
+        assert await fake.session.prompt("world", tools.append) == "hello world"
+        assert tools == ["inspect"]
         assert fake.methods() == ["initialize", "session/new", "session/prompt"]
         hello, new, _ = fake.frames()
         assert hello["params"]["clientCapabilities"] == {}
@@ -131,7 +134,7 @@ async def test_natural_leader_exit_preserves_wire_error(agent):
 
 async def test_permission_is_denied_without_zeta_approval(agent):
     fake = agent("permission")
-    assert await fake.run() == ("hello world", 1)
+    assert await fake.run() == ("hello world", ["inspect"])
     assert [frame["result"]["outcome"] for frame in fake.frames() if frame.get("id") == 19] == [
         {"outcome": "cancelled"},
     ]

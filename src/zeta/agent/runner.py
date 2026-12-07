@@ -182,6 +182,12 @@ async def consume_child(
             approval_origin=event.data.get("approval_origin"),
         )
 
+    def tool_step(name: str, summary: str) -> None:
+        record_tool_call()
+        status = f"turn {child_turns() + 1}: tool: {name} {summary}"
+        update_step(status)
+        publish(status)
+
     async def consume_events(
         events: AsyncIterator[StreamEvent],
         gate_control: FinishGateControl | None = None,
@@ -216,13 +222,9 @@ async def consume_child(
             elif event.type is StreamEventType.TOOL_APPROVAL_END:
                 emit_lifecycle("approval_end", event)
             elif event.type is StreamEventType.TOOL_EXECUTION_START:
-                record_tool_call()
                 name = event.tool_call.name if event.tool_call is not None else "tool"
                 arguments = event.tool_call.arguments if event.tool_call is not None else {}
-                summary = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-                status = f"turn {child_turns() + 1}: tool: {name} {summary}"
-                update_step(status)
-                publish(status)
+                tool_step(name, json.dumps(arguments, sort_keys=True, separators=(",", ":")))
                 emit_lifecycle("execution_start", event)
             elif event.type is StreamEventType.TOOL_EXECUTION_END:
                 if (
@@ -265,7 +267,7 @@ async def consume_child(
     stream = ChildStream(child_path, child_loop.agent_instance_id)
     try:
         if _external_turn is not None:
-            events = _external_turn(child_loop, prompt, origin, record_tool_call)
+            events = _external_turn(child_loop, prompt, origin, tool_step)
         elif notification_turn:
             events = child_loop.run_notification_turn()
         elif harness_notice_message is not None:

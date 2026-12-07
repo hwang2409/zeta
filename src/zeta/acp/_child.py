@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 type _IdleWake = Callable[[Callable[[], Awaitable[None]], float | None], Awaitable[bool]]
 type _ExternalTurn = Callable[
-    [AgentLoop, str, MessageOrigin, Callable[[], None]], AsyncIterator[StreamEvent]
+    [AgentLoop, str, MessageOrigin, Callable[[str, str], None]], AsyncIterator[StreamEvent]
 ]
 
 
@@ -81,8 +81,13 @@ class _ExternalChild:
         owner: ChildRunTransitionOwner, approval_policy: ChildApprovalPolicy | None,
         publish: Callable[[str, ToolCall], None],
     ) -> AsyncIterator[tuple[_ExternalTurn, dict[str, _IdleWake]]]:
-        from .client import ACPError
-        from .session import ACPSession
+        try:
+            from .client import ACPError
+            from .session import ACPSession
+        except ModuleNotFoundError as exc:
+            from .missing_dependency import missing_dependency_error
+
+            raise missing_dependency_error(exc) from exc
 
         async def checkpoint(**fields: object) -> None:
             await parent_store._commit_storage_command(_CheckpointExternalChildCommand(
@@ -120,12 +125,12 @@ class _ExternalChild:
                 await checkpoint(session_id=session.transport.session_id)
             sequence = self.prompt_seq
 
-            async def prompt(text: str) -> tuple[str, int]:
+            async def prompt(text: str, on_tool: Callable[[str], None]) -> str:
                 nonlocal sequence
                 sequence += 1
                 await checkpoint(prompt_seq=sequence, prompt_state="pending")
                 try:
-                    return await session.prompt(text)
+                    return await session.prompt(text, on_tool)
                 except Exception:
                     await checkpoint(prompt_state="failed")
                     raise
@@ -141,9 +146,9 @@ class _ExternalChild:
 
 async def _turn(
     session: ACPSession, owner: ChildRunTransitionOwner,
-    send_prompt: Callable[[str], Awaitable[tuple[str, int]]], checkpoint: Callable[..., Awaitable[None]],
+    send_prompt: Callable[[str, Callable[[str], None]], Awaitable[str]], checkpoint: Callable[..., Awaitable[None]],
     child: AgentLoop, prompt: str, origin: MessageOrigin,
-    record_tool_call: Callable[[], None],
+    tool_step: Callable[[str, str], None],
 ) -> AsyncIterator[StreamEvent]:
     flow = await child._ensure_step_delivery()
     if prompt:
@@ -165,9 +170,7 @@ async def _turn(
     publications = await child._acknowledge_step_delivery(flow, set())
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
-    result, called = await send_prompt(text)
-    for _ in range(called):
-        record_tool_call()
+    result = await send_prompt(text, partial(tool_step, "external_operation"))
     reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
     await child.store.append_message_async(reply)
     await checkpoint(prompt_state="complete")

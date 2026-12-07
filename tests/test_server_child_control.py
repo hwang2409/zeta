@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
@@ -400,6 +401,49 @@ async def test_external_profile_uses_normal_child_controls_and_terminal_card(tmp
 
 
 @pytest.mark.asyncio
+async def test_external_spawn_names_missing_dependency_and_fix(tmp_path, monkeypatch):
+    from importlib import metadata
+
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "agy-fixture.md").write_text(
+        "---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
+    )
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {"agy": {"command": "false", "args": []}}}))
+    # test-contract: seam a tool env installed before pyproject gained agent-client-protocol
+    for name in ["acp", *(name for name in sys.modules if name.startswith("acp."))]:
+        monkeypatch.setitem(sys.modules, name, None)
+    for name in ("zeta.acp.client", "zeta.acp.session"):
+        monkeypatch.delitem(sys.modules, name)
+    version = metadata.version
+
+    def installed(name):
+        if name == "agent-client-protocol":
+            raise metadata.PackageNotFoundError(name)
+        return version(name)
+
+    monkeypatch.setattr(metadata, "version", installed)
+    # the stale dist-info of a tool env installed before the dependency existed
+    monkeypatch.setattr(metadata, "requires", lambda name: ["anyio>=4.16"])
+    async with _session(tmp_path, FakeBackend([])) as (server, client, session_id):
+        loop = server.controllers.attached().runtime.loop
+        scope = {"session_id": session_id}
+        joined = await client.request(3, "session_history_and_subscribe", scope)
+        assert "result" in joined, joined
+        spawned = await client.request(4, "child_run_spawn", {
+            **scope, "agent_type": "agy-fixture", "model": "gemini-4-neon-high", "task": "probe", "cwd": str(tmp_path),
+        })
+        assert "result" in spawned, spawned
+        ended = await client.event("child_ended", {"run_id": spawned["result"]["data"]["run_id"]})
+        fix = f"uv pip install --python {shlex.quote(sys.executable)} 'agent-client-protocol==1.1.0'"
+        assert fix in ended["child"]["final_result"], ended
+        [notice] = loop.store.agent_notifications(pending_only=False)
+        card = StringIO()
+        Console(file=card, width=400).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)))
+        assert fix in card.getvalue(), card.getvalue()
+
+
+@pytest.mark.asyncio
 async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, monkeypatch):
     profiles = tmp_path / "agents"
     profiles.mkdir()
@@ -422,9 +466,9 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
     dispatch = asyncio.Event()
     prompt = ACPSession.prompt
 
-    async def observe_prompt(session, text):
+    async def observe_prompt(session, text, on_tool):
         dispatch.set()
-        return await prompt(session, text)
+        return await prompt(session, text, on_tool)
 
     # test-contract: seam synchronize on the production ACP dispatch boundary; the peer holds its reply
     monkeypatch.setattr(ACPSession, "prompt", observe_prompt)
@@ -491,7 +535,9 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
 
 
 @asynccontextmanager
-async def _external_session(tmp_path, scenario, task="offline probe", *, follow_ups=False):
+async def _external_session(tmp_path, scenario, task="offline probe", *, follow_ups=False, settings=None):
+    if settings is not None:
+        (tmp_path / "settings.toml").write_text(settings)
     profiles = tmp_path / "agents"
     profiles.mkdir()
     (profiles / "external-fixture.md").write_text(
@@ -540,20 +586,45 @@ def _journal(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith("\n")] if path.exists() else []
 
 
+_YOLO = "yolo = true\n"
+_ENFORCED = "yolo = true\nenforce_approvals = true\n"
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("scenario", "action", "selection"), [
-    ("reordered", "approve", "odd-allow"),
-    ("reordered", "deny", "odd-deny"),
-    ("cancel", None, None),
-    ("absent", "deny", None),
-    ("ambiguous", "approve", None),
-    ("duplicate", "approve", None),
-    ("always", "approve", None),
-    ("unknown", None, None),
+@pytest.mark.parametrize(("scenario", "action", "selection", "settings"), [
+    ("reordered", "approve", "odd-allow", None),
+    ("reordered", "deny", "odd-deny", None),
+    ("cancel", None, None, None),
+    ("absent", "deny", None, None),
+    ("ambiguous", "approve", None, None),
+    ("duplicate", "approve", None, None),
+    ("always", "approve", None, None),
+    ("unknown", None, None, None),
+    # allow mode answers the one offered allow_once like a zeta tool: no prompt, no approval record
+    ("reordered", None, "odd-allow", _YOLO),
+    # enforcement forces ask; without a usable allow_once, allow mode prompts and cancels as before
+    ("reordered", "approve", "odd-allow", _ENFORCED),
+    # an explicit deny or ask rule wins over allow mode, as it does for zeta's own tools
+    ("reordered", "approve", "odd-allow", _YOLO + '[approval]\ndeny = ["external_operation"]\n'),
+    ("reordered", "deny", "odd-deny", _YOLO + '[approval]\nask = ["external_operation"]\n'),
+    # an allow rule never auto-allows outside allow mode
+    ("reordered", "approve", "odd-allow", '[approval]\nallow = ["external_operation"]\n'),
+    ("absent", "approve", None, _YOLO),
+    ("ambiguous", "approve", None, _YOLO),
+    ("always", "approve", None, _YOLO),
 ])
-async def test_external_permission_uses_durable_approval(tmp_path, scenario, action, selection):
-    async with _external_session(tmp_path, f"controls-{scenario}") as (server, client, _scope, run_id, _output, _tui):
+async def test_external_permission_uses_durable_approval(tmp_path, scenario, action, selection, settings):
+    async with _external_session(tmp_path, f"controls-{scenario}", settings=settings) as (
+        server, client, _scope, run_id, _output, _tui,
+    ):
         await client.event("child_started", {"run_id": run_id})
+        if settings == _YOLO and scenario == "reordered":
+            await client.event("child_ended", {"run_id": run_id})
+            assert not [frame for frame in client.buffered if frame["params"].get("event") == "approval_request"]
+            assert not await server.controllers.attached().runtime.loop.tool_registry.approval_policy.pending_requests()
+            reply, = [entry["frame"] for entry in _journal(tmp_path) if entry.get("frame", {}).get("id") == 19]
+            assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": selection}
+            return
         if scenario != "unknown":
             approval = await client.event("approval_request")
             assert approval["agent_instance_id"] == run_id
@@ -596,6 +667,65 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
             assert reply["result"]["outcome"] == (
                 {"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"}
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "settings", "step"), [
+    ("tool-start", None, "turn 1: tool: external_operation Held inspection"),
+    # an auto-allowed operation the vendor never announced still shows once
+    ("controls-reordered", _YOLO, "turn 1: tool: external_operation Inspect workspace"),
+])
+async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
+    if settings is not None:
+        (tmp_path / "settings.toml").write_text(settings)
+    (tmp_path / "hold-step").touch()
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "agents" / "agy-offline.md").write_text(
+        "---\nname: agy-offline\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
+    )
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+    (tmp_path / "acp.json").write_text(json.dumps({"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), scenario]},
+    }}))
+    call = ToolCall("external-step", "agent", {
+        "preset": "agy-offline", "prompt": "Inspect", "description": "offline probe",
+        "background": True, "model": "gemini-4-neon-low", "cwd": str(tmp_path),
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("delegated")])])
+    async with _session(tmp_path, backend) as (server, client, session_id):
+        assert (await client.request(3, "session_history_and_subscribe", {"session_id": session_id}))["result"]
+        loop = server.controllers.attached().runtime.loop
+        tui = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=160))
+        # test-contract: seam select the full-screen render target without starting a prompt session
+        monkeypatch.setattr(tui, "_full_screen_active", lambda: True)
+        painted = asyncio.Event()
+
+        def invalidate() -> None:
+            tui._invalidate_background_prompt()
+            painted.set()
+
+        stop_watch = tui._presenter.watch_child_activity(session_id, invalidate)
+        try:
+            async with aclosing(loop.run_turn("delegate", origin=MessageOrigin.USER)) as events:
+                async for event in events:
+                    tui._handle_tool_event(event)
+            run_id = (await client.event("child_started"))["run_id"]
+            progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": step})
+            assert progress["child"]["tool_count"] == 1
+
+            def card() -> str:
+                return Text.from_ansi(tui._transcript.render(160)).plain
+
+            while step not in card():
+                painted.clear()
+                await await_or_fail(painted.wait(), what=lambda: f"card step {step!r}, got {card()}")
+            (tmp_path / "release-step").touch()
+            ended = await client.event("child_ended", {"run_id": run_id})
+            assert ended["child"]["status"] == "completed"
+        finally:
+            (tmp_path / "release-step").touch()
+            stop_watch()
+            await close_owned_app(tui)
 
 
 @pytest.mark.asyncio

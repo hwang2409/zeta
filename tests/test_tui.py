@@ -2984,6 +2984,87 @@ def test_write_card_uses_all_additions_without_rereading() -> None:
     assert not _contains_background_sgr(output.getvalue())
 
 
+def test_write_card_labels_an_overwrite_without_a_new_file_header() -> None:
+    call = ToolCall("write-overwrite", "write", {"path": "old.py", "content": "print(2)"})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "wrote 8 bytes to old.py",
+                structured_content={"was_created": False, "was_overwritten": True},
+            ),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert "+print(2)" in plain
+    assert "overwritten · pre-image unavailable" in plain
+    assert "new file" not in plain
+    assert "/dev/null" not in plain
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "omitted"),
+    [
+        ("a\nb\nc\n", "a\nB\nc\n", False),
+        ("l0\nl1\nl2\nl3\nl4", "l0\nl1\nX\nl3\nl4", False),
+        (
+            "\n".join(f"l{i}" for i in range(20)),
+            "\n".join("X" if i == 1 else f"l{i}" for i in range(20)),
+            True,
+        ),
+    ],
+)
+def test_edit_card_marks_trailing_lines_only_when_omitted(
+    old: str, new: str, omitted: bool
+) -> None:
+    call = ToolCall(
+        "edit-trailing", "edit", {"path": "f.py", "old_string": old, "new_string": new}
+    )
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert " · diff" in plain
+    assert ("unchanged lines omitted" in plain) is omitted
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"},
+        {"old_string": "x" * 300 + "a\nq\n", "new_string": "x" * 300 + "b\nq\n"},
+        {"edits": [{"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"}]},
+    ],
+)
+def test_edit_card_notes_a_change_past_the_column_limit(
+    arguments: dict[str, object],
+) -> None:
+    call = ToolCall("edit-wide", "edit", {"path": "f.py", **arguments})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert " · diff" in plain
+    assert "change past column 240" in plain
+    assert "unchanged lines omitted" not in plain
+
+
 def test_diff_card_truncates_at_the_shared_line_budget() -> None:
     call = ToolCall(
         "write-long",

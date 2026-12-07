@@ -47,6 +47,7 @@ from ..tools._shared.tool_process_record import (
     ExternalProcessRecord,
     clear_external_record,
 )
+from ..tools.agent.approval import offered_option_id
 from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
@@ -84,6 +85,7 @@ class ACPSession:
         self.text: list[str] = []
         self.remaining = OUTPUT_BYTES
         self.tools: set[str] = set()
+        self._on_tool: Callable[[str], None] | None = None
         self.tasks: list[asyncio.Task] = []
 
     async def start(
@@ -136,7 +138,8 @@ class ACPSession:
             if cancellation.cancelled:
                 raise asyncio.CancelledError
 
-    async def prompt(self, text: str) -> tuple[str, int]:
+    async def prompt(self, text: str, on_tool: Callable[[str], None]) -> str:
+        """Run one prompt; ``on_tool`` gets each vendor operation's title once, live."""
         assert self.connection is not None
         if not 1 <= len(text) <= 100_000:
             raise ACPError("acp_limit", "invalid prompt size")
@@ -145,6 +148,7 @@ class ACPSession:
         self.remaining = OUTPUT_BYTES
         self.transport.prompt_settled.clear()
         self.transport.prompting = True
+        self._on_tool = on_tool
         try:
             async with asyncio.timeout(client.PROMPT_SECONDS):
                 response = await self._exchange(self.connection.prompt(
@@ -155,7 +159,7 @@ class ACPSession:
             result = "".join(self.text)
             if response.stop_reason == "end_turn" and not self._mixed_output:
                 self.question = _final_question(result)
-            return result, len(self.tools)
+            return result
         except TimeoutError:
             raise ACPError("acp_timeout") from None
         except acp.RequestError as exc:
@@ -165,6 +169,7 @@ class ACPSession:
             self.transport.prompting = False
             self.text.clear()
             self.tools.clear()
+            self._on_tool = None
             if self._permission_work:
                 cleanup = asyncio.create_task(self._settle_permissions())
                 if await _complete_despite_cancellation(cleanup):
@@ -312,10 +317,15 @@ class ACPSession:
                 self.text.append(text)
                 self.remaining -= size
         elif isinstance(update, ToolCallStart):
-            self.tools.add(update.tool_call_id)
+            self._tool_seen(update.tool_call_id, update.title)
             self._mixed_output |= bool(self.text)
         elif isinstance(update, ToolCallProgress):
             self._mixed_output |= bool(self.text)
+
+    def _tool_seen(self, tool_call_id: str, title: str | None) -> None:
+        if tool_call_id not in self.tools and self._on_tool is not None:
+            self.tools.add(tool_call_id)
+            self._on_tool(_title(title))
 
     def _live_prompt(self, session_id: str) -> bool:
         return (
@@ -332,7 +342,7 @@ class ACPSession:
         self._mixed_output |= bool(self.text)
         signal = AbortSignal()
         operation = {
-            "title": _safe_text(tool_call.title or "").replace("\n", " ").replace("\t", " ") or "external operation",
+            "title": _title(tool_call.title),
             "tool_call": tool_call.model_dump(mode="json", by_alias=True, exclude_none=True),
             "options": [option.model_dump(mode="json", by_alias=True, exclude_none=True) for option in options],
         }
@@ -349,10 +359,13 @@ class ACPSession:
         if signal.is_set() or not self._live_prompt(session_id):
             return cancelled
         kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(decision)
-        candidates = [option.option_id for option in options if option.kind == kind]
-        if len(candidates) != 1 or not candidates[0] or sum(o.option_id == candidates[0] for o in options) != 1:
+        option_id = offered_option_id(operation["options"], kind)
+        if option_id is None:
             return cancelled
-        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=candidates[0]))
+        if decision is ApprovalDecision.ALLOW:
+            # An allowed operation the vendor never announced is still shown once in progress.
+            self._tool_seen(tool_call.tool_call_id, tool_call.title)
+        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=option_id))
 
     async def _settle_permissions(self) -> None:
         pending = tuple(self._permission_work.items())
@@ -384,6 +397,10 @@ class ACPSession:
             finally:
                 process.close_pipes()
             await await_joined_offload(clear_external_record, self.directory)
+
+
+def _title(title: str | None) -> str:
+    return _safe_text(title or "").replace("\n", " ").replace("\t", " ") or "external operation"
 
 
 def _safe_text(text: str) -> str:
