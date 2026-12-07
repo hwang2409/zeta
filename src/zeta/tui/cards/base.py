@@ -16,22 +16,21 @@ from rich.text import Text
 
 from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
 from .. import theme
-from .shared import BoundedToolOutput, scan_tool_output
+from .shared import PARTIAL_ESC_RE, BoundedToolOutput, scan_tool_output
 
 MAX_TOOL_LINES = 15
+MAX_HEADER_COMMAND_LINES = 3
 SECTION_LABELS = frozenset({"stdout:", "stderr:", "result:"})
 SECTION_LABEL_RE = re.compile(r"^(stdout|stderr|result):\r?$", re.MULTILINE)
 # Receipts carry at most one label of each kind; later label lines stay in the last section.
 MAX_TOOL_SECTIONS = len(SECTION_LABELS)
-OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
-ESC_RE = re.compile(r"\x1b[PX^_].*?\x1b\\")
-C1_DCS_RE = re.compile(r"\x90.*?(?:\x9c|\x1b\\)", re.DOTALL)
+# Each body class excludes the start bytes, so a match attempt stops at the
+# next sequence start and many unterminated starts stay linear.
+OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)")
+ESC_RE = re.compile(r"\x1b[PX^_][^\x1b\n]*\x1b\\")
+C1_DCS_RE = re.compile(r"\x90[^\x90\x9c\x1b]*(?:\x9c|\x1b\\)")
 CSI_UNSUPPORTED_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?!m)[@-~]")
 CSI_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
-# An escape sequence that a cut left at the end of one line.
-PARTIAL_ESC_RE = re.compile(
-    r"(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*|\x1b)\Z"
-)
 # Every character strip_terminal_controls can change: C0 except tab and newline
 # (includes ESC), and all of C1 (includes CSI, OSC, DCS, ST).
 UNSAFE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x80-\x9f]")
@@ -155,8 +154,14 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
 def tool_header(call: ToolCall) -> RenderableType:
     value = command(call.arguments)
     if value is not None:
+        lines = value.rstrip("\n").split("\n", MAX_HEADER_COMMAND_LINES)
+        shown: RenderableType = shell_syntax("\n".join(lines[:MAX_HEADER_COMMAND_LINES]))
+        if len(lines) > MAX_HEADER_COMMAND_LINES:
+            # A heredoc must not fill the header, which is all a collapsed card shows.
+            hidden = lines[MAX_HEADER_COMMAND_LINES].count("\n") + 1
+            shown = Group(shown, Text(f"… +{hidden} lines", style=theme.AFFORDANCE))
         return Columns(
-            [Text.assemble((call.name, theme.COMMAND)), shell_syntax(value)],
+            [Text.assemble((call.name, theme.COMMAND)), shown],
             padding=(0, 1),
             expand=False,
         )
@@ -365,6 +370,7 @@ def compact_tool_card(rendered: RenderableType) -> RenderableType:
         return rendered
     return Panel(
         header,
+        box=rendered.box,
         border_style=rendered.border_style,
         style=rendered.style,
         padding=rendered.padding,

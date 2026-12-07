@@ -55,6 +55,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import patch_stdout
+from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
@@ -4970,6 +4971,47 @@ def test_markdown_keeps_text_after_unterminated_escape_sequences() -> None:
     # Many unterminated OSC starts strip in linear time and keep their text.
     plain = renderable_plain(render_markdown("\x1b]x" * 5_000 + "\n\nthe end"))
     assert "]x]x]x" in plain and "the end" in plain
+
+
+def test_tool_output_cut_inside_an_escape_shows_no_escape_tail() -> None:
+    # The 181-char line cut lands inside the color sequence.
+    lines, _ = _rendered_lines(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("cut-1", "bash", {"cmd": "paint"}),
+            tool_result=ToolResult("cut-1", "x" * 175 + "\x1b[38;2;255;0;0mRED\nnext"),
+        ),
+        width=260,
+    )
+    assert any("x" * 100 in line for line in lines)
+    assert not any("[38" in line for line in lines), lines
+
+
+def test_long_command_header_is_capped_and_collapse_keeps_the_box() -> None:
+    original = theme.active_palette()
+    theme.set_active_palette(theme.GRUVBOX_DARK)
+    try:
+        heredoc = "cat <<'EOF' > notes.txt\n" + "".join(f"line {n}\n" for n in range(30)) + "EOF"
+        rendered = render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("long-1", "bash", {"cmd": heredoc}),
+                tool_result=ToolResult("long-1", "ok"),
+            )
+        )
+        compact = compact_tool_card(rendered)
+        console = _test_console(width=120)
+        expanded_lines = console.render_lines(rendered, pad=False)
+        compact_text = "\n".join(
+            "".join(segment.text for segment in line)
+            for line in console.render_lines(compact, pad=False)
+        )
+        assert len(expanded_lines) < 12
+        assert "… +29 lines" in compact_text
+        assert "line 0" in compact_text and "line 5" not in compact_text
+        assert compact.box is rendered.box is box.MINIMAL
+    finally:
+        theme.set_active_palette(original)
 
 
 def test_render_event_error_is_visible() -> None:
