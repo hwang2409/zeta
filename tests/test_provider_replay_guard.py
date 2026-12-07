@@ -30,22 +30,26 @@ from zeta.skills import SkillCatalog
 
 CODEX_BLOB = "gAAAAcodex-encrypted-content"
 ANTHROPIC_SIGNATURE = "anthropic-thinking-signature"
+REASONING = {
+    "codex": [ThinkingContent("private reasoning", CODEX_BLOB)],
+    "anthropic": [
+        ThinkingContent("private reasoning", ANTHROPIC_SIGNATURE),
+        RedactedThinkingContent("anthropic-redacted-blob"),
+    ],
+}
 
 
 def _sent_history(
-    tmp_path: Path, metadata: dict[str, Any], *, active: str, sequence: int,
+    tmp_path: Path, metadata: dict[str, Any], *, issuer: str, active: str, sequence: int,
 ) -> list[Message]:
     """Run one turn over a stored tool loop and return what the backend received."""
     store = ConversationStore(tmp_path / "session", cwd=tmp_path)
     try:
-        store.append_message(Message(MessageRole.USER, [TextContent("look")]))
         store.append_message(
             Message(
                 MessageRole.ASSISTANT,
                 [
-                    ThinkingContent("private reasoning", CODEX_BLOB),
-                    RedactedThinkingContent(ANTHROPIC_SIGNATURE),
-                    ThinkingContent("more reasoning", ANTHROPIC_SIGNATURE),
+                    *REASONING[issuer],
                     TextContent("checking"),
                     ToolUseContent(ToolCall("call_x", "read", {"path": "a"})),
                 ],
@@ -79,7 +83,17 @@ def _codex(messages: list[Message]) -> dict[str, Any]:
     return build_responses_payload(messages, [], model="gpt-5.4")
 
 
-def _assert_anthropic_has_no_foreign_blobs(payload: dict[str, Any]) -> None:
+def _assert_no_reasoning_sent(sent: list[Message]) -> None:
+    assistant = next(message for message in sent if message.role is MessageRole.ASSISTANT)
+    assert [type(block).__name__ for block in assistant.content] == [
+        "TextContent",
+        "ToolUseContent",
+    ]
+
+
+def _assert_anthropic_has_no_foreign_blobs(sent: list[Message]) -> None:
+    _assert_no_reasoning_sent(sent)
+    payload = _anthropic(sent)
     blocks = [block for message in payload["messages"] for block in message["content"]]
     types = [block["type"] for block in blocks]
     assert "thinking" not in types and "redacted_thinking" not in types, types
@@ -94,10 +108,11 @@ def test_codex_history_reaches_anthropic_without_reasoning(tmp_path: Path) -> No
     sent = _sent_history(
         tmp_path,
         {"account_provider": "codex", "account_switch_sequence": 0, "model": "gpt-5.4"},
+        issuer="codex",
         active="anthropic",
         sequence=0,
     )
-    _assert_anthropic_has_no_foreign_blobs(_anthropic(sent))
+    _assert_anthropic_has_no_foreign_blobs(sent)
 
 
 def test_anthropic_history_reaches_codex_without_reasoning(tmp_path: Path) -> None:
@@ -108,13 +123,14 @@ def test_anthropic_history_reaches_codex_without_reasoning(tmp_path: Path) -> No
             "account_switch_sequence": 0,
             "model": "claude-sonnet-4-6",
         },
+        issuer="anthropic",
         active="codex",
         sequence=0,
     )
+    _assert_no_reasoning_sent(sent)
     payload = _codex(sent)
     items = payload["input"]
     assert not [item for item in items if item.get("type") == "reasoning"], items
-    assert "encrypted_content" not in json.dumps(payload)
     assert ANTHROPIC_SIGNATURE not in json.dumps(payload)
     calls = [item for item in items if item.get("type") == "function_call"]
     outputs = [item for item in items if item.get("type") == "function_call_output"]
@@ -134,40 +150,40 @@ def test_anthropic_history_reaches_codex_without_reasoning(tmp_path: Path) -> No
 def test_untagged_history_uses_model_to_find_its_provider(
     tmp_path: Path, metadata: dict[str, Any], dropped: bool
 ) -> None:
-    sent = _sent_history(tmp_path, metadata, active="anthropic", sequence=0)
-    payload = _anthropic(sent)
+    sent = _sent_history(tmp_path, metadata, issuer="codex", active="anthropic", sequence=0)
     if dropped:
-        _assert_anthropic_has_no_foreign_blobs(payload)
+        _assert_anthropic_has_no_foreign_blobs(sent)
     else:
-        assert '"redacted_thinking"' in json.dumps(payload)
+        assistant = next(message for message in sent if message.role is MessageRole.ASSISTANT)
+        assert assistant.content[0] == ThinkingContent("private reasoning", CODEX_BLOB)
 
 
 def test_same_provider_same_sequence_keeps_reasoning(tmp_path: Path) -> None:
     sent = _sent_history(
         tmp_path,
         {"account_provider": "codex", "account_switch_sequence": 0, "model": "gpt-5.4"},
+        issuer="codex",
         active="codex",
         sequence=0,
     )
     reasoning = [item for item in _codex(sent)["input"] if item.get("type") == "reasoning"]
-    assert [item.get("encrypted_content") for item in reasoning] == [
-        CODEX_BLOB,
-        ANTHROPIC_SIGNATURE,
-    ]
+    assert [item.get("encrypted_content") for item in reasoning] == [CODEX_BLOB]
 
 
 def test_same_provider_other_sequence_keeps_text_without_signatures(tmp_path: Path) -> None:
     sent = _sent_history(
         tmp_path,
-        {"account_provider": "codex", "account_switch_sequence": 0, "model": "gpt-5.4"},
-        active="codex",
+        {
+            "account_provider": "anthropic",
+            "account_switch_sequence": 0,
+            "model": "claude-sonnet-4-6",
+        },
+        issuer="anthropic",
+        active="anthropic",
         sequence=1,
     )
     assistant = next(message for message in sent if message.role is MessageRole.ASSISTANT)
-    assert assistant.content[:2] == [
-        ThinkingContent("private reasoning"),
-        ThinkingContent("more reasoning"),
-    ]
-    payload = _codex(sent)
-    assert "encrypted_content" not in json.dumps(payload)
-    assert "private reasoning" in json.dumps(payload)
+    assert assistant.content[0] == ThinkingContent("private reasoning")
+    payload = json.dumps(_anthropic(sent))
+    assert ANTHROPIC_SIGNATURE not in payload and "redacted_thinking" not in payload
+    assert "checking" in payload
