@@ -8,13 +8,16 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
+from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.store import ConversationEntry, ConversationStore
-from ..protocol.terminal_error import TerminalError, read_terminal_error
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
+    ASSISTANT_RESPONSE_STATE,
+    ASSISTANT_RESPONSE_SYNTHETIC,
     Message,
     MessageRole,
     StreamEvent,
@@ -22,13 +25,13 @@ from ..protocol.types import (
     TextContent,
     ToolCall,
     ToolResult,
+    ToolUseContent,
 )
 from . import conversation_channel
 from .background_owner import BackgroundAgentOwner
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import recover_orphaned_questions
 from .finish_gate import FinishGateState
-from .pending_delivery import NotificationInput
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -46,6 +49,37 @@ from .turn_limit import (
     project_payload,
     write_background_turn_limit,
 )
+
+if TYPE_CHECKING:
+    from ..runtime.loop import AgentLoop
+
+
+async def _publish_background_start(
+    loop: AgentLoop, call: ToolCall, result: ToolResult, child_id: str,
+    child_path: str, depth: int, *, spawned: bool,
+) -> None:
+    receipt = Message(MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result)
+    if not spawned:
+        # Parallel agent calls rely on synchronous publication in dispatch order.
+        loop.store.append_message(receipt)
+        return
+    # Keep the discoverable receipt paired without leaving a pending tool.
+    anchor = Message(
+        MessageRole.ASSISTANT, [ToolUseContent(call)],
+        metadata={ASSISTANT_RESPONSE_STATE: ASSISTANT_RESPONSE_SYNTHETIC},
+    )
+    try:
+        await loop.store._commit_address_async(AppendConversationRows((
+            ConversationRow("message", {"message": anchor.to_dict()}),
+            ConversationRow("message", {"message": receipt.to_dict()}),
+        )))
+    except (Exception, asyncio.CancelledError):
+        loop._background_owner.cancel(child_id)
+        raise
+    loop._publish_background_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_START, tool_call=call,
+        data={"child_session_path": child_path, "depth": depth},
+    ))
 
 
 def _nested_canceled_result(marker: dict[str, object]) -> ToolResult:
@@ -170,46 +204,6 @@ def _background_terminal(
         ),
     )
 
-def _recovered_completion_input(
-    child_instance_id: str,
-    *,
-    child_session_path: str,
-    description: str,
-    status: str,
-    text: str,
-    stats: dict[str, object] | None = None,
-    killed_task_ids: list[str] | None = None,
-    killed_task_count: int | None = None,
-    killed_task_ids_truncated: bool = False,
-    report: dict[str, object] | None = None,
-    terminal_error: TerminalError | None = None,
-) -> NotificationInput:
-    data: dict[str, object] = {
-        "child_instance_id": child_instance_id,
-        "child_session_path": child_session_path,
-        "description": description,
-        "status": status,
-        "text": text,
-    }
-    if stats is not None:
-        data["stats"] = stats
-    if terminal_error is not None:
-        data["terminal_error"] = terminal_error
-    if killed_task_ids is not None:
-        data["killed_task_ids"] = killed_task_ids
-    if killed_task_count is not None:
-        data["killed_task_count"] = killed_task_count
-    if killed_task_ids_truncated:
-        data["killed_task_ids_truncated"] = True
-    if report is not None:
-        data["report_status"] = report["status"]
-        for key in ("summary", "head_sha", "verdict"):
-            if key in report:
-                data[key] = report[key]
-    return NotificationInput(
-        "child_completion", data, dedupe_key=child_instance_id
-    )
-
 def _settle_recovered_child_from_receipt(
     owner: ChildRunTransitionOwner, result: ToolResult
 ) -> None:
@@ -324,23 +318,28 @@ def _recover_nested_children(
                     )
                     if run_owner is not None:
                         run_owner.repair_terminal(terminal.status, terminal.text)
+                    data = ConversationStore._agent_notification_data(
+                        child_instance_id,
+                        child_session_path=str(child_path),
+                        description=marker["description"],
+                        status=terminal.status,
+                        text=terminal.text,
+                        stats=terminal.stats,
+                        report=terminal.report,
+                        terminal_error=(
+                            read_terminal_error((lifecycle or {}).get("terminal_error"))
+                            if terminal.status == "error" else None
+                        ),
+                    )
+                    if run_owner is not None:
+                        run_owner.run_id = child_instance_id
+                        data = run_owner.lifecycle_notice(data)
                     _recover_completion_notification(
                         store,
                         notification_store,
                         child_instance_id,
-                        _recovered_completion_input(
-                            child_instance_id,
-                            child_session_path=str(child_path),
-                            description=marker["description"],
-                            status=terminal.status,
-                            text=terminal.text,
-                            stats=terminal.stats,
-                            report=terminal.report,
-                            terminal_error=read_terminal_error((lifecycle or {}).get("terminal_error")),
-                        ),
-                        child_lifecycle=(
-                            child_store.agent_lifecycle() if child_store is not None else None
-                        ),
+                        data,
+                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
                     )
                 elif run_owner is not None:
                     run_owner.repair_terminal(
@@ -377,15 +376,15 @@ def _recover_completion_notification(
     owner_store: ConversationStore,
     notification_store: ConversationStore,
     child_instance_id: str,
-    fallback: NotificationInput | None = None,
+    fallback: dict[str, Any] | None = None,
     *,
-    child_lifecycle: object = None,
+    child_lifecycle: dict[str, object] | None = None,
 ) -> ConversationEntry | None:
     return conversation_channel.recover_completion_mirrors(
         notification_store,
         owner_store,
         child_instance_id,
-        dict(fallback.data) if fallback is not None else None,
+        fallback,
         child_lifecycle,
     )
 
@@ -493,26 +492,31 @@ def _recover_agent_children(
                     )
                     if run_owner is not None:
                         run_owner.repair_terminal(terminal.status, terminal.text)
+                    data = ConversationStore._agent_notification_data(
+                        child_instance_id,
+                        child_session_path=marker["child_session_path"],
+                        description=marker["description"],
+                        status=terminal.status,
+                        text=terminal.text,
+                        stats=terminal.stats,
+                        killed_task_ids=terminal.killed_task_ids,
+                        killed_task_count=terminal.killed_task_count,
+                        killed_task_ids_truncated=terminal.killed_task_ids_truncated,
+                        report=terminal.report,
+                        terminal_error=(
+                            read_terminal_error((lifecycle or {}).get("terminal_error"))
+                            if terminal.status == "error" else None
+                        ),
+                    )
+                    if run_owner is not None:
+                        run_owner.run_id = child_instance_id
+                        data = run_owner.lifecycle_notice(data)
                     _recover_completion_notification(
                         loop.store,
                         notification_store,
                         child_instance_id,
-                        _recovered_completion_input(
-                            child_instance_id,
-                            child_session_path=marker["child_session_path"],
-                            description=marker["description"],
-                            status=terminal.status,
-                            text=terminal.text,
-                            stats=terminal.stats,
-                            killed_task_ids=terminal.killed_task_ids,
-                            killed_task_count=terminal.killed_task_count,
-                            killed_task_ids_truncated=terminal.killed_task_ids_truncated,
-                            report=terminal.report,
-                            terminal_error=read_terminal_error((lifecycle or {}).get("terminal_error")),
-                        ),
-                        child_lifecycle=(
-                            child_store.agent_lifecycle() if child_store is not None else None
-                        ),
+                        data,
+                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
                     )
                 elif run_owner is not None:
                     run_owner.repair_terminal(
@@ -599,7 +603,10 @@ async def finish_background_child(
         except Exception as exc:  # noqa: BLE001 - child failures become receipts
             execution_error = exc
         canceled, explicit_finish_report = await run_owner.background_outcome()
-        if run_owner.suspending:
+        from ..tools._shared.tool_process_record import ExternalTreeUnproven
+
+        cleanup_unproven = isinstance(execution_error, ExternalTreeUnproven)
+        if run_owner.suspending and not cleanup_unproven:
             from ..tools._shared.tool_process_record import OrphanedToolProcessError
             from .resume_child import repair_interrupted_child
 
@@ -626,7 +633,10 @@ async def finish_background_child(
                 notification_text = content[0]["text"]
             else:
                 notification_text = "background child returned no text"
-        if explicit_finish_report is not None:
+        if cleanup_unproven:
+            status = "error"
+            notification_text = str(execution_error)
+        elif explicit_finish_report is not None:
             status = "error" if explicit_finish_report["status"] == "failed" else "completed"
         elif canceled or isinstance(execution_error, asyncio.CancelledError):
             status = "canceled"
@@ -797,7 +807,6 @@ async def finish_background_child(
                 killed_task_count=killed_task_count or None,
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 report=notification_report,
-                child_lifecycle=child_store.agent_lifecycle(),
             )
 
         transition = asyncio.create_task(run_owner.publish_background(lifecycle_state, commit_adopt_publish))

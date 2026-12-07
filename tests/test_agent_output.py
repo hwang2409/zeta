@@ -16,6 +16,7 @@ from rich.console import Console
 import zeta.tools.agent as agent_tools
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.processes import owned_child_process
 from zeta.agent.adoption import adopt_agent_children
@@ -720,7 +721,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     child = ConversationStore(parent.session_dir / "agents", session_id="1")
     handle = "parent:1"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -877,7 +878,7 @@ def test_receipt_shows_terminal_stats() -> None:
 def test_foreground_receipt_shows_lifecycle_stats(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -961,7 +962,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1029,7 +1030,7 @@ async def test_terminal_result_construction_never_reads_lifecycle_on_event_loop(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1125,7 +1126,7 @@ async def test_tui_receipt_render_never_reads_lifecycle_on_event_loop(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1151,7 +1152,7 @@ async def test_durable_terminal_receipt_survives_repeated_renders(
 ) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1302,7 +1303,7 @@ async def test_agent_output_reads_adopted_background_descendant_notification(
     reopened_root = ConversationStore(tmp_path, session_id="parent")
     assert reopened_root.agent_children()["parent:1:1"]["turns_used"] == 4
     reopened_root.close()
-    root.append_agent_notification(
+    seed_completion(root,
         "parent:1:1",
         child_session_path=str(grandchild.session_dir),
         description="grandchild",
@@ -1493,7 +1494,7 @@ def _record_running_child(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at=f"2026-11-08T00:00:0{depth}+00:00",
         depth=depth,
         agent_type="general",
@@ -1790,7 +1791,7 @@ async def test_nested_reader_rejects_outside_and_malformed_handles_before_file_o
 
     child = ConversationStore(tmp_path / "root" / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",

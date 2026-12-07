@@ -13,6 +13,7 @@ from rich.text import Text
 import zeta.agent.runner as agent_runner_module
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail, owned_app
 from zeta.agent import pending_delivery as pending_delivery_module
 from zeta.agent.background_lifecycle import (
@@ -678,7 +679,7 @@ def test_agent_status_projects_nested_turn_limit_child_path(tmp_path: Path) -> N
         )
         grandchild_store.mark_agent_parent(grandchild_call.id)
         grandchild_store.start_agent_lifecycle(
-            handle="root:1:1",
+            model="offline", handle="root:1:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=2,
             agent_type="grandchild",
@@ -785,7 +786,7 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
     )
     child_store.mark_agent_parent(call.id)
     child_store.start_agent_lifecycle(
-        handle="child-1",
+        model="offline", handle="child-1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -801,6 +802,9 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
         child_instance_id="child-1:1",
     )
     owner = BackgroundAgentOwner(parent_store)
+    run_owner = ChildRunTransitionOwner(child_store, call.id)
+    run_owner.run_id = "child-1"
+    owner._runs[run_owner.run_id] = run_owner
     owner.conversation_channel.register_delivery_flow(
         None, pending_delivery_module.StepDeliveryFlow(parent_store)
     )
@@ -871,7 +875,7 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
 
     watcher = asyncio.create_task(
         finish_background_child(
-            run_owner=ChildRunTransitionOwner(child_store, call.id),
+            run_owner=run_owner,
             child_task=asyncio.create_task(
                 asyncio.sleep(
                     0,
@@ -1081,7 +1085,7 @@ async def test_turn_limit_recovery_after_lifecycle_commit_publishes_once(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
@@ -1126,8 +1130,9 @@ async def test_turn_limit_recovery_after_lifecycle_commit_publishes_once(
         parent.close()
 
 
+@pytest.mark.parametrize("legacy_mirror", [False, True], ids=["before-publication", "legacy-mirror"])
 def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
-    tmp_path: Path,
+    tmp_path: Path, legacy_mirror: bool,
 ) -> None:
     root = ConversationStore(tmp_path / "root")
     parent = ConversationStore(root.session_dir / "agents", session_id="1")
@@ -1142,11 +1147,12 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
     )
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle="root:1:1",
+        model="gemini-4-neon-high", handle="root:1:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=2,
         agent_type="worker",
         description="limited",
+        harness="agy",
     )
     handoff_bytes = b"nested crash handoff\n"
     child.ensure_turn_limit_handoff(handoff_bytes)
@@ -1157,22 +1163,25 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
         turns_used=1,
         canonical_receipt=True,
     )
-    root.append_agent_notification(
-        "root:1:1",
-        child_session_path=str(child.session_dir),
-        description="limited",
-        status="completed",
-        text=marked,
-        display_only=True,
-    )
+    if legacy_mirror:
+        seed_completion(root,
+            "root:1:1",
+            child_session_path=str(child.session_dir),
+            description="limited",
+            status="completed",
+            text=marked,
+            display_only=True,
+        )
     child.close()
 
     owner = BackgroundAgentOwner(root)
     loop = SimpleNamespace(store=parent, _background_owner=owner)
     try:
         recover_agent_children(loop, WRITER_EPOCH)
-        assert len(root.agent_notifications(pending_only=False)) == 1
-        assert len(parent.agent_notifications(pending_only=False)) == 1
+        root_notice, = root.agent_notifications(pending_only=False)
+        parent_notice, = parent.agent_notifications(pending_only=False)
+        expected = None if legacy_mirror else "agy"
+        assert (root_notice.data.get("harness"), parent_notice.data.get("harness")) == (expected, expected)
         assert not parent.agent_children()
         assert child.agent_lifecycle()["state"] == "completed"
         assert "[zeta:turn-limit:v1]" in child.agent_lifecycle()["final_result"]

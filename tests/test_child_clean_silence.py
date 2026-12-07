@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
 from zeta.agent.pending_delivery import (
     PreparedRequest,
@@ -54,7 +55,7 @@ def _message_events(
     return events()
 
 
-class _ParentBackend(CompletionBackend):
+class _ParentBackend(OfflineBackend):
     def __init__(self, profile: str) -> None:
         self.profile = profile
         self.calls = 0
@@ -87,7 +88,7 @@ class _ParentBackend(CompletionBackend):
             yield event
 
 
-class _ChildBackend(CompletionBackend):
+class _ChildBackend(OfflineBackend):
     def __init__(self, ending: str) -> None:
         self.ending = ending
         self.calls = 0

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import connect_peer, negotiate, replay_server
 from tests.test_server_approval_reservation import (
@@ -644,7 +645,7 @@ async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypat
             await catching_up.send(2, JOIN, {"session_id": sid})
             await await_or_fail(history_entered.wait(), what="install pending replay before wake")
             runtime = server.controllers.session_of(owner_peer).runtime
-            runtime.opened.store.append_agent_notification(
+            seed_completion(runtime.opened.store,
                 "child", child_session_path="/tmp/child", description="child", status="completed", text="child done",
             )
             runtime._background_wake_sink(sid)

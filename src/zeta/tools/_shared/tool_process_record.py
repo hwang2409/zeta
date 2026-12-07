@@ -13,12 +13,15 @@ import json
 import os
 import shutil
 import subprocess
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from ...core.process_env import subprocess_env
 from ...core.session import env_home
 from ...core.session_files import SessionError
+from . import _external_identity
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -216,3 +219,111 @@ def sweep(session_dir: Path) -> None:
         directory.rmdir()
     except OSError:
         pass
+
+
+class ExternalTreeUnproven(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("external_tree_unproven: cannot prove process tree ownership or exit; manual cleanup required")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalProcessRecord:
+    """Durable launch record. ``birth`` is evidence only; it never authorizes a signal."""
+
+    run_id: str
+    harness: str
+    pid: int
+    pgid: int
+    sid: int
+    birth: tuple[int, ...]
+
+    @classmethod
+    def parse(cls, data: object) -> ExternalProcessRecord:
+        if not isinstance(data, dict) or data.keys() != cls.__dataclass_fields__.keys():
+            raise ExternalTreeUnproven()
+        ids = [data[key] for key in ("pid", "pgid", "sid")]
+        birth = data["birth"]
+        if (any(type(pid) is not int or pid <= 1 for pid in ids) or len(set(ids)) != 1
+                or not isinstance(birth, (list, tuple)) or len(birth) not in {1, 2}
+                or any(type(i) is not int or i < 0 for i in birth)
+                or any(type(data[key]) is not str or not 0 < len(data[key]) <= 256
+                       for key in ("run_id", "harness"))):
+            raise ExternalTreeUnproven()
+        return cls(**{**data, "birth": tuple(birth)})
+
+
+def _external_record_path(session_dir: Path) -> Path:
+    return session_dir / "external-process.lock"
+
+
+class ExternalLaunch:
+    """Keep a durable record before releasing the owned ToolProcess launcher."""
+
+    def __init__(self, session_dir: Path, run_id: str, harness: str) -> None:
+        self.path = _external_record_path(session_dir)
+        self.run_id = run_id
+        self.harness = harness
+
+    def __enter__(self) -> Self:
+        if not _external_identity.supported():
+            raise ExternalTreeUnproven()
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(self.fd)
+                raise
+        except OSError as exc:
+            raise ExternalTreeUnproven() from exc
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        os.close(self.fd)
+
+    def record_process(self, pid: int) -> ExternalProcessRecord:
+        try:
+            leader = _external_identity.identity(pid)
+            if leader is None or leader.zombie or not leader.pid == leader.pgid == leader.sid == pid:
+                raise ExternalTreeUnproven()
+            record = ExternalProcessRecord(self.run_id, self.harness, pid, pid, pid, leader.birth)
+            _write(self.fd, asdict(record))
+            os.fsync(self.fd)
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return record
+        except (OSError, ValueError, IndexError) as exc:
+            raise ExternalTreeUnproven() from exc
+
+
+def clear_external_record(session_dir: Path) -> None:
+    """Only the live owner can clear a record after its own shutdown."""
+    path = _external_record_path(session_dir)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            deadline = time.monotonic() + 1
+            while not _try_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise ExternalTreeUnproven()
+                time.sleep(0.02)
+            path.unlink()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ExternalTreeUnproven() from exc
+
+
+def check_interrupted_external_process(session_dir: Path, record: ExternalProcessRecord | None) -> None:
+    """A crash record can prove uncertainty, never authorize signals or relaunch."""
+    try:
+        if record is None:
+            _external_record_path(session_dir).lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ExternalTreeUnproven() from exc
+    raise ExternalTreeUnproven()

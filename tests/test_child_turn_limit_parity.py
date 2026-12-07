@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.text import Text
 
 import zeta.agent.finish_gate as finish_gate_module
+import zeta.agent.result_payload as result_payload_module
 import zeta.agent.runner as agent_runner_module
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -26,7 +27,6 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
-from zeta.tools.agent import _read_agent_status
 from zeta.tui.app import TUIApp
 
 
@@ -113,7 +113,9 @@ async def _unset_child_snapshot(
     # test-contract: seam release the nested child after the finish-gate notice turn
     monkeypatch.setattr(finish_gate_module, "_wait_for_finish", wait_for_finish)
     # test-contract: seam fix foreground elapsed time so rounding cannot hide the duration
-    monkeypatch.setattr(agent_runner_module, "_lifecycle_elapsed", lambda _lifecycle: 0.1)
+    monkeypatch.setattr(
+        result_payload_module, "_lifecycle_elapsed", lambda _lifecycle: 0.1
+    )
     catalog = AgentCatalog(
         (
             AgentPreset(
@@ -171,7 +173,10 @@ async def _unset_child_snapshot(
             assert result is not None
             lifecycle = child.agent_lifecycle()
             assert lifecycle is not None
-            status = _read_agent_status(store, requested_handle=f"{store.session_id}:1")[0]
+            status_result = await loop.tool_registry.execute(ToolCall(
+                "status", "agent_status", {"handle": f"{store.session_id}:1"},
+            ))
+            status, = status_result["structuredContent"]["children"]
             tui_output = StringIO()
             app = TUIApp(
                 AgentLoop(
@@ -190,6 +195,11 @@ async def _unset_child_snapshot(
                 if entry.type in {"message", "notification"}
                 for row in _history_entry_rows(entry, {}, fidelity=True)
             ]
+            assert "0 tool calls · offline" in rendered
+            assert "nested child" not in rendered
+            completion, = (row["notification"] for row in serve_rows if "notification" in row)
+            receipt, = (row["tool_result"] for row in serve_rows if row.get("tool_result"))
+            assert completion["model"] == receipt["structured_content"]["model"] == "offline"
             child_messages = [
                 {
                     "role": message.role.value,
@@ -242,6 +252,7 @@ async def _unset_child_snapshot(
                         "current_step",
                         "depth",
                         "agent_type",
+                        "model",
                         "description",
                         "final_result",
                         "final_result_is_receipt",
@@ -282,7 +293,7 @@ async def _collect(events):
 
 
 @pytest.mark.asyncio
-async def test_child_without_max_turns_matches_origin_main_snapshot(
+async def test_child_without_max_turns_preserves_baseline_with_model_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     snapshot = await _unset_child_snapshot(tmp_path, monkeypatch)
@@ -297,6 +308,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "description": "unset child",
             "final_result": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
             "final_result_is_receipt": True,
+            "model": "offline",
             "state": "completed",
             "tool_calls": 0,
             "turns_used": 6,
@@ -316,7 +328,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "system",
             "assistant",
         ],
-        "messages_sha256": "9639cb82c633f775f018a8b3386bbc7e5b09fec96012ddc7f2522a70e17134bf",
+        "messages_sha256": "9eb3d26667b4ca6808272241a4a6b15acb8f7094b64e71af71b338b376b690fe",
         "notice_count": 0,
         "result": {
             "content": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
@@ -324,10 +336,11 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "structured": {
                 "agent_type": "unset",
                 "child_instance_id": "root:1",
+                "model": "offline",
                 "turns_used": 6,
             },
         },
-        "serve_sha256": "11137fd732b7899222543e2beb7cf1354156765f2aa2f60febe6d5c35d4e8cbb",
+        "serve_sha256": "454db972e1cde533c387dc10cfc754a9f3f963ee12103ccc9d06e8536fd515dd",
         "status": {
             "agent_type": "unset",
             "current_step": "turn 6: thinking",
@@ -340,7 +353,7 @@ async def test_child_without_max_turns_matches_origin_main_snapshot(
             "tool_calls": 0,
             "turns_used": 6,
         },
-        # root scrollback omits the display-only nested completion mirror.
-        "tui_sha256": "86fe2cfc234e7b3c6fb81e89dfc87e9d7a9bea133db5b9d6d0bb748329a4cf1f",
+        # The receipt retains model identity without the display-only nested mirror.
+        "tui_sha256": "5d7b3f8e225e6e87b6f1131a8770de91f537b8b0356296f867f5a8edfaab5bcc",
     }
     assert snapshot == expected

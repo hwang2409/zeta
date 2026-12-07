@@ -258,7 +258,7 @@ async def test_child_inherits_untagged_ollama_model_and_provider(
         loop = AgentLoop(parent, store, skill_catalog=SkillCatalog.empty())
         child = None
         try:
-            child, error = agent_runner.resolve_child_backend(loop, None)
+            child, error = agent_runner.resolve_child_backend(loop, parent.model)
             assert error is None
             assert isinstance(child, OllamaBackend)
             assert child is not parent
@@ -456,6 +456,8 @@ async def test_custom_agent_model_selects_the_child_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
     _write_agent(
         home / "agents" / "modelled.md",
         "modelled",

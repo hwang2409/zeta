@@ -18,6 +18,7 @@ import pytest
 
 import zeta.core.session as session_module
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import bind_notice_owner, seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.raw_frames import assert_raw_frames_preserved
 from tests.support.serve_close import close_serve
@@ -26,6 +27,7 @@ from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from tests.test_server import (
     TIMEOUT,
+    _configure_acp_for_wire_baseline,
     _connect,
     _read_raw,
     _request,
@@ -788,7 +790,9 @@ async def test_serve_control_detach_preserves_controller_raw_bytes(
     actual_controller = await _controller_event_stream(
         tmp_path, monkeypatch, observer=False
     )
-    actual_direct = await _capture_direct_raw_stream(tmp_path / "direct", monkeypatch)
+    direct_home = tmp_path / "direct"
+    _configure_acp_for_wire_baseline(direct_home)
+    actual_direct = await _capture_direct_raw_stream(direct_home, monkeypatch)
     assert_raw_frames_preserved(
         actual_controller, b"".join(expected_frames[:split])
     )
@@ -891,7 +895,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
         child_loop.explicit_finish = True
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         child_store.start_agent_lifecycle(
-            handle=child_instance_id,
+            model="offline", handle=child_instance_id,
             started_at="2026-01-01T00:00:00+00:00",
             depth=child_instance_id.count(":"),
             agent_type="worker",
@@ -902,6 +906,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             owned_work=lambda: (),
             delivering_prompt_id=lambda: None,
         )
+        child_loop._child_run_owner.run_id = child_instance_id
         root_loop._background_owner.conversation_channel.register_loop(
             child_instance_id
         )
@@ -983,13 +988,13 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         child_store.start_agent_lifecycle(
-            handle="root:1",
+            model="offline", handle="root:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
             description="stopped worker",
         )
-        child_store.append_agent_notification(
+        seed_completion(child_store,
             "root:notice",
             child_session_path=str(child_store.session_dir),
             description="held input",
@@ -1005,6 +1010,7 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
             agent_instance_id="root:1",
             agent_depth=1,
         )
+        bind_notice_owner(root_loop._background_owner, child_store, "root:1")
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         flow = await await_or_fail(
             child_loop._ensure_step_delivery(), what="child flow"
@@ -1097,7 +1103,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         await asyncio.wait_for(backend.finalization_entered.wait(), TIMEOUT)
         server.connections.release(next(iter(server.connections.clients()), None))
         await next(iter(server.connections.clients()), None).close()
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "first",
             child_session_path="/tmp/first",
             description="first",
@@ -1107,7 +1113,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         backend.release_finalization.set()
         await asyncio.wait_for(backend.woke.wait(), TIMEOUT)
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "later",
             child_session_path="/tmp/later",
             description="later",
@@ -1187,7 +1193,7 @@ async def _serve_after_first_turn(tmp_path: Path):
 
 
 def _schedule_wake(server: ZetaServer, session_id: str) -> None:
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",

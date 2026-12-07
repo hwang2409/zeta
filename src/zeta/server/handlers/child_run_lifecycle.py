@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import (
     child_run_path,
     project_child_run_row,
@@ -14,14 +16,33 @@ from ...core.child_runs import (
 BASELINE_ROW_RESERVE = 4_096
 
 
+def _direct_child_path(store: Any, run_id: str) -> Path | None:
+    """The run's session path when it is a direct child of ``store``, else None."""
+    path = child_run_path(store.session_dir, run_id)
+    return path if path.parent.parent == store.session_dir.absolute() else None
+
+
 def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
     run_id = entry.data["run_id"]
     runs.add(run_id)
     marker = store.agent_children().get(run_id) or {}
+    record = {}
+    try:
+        path = _direct_child_path(store, run_id)
+        if path is not None:
+            lifecycle, _ = read_child_lifecycle(store, path)
+            value = getattr(lifecycle, "value", {})
+            if value.get("handle") == run_id:
+                record = value
+    except (OSError, ValueError):
+        pass
+    identity = resolve_recorded_child_model(record)
     session_id, parent_run_id = run_row_identity(run_id)
     row = project_child_run_row(
         {
             "handle": run_id,
+            "harness": identity.harness,
+            "model": identity.model,
             "description": entry.data.get("task", ""),
             "agent_type": entry.data.get("name") or "general",
             "state": "running",
@@ -59,8 +80,8 @@ def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
     """Read the direct child lifecycle and project a finished row, or
     None when it is unreadable or has not finished yet."""
     try:
-        path = child_run_path(store.session_dir, run_id)
-        if path.parent.parent != store.session_dir:
+        path = _direct_child_path(store, run_id)
+        if path is None:
             return None
         lifecycle, _ = read_child_lifecycle(store, path)
     except (OSError, ValueError):
@@ -75,7 +96,7 @@ def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
         return None
     session_id, parent_run_id = run_row_identity(run_id)
     return project_child_run_row(
-        lifecycle,
+        {**lifecycle, "model": resolve_recorded_child_model(lifecycle).model},
         session_id=session_id,
         parent_run_id=parent_run_id,
         accepts_follow_ups=False,

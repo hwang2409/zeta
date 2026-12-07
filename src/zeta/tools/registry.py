@@ -44,6 +44,7 @@ from ..protocol.types import (
     ToolResult,
     ToolSchema,
 )
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.execution import (
     NestedToolExecutor,
     ToolExecutionContext,
@@ -351,6 +352,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._mcp_owned: dict[str, tuple[object, int]] = {}
         self._mcp_hidden: set[str] = set()
         self._closed = False
+        self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
         self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
@@ -740,7 +742,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         cwd: str | Path | None = None,
         image_policy: ImagePolicy | None = None,
     ) -> ToolRegistry:
-        if self._cwd_fd is None:
+        if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
         clone._owns_approval_policy = False
@@ -896,50 +898,70 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             raise ValueError("todo tool requires a bound session store")
         return self._todo_store
 
-    async def close(
-        self, *, background_task_cause: str = "tool registry closed"
-    ) -> tuple[str, ...]:
+    async def close(self, *, background_task_cause: str = "tool registry closed") -> tuple[str, ...]:
         """Stop session-owned resources and background processes.
 
         Returns the ids of background tasks killed by this close so callers can
         surface them (for example in a child agent's completion receipt).
         """
-
-        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
-        if self._owns_approval_policy and self.approval_policy is not None:
-            self.approval_policy.close_authorizations()
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close(background_task_cause))
+        cancellation = DeferredCancellation()
+        close_task = self._close_task
         try:
-            await self.web_clients.close()
-            for callback in callbacks:
-                await callback()
-        finally:
-            try:
-                self.background_tasks.begin_shutdown(background_task_cause)
-                killed = await self.background_tasks.close()
-            finally:
-                self.spills.close()
-                cwd_fd = self._cwd_fd
-                self._cwd_fd = None
-                if cwd_fd is not None:
-                    self._cwd_finalizer.detach()
-                    os.close(cwd_fd)
-                self._closed = True
-                # Closing is a lifecycle boundary: detach from every MCP owner so a
-                # later reconnect cannot republish stale definitions into this
-                # closed registry, and drop the actor-owned definitions it holds.
-                owners = {owner for owner, _generation in self._mcp_owned.values()}
-                for owner in owners:
-                    unregister = getattr(owner, "unregister_registry", None)
-                    if callable(unregister):
-                        unregister(self)
-                for name in self._mcp_owned:
-                    self._tools.pop(name, None)
-                self._mcp_owned.clear()
-                self._mcp_hidden.clear()
+            killed = await cancellation.finish(close_task)
+        except BaseException:
+            if self._close_task is close_task:
+                self._close_task = None
+            raise
+        if cancellation.cancelled:
+            raise asyncio.CancelledError
         return killed
 
-    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> None:
+    async def _close(self, background_task_cause: str) -> tuple[str, ...]:
+        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+        try:
+            await asyncio.gather(*(callback() for callback in callbacks))
+        finally:
+            if self._owns_approval_policy and self.approval_policy is not None:
+                self.approval_policy.close_authorizations()
+            try:
+                await self.web_clients.close()
+            finally:
+                killed = await self._close_background_resources(background_task_cause)
+        return killed
+
+    async def _close_background_resources(self, cause: str) -> tuple[str, ...]:
+        try:
+            self.background_tasks.begin_shutdown(cause)
+            killed = await self.background_tasks.close()
+        finally:
+            self.spills.close()
+            cwd_fd, self._cwd_fd = self._cwd_fd, None
+            if cwd_fd is not None:
+                self._cwd_finalizer.detach()
+                os.close(cwd_fd)
+            # Closing is a lifecycle boundary: detach from every MCP owner and drop its definitions,
+            # so a later reconnect cannot republish stale definitions into this closed registry.
+            for owner in {owner for owner, _generation in self._mcp_owned.values()}:
+                unregister = getattr(owner, "unregister_registry", None)
+                if callable(unregister):
+                    unregister(self)
+            for name in self._mcp_owned:
+                self._tools.pop(name, None)
+            self._mcp_owned.clear()
+            self._mcp_hidden.clear()
+        return killed
+
+    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+        if self._closed:
+            raise RuntimeError("tool registry is closed")
         self._cleanup_callbacks.append(callback)
+        def remove() -> None:
+            if callback in self._cleanup_callbacks:
+                self._cleanup_callbacks.remove(callback)
+        return remove
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
         self.pre_execute_hook = hook

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import fcntl  # noqa: F401 - re-exported by the compatibility store facade
-import json  # noqa: F401 - re-exported by the compatibility store facade
+import json
 import math  # noqa: F401 - re-exported by the compatibility store facade
 import os
 import threading
@@ -112,6 +112,7 @@ from ._validation import (
     MAX_AGENT_NOTIFICATION_TEXT,  # noqa: F401 - re-exported by store facade
     NOTIFICATION_KINDS,
     TASK_EXITED_NOTIFICATION_KIND,  # noqa: F401 - re-exported by store facade
+    _ValidatedAgentNotification,
 )
 
 
@@ -155,6 +156,7 @@ class ConversationStore(
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
         _mutation_target: bool = False,
+        _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
         _initialization_authority: AbstractContextManager[object] | None = None,
@@ -202,6 +204,8 @@ class ConversationStore(
                 raise ValueError("transcript observation requires a fresh read-only store")
             self._must_exist = _must_exist
             self._mutation_target = _mutation_target
+            # A durable writer posts lifecycle progress as the resident store it writes for (weak: no cycle).
+            self._resident = _resident
             self._repair_explicit = _repair_explicit
             self._repair_target = _repair_target or repair_target_for_session_dir(
                 self.session_dir, self.session_id
@@ -751,14 +755,20 @@ class ConversationStore(
     def _append_row_unlocked(
         self,
         entry_type: str,
-        data: dict[str, Any],
+        data: dict[str, Any] | _ValidatedAgentNotification,
         parent_id: str | None = None,
         *,
         deadline: float | None = None,
         copy_data: bool = True,
     ) -> ConversationEntry:
         self._assert_owner_thread()
-        self._validate_notification_write(entry_type, data)
+        validated_notice = isinstance(data, _ValidatedAgentNotification)
+        if isinstance(data, _ValidatedAgentNotification):
+            assert entry_type == "notification"
+            data = json.loads(data.payload)
+            copy_data = False
+        else:
+            self._validate_notification_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
@@ -779,7 +789,7 @@ class ConversationStore(
         )
         # Reject with the same payload and relation validators used while loading
         # before any authoritative bytes reach disk.
-        validated_payload = self._validate_entry_payload(entry)
+        validated_payload = None if validated_notice else self._validate_entry_payload(entry)
         validated_message = (
             validated_payload if isinstance(validated_payload, Message) else None
         )

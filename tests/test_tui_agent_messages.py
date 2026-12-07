@@ -294,7 +294,7 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
         {"kind": "child_recovered", "display_only": True},
         {"kind": "child_question_withdrawn", "question_id": QUESTION_ID},
         {"kind": "child_idle", "display_only": True},
-        {"kind": "agent_completion", "display_only": True},
+        {"kind": "agent_completion", "display_only": True, "model": "offline"},
         {"kind": "child_question", "display_only": True, "question_id": QUESTION_ID},
         {"kind": "child_hold", "display_only": True, "reason": "rate_limit", "until": "noon"},
         {"display_only": True},  # legacy completion with no kind
@@ -316,7 +316,10 @@ def test_non_waking_child_notification_leaves_no_scrollback_unit(
     entry = ConversationEntry(1, "receipt", None, "main", "notification", notice.data)
     row, = _history_entry_rows(entry, {}, fidelity=True)
     assert row["id"] == entry.id
-    assert row["notification"] == notice.data
+    expected = dict(notice.data)
+    if payload.get("kind", "agent_completion") == "agent_completion":
+        expected.setdefault("model", None)
+    assert row["notification"] == expected
     assert row["content"] == [{"type": "text", "text": "non-waking receipt"}]
 
 
@@ -1015,7 +1018,7 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
         (child, nested_call, "root:1:1", grandchild, 2),
     ):
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",

@@ -40,10 +40,21 @@ import zeta.server.protocol as protocol_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
-from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.fake_backend import (
+    FakeBackend,
+    OfflineBackend,
+    PerActorFakeBackend,
+    ScriptedTurn,
+)
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
+from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
@@ -858,7 +869,11 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        assert [item["data"] for item in notifications] == live_payloads
+        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        assert [item["data"] for item in notifications] == [
+            {**expected_payloads[kind], "notification_id": entry.id}
+            for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
+        ] + [{"kind": "future_kind"}]
 
         history = (
             await _request(reader, writer, 3, "session_history", {"session_id": session_id})
@@ -867,7 +882,7 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
         # History intentionally rewrites project inbox text, which is not a child notice.
         for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True):
             if kind != "project_inbox":
-                assert by_id[entry.id] == payloads[kind]
+                assert by_id[entry.id] == expected_payloads[kind]
     finally:
         await close_serve(server, writer)
 
@@ -1160,7 +1175,7 @@ class BlockingThenCaptureBackend:
         )
 
 
-class DelegatedApprovalBackend:
+class DelegatedApprovalBackend(OfflineBackend):
     def __init__(
         self,
         parent_call: ToolCall,
@@ -1202,7 +1217,7 @@ class DelegatedApprovalBackend:
             yield event
 
 
-class NestedDelegatedApprovalBackend:
+class NestedDelegatedApprovalBackend(OfflineBackend):
     def __init__(self, target: Path) -> None:
         child = ToolCall(
             "child-agent",
@@ -1265,7 +1280,7 @@ class NestedDelegatedApprovalBackend:
             yield event
 
 
-class BackgroundChildAndForegroundToolBackend:
+class BackgroundChildAndForegroundToolBackend(OfflineBackend):
     def __init__(self, command: str) -> None:
         self.command = command
         self.child_started = asyncio.Event()
@@ -4591,7 +4606,7 @@ async def test_account_warning_waits_for_successful_hello(tmp_path: Path) -> Non
         writers.append(writer)
         hello = await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
         assert hello[-1]["result"]["notices"] == [
-            "could not clean up account directory /secret"
+            "could not clean up account directory /secret",
         ]
     finally:
         await close_serve(server, *writers)
@@ -6263,7 +6278,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -6333,7 +6348,7 @@ async def test_notification_receipt_is_not_republished_after_canceled_turn(
         return written
 
     monkeypatch.setattr(client.codec, "write", gate_after_receipt_bytes)
-    notification = server.controllers.attached().runtime.opened.store.append_agent_notification(
+    notification = seed_completion(server.controllers.attached().runtime.opened.store,
         "child-retry",
         child_session_path="/tmp/child-retry",
         description="child",
@@ -6411,7 +6426,7 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
             "text": "legacy done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",
@@ -6475,7 +6490,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
             reader, writer, 4, "hello", {"protocol_version": "1.2"}
         )
         store = server.controllers.attached().runtime.opened.store
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -6970,7 +6985,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
         assert assembler.delivery_notification_budget == (
             512 if target_budget == 8_192 else 8_192
         )
-        runtime.loop.store.append_agent_notification_if_absent(
+        seed_completion_once(runtime.loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -9078,7 +9093,14 @@ async def _raw_response_line(
     return frames[-1].raw.decode().removesuffix("\n")
 
 
+def _configure_acp_for_wire_baseline(home: Path) -> None:
+    # Keep the byte baseline focused on slash compatibility, without a startup diagnostic.
+    home.mkdir()
+    (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+
+
 async def _hello_wire_line(home: Path, params: dict[str, Any]) -> str:
+    _configure_acp_for_wire_baseline(home)
     server = ZetaServer(home=home, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
@@ -9248,6 +9270,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         ),
     ]
     observer_home = tmp_path / "hello-observer"
+    _configure_acp_for_wire_baseline(observer_home)
     observer_server = ZetaServer(
         home=observer_home,
         port=0,
@@ -9352,7 +9375,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         "# baseline origin/main 66c084d8; accepted deltas: "
         "W1, W2, W3, W5, text->output, decisions, runs_while_busy"
     )
-    assert observed == rows[1:]
+    assert [without_instance_id(line) for line in observed] == rows[1:]
 
 
 @pytest.mark.asyncio
@@ -11555,7 +11578,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11599,7 +11622,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11661,7 +11684,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11712,7 +11735,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11776,7 +11799,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11836,7 +11859,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11891,7 +11914,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer, _session_id = await _ready_extensions(server)
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11963,7 +11986,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -12003,7 +12026,7 @@ async def test_repeated_resume_does_not_duplicate_notification_turn(
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -13418,7 +13441,7 @@ async def test_serve_maps_real_descendant_status_tool_result(tmp_path: Path) -> 
     ):
         call = ToolCall(f"agent-{depth}", "agent", {"prompt": "inspect"})
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",

@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -329,7 +330,7 @@ async def test_join_while_receipt_is_held_sees_it_once(tmp_path: Path, transport
     try:
         controller = await window.start()
         observer = await window.observer()
-        notification = window.server.controllers.attached().runtime.opened.store.append_agent_notification(
+        notification = seed_completion(window.server.controllers.attached().runtime.opened.store,
             "child-done", child_session_path="/tmp/child", description="child", status="completed", text="done"
         )
         control = window.server.controllers.attached().control

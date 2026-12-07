@@ -239,6 +239,7 @@ SOURCES = {
 def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two sessions stored with provider claude, each with an undelivered child
     notification, so a serve resume starts a turn on the stored provider."""
+    from tests.support.notification_fixtures import seed_completion
     from zeta.core import session
     from zeta.core.session import SessionManager
 
@@ -256,7 +257,7 @@ def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         try:
             assert opened.metadata.session_id == sid
-            opened.store.append_agent_notification(
+            seed_completion(opened.store,
                 f"{sid}:1",
                 child_session_path=str(home / "child"),
                 description="child",

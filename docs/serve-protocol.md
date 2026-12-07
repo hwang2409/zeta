@@ -35,14 +35,35 @@ multi-controller grace, and defaults to `90`. Set
 served sessions must use a shared provider account store while all other state
 remains under `ZETA_HOME`.
 
-On shutdown, serve stops accepting requests and cancels outstanding reads.
+On shutdown, serve first queues one `server_closing` event on every connection
+that completed `hello`, with `data: {reason: "shutdown", instance_id: string}`;
+see [server instance identity](#server-instance-identity). It then stops
+accepting requests and cancels outstanding reads.
 It drops queued reads and discards late results from detached snapshot reads.
 It waits for reads that still use a live session, then settles approvals before
 closing the session runtime. Client transports and listeners close last.
 
+### Server instance identity
+
+Every serve start creates a random `instance_id` string, kept only in memory.
+The `hello` result and every discovery file (TCP and WebSocket) carry it. A
+live server's discovery `instance_id` equals its `hello` `instance_id`, and a
+restart always has a new one. A discovery file left behind by a crash keeps the
+old id, and its `pid` can name an unrelated process after pid reuse, so a client
+must not treat a live `pid` as proof that the file is current. When the `hello`
+`instance_id` differs from the one in the discovery file the client used, the
+file is stale: read discovery again, and give up if the new file still does not
+match. When the client last saw a different `instance_id` (for example after a
+reconnect), it is talking to a new server start: discard cached session and
+control state. `server_closing` is best effort: a peer that is not writable, or
+a crash, ends the connection with EOF and no event. Both additions are
+unconditional and need no feature; old clients ignore the unknown field and
+event. Servers before this change send neither, so treat a missing
+`instance_id` as unknown, not as a mismatch.
+
 ### TCP authentication
 
-`zeta serve --port N` publishes `port`, `pid`, and `token` in
+`zeta serve --port N` publishes `port`, `pid`, `token`, and `instance_id` in
 `$ZETA_HOME/run/serve.tcp.<port>.json` (default home: `~/.zeta`). Use the port
 that the client dials in the filename. If `N` is `0`, use the actual bound
 port, not `0`. Each listener replaces its file atomically with mode `0600`
@@ -89,7 +110,7 @@ The custom discovery file and lock use the same owner-only permissions,
 atomic writes, and clean-shutdown ownership check as the default files.
 
 ```json
-{"port":8765,"token":"<controller credential>","controller_token":"<controller credential>","observer_token":"<observer credential>","pid":12345,"origins":["http://127.0.0.1:5173"],"ws_auth":["subprotocol","query"]}
+{"port":8765,"token":"<controller credential>","controller_token":"<controller credential>","observer_token":"<observer credential>","pid":12345,"instance_id":"<server instance id>","origins":["http://127.0.0.1:5173"],"ws_auth":["subprotocol","query"]}
 ```
 
 A native launcher can read this file and deliver the connection details to its
@@ -133,7 +154,9 @@ The first request must be `hello`. `protocol_version` is required and must be
 `client_version: "1.2"` so old servers accept the handshake. A 1.2 server returns
 `1.2` for that request, or the requested version for an explicit `1.1` or `1.2`.
 A legacy hello without the extra field receives `1.0` and only the legacy
-capabilities. The result can also contain an optional `notices` array of startup
+capabilities. Every result has `instance_id`, the server start identity (see
+[server instance identity](#server-instance-identity)). The result can also
+contain an optional `notices` array of startup
 warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
@@ -426,7 +449,7 @@ Example request:
 Example response:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"instance_id":"9f1c2a7e4b5d6c8e0a1b2c3d4e5f6a7b","enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
 ```
 
 ## method table
@@ -943,6 +966,13 @@ process identity and sends no signal.
 and the session does not open. The message names the lock and any observed
 holders. A client must not retry automatically: a human must verify that the
 holder has exited before resuming.
+
+An external ACP child with an interrupted process checkpoint or lock record
+fails with `state_unavailable: external_tree_unproven` and requires manual
+cleanup. Recovery settles its pending approvals but does not signal the old
+process or launch a replacement. External child sessions with a clean process
+checkpoint can restore the recorded ACP session and model without replaying
+the interrupted prompt.
 
 ```json
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123"}}
@@ -1923,12 +1953,23 @@ status change); a record written before the field existed has null.
 `seconds_since_progress` is its age when the row was projected, and null when
 unknown or when the run is finished. A failed child can also
 have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`accepts_follow_ups` is the profile capability of a background run; external
+runs follow their profile like native runs. Every row of a live run, including
+the `child_run_events` `child` row, reports it, and every terminal row reports
+`false`.
 `tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
-exposed. If `child_recovery` is negotiated with `child_runs`, a suspended run
-has `status: "suspended"`; clients without it receive `status: "running"`.
+exposed. Every child row, including lifecycle event rows, has
+`execution_kind` (`"native"` or `"external"`) and `harness` (`null` for native
+runs, `"agy"` for the supported external harness), plus `model: string | null`.
+A string is the exact effective model; `null` means the recorded harness used
+its launch-time default selection mode, not a known model slug. Terminal rows
+may include a bounded `final_result` and a structured `terminal_error`. This identity is display
+metadata, not vendor output or the profile name. With `child_recovery`, a
+suspended run has `status: "suspended"`; clients without it receive
+`status: "running"`.
 The negotiated `child_recovered` event carries a durable display-only notification
 with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
 A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
@@ -2296,6 +2337,16 @@ the committed message object with `role` and `content`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false},"data":{}}}
 ```
 
+An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
+home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
+child list, send, cancel, and completion paths as native children. It requires an
+explicit `model`: `gemini-4-neon-low`, `gemini-4-neon-medium`,
+`gemini-4-neon-high`, or `gemini-4-neon-xhigh`. The native child path does not
+accept these models, including as preset or inherited defaults. The external
+child does not accept zeta tools, MCP servers, or explicit finish. The external process
+runs with the local user's authority; ACP does not sandbox it. Recoverable sessions reapply and verify the recorded model before work. ACP permission requests use the durable
+delegated approval flow described below.
+
 When a served session reaches the configured provider-turn limit, the
 terminal error event is:
 
@@ -2313,8 +2364,10 @@ This is the only serve protocol currently implemented by zeta; there is no
 separate ACP or app-server mapping. The `max_turns` error code is preserved
 on the wire.
 
-`approval_request` carries `request_id` and `tool_call`. It also carries
-`delegated: true` and `agent_instance_id` for delegated approvals. It may also
+`approval_request` carries `request_id` and `tool_call`. Requests attributed to
+an external child also include `harness` (currently `"agy"`); other requests
+omit it. Delegated approvals carry `delegated: true` and `agent_instance_id`.
+An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
@@ -2328,6 +2381,14 @@ are `controller_disconnected`, `turn_canceled`, `child_cleanup`,
 `grace_expired`, or `server_restarted`. For delegated approvals, the request ID
 is an opaque server-issued key, even when the parent and child use the same raw
 tool call ID.
+
+An ACP child permission is a delegated approval whose `tool_call.name` is
+`external_operation`. Its arguments expose the vendor's `tool_call` and all
+offered `options`. `approve` and `deny` return only the unambiguous offered
+`allow_once` and `reject_once` option IDs, respectively. Canceled requests and
+missing or ambiguous matches (including always-only offers) return `cancelled`;
+unknown option kinds fail validation. Zeta never infers vendor-always scope
+or remembers these decisions as Zeta rules.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
@@ -2348,12 +2409,23 @@ and below it a reasonless `abort` that older readers accept.
 
 `usage` carries the provider usage object. `compaction_start` and
 `compaction_end` carry loop `data`; the latter can include `token_count`.
-On protocol 1.0 and 1.1, `sub_agent_receipt` carries every durable notification
-kind. On protocol 1.2, `sub_agent_receipt` carries agent completion notifications
-and unknown future kinds; `task_exit_notification`,
-`project_inbox_notification`, `child_question`, `child_question_withdrawn`,
-`child_idle`, and `child_hold` carry their durable notification `data` object
-with the matching known kind. On protocol 1.2, `project_inbox_health` carries
+Child lifecycle notifications snapshot the bounded external `harness`
+(currently `"agy"`) when written. Completion (including cancel, crash repair,
+and turn limit), question and withdrawal, idle and note, hold, suspension, and
+recovery all carry that same stored value in live `data` and in the
+`session_history` `notification` object. Native and historical notifications
+without a stored harness omit the field; it is never inferred during replay.
+Completion data also exposes `model: string | null`. A stored completion
+without `model` meant launch-time harness default and projects to `null`; it is
+never rewritten or assigned a guessed model. Approval requests carry the same child identity in the separate approval flow.
+
+On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
+`child_suspended`, which has its own event for clients with `child_recovery`.
+On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
+kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+`child_question_withdrawn`, `child_idle`, `child_hold`, `child_suspended`, and
+`child_recovered` have dedicated event names. Suspension and recovery events
+require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
 the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
@@ -2558,12 +2630,12 @@ Every family returns `-32000` with the fixed message
 | `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` |
 | `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` |
 
-`child_run_spawn {session_id, agent_type, task, cwd?, background?}` starts a
+`child_run_spawn {session_id, agent_type, task, cwd?, background?, model?}` starts a
 background child in the attached session when its parent is idle. `agent_type`
 is a session preset name (up to 256 UTF-8 bytes). `task` is nonblank and at most
 64 KiB of UTF-8. If supplied, `cwd` is an existing absolute directory (up to
-4096 UTF-8 bytes) and `background` must be `true`. No model or tool overrides
-are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
+4096 UTF-8 bytes) and `background` must be `true`. The `model` selector follows the same policy as the `agent` tool; it is
+required for `agy`. No tool overrides are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
 the same handle as in `child_run_list`; the existing `child_started`,
 `child_progress`, and `child_ended` events describe the run when negotiated.
 
@@ -3437,7 +3509,7 @@ Event fields are:
 | `tool_start` | `event`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, `data: object` | `session_id` |
 | `tool_end` | `event`, `tool_call: ToolCall`, `tool_result: ToolResult or null`, `data: object` | `session_id` |
-| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only) |
+| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only), `harness: string` (external child only) |
 | `approval_end` | `event`, `request_id: string`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
@@ -3446,7 +3518,7 @@ Event fields are:
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id` |
+| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (when stored; see lifecycle notifications above) |
 | `child_question_withdrawn` | `event`, `data: object` | `session_id` |
 | `child_suspended` | `event`, `data: object` | `session_id` |
 | `child_recovered` | `event`, `data: object` | `session_id` |
@@ -3464,6 +3536,7 @@ Event fields are:
 | `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
 | `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
 | `zeta_updated` (feature `zeta_updated`) | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: null` |
+| `server_closing` | `event`, `data: {reason: "shutdown", instance_id: string}`; sent once per connection at the start of a clean serve shutdown, best effort, never replayed | none |
 | `parked_session_changed` (feature `session_park`, controller only) | `event`, `session_id: string` (the parked session), `data: {session_id: string, state: "running"|"tool"|"idle"|"closed", pending_approvals: integer, last_turn_outcome: {turn_id: string, reason: string}|null}`; a parked session reports `running` for its whole turn, so `tool` is not sent while a turn runs | none |
 | `session_retention` (feature `session_retention`) | `event`, `data: {timestamp, mode, days, armed_by_zeta_version, preview_id, cutoff, root_ids, count, descendant_count, bytes, skip_counts, progress_counts, errors, disable_pending}` | `session_id` |
 

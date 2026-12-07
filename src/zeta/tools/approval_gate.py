@@ -38,6 +38,31 @@ class ApprovalGateResult:
 
 
 @dataclass(slots=True)
+class _ApprovalLifecycle:
+    sink: Callable[[str], None] | None
+    span: SpanHandle
+    asked_at: float | None = None
+    decision: ApprovalDecision | None = None
+
+    def pending(self) -> None:
+        # A listener may resolve or abort synchronously on this event.
+        self.asked_at = time.monotonic()
+        if self.sink is not None:
+            self.sink("approval_start")
+        self.span.approval_requested(decision=ApprovalDecision.ASK.value)
+
+    def finish(self) -> None:
+        if self.asked_at is None:
+            return
+        self.span.approval_resolved(
+            decision=None if self.decision is None else str(self.decision),
+            duration=round((time.monotonic() - self.asked_at) * 1000),
+        )
+        if self.sink is not None:
+            self.sink("approval_end")
+
+
+@dataclass(slots=True)
 class ApprovalGate:
     """Run durable approval and the optional pre-execution hook."""
 
@@ -92,41 +117,26 @@ class ApprovalGate:
         if self.policy is not None and skip_approval and await self.policy.matches_explicit_deny(capability):
             return done(ToolResult(tool_call.id, "tool execution denied", True))
         if self.policy is not None and not skip_approval:
-            decision: ApprovalDecision | None = None
-            asked_at: float | None = None
-
-            def announce_pending() -> None:
-                nonlocal asked_at
-                # A listener may resolve or abort synchronously on this event.
-                asked_at = time.monotonic()
-                if lifecycle is not None:
-                    lifecycle("approval_start")
-                span.approval_requested(decision=ApprovalDecision.ASK.value)
+            publication = _ApprovalLifecycle(lifecycle, span)
 
             def mark_resolved() -> None:
                 nonlocal approval_origin
                 approval_origin = "user"
 
             try:
-                decision = await self.policy.authorize(
+                decision = publication.decision = await self.policy.authorize(
                     tool_call, signal, persist_request=persist_request,
                     execution_token=execution_token, capability=capability,
-                    on_pending=announce_pending, on_resolved=mark_resolved,
+                    on_pending=publication.pending, on_resolved=mark_resolved,
                 )
-                if asked_at is not None:
+                if publication.asked_at is not None:
                     mark_resolved()
             except Exception as exc:  # noqa: BLE001 - report approval failures
                 return done(ToolResult(
                     tool_call.id, f"approval failed: {exc}", True
                 ))
             finally:
-                if asked_at is not None:
-                    span.approval_resolved(
-                        decision=None if decision is None else str(decision),
-                        duration=round((time.monotonic() - asked_at) * 1000),
-                    )
-                    if lifecycle is not None:
-                        lifecycle("approval_end")
+                publication.finish()
             if decision is None:
                 return done(canceled_result(tool_call.id))
             if signal.is_set():

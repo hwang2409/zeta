@@ -10,6 +10,7 @@ from rich.text import Text
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail, close_owned_app
 from zeta.core.checkpoints import CheckpointForkMixin
 from zeta.core.context import ContextAssembler
@@ -592,7 +593,7 @@ def test_live_and_replay_agent_notification_bytes_match(
     tmp_path: Path, notification: dict[str, object]
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description=notification["description"],
@@ -696,8 +697,8 @@ async def test_display_only_notice_settles_without_scrollback_across_restart(
         app = make_app(store)
         try:
             entries = [
-                store.append_agent_notification(
-                    handle, child_session_path=f"/tmp/{handle}", description=description,
+                seed_completion(
+                    store, handle, child_session_path=f"/tmp/{handle}", description=description,
                     status="completed", text=description, display_only=display_only,
                 )
                 for handle, description, display_only in (
@@ -756,7 +757,7 @@ def test_padded_agent_notification_keeps_live_and_replay_bytes_equal(
 ) -> None:
     store = ConversationStore(tmp_path)
     store.append_message(message(MessageRole.ASSISTANT, "pr link"))
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-session",
         description="inspect repository",

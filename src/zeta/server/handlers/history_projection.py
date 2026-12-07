@@ -19,6 +19,7 @@ from ...protocol.types import (
     Message,
 )
 from .. import event_contract
+from ..event_contract import notification_payload
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
 
@@ -556,7 +557,7 @@ def _history_entry_rows(
                 "role": "system",
                 "content": [{"type": "text", "text": bounded(text, 8000)}],
                 "tool_result": None,
-                "notification": dict(data),
+                "notification": notification_payload(data),
             }
         ]
 

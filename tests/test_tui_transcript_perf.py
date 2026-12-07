@@ -1953,7 +1953,7 @@ def test_finished_limited_agent_source_keeps_final_tail(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("final tail")]))
     child.start_agent_lifecycle(
-        handle="1",
+        model="offline", handle="1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -2020,7 +2020,7 @@ def test_idle_nested_agent_stores_keep_directory_fds_bounded(
     stores.append(parent)
     try:
         parent.start_agent_lifecycle(
-            handle="parent",
+            model="offline", handle="parent",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="general",
@@ -2031,7 +2031,7 @@ def test_idle_nested_agent_stores_keep_directory_fds_bounded(
                 stores[-1].session_dir / "agents", session_id=str(index)
             )
             child.start_agent_lifecycle(
-                handle=str(index),
+                model="offline", handle=str(index),
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=index + 2,
                 agent_type="general",

@@ -110,7 +110,10 @@ class ObserverHost:
             raise
         self._server = server
         self._started = True
-        descriptor = Descriptor(str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model)
+        descriptor = Descriptor(
+            str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model,
+            server.instance_id,
+        )
         published = asyncio.ensure_future(asyncio.to_thread(publish, self.home, descriptor))
         try:
             await asyncio.shield(published)

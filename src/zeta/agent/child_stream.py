@@ -32,7 +32,7 @@ def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Cal
 def subscribe_child_transcript_commits(
     sink: Callable[[str, Path], None],
 ) -> Callable[[], None]:
-    """Notify readers when a child turn has reached durable history."""
+    """Notify readers when a child turn's input or reply has reached durable history."""
     _commit_sinks.append(sink)
 
     def unsubscribe() -> None:
@@ -64,7 +64,8 @@ class ChildStream:
         elif kind in {StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET}:
             if _text.pop(self._path, None) is None:
                 return
-        elif kind is StreamEventType.TURN_END:
+        elif kind in {StreamEventType.TURN_START, StreamEventType.TURN_END}:
+            # A turn starts after its prompt is durable, so the tail can show it before the reply.
             for committed in tuple(_commit_sinks):
                 committed(run_id, self._path)
             return

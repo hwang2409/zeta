@@ -7,6 +7,7 @@ import pytest
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import (
@@ -57,7 +58,7 @@ async def _notify(
     reader: asyncio.StreamReader,
     notification_id: str,
 ) -> None:
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         notification_id,
         child_session_path=f"/tmp/{notification_id}",
         description="child",
@@ -196,7 +197,7 @@ async def test_cancel_after_durable_notification_append_does_not_duplicate_retry
     try:
         if with_context:
             await _request(reader, writer, 3, "set_turn_context", {"text": CONTEXT})
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -288,7 +289,7 @@ async def test_persisted_notification_retry_attaches_new_context_once(
         type(store), "_run_committed_mutation", pause_after_notification_commit
     )
     try:
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -351,7 +352,8 @@ async def test_failed_persistence_releases_context_for_exactly_one_retry(
     failed = False
 
     def fail_context_append(
-        self, notification_budget, token_counter, selector, notification_context=None, ignore_prompts=False
+        self, notification_budget, token_counter, selector, notification_context=None, ignore_prompts=False,
+        prefer_question_answer=False,
     ):
         nonlocal failed
         if (
@@ -368,13 +370,14 @@ async def test_failed_persistence_releases_context_for_exactly_one_retry(
             selector,
             notification_context,
             ignore_prompts,
+            prefer_question_answer,
         )
 
     fail_context_append.__name__ = "_stage_delivery_request"
     monkeypatch.setattr(type(store), "_stage_delivery_request", fail_context_append)
     try:
         await _request(reader, writer, 3, "set_turn_context", {"text": CONTEXT})
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -440,7 +443,7 @@ async def test_reconnect_keeps_context_released_after_persistence_failure(
     fail_append.__name__ = "_stage_delivery_request"
     monkeypatch.setattr(type(store), "_stage_delivery_request", fail_append)
     await _request(reader, writer, 3, "set_turn_context", {"text": CONTEXT})
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -498,7 +501,7 @@ async def test_session_switch_keeps_pending_contexts_separate(
     try:
         await _request(reader, writer, 3, "set_turn_context", {"text": first_context})
         monkeypatch.setattr(type(first_store), "_stage_delivery_request", fail_append)
-        first_store.append_agent_notification(
+        seed_completion(first_store,
             "first-attempt",
             child_session_path="/tmp/first-attempt",
             description="child",

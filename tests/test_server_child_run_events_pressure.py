@@ -98,7 +98,7 @@ async def _start_child(
     )
     stores.append(child)
     child.start_agent_lifecycle(
-        handle=run_id,
+        model="offline", handle=run_id,
         started_at="2026-01-01T00:00:00+00:00",
         depth=run_id.count(":"),
         agent_type="worker",

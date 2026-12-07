@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from zeta.core import checkpoints
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
@@ -195,7 +196,7 @@ def _rule_cases() -> Iterator[
     def notification(
         store: ConversationStore, ack: bool = False, shown: bool = False
     ) -> str:
-        entry = store.append_agent_notification(
+        entry = seed_completion(store,
             "child-a",
             child_session_path="/c/a",
             description="a",
@@ -408,7 +409,7 @@ def test_fork_batch_relation_is_checked_against_its_own_branch(
     store = ConversationStore(tmp_path, session_id="fork-relation")
     try:
         first = store.append_message(_user("one"))
-        notice = store.append_agent_notification(
+        notice = seed_completion(store,
             "child-a",
             child_session_path="/c/a",
             description="a",

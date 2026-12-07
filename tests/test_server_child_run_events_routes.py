@@ -21,7 +21,8 @@ from typing import Any
 import pytest
 
 from tests.support.branch_reads import resident_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -59,7 +60,7 @@ FEATURES = (
 TERMINAL = {"completed", "failed", "canceled"}
 
 
-class Actors:
+class Actors(OfflineBackend):
     """One scripted backend per actor, chosen by the actor's first prompt.
 
     A gated actor holds its first model call until the test releases it; a failing
@@ -588,7 +589,7 @@ def _seed_child(
     )
     parent.append_child_run_started(run_id, parent_run_id, "general", prompt, NOW)
     child.start_agent_lifecycle(
-        handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
+        model="offline", handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
     )
     return child
 
@@ -599,7 +600,7 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
     child.finish_agent_lifecycle("completed", final_result="target done")
     if route.background:
-        parent.append_agent_notification(
+        seed_completion(parent,
             run_id, child_session_path=str(child.session_dir), description="target",
             status="completed", text="target done",
         )
@@ -642,7 +643,7 @@ def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]
             _install_receipt(parent, target_store, route, target, call_id)
         elif route.state == "mirrored":
             target_store.finish_agent_lifecycle("completed", final_result="target done")
-            top.append_agent_notification(
+            seed_completion(top,
                 target, child_session_path=str(target_store.session_dir), description="target",
                 status="completed", text="target done", display_only=True,
             )
@@ -696,10 +697,11 @@ async def test_relocated_session_replays_terminal_child(tmp_path: Path) -> None:
         with child:
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child answer")]))
             child.finish_agent_lifecycle("completed", final_result="child answer")
-            receipt = root.append_agent_notification(
-                run_id, child_session_path=str(child.session_dir), description="child work",
+            receipt, appended = seed_completion_once(
+                root, run_id, child_session_path=str(child.session_dir), description="child work",
                 status="completed", text="child answer",
             )
+            assert appended is True
             root.acknowledge_agent_notification(receipt.id)
     finally:
         root.close()
@@ -825,14 +827,14 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
     raced: list[bool] = []
     original = ConversationStore.append_agent_notification_if_absent
 
-    def racing(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        if child_instance_id == target and not kwargs.get("display_only") and not raced:
+    def racing(self: Any, data: dict[str, Any]) -> Any:
+        if data["child_instance_id"] == target and not data.get("display_only") and not raced:
             # the other process's receipt commits first
-            self.append_agent_notification(child_instance_id, **kwargs)
-            entry, created = original(self, child_instance_id, **kwargs)
+            original(self, data)
+            entry, created = original(self, data)
             raced.append(created)
             return entry, created
-        return original(self, child_instance_id, **kwargs)
+        return original(self, data)
 
     # test-contract: seam force the other writer's commit inside the check-then-append window
     monkeypatch.setattr(ConversationStore, "append_agent_notification_if_absent", racing)
@@ -1227,9 +1229,9 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
 
     append_if_absent = ConversationStore.append_agent_notification_if_absent
 
-    def receipt_notification(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        entry, created = append_if_absent(self, child_instance_id, **kwargs)
-        if created and child_instance_id == state.get("target") and not kwargs.get("display_only"):
+    def receipt_notification(self: Any, data: dict[str, Any]) -> Any:
+        entry, created = append_if_absent(self, data)
+        if created and data["child_instance_id"] == state.get("target") and not data.get("display_only"):
             observe(self)
         return entry, created
 

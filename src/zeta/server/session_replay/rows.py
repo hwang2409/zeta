@@ -182,6 +182,7 @@ NOT_PUBLISHED = frozenset(
         EventDescriptor.REPLAY_STREAM_ENDED,
         EventDescriptor.CHILD_HOLD,
         EventDescriptor.PROJECT_INBOX_HEALTH,
+        EventDescriptor.SERVER_CLOSING,
     }
 )
 _LIVE_KINDS = (
