@@ -5867,7 +5867,7 @@ asyncio.run(run_server(server))
     finally:
         if process.returncode is None:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), TIMEOUT)
     assert not socket_path.exists()
 
 
