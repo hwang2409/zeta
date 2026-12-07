@@ -214,8 +214,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._preparation_owner = ContextPreparation(
             self.store,
             self._prepare_assembly,
-            self.token_budget,
-            self.estimator_token_budget,
+            lambda: self.estimator_token_budget,
             self._prompt_state,
         )
 
@@ -262,9 +261,7 @@ class ContextAssembler(ContextMarkerMixin):
             raise ValueError("token budget must be positive")
         self.token_budget = token_budget
         self._request_budget.update_provider_limit(token_budget)
-        self._preparation_owner.update_budgets(
-            token_budget, self.estimator_token_budget
-        )
+        self._preparation_owner.discard()
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the session backend without bypassing request admission."""
