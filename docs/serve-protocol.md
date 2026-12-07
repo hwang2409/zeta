@@ -3406,11 +3406,15 @@ registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 - `hello.params` and `hello.result`: the handshake.
 - `events.<name>.params`: each event's `params`, with its routing.
 - `errors.<name>.data`: each error's `data`, with its code and data code.
+- `methods.<name>.params` and `methods.<name>.result`: the request params and
+  result of each resource, `state_read_v1`, and `telemetry_read_v1` method.
+  The other methods list only their registry entry for now.
 - `methods` and `features`: the method and feature registry.
 
 `required` lists fields that always exist; other listed fields are optional.
-Schemas are open: a server can add fields, and clients must ignore fields they
-do not know.
+Results, events, and error data are open: a server can add fields, and clients
+must ignore fields they do not know. Method params are closed where the server
+rejects unknown params.
 
 `SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`

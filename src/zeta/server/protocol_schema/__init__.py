@@ -13,16 +13,18 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from .protocol import (
+from ..protocol import (
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorDescriptor,
     EventDescriptor,
     FeatureDescriptor,
+    ResourceDescriptor,
     served_methods,
 )
-from .protocol_shapes import DEFS, HELLO_PARAMS, HELLO_RESULT
+from . import methods
+from .shapes import DEFS, ERROR_DATA_FIELDS, EVENT_PARAMS, HELLO_PARAMS, HELLO_RESULT
 
-DOC = Path(__file__).parents[3] / "docs" / "serve-protocol.md"
+DOC = Path(__file__).parents[4] / "docs" / "serve-protocol.md"
 BUNDLE = DOC.with_name("serve-protocol.schema.json")
 WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 
@@ -279,8 +281,28 @@ def render(document: str) -> str:
     return document
 
 
+def _error_data(item: ErrorDescriptor) -> dict[str, object]:
+    """JSON Schema of ``error.data``; a declared data code is always ``data.code``."""
+    schema: dict[str, object] = {"type": "object"}
+    fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))
+    required = {**fields[0], **({"code": {"const": item.data_code}} if item.data_code else {})}
+    if required:
+        schema["required"] = sorted(required)
+    if required or fields[1]:
+        schema["properties"] = {**required, **fields[1]}
+    return schema
+
+
 def bundle() -> str:
     """The registry as one draft 2020-12 document; ``$ref`` targets are ``#/$defs/<name>``."""
+    if EVENT_PARAMS.keys() != set(EventDescriptor):
+        raise RuntimeError("every event needs exactly one params schema")
+    if not ERROR_DATA_FIELDS.keys() <= ErrorDescriptor.__members__.keys():
+        raise RuntimeError("error data fields must name declared errors")
+    served = {item.wire: item for item in served_methods()}
+    resources = {wire for wire, item in served.items() if isinstance(item, ResourceDescriptor)}
+    if not resources <= methods.METHODS.keys() <= served.keys():
+        raise RuntimeError("every resource method needs params and result schemas, and only served methods have them")
     value = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "zeta serve protocol",
@@ -289,22 +311,22 @@ def bundle() -> str:
         "methods": {
             item.wire: {
                 "since": item.since or "1.0", "feature": item.feature, "access": item.access.value,
-                "control_lane": item.control_lane,
+                "control_lane": item.control_lane, **methods.METHODS.get(item.wire, {}),
             }
-            for item in served_methods()
+            for item in served.values()
         },
         "events": {
             item.value: {
                 "features": sorted(item.features), "access": item.access.value, "destination": item.destination,
                 "legacy_observers": item.legacy_observers,
                 "field_features": {name: sorted(needs) for name, needs in item.field_features.items()},
-                "params": item.schema,
+                "params": EVENT_PARAMS[item.value],
             }
             for item in EventDescriptor
         },
         "errors": {
             item.name.lower(): {
-                "code": item.code, "data_code": item.data_code, "meaning": item.meaning, "data": item.data_schema,
+                "code": item.code, "data_code": item.data_code, "meaning": item.meaning, "data": _error_data(item),
             }
             for item in ErrorDescriptor
         },
@@ -312,7 +334,7 @@ def bundle() -> str:
             item.value: {"requires": sorted(item.requires), "implies": sorted(item.implies)}
             for item in FeatureDescriptor
         },
-        "$defs": DEFS,
+        "$defs": {**DEFS, **methods.DEFS},
     }
     return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
@@ -328,7 +350,3 @@ def main(argv: list[str]) -> int:
         return 0
     print(f"{', '.join(map(str, stale))} stale; run `{WRITE_COMMAND}`", file=sys.stderr)
     return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,387 @@
+"""JSON Schemas for request params and results, keyed by method wire name.
+
+Params schemas state what the handler accepts: resource methods bound their params
+with ``require_params``, so their schemas are closed. Results stay open so additive
+fields stay valid. This slice covers the resource, ``state_read_v1``, and ``telemetry_read_v1``
+families; the remaining legacy methods follow in the next slice of ZETA-111.
+"""
+
+from __future__ import annotations
+
+from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
+from ...project_inbox import KINDS
+from ...telemetry.receiver import reader as telemetry
+from ..handlers import project_state
+from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
+from ..protocol import MAX_FRAME_BYTES
+from ..read_catalog import _DIRECTORIES as CATALOG_KINDS
+from ..read_sessions import _AGENT_STATES, _COLLECTIONS, _SESSION_STATES, _TASK_STATES
+from .shapes import (
+    BOOLEAN,
+    INTEGER,
+    OBJECT,
+    STRING,
+    STRINGS,
+    _enum,
+    _nullable,
+    _object,
+    _ref,
+)
+
+_TEXT = {"type": "string", "minLength": 1}
+_REVISION = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
+_OFFSET = {"type": "integer", "minimum": 0}
+
+
+def _params(required: dict[str, object] | None = None, optional: dict[str, object] | None = None) -> dict[str, object]:
+    """A closed params object: ``require_params`` rejects every undeclared field."""
+    return {**_object(required, optional), "additionalProperties": False}
+
+
+def _array(items: dict[str, object]) -> dict[str, object]:
+    return {"type": "array", "items": items}
+
+
+def _data(required: dict[str, object], optional: dict[str, object] | None = None) -> dict[str, object]:
+    return _object({"data": _object(required, optional)})
+
+
+def _revisioned(data: dict[str, object], **extra: object) -> dict[str, object]:
+    return _object({"revision": STRING, "data": data, **extra})
+
+
+_RESTART = _ref("RestartReport")
+_LIBRARY_SCOPE = _enum("effective", "home", "project")
+_LIBRARY_CATALOG = _params(optional={"scope": _LIBRARY_SCOPE, "offset": _OFFSET, "limit": _LIMIT})
+_LIBRARY_PAGE = _revisioned(_object(
+    {"items": _array(_ref("LibraryItem")), "diagnostics": _array(_ref("LibraryDiagnostic"))},
+    {"next_offset": INTEGER},
+))
+_LIBRARY_DETAIL = _revisioned(_object(
+    {"name": STRING, "frontmatter": OBJECT, "source": STRING, "editable": BOOLEAN, "redacted": BOOLEAN, "body": STRING},
+    {"truncated": {"const": True}, "document": STRING},
+))
+_LIBRARY_WRITE = _params(
+    {"name": STRING, "scope": _enum("home", "project"), "mutation": _params({"document": STRING})},
+    {"revision": _REVISION},
+)
+_LIBRARY_DELETE = _params({"name": STRING, "scope": _enum("home", "project"), "revision": _REVISION})
+_MCP_SERVERS = _object({"items": _array(_ref("McpServer"))})
+_MCP_SCOPE = _enum("user", "project")
+_MCP_STRING_MAP = {"type": "object", "additionalProperties": STRING, "maxProperties": 128}
+_MCP_ADD = _params({"name": _TEXT, "scope": _MCP_SCOPE}, {
+    "command": _TEXT, "args": {**STRINGS, "maxItems": 128}, "url": _TEXT, "env": _MCP_STRING_MAP,
+    "headers": _MCP_STRING_MAP, "oauth": BOOLEAN, "enabled": BOOLEAN, "client_id": _TEXT, "client_secret": _TEXT,
+})
+_MCP_WRITE_RESULT = _revisioned(_MCP_SERVERS, restart=_RESTART)
+_MCP_TARGET = _params({"name": _TEXT}, {"scope": _enum("user", "project", "effective"), "revision": _REVISION})
+_MCP_AUTH_STATE = _enum("idle", "pending", "succeeded", "failed", "cancelled")
+
+
+def _mcp_write(mutation: dict[str, object]) -> dict[str, object]:
+    return {"params": _params({"revision": _REVISION, "mutation": mutation}), "result": _MCP_WRITE_RESULT}
+
+
+_MEMORY_MUTATION = _params(
+    {"format": _enum(1, 2), "op": _enum("set", "accept", "undo", "resolve")},
+    {
+        "file": STRING, "kind": STRING, "content": STRING, "target": STRING,
+        "entry_ids": {**STRINGS, "minItems": 1, "maxItems": 64},
+    },
+)
+
+DEFS: dict[str, dict[str, object]] = {
+    "HomeSettings": _object({
+        "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
+        "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
+    }),
+    # a stored message, or a durable event row with ``event`` (approval, turn, delivery, served_turn_end)
+    "HistoryRow": {**_object({"id": STRING, "role": STRING}), "anyOf": [
+        _object({"content": _array(_ref("ContentBlock")), "tool_result": _nullable(_ref("ToolResult"))}),
+        _object({"role": {"const": "system"}, "event": STRING}),
+    ]},
+    # the atomic history page and live subscription of a replay join
+    "HistoryJoin": _object(
+        {
+            "messages": _array(_ref("HistoryRow")),
+            "status": _object({"state": STRING, "pending_approvals": _array(OBJECT)}),
+            "replay": _object({"stream_id": STRING, "history_seq": INTEGER}),
+        },
+        {"next_before": _nullable(INTEGER), "history_validator": OBJECT},
+    ),
+    "RestartReport": _object({"serve": BOOLEAN, "sessions": STRINGS, "complete": BOOLEAN}),
+    "ChildRun": _object(
+        {
+            "run_id": STRING, "execution_kind": _enum("native", "external"), "harness": _nullable(STRING),
+            "model": _nullable(STRING), "session_id": STRING, "parent_run_id": _nullable(STRING),
+            "description": STRING, "agent_type": STRING,
+            "status": _enum(*sorted(NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES)),
+            "accepts_follow_ups": BOOLEAN, "turns_used": INTEGER, "tool_count": INTEGER,
+            "current_step": STRING, "started_at": STRING, "finished_at": _nullable(STRING),
+            "elapsed_seconds": {"type": "number"},
+        },
+        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING},
+    ),
+    "McpServer": _object({
+        "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
+        "auth": _enum("none", "unauthorized"), "tool_count": INTEGER, "config": OBJECT,
+    }),
+    "LibraryDiagnostic": _object({"source": STRING, "file": STRING, "reason": STRING}),
+    "LibraryItem": _object(
+        {
+            "name": STRING, "description": STRING, "source": STRING, "editable": BOOLEAN,
+            "scope": _LIBRARY_SCOPE, "filename": _nullable(STRING),
+            "diagnostics": _array(_ref("LibraryDiagnostic")),
+        },
+        # skills add keywords; agent profiles add their preset fields
+        {
+            "keywords": STRINGS, "tools": _nullable(STRINGS), "model": _nullable(STRING),
+            "allow_delegation": BOOLEAN, "accepts_follow_ups": BOOLEAN, "explicit_finish": BOOLEAN,
+            "max_turns": _nullable(INTEGER),
+        },
+    ),
+}
+
+
+_PAGE = {"type": "integer", "minimum": 1, "maximum": 200}
+_CURSOR = _nullable(STRING)
+_ROWS = _array(OBJECT)
+
+
+def _page(items: dict[str, object] = _ROWS, **extra: object) -> dict[str, object]:
+    """One keyset page; every state and telemetry list cuts its items to the frame."""
+    return _object({"items": items, "next_cursor": _CURSOR, **extra})
+
+
+def _state_list(states: object, selector: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        _params(optional={selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))), "limit": _PAGE, "cursor": STRING}),
+        _page(as_of_ns=INTEGER),
+    )
+
+
+_PROJECT_ID = {"type": "string", "pattern": "^p_[0-9a-f]{32}$"}
+
+
+def _project_list(collection: str, extra: dict[str, object] | None = None) -> tuple[dict[str, object], dict[str, object]]:
+    field, variants = project_state._FILTERS[collection]
+    return (
+        _params({"project_id": _PROJECT_ID}, {
+            field: _nullable(_enum(*variants)), "limit": _PAGE, "cursor": STRING, **(extra or {}),
+        }),
+        _page(as_of_ns=INTEGER),
+    )
+
+
+def _project_detail(field: str, row: str) -> tuple[dict[str, object], dict[str, object]]:
+    ident = {"type": "string", "minLength": 1, "maxLength": 128}
+    return (
+        _params({"project_id": _PROJECT_ID, field: ident}),
+        _object({row: OBJECT, "body": STRING, "truncated": BOOLEAN}),
+    )
+
+
+def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]:
+    if not collections:
+        return _params(optional={"limit": _PAGE, "cursor": STRING}), _object({"warnings": _ROWS, "next_cursor": _CURSOR})
+    return (
+        _params({"collection": _enum(*collections)}, {"limit": _PAGE, "cursor": STRING}),
+        _page(collection=_enum(*collections)),
+    )
+
+
+_STATE = {
+    "state_sessions": _state_list(_SESSION_STATES, "project_id"),
+    "state_agents": _state_list(_AGENT_STATES, "session_id"),
+    "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
+    "state_session": (
+        _params({"session_id": _TEXT, "collection": _enum(*sorted(_COLLECTIONS))}, {"limit": _PAGE, "cursor": STRING}),
+        _page(session=OBJECT, collection=_enum(*sorted(_COLLECTIONS))),
+    ),
+    "state_catalog": (
+        _params({"kind": _enum(*sorted(CATALOG_KINDS))}, {"limit": _PAGE, "cursor": STRING}),
+        _page(_array(_object({"name": STRING, "description": STRING, "source": STRING})), kind=STRING),
+    ),
+    "state_projects": (_params(optional={"limit": _PAGE, "cursor": STRING}), _page(as_of_ns=INTEGER)),
+    "state_memory": _project_list("memory"),
+    "state_inbox": _project_list("inbox"),
+    # project_id is optional for the cross-project attention queue
+    "state_attention": (
+        {**_project_list("attention", {"list": _nullable(_enum("action", "fyi"))})[0], "required": []},
+        _page(as_of_ns=INTEGER),
+    ),
+    "state_memory_detail": _project_detail("memory_id", "memory"),
+    "state_inbox_detail": _project_detail("message_id", "message"),
+    "state_settings": _home_page("mcp", "redacted_keys"),
+    "state_accounts": _home_page("accounts", "warnings"),
+    "state_storage": _home_page(),
+    "state_retention": (_params(), _object({
+        "session_days": _nullable(INTEGER), "telemetry_raw_days": INTEGER, "telemetry_rollup_days": INTEGER,
+        "telemetry_max_bytes": INTEGER, "last_telemetry_prune_ns": _nullable(INTEGER),
+    })),
+}
+
+_NS = _nullable({"type": "integer", "minimum": 0})
+_HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+_RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": STRING}
+_TELEMETRY_STATUS = _object({
+    "enabled": BOOLEAN, "receiver": _nullable(STRING), "endpoint": _nullable(STRING),
+    "last_export": _nullable(STRING), "last_export_ns": _nullable(INTEGER), "raw_days": INTEGER,
+    "rollup_days": INTEGER, "max_bytes": INTEGER, "used_bytes": _nullable(INTEGER),
+    "oldest_raw_ns": _nullable(INTEGER), "oldest_rollup_ns": _nullable(INTEGER), "over_cap": BOOLEAN,
+})
+_FAMILY = (_params(optional={**_RANGE, "limit": _PAGE}), _page(as_of_ns=INTEGER))
+_TELEMETRY = {
+    "telemetry_status": (_params(), _TELEMETRY_STATUS),
+    "telemetry_sessions": (
+        _params(optional={
+            **_RANGE, "limit": _PAGE, "status": _nullable(_enum("all", "error")), "profile": _nullable(STRING),
+            "model": _nullable(STRING), "session_id": _HEX_ID,
+        }),
+        _page(as_of_ns=INTEGER),
+    ),
+    "telemetry_trace": (
+        _params({"trace_id": _HEX_ID}, {"cursor": STRING, "limit": {**_PAGE, "maximum": 500}}),
+        _object({"trace": OBJECT, "spans": _ROWS, "next_cursor": _CURSOR}),
+    ),
+    "telemetry_overview": (
+        _params(optional={**_RANGE, "bucket": _enum(*telemetry._BUCKETS), "limit": _PAGE}),
+        _object({
+            "status": _TELEMETRY_STATUS, "totals": OBJECT, "series": _ROWS, "active_models": INTEGER,
+            "active_tools": INTEGER, "next_cursor": _CURSOR,
+        }),
+    ),
+    "telemetry_models": _FAMILY,
+    "telemetry_tools": _FAMILY,
+    "telemetry_errors": (
+        _params(optional={**_RANGE, "limit": _PAGE, "operation": _nullable(_enum(*telemetry._OPERATIONS))}),
+        _page(as_of_ns=INTEGER, classes=_array(_object({"error_type": STRING, "count": INTEGER}))),
+    ),
+    "telemetry_series": (
+        _params(
+            {
+                "metric": _enum(*telemetry._METRICS), "bucket": _enum(*telemetry._BUCKETS),
+                "group_by": _enum(*telemetry._GROUPS), "start_ns": {"type": "integer", "minimum": 0},
+                "end_ns": {"type": "integer", "minimum": 0},
+            },
+            {"limit": _PAGE, "cursor": STRING},
+        ),
+        _object({"points": _array(_object({"key": _nullable(STRING), "point": OBJECT})), "next_cursor": _CURSOR}),
+    ),
+    "telemetry_agent_tree": (
+        _params(
+            {"session_id": _HEX_ID, "collection": _enum("traces", "agents", "span_ids")},
+            {"trace_id": _nullable(_HEX_ID), "agent_session_id": _nullable(STRING), "limit": _PAGE, "cursor": STRING},
+        ),
+        _object({
+            "session_id": STRING, "trace_id": _nullable(STRING), "agent_session_id": _nullable(STRING),
+            "items": _array(True), "next_cursor": _CURSOR,
+        }),
+    ),
+}
+
+METHODS: dict[str, dict[str, dict[str, object]]] = {
+    "home_settings_get": {
+        "params": _params(),
+        "result": _object({"revision": STRING, "settings": _ref("HomeSettings"), "settings_malformed": BOOLEAN}),
+    },
+    "home_settings_update": {
+        "params": _params({
+            "expected_revision": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "changes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"oneOf": [
+                _params({"key": {"const": "telemetry.enabled"}, "value": BOOLEAN}),
+                _params({"key": {"const": "approval.default"}, "value": _enum("ask", "allow")}),
+            ]}},
+        }),
+        "result": _object({"revision": STRING, "settings": _ref("HomeSettings"), "restart": _RESTART}),
+    },
+    "agent_run_catalog": {
+        "params": _params(optional={
+            "cursor": STRING, "limit": _LIMIT, "root_session_id": STRING,
+            "state": _enum(*sorted(NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES)),
+        }),
+        "result": _revisioned(_object({"items": _array(_ref("ChildRun"))}, {"next_cursor": STRING})),
+    },
+    "child_run_spawn": {
+        "params": _params(
+            {"session_id": _TEXT, "agent_type": _TEXT, "task": _TEXT},
+            {"cwd": _TEXT, "background": {"const": True}, "model": _TEXT},
+        ),
+        "result": _data({"accepted": {"const": True}, "run_id": STRING}),
+    },
+    "child_run_cancel": {
+        "params": _params({"session_id": _TEXT, "run_id": _TEXT}, {"reason": {"const": "user_cancelled"}}),
+        "result": _data({"accepted": {"const": True}, "run_id": STRING, "state": STRING}),
+    },
+    "mcp_server_list": {
+        "params": _params(optional={"scope": _enum("user", "project", "effective")}),
+        "result": _revisioned(_MCP_SERVERS),
+    },
+    "mcp_server_add": _mcp_write(_MCP_ADD),
+    "mcp_server_remove": _mcp_write(_params({"name": _TEXT, "scope": _MCP_SCOPE})),
+    "mcp_server_set_enabled": _mcp_write(_params({"name": _TEXT, "scope": _MCP_SCOPE, "enabled": BOOLEAN})),
+    # set_trusted always writes the project scope
+    "mcp_server_set_trusted": _mcp_write(_params({"name": _TEXT, "trusted": BOOLEAN})),
+    "mcp_server_test": {"params": _MCP_TARGET, "result": _data({"status": STRING, "tool_count": INTEGER})},
+    "mcp_auth_start": {
+        "params": _MCP_TARGET, "result": _data({"state": _MCP_AUTH_STATE}, {"authorization_url": STRING}),
+    },
+    "mcp_auth_status": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
+    "mcp_auth_cancel": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
+    "mcp_auth_logout": {"params": _MCP_TARGET, "result": _data({"state": {"const": "unauthorized"}})},
+    "skill_catalog": {"params": _LIBRARY_CATALOG, "result": _LIBRARY_PAGE},
+    "agent_profile_catalog": {"params": _LIBRARY_CATALOG, "result": _LIBRARY_PAGE},
+    "skill_read": {"params": _params({"name": STRING, "scope": _LIBRARY_SCOPE}), "result": _LIBRARY_DETAIL},
+    "agent_profile_read": {"params": _params({"name": STRING, "scope": _LIBRARY_SCOPE}), "result": _LIBRARY_DETAIL},
+    "skill_write": {"params": _LIBRARY_WRITE, "result": _revisioned(_object(
+        {"name": STRING, "scope": _enum("home", "project"), "redacted": BOOLEAN},
+    ))},
+    "agent_profile_write": {"params": _LIBRARY_WRITE, "result": _revisioned(_object(
+        {"name": STRING, "scope": _enum("home", "project"), "redacted": BOOLEAN},
+    ))},
+    "skill_delete": {"params": _LIBRARY_DELETE, "result": _data({"name": STRING, "scope": _enum("home", "project")})},
+    "agent_profile_delete": {
+        "params": _LIBRARY_DELETE, "result": _data({"name": STRING, "scope": _enum("home", "project")}),
+    },
+    "session_history_read": {
+        "params": _params({"session_id": _TEXT}, {
+            "cursor": STRING, "direction": _enum("backward", "forward"),
+            "limit": {"type": "integer", "minimum": 1, "maximum": HISTORY_FIRST_PAGE_ENTRIES},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_FRAME_BYTES},
+        }),
+        "result": _object({"messages": _array(_ref("HistoryRow")), "next_cursor": _nullable(STRING)}),
+    },
+    "project_memory_update": {
+        "params": _params({"project_id": _TEXT, "revision": _REVISION, "mutation": _MEMORY_MUTATION}),
+        "result": _revisioned({"oneOf": [
+            _object({"format": {"const": 1}}),
+            _object({"format": {"const": 2}, "version_id": STRING}),
+        ]}),
+    },
+    "project_inbox_send": {
+        "params": _params({"project_id": _TEXT, "mutation": _params(
+            {"kind": _enum(*sorted(KINDS)), "title": _TEXT, "body": STRING, "delivery_id": STRING},
+            {"to_session": STRING},
+        )}),
+        "result": _data({"message_id": STRING, "pending": BOOLEAN}),
+    },
+    "project_init": {
+        "params": _params({"directory": _TEXT}, {"name": STRING}),
+        "result": _data({"project_id": STRING, "name": STRING, "root": STRING, "created": BOOLEAN}),
+    },
+    "session_interaction_join": {"params": _params({"session_id": STRING}), "result": {
+        "allOf": [_ref("HistoryJoin")],
+        **_object({"interaction": _object({"session_id": STRING, "role": {"const": "participant"}})}),
+    }},
+    "process_status": {
+        "params": _params(),
+        "result": _object({"scope": STRING, "label": STRING, "items": _array(_object({
+            "kind": STRING, "text": STRING, "remaining_seconds": INTEGER, "owner_pid": INTEGER,
+            "owner_start_nonce": True,
+        }))}),
+    },
+    **{name: {"params": params, "result": result} for name, (params, result) in {
+        **_STATE, **_TELEMETRY,
+    }.items()},
+}
