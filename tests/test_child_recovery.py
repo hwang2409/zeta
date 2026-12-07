@@ -92,8 +92,13 @@ async def test_shutdown_joins_marker_registration_before_suspending(tmp_path, mo
                 await await_or_fail(loop.close(), what="close runtime")
 
 
+# A stopped child settles well inside this; the child itself would wait 60 s.
+_CLOSE_BOUND_SECONDS = 10
+
+
 @pytest.mark.asyncio
-async def test_failed_child_suspend_still_joins_the_child_before_its_store_closes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["first-read", "every-command"])
+async def test_failed_child_suspend_still_joins_the_child_before_its_store_closes(tmp_path, monkeypatch, failure):
     from zeta.core.session_files import SessionError
     from zeta.core.store._async_writes import _ExplicitFinishReportCommand
 
@@ -102,7 +107,8 @@ async def test_failed_child_suspend_still_joins_the_child_before_its_store_close
 
     async def consume(child, prompt, **kwargs):
         running.set()
-        await await_or_fail(release.wait(), what="child runs until shutdown")
+        # Only shutdown stops this child: it outlives the close bound.
+        await await_or_fail(release.wait(), timeout=60, what="child runs until shutdown")
 
     monkeypatch.setattr(runner, "consume_child", consume)
     monkeypatch.setattr(runner, "consume_run", consume)
@@ -123,25 +129,32 @@ async def test_failed_child_suspend_still_joins_the_child_before_its_store_close
             commit = child_store._commit_storage_command
             failed = []
 
-            async def fail_suspend_read(command):
-                if isinstance(command, _ExplicitFinishReportCommand) and not failed:
+            async def fail_storage(command):
+                if failure == "every-command" or isinstance(command, _ExplicitFinishReportCommand) and not failed:
                     failed.append(command)
                     raise SessionError("session file must be a regular, unshared file: conversation.jsonl")
                 return await commit(command)
 
-            # test-contract: seam the store read that shutdown suspension needs fails.
-            monkeypatch.setattr(child_store, "_commit_storage_command", fail_suspend_read)
-            # Base closed the child store under the running child and timed out its delivery.
-            with pytest.raises((SessionError, RuntimeError)) as closing:
-                await await_or_fail(loop.close(), what="close session")
-            joined = watcher.done()
-            release.set()
-            outcome, = await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
-            assert outcome is None, f"child outcome failed after session close: {outcome!r}"
+            with monkeypatch.context() as broken:
+                # test-contract: seam the child store fails like the hard-linked incident session.
+                broken.setattr(child_store, "_commit_storage_command", fail_storage)
+                # Base closed the child store under the running child and timed out its delivery.
+                with pytest.raises((SessionError, RuntimeError)) as closing:
+                    await await_or_fail(loop.close(), timeout=_CLOSE_BOUND_SECONDS, what="close stops the child")
+                joined = watcher.done()
+                release.set()
+                outcome, = await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+            assert "session store is closed" not in str(outcome), "child outcome ran after its store closed"
             assert joined, "close released the child store with the child still running"
-            assert failed, "suspension did not read the explicit finish state"
             assert isinstance(closing.value, SessionError), closing.value
-            assert store.agent_completion_notifications_by_child()[run_id].data["status"] == "canceled"
+            assert failed, "suspension did not read the explicit finish state"
+            # A failed suspension read stops the child in memory; it stays resumable.
+            assert not store.agent_completion_notifications_by_child()
+            if failure == "first-read":
+                assert outcome is None
+                lifecycle, _ = read_child_lifecycle(store, Path(store.agent_children()[run_id]["child_session_path"]))
+                assert isinstance(lifecycle, LoadedAgentLifecycle)
+                assert lifecycle.value["state"] == "suspended"
         finally:
             release.set()
             if watcher is not None:

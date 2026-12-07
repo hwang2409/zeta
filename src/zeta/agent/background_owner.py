@@ -499,8 +499,6 @@ class BackgroundAgentOwner:
                         await owner.suspend()
                     except Exception as error:  # noqa: BLE001 - raised after the join
                         errors.append(error)
-                        # Suspension could not be proven; stop it as a cancel.
-                        self._request_cancellation(child)
                 else:
                     self._request_cancellation(child)
                 if watcher is not None and watcher is not current:
@@ -508,6 +506,8 @@ class BackgroundAgentOwner:
             remaining -= leaves
         await self.wait()
         if errors:
+            for later in errors[1:]:
+                errors[0].add_note(f"another child suspension also failed: {later!r}")
             raise errors[0]
 
     def cancel_all(self) -> None:
