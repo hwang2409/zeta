@@ -52,9 +52,6 @@ from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
-    CHILD_RUN_EVENTS_PREREQUISITES,
-    CONTROL_METHODS,
-    FEATURES,
     MAX_FRAME_BYTES,
     ErrorDescriptor,
     EventDescriptor,
@@ -65,6 +62,7 @@ from .protocol import (
     _Frame,
     hello_result,
     negotiate_protocol_version,
+    negotiated_features,
     resource_error,
 )
 from .runtime import BackendFactory, ServerRuntime
@@ -832,7 +830,8 @@ class _Client:
                 request: dict[str, Any] | ProtocolError = self.codec.parse_request(line)
             except ProtocolError as exc:
                 request = exc
-            if isinstance(request, dict) and request["method"] in CONTROL_METHODS:
+            descriptor = MethodDescriptor.for_wire(request["method"]) if isinstance(request, dict) else None
+            if descriptor is not None and descriptor.control_lane:
                 task = asyncio.create_task(self._handle(request))
                 self._control.add(task)
                 task.add_done_callback(self._control.discard)
@@ -1384,40 +1383,15 @@ class _Client:
                 ErrorDescriptor.INVALID_PARAMS, "features must be an array of strings"
             )
         extended = protocol_version != "1.0"
-        accepted = (
-            [
-                item
-                for item in FEATURES
-                if item in (requested or ())
-            ]
-            if extended
-            else []
-        )
-        if "state_read_v1" in accepted and not state_read_available():
-            accepted.remove("state_read_v1")
+        offered = set(requested or ()) if extended else set()
+        # features this server cannot serve; the registry then drops their dependents
+        if "state_read_v1" in offered and not state_read_available():
+            offered.discard("state_read_v1")
         if self.server.projects is None:
-            accepted = [item for item in accepted if not item.startswith("projects")]
-        if "projects-memory-v2" in accepted and "projects" not in accepted:
-            accepted.remove("projects-memory-v2")
-        if "turn_reconnect" in accepted and "approval_reconnect" not in accepted:
-            accepted.remove("turn_reconnect")
-        if "shared_session_interaction" in accepted and (
-            not {"multi_controller", "session_replay_seq"} <= set(accepted)
-        ):
-            accepted.remove("shared_session_interaction")
-        if "in_flight_replay" in accepted and "session_replay_seq" not in accepted:
-            accepted.remove("in_flight_replay")
-        if "session_park" in accepted and (
-            "resume_attach" not in accepted or self.server._borrowed
-        ):
-            accepted.remove("session_park")
-        if (
-            "child_run_events" in accepted
-            and not CHILD_RUN_EVENTS_PREREQUISITES <= set(accepted)
-        ):
-            accepted.remove("child_run_events")
-        if "child_recovery" in accepted and "child_runs" not in accepted:
-            accepted.remove("child_recovery")
+            offered = {item for item in offered if not item.startswith("projects")}
+        if self.server._borrowed:
+            offered.discard("session_park")
+        accepted = negotiated_features(offered)
         return _HelloNegotiation(
             protocol_version,
             client_version,

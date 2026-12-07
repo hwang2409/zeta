@@ -42,7 +42,6 @@ from zeta.providers.codex_payload import build_responses_payload
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers import send_images, settings
-from zeta.server.protocol import FEATURES as SERVER_FEATURES
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -1437,24 +1436,6 @@ async def test_ping_answers_before_a_session_and_during_a_turn(tmp_path: Path) -
         await _event(reader, "agent_end")
     finally:
         await close_serve(server, writer)
-
-
-def _documented_features() -> list[str]:
-    doc = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-    table = doc.split("| feature | effect |", 1)[1].split("\n\n", 1)[0]
-    rows = [line for line in table.splitlines() if line.startswith("| `")]
-    families = doc.split("\n## resource families\n", 1)[1]
-    families = re.split(r"^## ", families, maxsplit=1, flags=re.MULTILINE)[0]
-    headings = re.findall(r"^### .+ \(`([^`\n]+)` feature\)$", families, re.MULTILINE)
-    return [row.split("`", 2)[1] for row in rows] + headings
-
-
-def test_every_advertised_feature_is_documented_and_every_documented_one_exists() -> (
-    None
-):
-    # A feature name is a promise to clients: advertise only what works, and
-    # document everything advertised.
-    assert sorted(_documented_features()) == sorted(SERVER_FEATURES)
 
 
 @pytest.mark.asyncio

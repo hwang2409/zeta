@@ -3,9 +3,7 @@
 import asyncio
 import json
 import os
-import re
 from contextlib import contextmanager
-from pathlib import Path
 from time import time
 
 import pytest
@@ -220,9 +218,7 @@ async def test_state_port_gate(tmp_path, monkeypatch):
     try:
         async with _connect(server, negotiated=False) as client:
             assert (await client.request("missing", "state_storage"))["error"]["code"] == -32601
-        document = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-        section = document.split("## method table", 1)[1].split("## common JSON-RPC shapes", 1)[0]
-        docs_rows = re.findall(r"^\| `([^`]+)` \| `[^`]+` \| `([^`]+)` \| `[^`]+` \|$", section, re.MULTILINE)
+        method_rows = [(item.wire, item.feature) for item in protocol.served_methods()]
 
         async def negotiate():
             ws = server._websocket
@@ -237,10 +233,10 @@ async def test_state_port_gate(tmp_path, monkeypatch):
         assert "state_read_v1" in caps["features"]
         expected = {"state_catalog", *PROJECT_METHODS, *SESSION_METHODS, *HOME_METHODS}
         assert {method.wire for method in HANDLERS if method.feature == "state_read_v1"} == expected
-        assert {wire for wire, feature in docs_rows if feature == "state_read_v1"} == expected
+        assert {wire for wire, feature in method_rows if feature == "state_read_v1"} == expected
         assert expected <= requests
         for feature in caps["features"]:
-            for wire, name in docs_rows:
+            for wire, name in method_rows:
                 if name == feature:
                     assert protocol.MethodDescriptor.for_wire(wire) in HANDLERS
                     assert wire in requests

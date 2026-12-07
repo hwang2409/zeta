@@ -79,73 +79,6 @@ OUTPUT_OVERFLOW_CLOSE_DEADLINE = 1.0
 # window per holder, with the suppressed count carried on the next log.
 REFUSAL_LOG_INTERVAL_SECONDS = 30.0
 
-# one owner for feature gates and optional wire fields on every output path
-@dataclass(frozen=True, slots=True)
-class _EventRoute:
-    features: frozenset[str] = frozenset()
-    legacy_observers: bool = False
-    destination: Literal["session", "connection", "global"] = "session"
-
-
-NO_FEATURE = _EventRoute()
-EVENT_FEATURES = {
-    EventDescriptor.AGENT_START: NO_FEATURE,
-    EventDescriptor.TURN_START: NO_FEATURE,
-    EventDescriptor.COMPACTION_START: NO_FEATURE,
-    EventDescriptor.COMPACTION_END: NO_FEATURE,
-    EventDescriptor.MESSAGE_START: NO_FEATURE,
-    EventDescriptor.ASSISTANT_DELTA: NO_FEATURE,
-    EventDescriptor.ASSISTANT_MESSAGE: NO_FEATURE,
-    EventDescriptor.RETRY: NO_FEATURE,
-    EventDescriptor.ASSISTANT_RESET: NO_FEATURE,
-    EventDescriptor.APPROVAL_REQUEST: NO_FEATURE,
-    EventDescriptor.APPROVAL_END: NO_FEATURE,
-    EventDescriptor.TOOL_START: NO_FEATURE,
-    EventDescriptor.TOOL_OUTPUT: NO_FEATURE,
-    EventDescriptor.TOOL_END: NO_FEATURE,
-    EventDescriptor.SUB_AGENT_RECEIPT: NO_FEATURE,
-    EventDescriptor.CHILD_IDLE: NO_FEATURE,
-    EventDescriptor.CHILD_RECOVERED: _EventRoute(frozenset({"child_recovery"})),
-    EventDescriptor.CHILD_SUSPENDED: _EventRoute(frozenset({"child_recovery"})),
-    EventDescriptor.CHILD_HOLD: NO_FEATURE,
-    EventDescriptor.TASK_EXIT_NOTIFICATION: NO_FEATURE,
-    EventDescriptor.PROJECT_INBOX_NOTIFICATION: NO_FEATURE,
-    EventDescriptor.PROJECT_INBOX_HEALTH: NO_FEATURE,
-    EventDescriptor.CHILD_QUESTION: NO_FEATURE,
-    EventDescriptor.CHILD_STARTED: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_PROGRESS: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_ENDED: _EventRoute(frozenset({"child_run_events"})),
-    EventDescriptor.CHILD_QUESTION_WITHDRAWN: NO_FEATURE,
-    EventDescriptor.CHILD_MESSAGE_DELIVERED: NO_FEATURE,
-    EventDescriptor.ACCOUNT_LIMIT: NO_FEATURE,
-    EventDescriptor.ACCOUNT_STATE_UNKNOWN: NO_FEATURE,
-    EventDescriptor.TURN_END: NO_FEATURE,
-    EventDescriptor.SERVED_TURN_END: NO_FEATURE,
-    EventDescriptor.AGENT_END: NO_FEATURE,
-    EventDescriptor.ERROR: NO_FEATURE,
-    EventDescriptor.DELIVERY_STATUS: _EventRoute(frozenset({"session_history_fidelity"})),
-    EventDescriptor.MEMORY_UPDATED: _EventRoute(frozenset({"memory_updated"})),
-    EventDescriptor.TURN_ABORTED: NO_FEATURE,
-    EventDescriptor.USAGE: NO_FEATURE,
-    EventDescriptor.USER_MESSAGE: _EventRoute(frozenset({"user_message_event"})),
-    EventDescriptor.SESSION_GRANTS_CHANGED: _EventRoute(frozenset({"session_grants"}), legacy_observers=True),
-    EventDescriptor.REPLAY_STREAM_ENDED: _EventRoute(destination="connection"),
-    EventDescriptor.SESSION_SETTINGS_CHANGED: _EventRoute(legacy_observers=True),
-    EventDescriptor.CONFIG_CHANGED: _EventRoute(frozenset({"live_config_changed"})),
-    EventDescriptor.BACKGROUND_TASK_UPDATED: _EventRoute(frozenset({"run_work"})),
-    EventDescriptor.SESSION_RETENTION: _EventRoute(frozenset({"session_retention"}), legacy_observers=True),
-    EventDescriptor.TODO_UPDATED: _EventRoute(frozenset({"run_work"})),
-    EventDescriptor.ZETA_UPDATED: _EventRoute(frozenset({"zeta_updated"}), destination="global"),
-    EventDescriptor.SERVER_CLOSING: _EventRoute(destination="global"),
-    EventDescriptor.PARKED_SESSION_CHANGED: _EventRoute(frozenset({"session_park"}), destination="connection"),
-}
-OPTIONAL_FIELD_FEATURES = {
-    (EventDescriptor.USER_MESSAGE, "delivery_id"): frozenset(
-        {"delivery_id", "user_message_delivery_id"}
-    ),
-}
-
-
 async def _overflow_deadline_wait() -> None:
     await asyncio.sleep(OUTPUT_OVERFLOW_CLOSE_DEADLINE)
 
@@ -441,10 +374,7 @@ class ConnectionRegistry(ReplayOutput):
         required_feature: str | None,
         fields: dict[str, object],
     ) -> bool:
-        if event not in EVENT_FEATURES:
-            # fail closed: an event the table does not name is never admitted.
-            return True
-        required = EVENT_FEATURES[event].features
+        required = event.features
         if required_feature is not None:
             required |= frozenset({required_feature})
         if not required <= history_features(state.features):
@@ -465,10 +395,8 @@ class ConnectionRegistry(ReplayOutput):
         for feature, overrides in (feature_fields or {}).items():
             if feature in state.features:
                 shaped.update(overrides)
-        for (field_event, name), required in OPTIONAL_FIELD_FEATURES.items():
-            if field_event is event and name in shaped and not required <= history_features(
-                state.features
-            ):
+        for name, required in event.field_features.items():
+            if name in shaped and not required <= history_features(state.features):
                 shaped.pop(name)
         return ConnectionRegistry._shape_event_fields(event, shaped, state.features)
 
@@ -525,8 +453,7 @@ class ConnectionRegistry(ReplayOutput):
         """Admit once per target. Only the owner may receive a plain frame."""
         if self._closed and not finalizer:
             return Admission("not_writable")
-        route = EVENT_FEATURES.get(event)
-        if route is None or route.destination != "session":
+        if event.destination != "session":
             return Admission("feature_rejected")
         receipt = self._receipt_key(event, session_id, fields)
         if receipt is not None and receipt in self._receipts:
@@ -538,7 +465,7 @@ class ConnectionRegistry(ReplayOutput):
             self._publish_replay_subscribers(
                 event, session_id, required_feature, fields, coverage, replay_row,
                 exclude=owner, scope=replay_scope, feature_fields=feature_fields,
-                legacy_observers=legacy_observers and route.legacy_observers,
+                legacy_observers=legacy_observers and event.legacy_observers,
             )
         outcome, frame, output = self._event_preflight(
             state, event, session_id, required_feature=required_feature,
