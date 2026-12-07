@@ -274,7 +274,11 @@ async def test_cancel_reaches_child_ended_when_live_progress_lands_before_its_in
 
 @pytest.mark.asyncio
 async def test_progress_writes_after_a_terminal_install_leave_the_lifecycle_final(tmp_path) -> None:
-    from zeta.core.agent_progress import live_agent_lifecycle, publish_child_ended, register_child_run_sink
+    from zeta.core.agent_progress import (
+        live_agent_lifecycle,
+        publish_child_ended,
+        register_child_run_sink,
+    )
 
     child = ConversationStore(tmp_path / "sessions" / "agents", session_id="1")
     ended: list[tuple[str, object]] = []
