@@ -24,8 +24,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
-from tests.support.main_only import main_only
-from tests.support.owned import close_owned_app
+from tests.support.owned import await_or_fail, close_owned_app
 from tests.test_server_child_control import _session
 from zeta.acp import _child
 from zeta.acp import session as acp_session
@@ -1117,9 +1116,15 @@ class _RunnerParent(OfflineBackend):
     def __init__(self, provider):
         self.provider = provider
         self.calls = itertools.count(1)
+        # The first child's completion wake is held in its provider call until the test opens this gate.
+        self.wake_held, self.release_wake = asyncio.Event(), asyncio.Event()
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
+        notices = messages[-1].metadata.get("notifications", ())
+        if not self.wake_held.is_set() and any(n.get("description") == "agy complete" for n in notices):
+            self.wake_held.set()
+            await await_or_fail(self.release_wake.wait(), what="the next prompt to reach the TUI")
         names = {block.tool_call.id: block.tool_call.name for message in messages
                  for block in message.content if isinstance(block, ToolUseContent)}
         chat = [{"role": "tool", "tool_name": names.get(message.tool_result.tool_call_id)}
@@ -1134,7 +1139,6 @@ class _RunnerParent(OfflineBackend):
         yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(role=MessageRole.ASSISTANT, content=[block]))
 
 
-@main_only("ZETA-133/ZETA-166 main-only quarantine: agy journey overlapping parent turns; until root fix")
 @pytest.mark.asyncio
 async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
     # The whole agy journey and its oracles run against the real serve, child
@@ -1148,7 +1152,8 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
     ctx = runner.RunContext(runtime, scenario)
     scenario.prepare(ctx)
     home = Path(runtime.env["ZETA_HOME"])
-    async with _session(home, _RunnerParent(scenario.provider)) as (server, _client, session_id):
+    parent = _RunnerParent(scenario.provider)
+    async with _session(home, parent) as (server, _client, session_id):
         # The runner's own observer connection and hello, as ctx.serve(history_fidelity=True) sends them.
         serve = runtime.peer = runner.ServeObserver(
             runtime, *await asyncio.open_unix_connection(server.socket_path, limit=runner.JOURNAL), session_id)
@@ -1173,8 +1178,29 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
             runner.Source.TUI, Text.from_ansi(app._transcript.render(160)).plain))
         monkeypatch.setattr(tui, "wait_ready", AsyncMock(return_value=runtime.observe(runner.Source.TUI, "ready")))
 
-        # test-contract: seam public input runs the TUI's own turn path instead of a PTY
-        monkeypatch.setattr(ctx, "submit_tui", app._consume_turn)
+        turns = {"open": 0, "max": 0}
+        consume = app._consume_turn
+
+        async def counted_turn(*args, **kwargs):
+            turns["open"] += 1
+            turns["max"] = max(turns["max"], turns["open"])
+            try:
+                return await consume(*args, **kwargs)
+            finally:
+                turns["open"] -= 1
+
+        # test-contract: seam count the TUI's parent turns at the one method every turn runs through
+        monkeypatch.setattr(app, "_consume_turn", counted_turn)
+
+        async def submit_tui(text):
+            if text == "first-use-agy-canceled":
+                # The second prompt arrives while the first child's completion wake is mid-turn.
+                await await_or_fail(parent.wake_held.wait(), what="the first child's completion wake")
+            await app._submissions.submit_text(text)
+            parent.release_wake.set()
+
+        # test-contract: seam typed input enters the TUI's own submission pipeline instead of a PTY
+        monkeypatch.setattr(ctx, "submit_tui", submit_tui)
         try:
             await asyncio.wait_for(scenario.journey(ctx, tui), 60)
         finally:
@@ -1183,6 +1209,8 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
             serve.close()
             loop.set_background_event_sink(sink)
             await close_owned_app(app)
+    # The TUI queues a prompt typed during a wake turn behind it; two parent turns never overlap.
+    assert parent.wake_held.is_set() and turns["max"] == 1
     rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
     assert [row["assertion"] for row in rows if "assertion" in row] == list(runner._Agy)
     # The parent's own agent calls, with their explicit model, are journaled from serve history.

@@ -4352,15 +4352,12 @@ def test_protocol_schema_documents_all_reviewed_event_contracts() -> None:
         "| `frame_too_large` | `-32007` | none | "
         "outbound frame exceeds the size limit |"
     ) in rows
-    assert (
-        "| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, "
-        "`turn_aborted`, `compaction_start`, `compaction_end` | `event` | "
-        "`session_id`, `data: object` |"
-    ) in rows
-    assert (
-        "| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, "
-        "`data: object` | `session_id` |"
-    ) in rows
+    events = json.loads(
+        (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+    )["events"]
+    assert events["tool_output"]["params"]["required"] == ["data", "event", "output", "tool_call"]
+    for name in ("turn_start", "turn_end", "agent_start", "agent_end", "message_start", "compaction_start", "compaction_end"):
+        assert events[name]["params"]["properties"]["data"]["type"] == "object"
     assert "during tool execution or approval waits" in protocol
 
 

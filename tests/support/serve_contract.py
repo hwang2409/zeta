@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import os
@@ -12,6 +13,10 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
+from referencing import Registry
+from referencing.jsonschema import DRAFT202012
 from websockets.asyncio.client import ClientConnection, connect
 
 from tests.support.owned import await_or_fail
@@ -20,6 +25,54 @@ from tests.support.sockets import short_socket_path
 Transport = Literal["unix", "websocket"]
 Role = Literal["controller", "observer"]
 CleanupStep = tuple[str, Callable[[], object | Awaitable[object]]]
+
+SCHEMA_BUNDLE = json.loads(
+    (Path(__file__).parents[2] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+)
+_BUNDLE_URI = "urn:zeta:serve-protocol"
+_SCHEMAS = Registry().with_resource(_BUNDLE_URI, DRAFT202012.create_resource(SCHEMA_BUNDLE))
+
+
+@functools.cache
+def _validator(*pointers: str) -> Draft202012Validator:
+    refs = [{"$ref": f"{_BUNDLE_URI}#{pointer}"} for pointer in pointers]
+    return Draft202012Validator(refs[0] if len(refs) == 1 else {"anyOf": refs}, registry=_SCHEMAS)
+
+
+def check_schema(value: object, *pointers: str) -> None:
+    error = best_match(_validator(*pointers).iter_errors(value))
+    assert error is None, (
+        f"serve frame breaks docs/serve-protocol.schema.json {' or '.join(pointers)}: "
+        f"{error.message} at {list(error.absolute_path)} in {value!r}"[:2000]
+    )
+
+
+def validate_frame(frame: dict[str, Any]) -> None:
+    """Check one received event or error frame against the committed schema bundle."""
+    if frame.get("method") == "event":
+        name = frame["params"].get("event")
+        assert name in SCHEMA_BUNDLE["events"], f"serve sent an undeclared event: {name!r}"
+        check_schema(frame["params"], f"/events/{name}/params")
+        return
+    error = frame.get("error")
+    if error is None:
+        return
+    assert type(error.get("code")) is int and type(error.get("message")) is str, error
+    variants = {name: item for name, item in SCHEMA_BUNDLE["errors"].items() if item["code"] == error["code"]}
+    data = error.get("data")
+    coded = data.get("code") if isinstance(data, dict) else None
+    matching = [name for name, item in variants.items() if item["data_code"] is not None and item["data_code"] == coded]
+    matching = matching or [name for name, item in variants.items() if item["data_code"] is None]
+    assert matching, f"serve sent an undeclared error: {error!r}"
+    if data is not None:
+        check_schema(data, *(f"/errors/{name}/data" for name in matching))
+
+
+def validate_hello(params: dict[str, object], reply: dict[str, Any]) -> None:
+    if "result" in reply:
+        check_schema(params, "/hello/params")
+        check_schema(reply["result"], "/hello/result")
+        assert reply["result"]["protocol_version"] in SCHEMA_BUNDLE["protocol_versions"]
 
 
 async def _run_cleanup(
@@ -82,6 +135,8 @@ class ServeClient:
             raw = await self._receive_raw()
             reply = json.loads(raw)
             if reply.get("id") == request_id:
+                if method == "hello":
+                    validate_hello(frame["params"], reply)
                 return raw
             self._events.append(reply)
 
@@ -119,11 +174,16 @@ class ServeClient:
                 self._websocket.recv(), what="WebSocket receive"
             )
             assert isinstance(payload, str), "serve sent a binary WebSocket frame"
-            return payload
+            return self._validated(payload)
         assert self._reader is not None
         line = await await_or_fail(self._reader.readline(), what="Unix socket read")
         assert line, "serve closed the Unix socket"
-        return line.decode()
+        return self._validated(line.decode())
+
+    @staticmethod
+    def _validated(raw: str) -> str:
+        validate_frame(json.loads(raw))
+        return raw
 
 
 class ServeContract:

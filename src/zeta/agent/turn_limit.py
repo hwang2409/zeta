@@ -310,7 +310,7 @@ async def finalize_exhausted_child(
     return project_payload(result, child_session_path)
 
 
-def make_publish_child_lifecycle(
+def make_record_child_lifecycle(
     *,
     account_context: Any,
     selected_accounts: dict[str, object],
@@ -321,9 +321,8 @@ def make_publish_child_lifecycle(
     description: str,
     child_cwd: str,
     model: str,
-    publish_start: Callable[[dict[str, Any]], None] | None,
 ) -> Callable[[], None]:
-    def publish_child_lifecycle() -> None:
+    def record_child_lifecycle() -> None:
         account_store = getattr(account_context, "store", None)
         protected_accounts = {
             provider: account
@@ -336,14 +335,13 @@ def make_publish_child_lifecycle(
             else nullcontext()
         )
         with guard:
-            child_store.start_agent_lifecycle(
+            child_store.record_agent_lifecycle_start(
                 handle=child_instance_id,
                 started_at=_now(),
                 depth=child_depth,
                 agent_type=preset.name,
                 harness=preset.harness,
                 model=model,
-                publish_start=publish_start,
                 description=description,
                 cwd=child_cwd,
                 selected_accounts={
@@ -353,7 +351,7 @@ def make_publish_child_lifecycle(
                 or None,
             )
 
-    return publish_child_lifecycle
+    return record_child_lifecycle
 
 
 _PROGRESS_SAVE_SECONDS = 10.0
