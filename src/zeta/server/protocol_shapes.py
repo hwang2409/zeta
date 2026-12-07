@@ -117,11 +117,11 @@ _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 
 # event params beyond EventParams, keyed by wire name: (required, optional)
 _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
-    "agent_start": ({}, _DATA),
+    "agent_start": (_DATA, {}),
     "turn_start": ({"data": _object(optional={"cause": _nullable({"type": "array"})})}, {}),
-    "compaction_start": ({}, _DATA),
-    "compaction_end": ({}, _DATA),
-    "message_start": ({}, _DATA),
+    "compaction_start": (_DATA, {}),
+    "compaction_end": (_DATA, {}),
+    "message_start": (_DATA, {}),
     "assistant_delta": ({"delta": STRING, "kind": STRING}, _CHILD_STREAM),
     "assistant_message": ({"message": _ref("Message")}, _CHILD_STREAM),
     "retry": (_DATA, {}),
@@ -150,7 +150,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "child_message_delivered": (_DATA, {}),
     "account_limit": (_DATA, {}),
     "account_state_unknown": (_DATA, {}),
-    "turn_end": ({}, _DATA),
+    "turn_end": (_DATA, {}),
     # a session_history row only; never sent live
     "served_turn_end": (
         {"data": _object({
@@ -158,7 +158,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         })},
         {"id": STRING, "role": STRING},
     ),
-    "agent_end": ({}, _DATA),
+    "agent_end": (_DATA, {}),
     # the frame-size fallback drops data
     "error": ({"error": _object({"code": STRING, "message": STRING})}, _DATA),
     "delivery_status": (

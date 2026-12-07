@@ -1584,6 +1584,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
@@ -1610,6 +1611,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
@@ -2141,6 +2143,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
@@ -2167,6 +2170,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
@@ -2359,6 +2363,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
@@ -3121,6 +3126,7 @@
           }
         },
         "required": [
+          "data",
           "event"
         ],
         "type": "object"
