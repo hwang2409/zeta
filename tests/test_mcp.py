@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
 from zeta.mcp import (
@@ -4230,7 +4231,7 @@ asyncio.run(manager.add(name, scope="user", command=name))
                 assert process.stdout is not None
                 selector.register(process.stdout, selectors.EVENT_READ)
             for _process in processes:
-                events = selector.select(timeout=5)
+                events = selector.select(timeout=SPAWN_DEADLINE_SECONDS)
                 assert events, "child did not enter the config lock retry loop"
                 stream = events[0][0].fileobj
                 selector.unregister(stream)

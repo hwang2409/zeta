@@ -18,7 +18,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.queues import Queue
 from multiprocessing.synchronize import Event
 from pathlib import Path
-from typing import TypeVar
+from typing import IO, Any, TypeVar
 
 _READY_TOKEN = b"ZETA_TEST_READY\n"
 _T = TypeVar("_T")
@@ -342,6 +342,29 @@ async def readline_ready(
         raise AssertionError(
             f"{what}: subprocess wrote no line within {timeout}s"
         ) from None
+
+
+def wait_readable(
+    source: IO[Any] | int,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+) -> None:
+    """Wait for a subprocess pipe or fd to have output (or EOF); on timeout, fail with the phase."""
+    if not select.select([source], [], [], timeout)[0]:
+        raise AssertionError(f"{what}: subprocess wrote nothing within {timeout}s")
+
+
+def wait_path(
+    path: Path, *, what: str, timeout: float = SPAWN_DEADLINE_SECONDS
+) -> None:
+    """Wait for a child to create its ready file; on timeout, fail with the phase."""
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what}: {path.name} not created within {timeout}s")
+        # test-contract: latency a file has no readiness event, so poll at a bounded rate
+        time.sleep(0.01)
 
 
 def _close_owned_process(process: Process) -> None:

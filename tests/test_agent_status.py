@@ -3,7 +3,6 @@ import gc
 import json
 import os
 import random
-import select
 import subprocess
 import sys
 import threading
@@ -19,6 +18,7 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_readable
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.agent.receipt import encode_json
@@ -381,11 +381,7 @@ store.close()
     )
     try:
         assert process.stdout is not None
-        readable, _, _ = select.select([process.stdout], [], [], 10)
-        state = (
-            "running" if process.poll() is None else f"exit code {process.returncode}"
-        )
-        assert readable, f"timed out waiting for child owner readiness; process {state}"
+        wait_readable(process.stdout, what="child owner readiness")
         assert process.stdout.readline() == "ready\n"
         return process
     except BaseException:
