@@ -81,9 +81,10 @@ isolated() (
     scratch=$(mktemp -d /tmp/zeta-test-pr.XXXXXXXX) || exit $?
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
-    export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux"
+    # TMPDIR here makes pytest's basetemp die with the trap; /tmp keeps AF_UNIX paths short.
+    export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux" TMPDIR="$scratch/tmp"
     unset TMUX TMUX_PANE
-    mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" || exit $?
+    mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" "$TMPDIR" || exit $?
     # Isolated stdlib only: validate before uv can import project or plugin code.
     python3 -I -S - <<'PY' || exit $?
 import os
