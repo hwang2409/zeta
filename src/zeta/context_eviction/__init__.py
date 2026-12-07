@@ -32,6 +32,7 @@ from .receipt_constructors import (
     _structured_result_receipt,
     _tool_call_receipt,
     reasoning_marker,
+    receipt_metadata,
 )
 from .receipt_constructors import (
     RECEIPT_KIND_METADATA as RECEIPT_KIND_METADATA,
@@ -82,15 +83,21 @@ class EvictionResult:
     source_seqs: tuple[int, ...] = field(default=(), compare=False)
 
 
-def normalize_evicted_tool_result(message: Message) -> Message:
-    """Drop legacy display-only copies from a persisted eviction receipt."""
-    result = message.tool_result
-    if (
-        result is None
-        or not message.metadata.get("context_evicted")
-        or "eviction_content_digest" not in message.metadata
-    ):
+def normalize_evicted_receipt(message: Message) -> Message:
+    """Drop provider replay data and legacy display-only copies from a persisted receipt."""
+    if not message.metadata.get("context_evicted"):
         return message
+    metadata = receipt_metadata(message.metadata)
+    result = message.tool_result
+    if result is None or "eviction_content_digest" not in metadata:
+        if len(metadata) == len(message.metadata):
+            return message
+        return Message(
+            message.role,
+            list(message.content),
+            tool_result=result,
+            metadata=metadata,
+        )
     return Message(
         message.role,
         tool_result=ToolResult(
@@ -100,7 +107,7 @@ def normalize_evicted_tool_result(message: Message) -> Message:
             content_blocks=result.content_blocks,
             is_canceled=result.is_canceled,
         ),
-        metadata=message.metadata,
+        metadata=metadata,
     )
 
 
