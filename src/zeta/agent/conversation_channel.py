@@ -189,27 +189,29 @@ class HoldWake:
             self._switched_from = None
         if self._status is None or not self._status["held"]:
             await self._update_status(held=True)
-        switch = None
-        if (
-            self._failover is not None
-            and hold.get("limit") == "subscription"
-            and not self._attempted_this_hold
-        ):
-            # inline on the only consumer task: the producer waits, so no event races the attempt
-            self._attempted_this_hold = True
-            switch = await self._failover.attempt(hold, self._status)
-            if switch.switched:
-                self._accounts, self._status = switch.accounts, None
-                await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
-                await self._failover.close_retired(switch.retired)  # S6
-                await self._update_status(held=False)
-                self._woken, self._switched_from = True, hold.get("provider")
-                return False
+        switch = await self._try_switch(hold)
+        if switch is not None and switch.switched:
+            return False
         if self._channel is None or self._woken or not caller_outwaited(hold):
             return True
         self._woken = True
         await self._publish(hold, switch)
         return True
+
+    async def _try_switch(self, hold: Mapping[str, Any]) -> SwitchOutcome | None:
+        """Try the provider switch once per subscription hold; a switch ends the hold."""
+        if self._failover is None or hold.get("limit") != "subscription" or self._attempted_this_hold:
+            return None
+        # inline on the only consumer task: the producer waits, so no event races the attempt
+        self._attempted_this_hold = True
+        switch = await self._failover.attempt(hold, self._status)
+        if switch.switched:
+            self._accounts, self._status = switch.accounts, None
+            await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
+            await self._failover.close_retired(switch.retired)  # S6
+            await self._update_status(held=False)
+            self._woken, self._switched_from = True, hold.get("provider")
+        return switch
 
     async def _publish(self, hold: Mapping[str, Any], switch: SwitchOutcome | None) -> None:
         if self._channel is None:
@@ -233,6 +235,37 @@ class HoldWake:
                 status=self._status,
                 provider_switch=switch,
             )
+
+
+def _hold_text(
+    child_instance_id: str, hold: Mapping[str, Any], account: str | None,
+    status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
+) -> str:
+    """The parent's one hold notice: the switch it made, or why the child keeps waiting."""
+    if switch is not None and switch.switched:
+        record = switch.record
+        return (
+            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
+            f"(resets {until}) and switched from {record['from_model']} to {record['to_model']} on "
+            f"{record['to_account']}. It keeps its worktree and conversation and continues. "
+            "It will not switch back."
+        )
+    if switch is not None:
+        outcome = f"{switch.note} "
+    elif account is not None:
+        outcome = (
+            "This child waits and retries on its pinned account. Switching the parent "
+            "account affects new children, not this hold. "
+        )
+    else:
+        outcome = "This child waits and retries. "
+    return (
+        f"child {child_instance_id} is held by a {cause} on "
+        f"{account or hold['provider']} until {until} (as of {observed_at}); "
+        + (f"{account_status_text(status)}. " if status is not None else "")
+        + outcome
+        + "A hold on one child does not mean the provider is exhausted."
+    )
 
 
 _HOLD_ENDS = frozenset(
@@ -423,31 +456,10 @@ class ConversationChannel:
         until = datetime.fromtimestamp(hold["until"], UTC).isoformat()
         cause = "subscription limit" if subscription else "provider rate limit"
         observed_at = datetime.now(UTC).isoformat()
-        if provider_switch is not None and provider_switch.switched:
-            record = provider_switch.record
-            text = (
-                f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-                f"(resets {until}) and switched from {record['from_model']} to {record['to_model']} on "
-                f"{record['to_account']}. It keeps its worktree and conversation and continues. "
-                "It will not switch back."
-            )
-        else:
-            if provider_switch is not None:
-                outcome = f"{provider_switch.note} "
-            elif account is not None:
-                outcome = (
-                    "This child waits and retries on its pinned account. Switching the parent "
-                    "account affects new children, not this hold. "
-                )
-            else:
-                outcome = "This child waits and retries. "
-            text = (
-                f"child {child_instance_id} is held by a {cause} on "
-                f"{account or hold['provider']} until {until} (as of {observed_at}); "
-                + (f"{account_status_text(status)}. " if status is not None else "")
-                + outcome
-                + "A hold on one child does not mean the provider is exhausted."
-            )
+        text = _hold_text(
+            child_instance_id, hold, account, status, provider_switch,
+            until=until, cause=cause, observed_at=observed_at,
+        )
         data = self._run_owner(child_instance_id).lifecycle_notice({
             "origin": "notification",
             "kind": "child_hold",

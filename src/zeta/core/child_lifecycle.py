@@ -29,6 +29,13 @@ def valid_child_model(value: object) -> bool:
     return type(value) is str and 0 < len(value) <= 256 and value == value.strip() and value.isprintable()
 
 
+# The writer owns the closed reason set; persisted readers check only types and bounds.
+SWITCH_REASONS = frozenset({
+    "subscription_limit", "target_account_held", "no_target_account", "no_fallback_model",
+    "same_provider_headroom", "already_switched", "pinned", "switch_failed",
+})
+
+
 def valid_provider_switch(record: object) -> bool:
     """Types and bounds only: the writer owns the closed sets, so a newer reason stays readable."""
     return (

@@ -12,14 +12,13 @@ from rich.text import Text
 
 from ...accounts.status import account_status_text, project_account_status
 from ...agent.conversation_channel import child_note_prefix
-from ...agent.provider_failover import SWITCH_REASONS
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
     split_killed_task_notice,
     terminal_state,
 )
-from ...core.child_lifecycle import resolve_recorded_child_model
+from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
 from ...core.child_questions import answer_question_id, reply_prefix
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness

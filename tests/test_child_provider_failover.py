@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import threading
 import time
@@ -33,7 +34,10 @@ from zeta.agent.resume_descriptor import preset_snapshot
 from zeta.core.child_runs import read_child_lifecycle
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.core.store._async_writes import _SwitchChildModelCommand
+from zeta.core.store._async_writes import (
+    _RecordProviderSwitchCommand,
+    _SwitchChildModelCommand,
+)
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import (
     MessageOrigin,
@@ -288,10 +292,12 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
     )
     bodies: list[dict[str, object]] = []
     markers: list[dict[str, object]] = []
+    wakes: list[int] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         markers.append(tree.opened.store.agent_children()[tree.run_id()]["resume"])
+        wakes.append(tree.wakes)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
 
     target = AnthropicBackend(
@@ -320,6 +326,7 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
         status = await tree.status()
         assert status["model"] == OPUS and status["provider_switch"]["to_model"] == OPUS
         assert child.closed, "the retired codex backend is closed"
+        assert wakes == [1], "the switch notice is the hold's one wake (the completion wakes later)"
         # the first claude request carries no codex reasoning and keeps the tool pair
         (body,) = bodies
         blocks = [block for message in body["messages"] for block in message["content"] if isinstance(block, dict)]
@@ -334,6 +341,66 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
         event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=hold)
         frames = await _serve_frames(event)
         assert frames[0][0] == "child_hold" and frames[0][1]["data"]["provider_switch"]["state"] == "switched"
+    finally:
+        await target.aclose()
+        await tree.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_body", ["", "Inspect the code."])
+async def test_switch_during_provider_recovery_redispatch_still_replays_safely(
+    tmp_path: Path, monkeypatch, profile_body,
+) -> None:
+    # request 2 fails and is suspended for provider recovery; its redispatch then hits the codex limit
+    child = ChildBackend(
+        "codex", "gpt-6.2-sol",
+        [ScriptedTurn([ThinkingContent("plan", signature="gAAAA-codex-blob"), TextContent("checking")],
+                      tool_calls=[ToolCall("call_x", "no_such_tool", {})])],
+        [None, RuntimeError("provider offline"), _codex_limit()], block_wait=0,
+    )
+    # a profile file with a body makes the child reload it before each request, the other redispatch branch
+    worker = WORKER
+    if profile_body:
+        path = tmp_path / "worker.md"
+        path.write_text(f"---\nname: worker\ndescription: worker\nmodel: gpt-6.2-sol\nfallback_model: {OPUS}\n---\n{profile_body}\n")
+        worker = dataclasses.replace(WORKER, prompt_suffix=profile_body, path=path, agents_root=tmp_path)
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={}, catalog=(worker,),
+    )
+    bodies: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
+
+    target = AnthropicBackend(
+        model=OPUS, client=client_for(handler), base_url="https://test.invalid/v1/messages",
+        token_store=named_account_credentials(tree.home, "anthropic", "first"),
+    )
+    recoveries: list[str] = []
+
+    def can_recover(owner, budget) -> bool:
+        recoveries.append("checked")
+        return len(recoveries) == 1
+
+    async def suspend(owner, budget, *, reset):
+        return
+        yield
+
+    # test-contract: seam stand in for the provider-recovery owner, so the next pass is a "provider" redispatch
+    monkeypatch.setattr(AgentLoop, "_can_recover_provider", staticmethod(can_recover))
+    # test-contract: seam the recovery suspend itself is the provider-recovery owner's, tested there
+    monkeypatch.setattr(AgentLoop, "_suspend_for_provider", staticmethod(suspend))
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, target)
+    try:
+        await tree.start()
+        await tree.ended()
+        assert recoveries[:1] == ["checked"] and not child.failures, "recovery ran, then the limit hit"
+        (hold,) = tree.holds()
+        assert hold["provider_switch"]["state"] == "switched"
+        (body,) = bodies
+        assert "gAAAA-codex-blob" not in json.dumps(body), "codex reasoning never reaches anthropic"
     finally:
         await target.aclose()
         await tree.close()
@@ -406,11 +473,7 @@ async def _held_notice(tree: Tree, child: ChildBackend) -> dict[str, object]:
 async def test_held_child_that_cannot_switch_stays_held_and_says_why(
     tmp_path: Path, monkeypatch, case, reason, text,
 ) -> None:
-    probes = 3 if case == "both_providers_out" else 1
-    # a 12 s hold is three 5 s steps, so each probe re-enters the same hold episode
-    child = ChildBackend(
-        "codex", "gpt-6.2-sol", failures=[_codex_limit(12) for _ in range(probes)], block_wait=3 * probes - 2,
-    )
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()])
     call: dict[str, object] = {}
     catalog: tuple[AgentPreset, ...] = (WORKER,)
     if case == "pinned":
@@ -436,7 +499,7 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         checks.append(provider)
         return original(self, provider)
 
-    # test-contract: seam count S1 account checks across the probes of one hold episode
+    # test-contract: seam count S1 account checks of the one attempt
     monkeypatch.setattr(ChildFailover, "_target_account", counted)
     _spawn_on(monkeypatch, child)
     _switch_to(monkeypatch, AssertionError("no target backend is built"))
@@ -446,8 +509,8 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         assert hold["provider_switch"]["reason"] == reason
         assert hold["provider_switch"]["to_model"] is None
         assert f"No provider switch: {text}" in str(hold["text"])
-        assert len(checks) <= 1, "one attempt per hold episode, however many probes"
-        assert len(child.waits) == 3 * probes - 2
+        reaches_s1 = reason in {"target_account_held", "no_target_account"}
+        assert len(checks) == (1 if reaches_s1 else 0), "S1 runs only after every memory-only refusal"
         assert tree.wakes == 1, "one wake for the hold, no loop"
         assert "provider_switch" not in tree.lifecycle() or case == "pinned"
     finally:
@@ -565,13 +628,16 @@ def _gate(monkeypatch, step: str, tree: Tree, targets: list[ChildBackend]) -> tu
         # test-contract: seam hold the attempt at the S3 marker commit await
         monkeypatch.setattr(tree.opened.store, "_commit_storage_command", gated_commit)
     else:
-        original_record = ConversationStore.record_agent_provider_switch
+        commit_on = ConversationStore._commit_storage_command
 
-        def record(self, **kwargs):
-            wait_in_thread()
-            return original_record(self, **kwargs)
+        async def gated_child_commit(store, command):
+            if isinstance(command, _RecordProviderSwitchCommand):
+                entered.set()
+                await asyncio.wait_for(asyncio.Event().wait(), 10)
+            return await commit_on(store, command)
 
-        monkeypatch.setattr(ConversationStore, "record_agent_provider_switch", record)
+        # test-contract: seam hold the attempt at the S4 lifecycle commit await
+        monkeypatch.setattr(ConversationStore, "_commit_storage_command", gated_child_commit)
     return released, entered
 
 
@@ -603,17 +669,16 @@ async def test_cancel_at_each_switch_step_leaks_nothing(tmp_path: Path, monkeypa
         cancel = asyncio.ensure_future(
             tree.loop.tool_registry.execute(ToolCall("cancel", "agent_cancel", {"handle": run_id}))
         )
-        if step != "S4":  # the cancel's own durable write queues behind the S4 child write
-            await await_or_fail(interrupted.wait(), what="the child task is canceled")
+        await await_or_fail(interrupted.wait(), what="the child task is canceled")
         released.set()
         await await_or_fail(cancel, what="cancel the child")
         await tree.ended()
+        assert tree.holds() == [], "a canceled attempt sends no notice"
         if step == "S4":
-            assert child_loop.backend is targets[0], "S5 ran before the cancel propagated"
+            assert child_loop.backend is targets[0], "a cancel after the marker commit still swaps memory"
         else:
             assert child_loop.backend is child
             assert all(target.closed for target in targets[step == "S1":]), "a built target backend is closed"
-            assert tree.holds() == [], "a canceled attempt sends no notice"
         marker = tree.opened.store.agent_children().get(run_id)
         assert marker is None or marker["resume"]["model"] == ("gpt-6.2-sol" if step != "S4" else OPUS)
     finally:
@@ -690,10 +755,10 @@ async def test_failed_build_retries_only_in_the_next_hold_episode(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_failed_lifecycle_write_still_switches(tmp_path: Path, monkeypatch) -> None:
+async def test_failed_lifecycle_write_still_switches_once(tmp_path: Path, monkeypatch) -> None:
     tree_ref: list[Tree] = []
     child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
-    target = TargetBackend("claude", OPUS, tree_ref)
+    target = TargetBackend("claude", OPUS, tree_ref, failures=[_claude_limit()])
 
     def broken(self, **kwargs):
         raise OSError("disk full")
@@ -705,10 +770,14 @@ async def test_failed_lifecycle_write_still_switches(tmp_path: Path, monkeypatch
     _switch_to(monkeypatch, target)
     try:
         await tree.start()
-        await tree.ended()
-        assert target.calls and target.marker["model"] == OPUS, "the marker commit is the truth"
-        assert tree.holds()[0]["provider_switch"]["state"] == "switched"
+        await await_or_fail(target.held.wait(), what="later hold on the target")
+        assert target.marker["model"] == OPUS, "the marker commit is the truth"
+        switched, again = tree.holds()
+        assert switched["provider_switch"]["state"] == "switched"
         assert "provider_switch" not in tree.lifecycle(), "restart reconciles it"
+        # memory remembers the switch the disk lost: no second switch, no move back
+        assert again["provider_switch"]["reason"] == "already_switched"
+        assert tree.child_loop().backend is target
     finally:
         await tree.close()
 

@@ -91,7 +91,7 @@ from .presets import (
     resolve_child_profile_tools,
     valid_max_turns,
 )
-from .provider_failover import child_failover
+from .provider_failover import ChildFailover
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -1305,8 +1305,8 @@ async def _run_installed_child(
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
-            None if external_child is not None or child_account_pins is None else
-            child_failover(loop, child_loop, preset.name, child_instance_id, child_store, description),
+            None if child_account_pins is None
+            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store, description),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.

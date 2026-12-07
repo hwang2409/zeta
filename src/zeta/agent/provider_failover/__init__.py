@@ -12,12 +12,13 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ...accounts.session import SessionAccountContext, account_provider, api_key_mode
 from ...accounts.status import AccountStatus
 from ...accounts.store import AccountError
 from ...accounts.usage import read_usage
+from ...core.child_lifecycle import SWITCH_REASONS
 from ...core.store._async_writes import (
     _RecordProviderSwitchCommand,
     _SwitchChildModelCommand,
@@ -36,11 +37,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The writer owns the closed reason set; persisted readers check only types and bounds.
-SWITCH_REASONS = frozenset({
-    "subscription_limit", "target_account_held", "no_target_account", "no_fallback_model",
-    "same_provider_headroom", "already_switched", "pinned", "switch_failed",
-})
 MAX_SWITCH_DETAIL = 160
 _PROVIDER_LABELS = {"anthropic": "claude", "codex": "codex"}
 
@@ -76,23 +72,27 @@ def _bounded(text: str) -> str:
     return text if len(text) <= MAX_SWITCH_DETAIL else text[: MAX_SWITCH_DETAIL - 1] + "…"
 
 
-def child_failover(
-    parent: AgentLoop, child: AgentLoop, preset_name: str, run_id: str,
-    child_store: ConversationStore, description: str,
-) -> ChildFailover | None:
-    """The failover of one native child with account pins; None without parent accounts."""
-    if getattr(parent, "account_context", None) is None:
-        return None
-    return ChildFailover(
-        parent, child, preset_name=preset_name, run_id=run_id, child_store=child_store, description=description,
-    )
+class _Refusal(NamedTuple):
+    """Why this hold does not switch; the note ends the hold text."""
+
+    reason: str
+    note: str
+    detail: str | None = None
+
+
+def _failed(error: object) -> _Refusal:
+    detail = _bounded(str(error) or type(error).__name__)
+    return _Refusal("switch_failed", f"the switch failed ({detail}); this child waits for its reset.", detail)
+
+
+_WAITS = "it waits and retries on its pinned account."
 
 
 class ChildFailover:
     """Run S1-S5 of one child's provider switch; ``HoldWake`` runs the notice and close."""
 
     def __init__(
-        self, parent: AgentLoop, child: AgentLoop, *, preset_name: str, run_id: str,
+        self, parent: AgentLoop, child: AgentLoop, preset_name: str, run_id: str,
         child_store: ConversationStore, description: str,
     ) -> None:
         self._parent = parent
@@ -101,99 +101,68 @@ class ChildFailover:
         self._run_id = run_id
         self._store = child_store
         self._description = description
+        # S5's in-memory state: a failed S4 write never allows a second switch
+        self._switched = False
 
     async def attempt(self, hold: Mapping[str, Any], status: AccountStatus | None) -> SwitchOutcome:
         held = account_provider(str(hold["provider"]))
         from_model = str(getattr(self._child.backend, "model", "") or "unknown")
         pins = self._child.account_context.snapshot() if self._child.account_context is not None else {}
         from_account = hold.get("account") or (str(pins[held]) if held in pins else None)
+        step = self._refusal(held, status)
+        if isinstance(step, str):
+            step = await self._commit(step, from_model, from_account)
+        if isinstance(step, SwitchOutcome):
+            return step
+        assert step.reason in SWITCH_REASONS
+        return SwitchOutcome({
+            "state": "not_switched", "reason": step.reason, "from_model": from_model,
+            "from_account": from_account, "to_model": None, "to_account": None, "detail": step.detail,
+        }, f"No provider switch: {step.note}")
 
-        def outcome(reason: str, note: str, detail: str | None = None) -> SwitchOutcome:
-            assert reason in SWITCH_REASONS
-            return SwitchOutcome({
-                "state": "not_switched", "reason": reason, "from_model": from_model,
-                "from_account": from_account, "to_model": None, "to_account": None,
-                "detail": None if detail is None else _bounded(detail),
-            }, f"No provider switch: {note}")
-
-        def failed(detail: str) -> SwitchOutcome:
-            return outcome("switch_failed", f"the switch failed ({_bounded(detail)}); this child waits for its reset.", detail)
-
+    def _refusal(self, held: str | None, status: AccountStatus | None) -> str | _Refusal:
+        """The target model, or why this hold does not switch; reads memory only."""
         recorded = (self._store.agent_lifecycle() or {}).get("provider_switch")
+        if self._switched or isinstance(recorded, dict) and recorded.get("state") != "pinned":
+            return _Refusal("already_switched", f"this child already switched provider once; {_WAITS}")
         if isinstance(recorded, dict):
-            if recorded.get("state") == "pinned":
-                return outcome("pinned", "this child is pinned to its model; it waits and retries on its pinned account.")
-            return outcome("already_switched", "this child already switched provider once; it waits and retries on its pinned account.")
+            return _Refusal("pinned", f"this child is pinned to its model; {_WAITS}")
         if status is None:
-            return failed("account state unknown")
+            return _failed("account state unknown")
         if status["usable_alternatives"] > 0:
-            return outcome(
+            return _Refusal(
                 "same_provider_headroom",
                 f"another {_PROVIDER_LABELS.get(held or '', held)} account has headroom; this child waits for its reset "
                 "on its pinned account, and new children can use the other account.",
             )
         try:
-            preset: AgentPreset | None = self._parent.tool_registry.agent_catalog.find(self._preset_name)
+            target = failover_model(self._parent.tool_registry.agent_catalog.find(self._preset_name), held)
         except ValueError:
-            preset = None
-        target = failover_model(preset, held) if preset is not None else None
+            target = None
         if target is None:
-            return outcome("no_fallback_model", f"the {self._preset_name} profile names no model on the other provider; this child waits for its reset.")
-        provider = provider_for_model(target)
-        label = _PROVIDER_LABELS[account_provider(provider) or ""]
-
-        # S1: the parent's resolved account for the target provider, checked off-loop.
-        try:
-            context, account, problem = await await_joined_offload(self._target_account, provider)
-        except Exception as exc:  # noqa: BLE001 - an account read failure keeps the hold
-            return failed(str(exc) or type(exc).__name__)
-        if problem == "no_target_account":
-            return outcome(problem, f"the parent has no {label} account; this child waits for its reset.")
-        if problem == "target_account_held":
-            return outcome(problem, f"the {label} account {account} is also at its limit; this child waits for its reset.")
-        assert context is not None and account is not None
-
-        # S2: build the target backend under the target pins.
-        built: list[Any] = []
-
-        def build() -> tuple[Any, Any]:
-            result = resolve_child_backend(self._parent, target, pinned_context=context)
-            built.append(result[0])
-            return result
-
-        try:
-            backend, error = await await_joined_offload(build)
-        except asyncio.CancelledError:
-            await self._close_built(built[0] if built else None)
-            raise
-        except Exception as exc:  # noqa: BLE001 - a failed build keeps the hold
-            return failed(str(exc) or type(exc).__name__)
-        if error is not None or backend is None:
-            await self._close_built(backend)
-            return failed(str(getattr(error, "detail", None) or error or "no backend"))
-
-        # S3: the marker names the target; a restart resumes there.
-        target_pins = {name: str(pin) for name, pin in context.snapshot().items()}
-        marker = self._parent.store.agent_children().get(self._run_id)
-        if marker is not None and "resume" in marker:
-            command = _SwitchChildModelCommand(
-                run_id=self._run_id, expected=(str(getattr(self._child.backend, "provider", "")), from_model),
-                provider=backend.provider, model=target, pins=target_pins,
+            return _Refusal(
+                "no_fallback_model",
+                f"the {self._preset_name} profile names no model on the other provider; this child waits for its reset.",
             )
-            try:
-                await self._parent.store._commit_storage_command(command)
-            except asyncio.CancelledError:
-                await self._close_built(backend)
-                raise
-            except Exception as exc:  # noqa: BLE001 - a refused commit keeps the hold
-                await self._close_built(backend)
-                return failed(str(exc) or type(exc).__name__)
+        return target
 
+    async def _commit(self, target: str, from_model: str, from_account: str | None) -> SwitchOutcome | _Refusal:
+        """S1-S5; a refusal before S4 leaves the child exactly as it was."""
+        found = await self._account_for(provider_for_model(target))  # S1
+        if isinstance(found, _Refusal):
+            return found
+        context, account = found
+        backend = await self._build(target, context)  # S2
+        if isinstance(backend, _Refusal):
+            return backend
+        target_pins = {name: str(pin) for name, pin in context.snapshot().items()}
+        refused = await self._point_marker(backend, target, target_pins, from_model)  # S3
+        if refused is not None:
+            return refused
         record: dict[str, str | None] = {
             "state": "switched", "reason": "subscription_limit", "from_model": from_model,
             "from_account": from_account, "to_model": target, "to_account": str(account), "detail": None,
         }
-
         # S4: the durable lifecycle follows the marker; memory never stays behind disk.
         write = _RecordProviderSwitchCommand(
             model=target, selected_accounts=target_pins,
@@ -207,9 +176,64 @@ class ChildFailover:
             raise
         except Exception:
             logger.exception("could not record the provider switch of child %s", self._run_id)
-        # S5: swap in memory, with no await.
-        retired = self._swap(backend, context, target)
+        retired = self._swap(backend, context, target)  # S5: no await
         return SwitchOutcome(record, "", accounts=context, retired=retired)
+
+    async def _account_for(self, provider: str) -> tuple[SessionAccountContext, Any] | _Refusal:
+        """S1: the parent's resolved account for the target provider, checked off-loop."""
+        label = _PROVIDER_LABELS[account_provider(provider) or ""]
+        try:
+            context, account, problem = await await_joined_offload(self._target_account, provider)
+        except Exception as exc:  # noqa: BLE001 - an account read failure keeps the hold
+            return _failed(exc)
+        if problem == "no_target_account":
+            return _Refusal(problem, f"the parent has no {label} account; this child waits for its reset.")
+        if problem == "target_account_held":
+            return _Refusal(problem, f"the {label} account {account} is also at its limit; this child waits for its reset.")
+        assert context is not None and account is not None
+        return context, account
+
+    async def _build(self, target: str, context: SessionAccountContext) -> Any:
+        """S2: build the target backend under the target pins; a cancel closes what was built."""
+        built: list[Any] = []
+
+        def build() -> tuple[Any, Any]:
+            result = resolve_child_backend(self._parent, target, pinned_context=context)
+            built.append(result[0])
+            return result
+
+        try:
+            backend, error = await await_joined_offload(build)
+        except asyncio.CancelledError:
+            await self._close_built(built[0] if built else None)
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed build keeps the hold
+            return _failed(exc)
+        if error is not None or backend is None:
+            await self._close_built(backend)
+            return _failed(getattr(error, "detail", None) or error or "no backend")
+        return backend
+
+    async def _point_marker(
+        self, backend: Any, target: str, pins: dict[str, str], from_model: str,
+    ) -> _Refusal | None:
+        """S3: the marker names the target (compare-and-set); a restart resumes there."""
+        marker = self._parent.store.agent_children().get(self._run_id)
+        if marker is None or "resume" not in marker:
+            return None
+        command = _SwitchChildModelCommand(
+            run_id=self._run_id, expected=(str(getattr(self._child.backend, "provider", "")), from_model),
+            provider=backend.provider, model=target, pins=pins,
+        )
+        try:
+            await self._parent.store._commit_storage_command(command)
+        except asyncio.CancelledError:
+            await self._close_built(backend)
+            raise
+        except Exception as exc:  # noqa: BLE001 - a refused commit keeps the hold
+            await self._close_built(backend)
+            return _failed(exc)
+        return None
 
     async def close_retired(self, retired: Any) -> None:
         if retired is not None:
@@ -238,6 +262,7 @@ class ChildFailover:
     def _swap(self, backend: Any, context: SessionAccountContext, model: str) -> Any:
         _model, budget = _child_model_and_budget(self._parent, backend, backend.provider, model)
         retired = self._child.apply_backend_state(PreparedBackendState(backend, budget))
+        self._switched = True
         self._child.account_context = self._child.tool_registry.account_context = context
         self._child.tool_registry.image_policy = image_policy_for_provider(backend.provider)
         owner = getattr(self._child, "_child_run_owner", None)
