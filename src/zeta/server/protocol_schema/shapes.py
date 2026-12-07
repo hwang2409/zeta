@@ -1,7 +1,7 @@
-"""JSON Schema fragments for serve wire shapes; the protocol descriptors carry them.
+"""JSON Schema fragments for serve wire shapes.
 
-Pure data with no server imports, so ``protocol.py`` can attach each fragment
-to its descriptor at import. Schemas describe what the server sends today and
+Pure data with no server imports; ``protocol_schema.bundle()`` joins them with
+the protocol descriptors. Schemas describe what the server sends today and
 stay open (no ``additionalProperties: false``) so additive fields stay valid.
 ``$ref`` targets resolve against the bundle root, ``#/$defs/<name>``.
 """
@@ -120,9 +120,10 @@ _DATA = {"data": OBJECT}
 
 def _notice(kind: str, required: dict[str, object], optional: dict[str, object] | None = None) -> dict[str, object]:
     """One notification payload as the store validator for ``kind`` accepts it."""
+    # rows stored before origin existed omit it
     return {"data": _object(
-        {"origin": {"const": "notification"}, "kind": {"const": kind}, **required},
-        {"harness": STRING, **(optional or {})},
+        {"kind": {"const": kind}, **required},
+        {"origin": {"const": "notification"}, "harness": STRING, **(optional or {})},
     )}
 
 
@@ -198,9 +199,13 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {},
     ),
     # before protocol 1.2 every notification kind arrives as sub_agent_receipt
-    "sub_agent_receipt": (
-        {"data": {"anyOf": [_AGENT_COMPLETION["data"], *(notice["data"] for notice in NOTICES.values())]}}, {},
-    ),
+    "sub_agent_receipt": ({"data": {"anyOf": [
+        _AGENT_COMPLETION["data"], *(notice["data"] for notice in NOTICES.values()),
+        # relay status notice (runtime/loop/relay.py)
+        _object({"kind": {"const": "harness_notice"}, "notification_id": STRING, "text": STRING}),
+        # unmapped kinds also ride this event (event_contract.notification_wire_event), so the set stays open
+        _object({"kind": STRING}),
+    ]}}, {}),
     **{name: (notice, {}) for name, notice in NOTICES.items()},
     "child_message_delivered": ({"data": _object({
         "agent_instance_id": STRING, "child_session_id": STRING, "prompt_id": STRING, "child_label": STRING,

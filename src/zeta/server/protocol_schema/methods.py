@@ -166,7 +166,7 @@ def _page(items: dict[str, object] = _ROWS, **extra: object) -> dict[str, object
 
 def _state_list(states: object, selector: str) -> tuple[dict[str, object], dict[str, object]]:
     return (
-        _params(optional={selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))), "limit": _PAGE, "cursor": STRING}),
+        _params(optional={selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))), "limit": _PAGE, "cursor": _CURSOR}),
         _page(as_of_ns=INTEGER),
     )
 
@@ -178,7 +178,7 @@ def _project_list(collection: str, extra: dict[str, object] | None = None) -> tu
     field, variants = project_state._FILTERS[collection]
     return (
         _params({"project_id": _PROJECT_ID}, {
-            field: _nullable(_enum(*variants)), "limit": _PAGE, "cursor": STRING, **(extra or {}),
+            field: _nullable(_enum(*variants)), "limit": _PAGE, "cursor": _CURSOR, **(extra or {}),
         }),
         _page(as_of_ns=INTEGER),
     )
@@ -194,10 +194,10 @@ def _project_detail(field: str, row: str) -> tuple[dict[str, object], dict[str, 
 
 def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]:
     if not collections:
-        return _params(optional={"limit": _PAGE, "cursor": STRING}), _object({"warnings": STRINGS, "next_cursor": _CURSOR})
+        return _params(optional={"limit": _PAGE, "cursor": _CURSOR}), _object({"warnings": STRINGS, "next_cursor": _CURSOR})
     # warning and redacted-key collections are text rows
     return (
-        _params({"collection": _enum(*collections)}, {"limit": _PAGE, "cursor": STRING}),
+        _params({"collection": _enum(*collections)}, {"limit": _PAGE, "cursor": _CURSOR}),
         _page(_array({"type": ["object", "string"]}), collection=_enum(*collections)),
     )
 
@@ -207,14 +207,14 @@ _STATE = {
     "state_agents": _state_list(_AGENT_STATES, "session_id"),
     "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
     "state_session": (
-        _params({"session_id": _TEXT, "collection": _enum(*sorted(_COLLECTIONS))}, {"limit": _PAGE, "cursor": STRING}),
+        _params({"session_id": _TEXT, "collection": _enum(*sorted(_COLLECTIONS))}, {"limit": _PAGE, "cursor": _CURSOR}),
         _page(session=OBJECT, collection=_enum(*sorted(_COLLECTIONS))),
     ),
     "state_catalog": (
-        _params({"kind": _enum(*sorted(CATALOG_KINDS))}, {"limit": _PAGE, "cursor": STRING}),
+        _params({"kind": _enum(*sorted(CATALOG_KINDS))}, {"limit": _PAGE, "cursor": _CURSOR}),
         _page(_array(_object({"name": STRING, "description": STRING, "source": STRING})), kind=STRING),
     ),
-    "state_projects": (_params(optional={"limit": _PAGE, "cursor": STRING}), _page(as_of_ns=INTEGER)),
+    "state_projects": (_params(optional={"limit": _PAGE, "cursor": _CURSOR}), _page(as_of_ns=INTEGER)),
     "state_memory": _project_list("memory"),
     "state_inbox": _project_list("inbox"),
     # project_id is optional for the cross-project attention queue
@@ -235,7 +235,7 @@ _STATE = {
 
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
-_RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": STRING}
+_RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": _CURSOR}
 _TELEMETRY_STATUS = _object({
     "enabled": BOOLEAN, "receiver": _nullable(STRING), "endpoint": _nullable(STRING),
     "last_export": _nullable(STRING), "last_export_ns": _nullable(INTEGER), "raw_days": INTEGER,
@@ -253,7 +253,7 @@ _TELEMETRY = {
         _page(as_of_ns=INTEGER),
     ),
     "telemetry_trace": (
-        _params({"trace_id": _HEX_ID}, {"cursor": STRING, "limit": {**_PAGE, "maximum": 500}}),
+        _params({"trace_id": _HEX_ID}, {"cursor": _CURSOR, "limit": {**_PAGE, "maximum": 500}}),
         _object({"trace": OBJECT, "spans": _ROWS, "next_cursor": _CURSOR}),
     ),
     "telemetry_overview": (
@@ -276,14 +276,14 @@ _TELEMETRY = {
                 "group_by": _enum(*telemetry._GROUPS), "start_ns": {"type": "integer", "minimum": 0},
                 "end_ns": {"type": "integer", "minimum": 0},
             },
-            {"limit": _PAGE, "cursor": STRING},
+            {"limit": _PAGE, "cursor": _CURSOR},
         ),
         _object({"points": _array(_object({"key": _nullable(STRING), "point": OBJECT})), "next_cursor": _CURSOR}),
     ),
     "telemetry_agent_tree": (
         _params(
             {"session_id": _HEX_ID, "collection": _enum("traces", "agents", "span_ids")},
-            {"trace_id": _nullable(_HEX_ID), "agent_session_id": _nullable(STRING), "limit": _PAGE, "cursor": STRING},
+            {"trace_id": _nullable(_HEX_ID), "agent_session_id": _nullable(STRING), "limit": _PAGE, "cursor": _CURSOR},
         ),
         _object({
             "session_id": STRING, "trace_id": _nullable(STRING), "agent_session_id": _nullable(STRING),
@@ -341,7 +341,8 @@ _SESSION = {
     ),
     "new_session": (
         {**_SESSION_START, "properties": {
-            **_SESSION_START["properties"], "provider": _TEXT, "model": _TEXT, "cwd": _TEXT, "approval_mode": _TEXT,
+            **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
+            "approval_mode": _nullable(_TEXT),
         }},
         _SESSION_RESULT,
     ),
@@ -373,7 +374,8 @@ _SESSION = {
         {**_object(optional={
             "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
-        _object({"accepted": BOOLEAN, "session_id": STRING}, {"duplicate": BOOLEAN}),
+        # a duplicate delivery returns the stored outcome, which may lack session_id
+        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
     ),
     "steer": (
         _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING}),
@@ -383,7 +385,7 @@ _SESSION = {
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(
             {"name": {"type": "string", "minLength": 1, "maxLength": 128}, "mime_type": STRING, "data": STRING},
         )}}, {"text": STRING}),
-        _object({"accepted": BOOLEAN, "session_id": STRING}),
+        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
     ),
     "approve": (
         _object({"request_id": STRING}, {"scope": STRING}),
@@ -554,7 +556,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     },
     "session_history_read": {
         "params": _params({"session_id": _TEXT}, {
-            "cursor": STRING, "direction": _enum("backward", "forward"),
+            "cursor": _CURSOR, "direction": _enum("backward", "forward"),
             "limit": {"type": "integer", "minimum": 1, "maximum": HISTORY_FIRST_PAGE_ENTRIES},
             "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_FRAME_BYTES},
         }),
@@ -575,7 +577,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         "result": _data({"message_id": STRING, "pending": BOOLEAN}),
     },
     "project_init": {
-        "params": _params({"directory": _TEXT}, {"name": STRING}),
+        "params": _params({"directory": _TEXT}, {"name": _nullable(STRING)}),
         "result": _data({"project_id": STRING, "name": STRING, "root": STRING, "created": BOOLEAN}),
     },
     "session_interaction_join": {"params": _params({"session_id": STRING}), "result": {

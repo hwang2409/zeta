@@ -2565,7 +2565,6 @@
               "child_session_path",
               "description",
               "kind",
-              "origin",
               "provider",
               "reason",
               "retry_after",
@@ -2642,7 +2641,6 @@
               "child_session_path",
               "description",
               "kind",
-              "origin",
               "status",
               "text"
             ],
@@ -2809,7 +2807,6 @@
               "child_instance_id",
               "description",
               "kind",
-              "origin",
               "question",
               "question_id",
               "status",
@@ -2876,7 +2873,6 @@
               "child_instance_id",
               "description",
               "kind",
-              "origin",
               "question_id",
               "status",
               "text"
@@ -2954,7 +2950,6 @@
               "episode",
               "kind",
               "logical_id",
-              "origin",
               "text"
             ],
             "type": "object"
@@ -3067,7 +3062,6 @@
               "episode",
               "kind",
               "logical_id",
-              "origin",
               "text"
             ],
             "type": "object"
@@ -3554,7 +3548,6 @@
             "required": [
               "kind",
               "message_ids",
-              "origin",
               "project_id",
               "status",
               "text"
@@ -4114,7 +4107,6 @@
                   "child_session_path",
                   "description",
                   "kind",
-                  "origin",
                   "status",
                   "text"
                 ],
@@ -4165,7 +4157,6 @@
                   "episode",
                   "kind",
                   "logical_id",
-                  "origin",
                   "text"
                 ],
                 "type": "object"
@@ -4215,7 +4206,6 @@
                   "episode",
                   "kind",
                   "logical_id",
-                  "origin",
                   "text"
                 ],
                 "type": "object"
@@ -4284,7 +4274,6 @@
                   "child_session_path",
                   "description",
                   "kind",
-                  "origin",
                   "provider",
                   "reason",
                   "retry_after",
@@ -4331,7 +4320,6 @@
                   "exit_code",
                   "headline",
                   "kind",
-                  "origin",
                   "task_id"
                 ],
                 "type": "object"
@@ -4370,7 +4358,6 @@
                 "required": [
                   "kind",
                   "message_ids",
-                  "origin",
                   "project_id",
                   "status",
                   "text"
@@ -4440,7 +4427,6 @@
                   "child_instance_id",
                   "description",
                   "kind",
-                  "origin",
                   "question",
                   "question_id",
                   "status",
@@ -4483,10 +4469,39 @@
                   "child_instance_id",
                   "description",
                   "kind",
-                  "origin",
                   "question_id",
                   "status",
                   "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "harness_notice"
+                  },
+                  "notification_id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "notification_id",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
                 ],
                 "type": "object"
               }
@@ -4553,7 +4568,6 @@
               "exit_code",
               "headline",
               "kind",
-              "origin",
               "task_id"
             ],
             "type": "object"
@@ -8022,8 +8036,15 @@
       "params": {
         "properties": {
           "approval_mode": {
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "cwd": {
             "minLength": 1,
@@ -8042,12 +8063,26 @@
             "type": "array"
           },
           "model": {
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider": {
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -8357,7 +8392,14 @@
             "type": "string"
           },
           "name": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -8986,11 +9028,13 @@
           },
           "session_id": {
             "type": "string"
+          },
+          "status": {
+            "type": "string"
           }
         },
         "required": [
-          "accepted",
-          "session_id"
+          "accepted"
         ],
         "type": "object"
       },
@@ -9047,13 +9091,18 @@
           "accepted": {
             "type": "boolean"
           },
+          "duplicate": {
+            "type": "boolean"
+          },
           "session_id": {
+            "type": "string"
+          },
+          "status": {
             "type": "string"
           }
         },
         "required": [
-          "accepted",
-          "session_id"
+          "accepted"
         ],
         "type": "object"
       },
@@ -9242,7 +9291,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "direction": {
             "enum": [
@@ -9939,7 +9995,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -9997,7 +10060,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10075,7 +10145,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10155,7 +10232,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10231,7 +10315,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "enum": [
@@ -10306,7 +10397,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10420,7 +10518,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "anyOf": [
@@ -10537,7 +10642,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10644,7 +10756,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10709,7 +10828,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10791,7 +10917,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -10849,7 +10982,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -11058,7 +11198,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 200,
@@ -11146,7 +11293,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "anyOf": [
@@ -11261,7 +11415,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "anyOf": [
@@ -11338,7 +11499,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "anyOf": [
@@ -11528,7 +11696,14 @@
             ]
           },
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "minimum": 0,
@@ -11629,7 +11804,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "anyOf": [
@@ -11851,7 +12033,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "end_ns": {
             "anyOf": [
@@ -11922,7 +12111,14 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limit": {
             "maximum": 500,
