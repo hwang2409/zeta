@@ -484,3 +484,89 @@ def test_receipt_grammar_accepts_only_whole_receipt_text(text: str, tokens: int 
     assert not is_receipt_echo(
         Message(MessageRole.ASSISTANT, [TextContent(text)], metadata={"context_evicted": True})
     )
+
+
+CODEX_ARGS = {"path": "src/" + "evicted-arg-" * 40}
+
+
+def codex_tool_turn() -> Message:
+    call = ToolCall("call_1", "read", CODEX_ARGS)
+    return Message(
+        MessageRole.ASSISTANT,
+        [ThinkingContent("plan", "enc-reasoning"), ToolUseContent(call)],
+        metadata={
+            "codex_output_items": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                    "encrypted_content": "enc-reasoning",
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": json.dumps(CODEX_ARGS),
+                },
+            ]
+        },
+    )
+
+
+def evicted_codex_call_only() -> list[Message]:
+    """Eviction that stops after the tool-call receipt step, like a near-budget turn."""
+    records = list(
+        enumerate(
+            [user("go"), codex_tool_turn(), result("call_1", "ok"), user("tail")],
+            start=1,
+        )
+    )
+
+    def count(message: Message) -> int:
+        calls = [b for b in message.content if isinstance(b, ToolUseContent)]
+        return 1000 if any(b.tool_call.arguments == CODEX_ARGS for b in calls) else 1
+
+    outcome = evict_messages(records, fixed_tokens=0, target_tokens=10, token_counter=count)
+    assert outcome.reached_target
+    return ContextAssembler._eviction_view_messages(eviction_view(records, outcome))
+
+
+def legacy_stored_codex_receipt() -> list[Message]:
+    """A receipt persisted before receipts dropped Codex replay items."""
+    receipt = Message(
+        MessageRole.ASSISTANT,
+        [
+            ThinkingContent("plan", "enc-reasoning"),
+            ToolUseContent(ToolCall("call_1", "read", {"eviction_receipt": {"source_seq": 2}})),
+        ],
+        metadata={
+            **codex_tool_turn().metadata,
+            "context_evicted": True,
+            "eviction_receipt": "tool_call",
+            "source_seq": 2,
+        },
+    )
+    view = [
+        {"seq": seq, "message": message.to_dict()}
+        for seq, message in enumerate(
+            [user("go"), receipt, result("call_1", "ok"), user("tail")], start=1
+        )
+    ]
+    return ContextAssembler._eviction_view_messages(view)
+
+
+@pytest.mark.parametrize("build", [evicted_codex_call_only, legacy_stored_codex_receipt])
+def test_evicted_codex_call_sends_only_the_receipt(build: Callable[[], list[Message]]) -> None:
+    messages = build()
+
+    payload = build_responses_payload(messages, [], model="gpt-5.6-sol")
+
+    calls = [item for item in payload["input"] if item.get("type") == "function_call"]
+    assert [json.loads(item["arguments"]) for item in calls] == [
+        {"eviction_receipt": {"source_seq": 2}}
+    ], "the evicted arguments are still sent to the provider"
+    assert "evicted-arg-" not in json.dumps(payload)
+    outputs = [item for item in payload["input"] if item.get("type") == "function_call_output"]
+    assert [item["call_id"] for item in outputs] == [calls[0]["call_id"]] == ["call_1"]
+    assert not any("codex_output_items" in message.metadata for message in messages)

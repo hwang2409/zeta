@@ -24,6 +24,9 @@ DIGEST_LIMIT = 440
 WORKFLOW_MESSAGE_LIMIT = 4
 RECEIPT_KIND_METADATA = "eviction_receipt"
 RECEIPT_FIELDS_METADATA = "eviction_receipt_fields"
+# Codex replays these items instead of the message content, so a receipt that
+# kept them would still send the evicted arguments and reasoning.
+PROVIDER_REPLAY_METADATA = "codex_output_items"
 
 # The one grammar of free-text receipts: constructors format these, and
 # receipt_tokens parses them, so the two cannot drift apart.
@@ -125,6 +128,11 @@ def is_receipt_echo(message: Message) -> bool:
     return receipt_tokens("".join(texts)) is not None
 
 
+def receipt_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """Metadata a receipt may keep: everything except provider replay data."""
+    return {key: value for key, value in metadata.items() if key != PROVIDER_REPLAY_METADATA}
+
+
 def _valid_persisted_reasoning_receipt_metadata(value: Mapping[str, object]) -> bool:
     try:
         reject_unknown_keys(value, "eviction_reasoning_receipt_metadata")
@@ -199,7 +207,7 @@ def _tool_call_receipt(
         content,
         tool_result=message.tool_result,
         metadata={
-            **(metadata if metadata is not None else message.metadata),
+            **receipt_metadata(metadata if metadata is not None else message.metadata),
             "context_evicted": True,
             RECEIPT_KIND_METADATA: "tool_call",
             "source_seq": seq,
