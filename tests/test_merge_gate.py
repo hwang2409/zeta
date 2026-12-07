@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import importlib.util
 import inspect
 import json
 import os
@@ -1101,30 +1102,50 @@ FAILED_LOG = "FAILED tests/test_x.py::test_a - AssertionError\nFAILED tests/test
 RANGE = "#24, #23, #22"  # c2..c4 below: macOS on c1 (#21) is the last own result before red c4
 
 
-@pytest.mark.parametrize("case, macs, action, code, expect", [
-    # verify the receipt of c2 (#22) on main c1..c5 = #21..#25; macs lists each commit's own macOS
-    ("own green", ["success", "success", None, None, None], "verify", 0, {}),
-    ("own missing, later green covers", ["success", None, None, "success", None], "verify", 0,
-     {"macos_covered_by": 3}),
-    ("later cancelled or replaced is never green", ["success", None, "cancelled", None, None], "verify", 5, {}),
-    ("later red names every PR in range", ["success", None, None, "failure", None], "verify", 6,
-     {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
-    # run PR #30 while main macOS is red on c4 with FAILED tests/test_x.py
-    ("hold refuses a PR touching the failing test", ["success", None, None, "failure", None], "run test", 1, {}),
-    ("hold admits an unrelated PR", ["success", None, None, "failure", None], "run other", 0, {}),
-    ("hold admits a fix green on labeled macOS", ["success", None, None, "failure", None], "run test macos", 0, {}),
-    ("hold clears after a later green", ["success", None, None, "failure", "success"], "run test", 0, {}),
-    ("unreadable log holds nothing", ["success", None, None, "failure", None], "run test unreadable", 0, {}),
-    # a red no runner took ran no test: the hold stays on the older real red, the range walks past it
-    ("not-acquired red never hides an older red", ["not acquired", None, None, "failure", "not acquired"],
-     "run test", 1, {"range": "#24, #23, #22, #21"}),
-    # the covering commit's verifier reruns its not-acquired shard: GitHub lists the old red until it ends
-    ("covered waits for the covering rerun", ["success", None, None, "not acquired", None], "verify rerun", 0,
-     {"macos_covered_by": 3}),
+def load_gate_module():
+    spec = importlib.util.spec_from_file_location("merge_gate_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def shard(conclusion: str, no_runner: bool = False) -> dict:
+    return {"conclusion": conclusion, "not_acquired": no_runner}
+
+
+OK, FAIL, NOT_TAKEN, CANCEL = shard("success"), shard("failure"), shard("cancelled", True), shard("cancelled")
+FRESH = {"status": "completed", "run_attempt": 1, "conclusion": "failure"}  # attempt 1: its one rerun is left
+USED = {"status": "completed", "run_attempt": 2, "conclusion": "failure"}  # its one rerun is used
+REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"}  # a later push replaced the rerun
+
+
+@pytest.mark.parametrize("case, run, shards, at_tip, reran, expected", [
+    ("0 run unreadable", None, [OK, NOT_TAKEN], True, False, "red"),
+    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, True,
+     "wait"),
+    ("2 jobs unreadable", FRESH, None, True, False, "red"),
+    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
+    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
+    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
+    ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
+     True, "green"),
+    ("4a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
+    ("4a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
+    ("4b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
+    ("4c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
+    ("4c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
+    ("4d not acquired again on the rerun", USED, [OK, NOT_TAKEN], True, True, "red no tests"),
+    ("4d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
 ])
-def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
-    gate: Harness, case: str, macs: list, action: str, code: int, expect: dict
+def test_macos_decision_applies_its_rules_in_order(
+    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
 ) -> None:
+    assert load_gate_module().macos_decision(run, shards, at_tip, reran) == expected
+
+
+def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success") -> list[str]:
+    """Main c1..c5 = #21..#25 with each commit's own macOS as macs. Run 777 ("not acquired") has shard 2 cancelled
+    by no runner and shard 1 as given; every other red run has shard 2 failed with FAILED tests/test_x.py."""
     commits = [land(gate, 21 + index) for index in range(5)]
     for sha, mac in zip(commits, macs):
         gate.set(f"GET commits/{sha}/check-runs", ci(mac))
@@ -1132,38 +1153,109 @@ def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
         {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"},
     ]}})
-    gate.set("LOG actions/jobs/902/logs", {"exit": 1, "text": ""} if "unreadable" in action else {"text": FAILED_LOG})
+    gate.set("LOG actions/jobs/902/logs", {"text": FAILED_LOG})
     gate.set("GET actions/runs/777/jobs", {"body": {"jobs": [
-        {"id": 971, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
+        {"id": 971, "name": "pytest (macos-latest, shard 1/2)", "conclusion": shard1},
         {"id": 972, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "cancelled"},
     ]}})
+    gate.set("LOG actions/jobs/971/logs", {"text": FAILED_LOG})
     gate.set("GET check-runs/*/annotations", {"body": [{"message": NO_RUNNER}]})
-    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": 2}})  # its one rerun is used
+    gate.set("GET actions/runs/*", {"body": USED})
+    gate.set("GET actions/runs/777", {"body": run777})
+    gate.set("rerun *", {})
+    return commits
+
+
+@pytest.mark.parametrize("case, macs, target, run777, shard1, marked, code, expect", [
+    # verify the receipt of commit index target; macs lists each commit's own macOS
+    ("own green", ["success", "success", None, None, None], 1, USED, "success", False, 0, {}),
+    ("own missing, later green covers", ["success", None, None, "success", None], 1, USED, "success", False, 0,
+     {"macos_covered_by": 3}),
+    ("later cancelled or replaced is never green", ["success", None, "cancelled", None, None], 1, USED, "success",
+     False, 5, {}),
+    ("later red names every PR in range", ["success", None, None, "failure", None], 1, USED, "success", False, 6,
+     {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    # a later push replaces a rerun of a non-tip commit in the macOS group: it gets none, a later green covers it
+    ("not acquired below the tip is never rerun", ["success", None, None, "not acquired", "success"], 3, FRESH,
+     "success", False, 0, {"macos_covered_by": 4}),
+    ("covered skips a not-acquired red below the tip", ["success", None, None, "not acquired", "success"], 1, FRESH,
+     "success", False, 0, {"macos_covered_by": 4}),
+    # a rerun replaced by a later push ends cancelled and leaves the old red check: no result, not rerun forever
+    ("replaced rerun is covered by a later green", ["success", None, None, "not acquired", "success"], 3, REPLACED,
+     "success", True, 0, {"macos_covered_by": 4}),
+    ("covered by a replaced rerun is never red", ["success", None, None, "not acquired", "success"], 1, REPLACED,
+     "success", False, 0, {"macos_covered_by": 4}),
+    # a shard that failed a test is red even when the other found no runner: never no result, never rerun
+    ("failed shard below the tip is red", ["success", None, None, "not acquired", None], 3, FRESH, "failure", False,
+     6, {"macos_red": 3, "suspects": [24, 23, 22]}),
+    ("covered by a failed shard below the tip is red", ["success", None, None, "not acquired", None], 1, FRESH,
+     "failure", False, 6, {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    ("failed shard in a replaced rerun is red", ["success", None, None, "not acquired", None], 3, REPLACED,
+     "failure", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
+    ("covered by a failed shard in a replaced rerun is red", ["success", None, None, "not acquired", None], 1,
+     REPLACED, "failure", False, 6, {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    ("not acquired at the tip is rerun once", ["success", None, None, None, "not acquired"], 4, FRESH, "success",
+     False, 5, {"macos_rerun": 4}),
+])
+def test_main_macos_verify_settles_from_the_commit_that_ran_it(
+    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool, code: int,
+    expect: dict,
+) -> None:
+    commits = main_macos(gate, macs, run777, shard1)
+    sha = commits[target]
+    put_receipt(gate, sha, "verifying", 21 + target)
+    if marked:  # its verifier reran it: the receipt names the red check it waits past
+        path = gate.state / "receipts" / f"{sha}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "macos_rerun": 4}))
+    got, output = gate.run("verify", sha, "--deadline-min", "0.02")
+    receipt = gate.receipt(sha)
+    assert got == code, output
+    assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
+    for key, value in expect.items():
+        assert receipt[key] == (commits[value] if key in ("macos_covered_by", "macos_red") else value), (key, receipt)
+    assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
+    reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
+    assert reruns == ([["run", "rerun", "777", "--failed"]] if "macos_rerun" in expect and not marked else []), reruns
+    if "suspects" in expect:
+        assert f"macOS red range: {RANGE}" in output, output
+
+
+def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
+    # the covering tip's verifier reruns its not-acquired shard: GitHub lists the old red until the rerun ends
+    commits = main_macos(gate, ["success", None, None, "not acquired", None], FRESH)
+    go = gate.tmp / "rerun-done"
+    gate.set(f"GET commits/{commits[3]}/check-runs", {**ci("not acquired"), "until": str(go)}, ci("success"))
+    gate.set("GET actions/runs/777", {"body": {"status": "in_progress", "run_attempt": 2}, "until": str(go)},
+             {"body": {"status": "completed", "run_attempt": 2}})
+    put_receipt(gate, commits[1], "verifying", 22)
+    got, output = gate.run("verify", commits[1], "--deadline-min", "0.02")
+    assert got == 5 and gate.receipt(commits[1])["state"] == "verifying", output
+    go.touch()
+    got, output = gate.run("verify", commits[1], "--deadline-min", "0.02")
+    assert got == 0 and gate.receipt(commits[1])["macos_covered_by"] == commits[3], output
+    assert not [call for call in gate.calls() if call["key"].startswith("rerun")]
+
+
+@pytest.mark.parametrize("case, macs, action, code, rng", [
+    # run PR #30 while main macOS is red on c4 with FAILED tests/test_x.py
+    ("hold refuses a PR touching the failing test", ["success", None, None, "failure", None], "test", 1, RANGE),
+    ("hold admits an unrelated PR", ["success", None, None, "failure", None], "other", 0, RANGE),
+    ("hold admits a fix green on labeled macOS", ["success", None, None, "failure", None], "test macos", 0, RANGE),
+    ("hold clears after a later green", ["success", None, None, "failure", "success"], "test", 0, RANGE),
+    ("unreadable log holds nothing", ["success", None, None, "failure", None], "test unreadable", 0, RANGE),
+    # a red no runner took ran no test: the hold stays on the older real red, the range walks past it
+    ("not-acquired red never hides an older red", ["not acquired", None, None, "failure", "not acquired"], "test", 1,
+     "#24, #23, #22, #21"),
+])
+def test_red_main_macos_holds_prs_that_change_its_failing_tests(
+    gate: Harness, case: str, macs: list, action: str, code: int, rng: str
+) -> None:
+    commits = main_macos(gate, macs, USED)
+    if "unreadable" in action:
+        gate.set("LOG actions/jobs/902/logs", {"exit": 1, "text": ""})
     red = commits[3][:12]
-    rng = expect.get("range", RANGE)
-    if action.startswith("verify"):
-        target = commits[1]
-        put_receipt(gate, target, "verifying", 22)
-        if "rerun" in action:
-            go = gate.tmp / "rerun-done"
-            gate.set(f"GET commits/{commits[3]}/check-runs", {**ci("not acquired"), "until": str(go)}, ci("success"))
-            gate.set("GET actions/runs/777", {"body": {"status": "in_progress", "run_attempt": 2}, "until": str(go)},
-                     {"body": {"status": "completed", "run_attempt": 2}})
-            got, output = gate.run("verify", target, "--deadline-min", "0.02")
-            assert got == 5 and gate.receipt(target)["state"] == "verifying", output
-            go.touch()
-        got, output = gate.run("verify", target, "--deadline-min", "0.02")
-        receipt = gate.receipt(target)
-        assert got == code, output
-        assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
-        for key, value in expect.items():
-            assert receipt[key] == (commits[value] if isinstance(value, int) else value), (key, receipt)
-        assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
-        if "suspects" in expect:
-            assert f"macOS red range: {rng}" in output, output
-        return
     (gate.repo.work / "tests").mkdir(exist_ok=True)
-    head = gate.repo.pull(30, {"tests/test_x.py" if " test" in action else "other.txt": "fix"})
+    head = gate.repo.pull(30, {"tests/test_x.py" if "test" in action else "other.txt": "fix"})
     gate.set("GET pulls/30", pr_reply(head, ("macos",) if "macos" in action else ()))
     got, output = gate.run("run", "30", "--lane", "a")
     assert got == code, output
