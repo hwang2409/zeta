@@ -6233,6 +6233,28 @@ def test_typed_agent_cards_and_receipts_show_type() -> None:
     assert "explore · task research" in receipt.plain
 
 
+@pytest.mark.parametrize(("lifecycle", "lead"), [
+    # the card reads the same stored harness field the completion notification badges
+    ({"harness": "agy", "model": "gemini-4-neon-low"}, "task research :3 (agy) · completed"),
+    ({"model": "gpt-5"}, "task research :3 · completed"),
+    ({"harness": "other"}, "task research :3 · completed"),
+])
+def test_agent_card_receipt_shows_external_harness_badge(lifecycle, lead) -> None:
+    call = ToolCall("agy-agent", "agent", {"prompt": "inspect", "description": "task research"})
+    receipt = AgentCard.render_receipt(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "done", structured_content={"turns_used": 1, "child_instance_id": "root:3"},
+            ),
+        ),
+        lifecycle=lifecycle,
+    )
+    assert receipt is not None
+    assert renderable_plain(receipt).startswith(lead), renderable_plain(receipt)
+
+
 def test_nested_agent_card_shows_depth_and_reaches_grandchild_tail(
     tmp_path: Path,
 ) -> None:

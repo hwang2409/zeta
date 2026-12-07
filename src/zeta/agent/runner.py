@@ -267,7 +267,7 @@ async def consume_child(
     stream = ChildStream(child_path, child_loop.agent_instance_id)
     try:
         if _external_turn is not None:
-            events = _external_turn(child_loop, prompt, origin, tool_step)
+            events = _external_turn(child_loop, prompt, origin, tool_step, stream.observe)
         elif notification_turn:
             events = child_loop.run_notification_turn()
         elif harness_notice_message is not None:

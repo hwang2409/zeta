@@ -49,7 +49,7 @@ class Agent:
         tools: list[str] = []
         try:
             await self.start(commit, **kwargs)
-            return await self.session.prompt("world", tools.append), tools
+            return await self.session.prompt("world", tools.append, lambda _text: None), tools
         finally:
             await self.session.close()
 
@@ -107,9 +107,10 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
         assert not (fake.cwd / "wire.jsonl").exists()
         release.set()
         await asyncio.wait_for(task, 10)
-        tools = []
-        assert await fake.session.prompt("world", tools.append) == "hello world"
+        tools, text = [], []
+        assert await fake.session.prompt("world", tools.append, text.append) == "hello world"
         assert tools == ["inspect"]
+        assert "".join(text) == "hello world"
         assert fake.methods() == ["initialize", "session/new", "session/prompt"]
         hello, new, _ = fake.frames()
         assert hello["params"]["clientCapabilities"] == {}

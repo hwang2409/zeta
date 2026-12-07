@@ -34,7 +34,8 @@ if TYPE_CHECKING:
 
 type _IdleWake = Callable[[Callable[[], Awaitable[None]], float | None], Awaitable[bool]]
 type _ExternalTurn = Callable[
-    [AgentLoop, str, MessageOrigin, Callable[[str, str], None]], AsyncIterator[StreamEvent]
+    [AgentLoop, str, MessageOrigin, Callable[[str, str], None], Callable[[StreamEvent], None]],
+    AsyncIterator[StreamEvent],
 ]
 
 
@@ -125,12 +126,12 @@ class _ExternalChild:
                 await checkpoint(session_id=session.transport.session_id)
             sequence = self.prompt_seq
 
-            async def prompt(text: str, on_tool: Callable[[str], None]) -> str:
+            async def prompt(text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None]) -> str:
                 nonlocal sequence
                 sequence += 1
                 await checkpoint(prompt_seq=sequence, prompt_state="pending")
                 try:
-                    return await session.prompt(text, on_tool)
+                    return await session.prompt(text, on_tool, on_text)
                 except Exception:
                     await checkpoint(prompt_state="failed")
                     raise
@@ -146,9 +147,10 @@ class _ExternalChild:
 
 async def _turn(
     session: ACPSession, owner: ChildRunTransitionOwner,
-    send_prompt: Callable[[str, Callable[[str], None]], Awaitable[str]], checkpoint: Callable[..., Awaitable[None]],
+    send_prompt: Callable[[str, Callable[[str], None], Callable[[str], None]], Awaitable[str]],
+    checkpoint: Callable[..., Awaitable[None]],
     child: AgentLoop, prompt: str, origin: MessageOrigin,
-    tool_step: Callable[[str, str], None],
+    tool_step: Callable[[str, str], None], observe: Callable[[StreamEvent], None],
 ) -> AsyncIterator[StreamEvent]:
     flow = await child._ensure_step_delivery()
     if prompt:
@@ -170,7 +172,11 @@ async def _turn(
     publications = await child._acknowledge_step_delivery(flow, set())
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
-    result = await send_prompt(text, partial(tool_step, "external_operation"))
+    # Vendor text reaches the live child stream as it arrives; the stored reply is the whole message once.
+    result = await send_prompt(
+        text, partial(tool_step, "external_operation"),
+        lambda delta: observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=delta)),
+    )
     reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
     await child.store.append_message_async(reply)
     await checkpoint(prompt_state="complete")
@@ -179,4 +185,5 @@ async def _turn(
     # A one-shot child cannot take the answer, so its final question line is its result.
     if session.question is not None and child.store.accepts_follow_ups:
         await owner._ask_external_parent(session.question)
+    yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
     yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})
