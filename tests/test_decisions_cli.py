@@ -5,6 +5,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -270,6 +271,15 @@ raise SystemExit(main())
             assert child.stdout is not None
             assert select.select([child.stdout], [], [], 10)[0], "child did not reach stdin read"
             assert child.stdout.readline() == "reading stdin\n"
+            # CPython's _Py_read checks signals only after read(2) fails with EINTR: a SIGINT that lands
+            # after the print but before read(2) starts stays pending until input arrives. Signal only
+            # once the single-threaded child sleeps in read(2), the one blocking call after the print.
+            deadline = time.monotonic() + 10
+            while (state := subprocess.run(
+                ["ps", "-o", "state=", "-p", str(child.pid)], capture_output=True, text=True, check=False,
+            ).stdout.strip())[:1] not in ("S", "I"):
+                if not state or time.monotonic() > deadline:
+                    pytest.fail(f"child did not block in stdin read: {state!r}")
             child.send_signal(signal.SIGINT)
             # Keep stdin open and empty until the child exits, so EOF cannot unblock it.
             status = child.wait(timeout=10)
