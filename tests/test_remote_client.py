@@ -296,6 +296,26 @@ def test_live_remote_text_finishes_as_markdown_and_skips_child_tool_events() -> 
     assert "a bold word" in rendered and "**" not in rendered, rendered
 
 
+def test_live_remote_retry_drops_the_discarded_attempt() -> None:
+    def frame(params: dict[str, object]) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"session_id": "abc123", **params}}).encode()
+
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for raw in (
+        frame({"event": "message_start"}),
+        frame({"event": "assistant_delta", "delta": "dropped attempt", "kind": "assistant"}),
+        frame({"event": "assistant_reset"}),
+        frame({"event": "assistant_delta", "delta": "a **bold** word", "kind": "assistant"}),
+        frame({"event": "assistant_message", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "a **bold** word"}]}}),
+    ):
+        for event in decode_line(raw):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "dropped attempt" not in rendered, rendered
+    assert "a bold word" in rendered and "**" not in rendered, rendered
+
+
 def test_remote_view_shows_truncated_reply_note_from_the_serve_frame() -> None:
     from tests.support.serve_contract import validate_frame
 

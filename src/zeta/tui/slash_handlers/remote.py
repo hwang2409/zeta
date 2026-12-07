@@ -107,6 +107,10 @@ class RemoteViewState:
         if event.type is StreamEventType.MESSAGE_START:
             self.presenter.reset_assistant_message()
             self.live_text = ""
+        elif event.type is StreamEventType.ASSISTANT_RESET:
+            # a retry drops the failed attempt, as in the local stream.
+            self.presenter.discard_assistant_message()
+            self.live_text = ""
         elif event.type is StreamEventType.MESSAGE_END:
             self._render_message_end(event)
         elif event.type is StreamEventType.MESSAGE_UPDATE:
