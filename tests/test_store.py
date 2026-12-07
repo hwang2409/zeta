@@ -2982,6 +2982,27 @@ def test_bash_cwd_serializes_in_separate_state_file(tmp_path: Path) -> None:
     assert state == {"bash_cwd": "/var/tmp"}
 
 
+@pytest.mark.asyncio
+async def test_async_bash_cwd_keeps_todos_the_resident_wrote_after_the_writer_opened(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        store.set_todo_items([{"content": "newer", "status": "pending"}])
+        await store.set_bash_cwd_async("/var/tmp")
+
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.todo_items() == [{"content": "newer", "status": "pending"}]
+        assert fresh.bash_cwd == store.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
 def test_bash_cwd_state_write_failure_preserves_conversation(
     tmp_path: Path,
 ) -> None:
