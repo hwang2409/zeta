@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import os
+import signal
 import sys
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
@@ -16,6 +17,10 @@ from websockets.asyncio.client import ClientConnection, connect
 
 from tests.support.owned import await_or_fail
 from tests.support.sockets import short_socket_path
+
+# readiness is import-bound (~0.3 s warm, ~1.4 s cold under load on a dev Mac; macOS CI runners
+# run 2-5x slower and stall at times), so one deadline covers the whole phase; a hang still fails
+_READY_TIMEOUT = 30
 
 Transport = Literal["unix", "websocket"]
 Role = Literal["controller", "observer"]
@@ -147,10 +152,13 @@ class ServeContract:
         environment = os.environ.copy()
         environment["ZETA_HOME"] = str(home)
         environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        # a readiness abort (SIGABRT) then dumps where serve was stuck to its stderr
+        environment["PYTHONFAULTHANDLER"] = "1"
         entrypoint = Path(sys.executable).with_name("zeta")
         assert entrypoint.is_file(), (
             f"zeta entrypoint not found beside {sys.executable}"
         )
+        started = asyncio.get_running_loop().time()
         process = await asyncio.create_subprocess_exec(
             entrypoint,
             *flags,
@@ -169,32 +177,45 @@ class ServeContract:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            assert process.stderr is not None
-            output = bytearray()
-            while True:
-                line = await await_or_fail(
-                    process.stderr.readline(), what="serve readiness read"
-                )
-                output.extend(line)
-                assert line, (
-                    "zeta serve exited before readiness: "
-                    f"{output.decode(errors='replace')}"
-                )
-                if line.startswith(b"zeta serve: websocket ready:"):
-                    break
-        except BaseException as error:
+        seen: list[str] = []
 
-            def kill() -> None:
+        async def read_until_ready() -> None:
+            assert process.stderr is not None
+            while True:
+                line = await process.stderr.readline()
+                elapsed = asyncio.get_running_loop().time() - started
+                seen.append(f"+{elapsed:.2f}s {line.decode(errors='replace').rstrip()}")
+                assert line, "zeta serve exited before readiness:\n" + "\n".join(seen)
+                if line.startswith(b"zeta serve: websocket ready:"):
+                    return
+
+        try:
+            await await_or_fail(
+                read_until_ready(),
+                timeout=_READY_TIMEOUT,
+                what=lambda: "serve readiness after spawn (stderr so far: "
+                + ("; ".join(seen) or "none")
+                + ")",
+            )
+        except BaseException as error:
+            failure = error
+
+            def abort() -> None:
                 if process.returncode is None:
-                    process.kill()
+                    process.send_signal(signal.SIGABRT)
 
             async def reap_start() -> None:
-                await await_or_fail(process.communicate(), what="serve startup reap")
+                _, stderr = await await_or_fail(
+                    process.communicate(), what="serve startup reap"
+                )
+                if stderr:
+                    dump = stderr.decode(errors="replace")
+                    print(f"serve stderr after abort:\n{dump}", file=sys.__stderr__, flush=True)
+                    failure.add_note(f"serve stderr after abort:\n{dump}")
 
             await _run_cleanup(
                 (
-                    ("process kill", kill),
+                    ("process abort", abort),
                     ("process reap", reap_start),
                     ("socket removal", lambda: socket_path.unlink(missing_ok=True)),
                 ),
