@@ -6,6 +6,7 @@ import asyncio
 import gc
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,16 @@ from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
 from zeta.tui import composer, paste_runtime
 from zeta.tui.app import TUIApp, create_app
+
+
+async def _create_app_released(args) -> TUIApp:
+    """Build the app off the event loop in a private thread that is joined before return.
+
+    asyncio.to_thread's shared pool worker can still hold the result for a moment
+    after the await returns, which keeps a closed app alive in no-gc reference checks.
+    """
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return await asyncio.get_running_loop().run_in_executor(executor, create_app, args)
 
 
 @pytest.fixture
@@ -513,7 +524,7 @@ async def test_closed_tui_drops_callbacks_without_gc(
 
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    app = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
+    app = await _create_app_released(build_parser().parse_args(["--provider", "codex"]))
     app._snapshots()
     loop = app.loop
     reference = weakref.ref(app)
@@ -545,7 +556,7 @@ async def test_closed_tui_freed_while_update_notice_publishes(
 
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    app = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
+    app = await _create_app_released(build_parser().parse_args(["--provider", "codex"]))
     app._snapshots()
     loop = app.loop
     monitor = update_notice.process_update_monitor(zeta.__file__ or "")
@@ -576,7 +587,7 @@ async def test_closed_tui_freed_while_update_notice_observer_waits(
 
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    app = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
+    app = await _create_app_released(build_parser().parse_args(["--provider", "codex"]))
     app._snapshots()
     loop = app.loop
     monitor = update_notice.process_update_monitor(zeta.__file__ or "")
@@ -610,7 +621,7 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
 
     monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    app = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
+    app = await _create_app_released(build_parser().parse_args(["--provider", "codex"]))
     loop = app.loop
     session = app._make_session()
     app._active_session = session
@@ -621,22 +632,23 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
     def stage(*args: object, **kwargs: object) -> Path:
         del args, kwargs
         entered.set()
-        release.wait()
+        release.wait(10)
         staged.write_bytes(b"image")
         return staged
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
     monkeypatch.setattr(composer, "paste_image", stage)
     app._paste_from_keybinding(SimpleNamespace(current_buffer=session.default_buffer))
-    while not entered.is_set():
-        await asyncio.sleep(0)
+    async with asyncio.timeout(10):
+        while not entered.is_set():
+            await asyncio.sleep(0)
     pending = tuple(app._paste_runtime.tasks)
     closing = asyncio.create_task(app.close())
     await asyncio.sleep(0)
     waited = not closing.done()
     if waited:
         release.set()
-        await closing
+        await asyncio.wait_for(closing, 10)
     reference = weakref.ref(app)
     del app
 
@@ -645,6 +657,6 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
         assert reference() is None
     finally:
         release.set()
-        await asyncio.gather(*pending, return_exceptions=True)
-        await closing
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 10)
+        await asyncio.wait_for(closing, 10)
     SessionManager(tmp_path / "home").delete(loop.store.session_id)
