@@ -938,6 +938,19 @@ class AgentCard:
         return self._expanded_render() if self._expanded else self._progress()
 
 
+def is_background_agent_start(event: StreamEvent) -> bool:
+    """Return whether a tool result is the agent tool's background start."""
+
+    call = event.tool_call
+    result = event.tool_result
+    return (
+        call is not None
+        and call.name.casefold() == "agent"
+        and result is not None
+        and (result.structured_content or {}).get("status") == "running"
+    )
+
+
 def render_agent_progress(
     call: ToolCall,
     content: str,
