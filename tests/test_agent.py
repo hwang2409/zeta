@@ -18710,6 +18710,8 @@ async def test_immediate_reminder_counts_toward_nudge_limit(
         run_consumer_module._IDLE_NUDGE_PROMPT,
         run_consumer_module._IDLE_NUDGE_PROMPT,
     ]
+    # waiting is not a reason to wake the parent: the nudge must not ask for ask_parent
+    assert "ask_parent" not in prompts[2]
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(run, what="join idle child")

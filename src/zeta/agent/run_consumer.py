@@ -38,7 +38,7 @@ _IMMEDIATE_FINISH_REMINDER = (
 )
 _IDLE_NUDGE_PROMPT = (
     "you have been idle for 10 minutes. call `finish` if the contract is complete, "
-    "call `ask_parent` if you are waiting on a decision, or continue the work."
+    "or continue the work."
 )
 
 
