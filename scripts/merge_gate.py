@@ -94,6 +94,7 @@ RECEIPT_STATES = ("merging", "verifying", "green", "red")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
+SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
 NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted runner took the job
 # Main-push-only aggregate (ci-py312.yml) of the Python 3.12 shards (ZETA-70).
 # Not required, but a red one is the merging lane's.
@@ -451,7 +452,8 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
     (a PR head counts as the tip), and whether its verifier's receipt marks the rerun as done. Rule order is fixed:
     0. run unreadable: "red" (never hide a test failure)
     1. run not completed: "wait" (the aggregate check finishes about 1 s before the run, or a rerun runs)
-    2. a shard failed, or the jobs are unreadable: "red", always; never rerun, never "no result"
+    2. a shard failed or timed out (a hang), or the jobs are unreadable: "red", always; never rerun, never
+       "no result"
     3. every shard succeeded: "green" (a rerun's run is green before GitHub lists its new check)
     4. no shard failed, one did not finish:
        a. attempt 1, a shard no runner took, at the tip: "rerun" once; "wait" once the receipt marks it
@@ -464,7 +466,7 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
         return "red"
     if run.get("status") != "completed":
         return "wait"
-    if shards is None or any(job["conclusion"] == "failure" for job in shards):
+    if shards is None or any(job["conclusion"] in SHARD_RED for job in shards):
         return "red"
     if shards and all(job["conclusion"] == "success" for job in shards):
         return "green"
@@ -489,13 +491,12 @@ def macos_verdict(gate: Gate, sha: str, check: dict | None, reran: bool = False)
         return {"success": "green", "pending": "wait", "missing": "wait"}.get(state, "red no tests")
     run_number = run_id(check)
     run_status, run = gate.api(f"actions/runs/{run_number}") if run_number else (0, None)
-    status, body = gate.api(f"actions/runs/{run_number}/jobs?per_page=100") if run_number else (0, None)
-    jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
+    jobs = shard_jobs(gate, check)
     shards = [
         {"conclusion": job.get("conclusion"),
          "not_acquired": job.get("conclusion") == "cancelled" and not_acquired(gate, job.get("id"))}
-        for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)
-    ] if isinstance(jobs, list) else None
+        for job in jobs
+    ] if jobs is not None else None
     run = run if run_status == 200 and isinstance(run, dict) else None
     return macos_decision(run, shards, not later_main(gate, sha), reran)
 
@@ -544,7 +545,8 @@ def macos_result(gate: Gate, sha: str, runs: dict[str, dict], reran: bool) -> tu
         if not has_macos(commit_runs) or (commit != sha and outcome(check) == "cancelled"):
             return None
         result = macos_verdict(gate, commit, check, reran and commit == sha)
-        return None if result == "no result" else result
+        # a later commit's red with no test run is its own receipt's red, not a result for the code it covers
+        return None if result == "no result" or (commit != sha and result == "red no tests") else result
 
     commit, commit_runs, result = first_result(gate, sha, runs, verdict)
     return commit, commit_runs.get(MACOS_CHECK), result
@@ -643,15 +645,14 @@ def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
     return None
 
 
-def failed_shards(gate: Gate, check: dict) -> list[dict] | None:
-    """The macOS shard jobs of check's run that failed; None when the jobs are unreadable."""
-    match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
-    status, body = gate.api(f"actions/runs/{match.group(1)}/jobs?per_page=100") if match else (0, None)
+def shard_jobs(gate: Gate, check: dict | None) -> list[dict] | None:
+    """The macOS shard jobs of check's run; None when the run or its jobs are unreadable."""
+    run_number = run_id(check)
+    status, body = gate.api(f"actions/runs/{run_number}/jobs?per_page=100") if run_number else (0, None)
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list):
         return None
-    return [job for job in jobs if isinstance(job, dict) and job.get("conclusion") == "failure"
-            and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)]
+    return [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)]
 
 
 def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
@@ -662,7 +663,7 @@ def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
 def failing_tests(gate: Gate, check: dict) -> set[str]:
     """Test files named by `FAILED tests/...` lines in the failed macOS shard logs; empty when unreadable."""
     files: set[str] = set()
-    for job in failed_shards(gate, check) or []:
+    for job in [job for job in shard_jobs(gate, check) or [] if job.get("conclusion") in SHARD_RED]:
         # gh refuses to print a log with terminal escape sequences without this flag (gh 2.106)
         proc = gate.command(["gh", "api", "--allow-escape-sequences", f"{REPO}/actions/jobs/{job.get('id')}/logs"])
         if proc.returncode:

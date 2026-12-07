@@ -1129,6 +1129,7 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
     ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
     ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
     ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
+    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
      True, "green"),
     ("4a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
@@ -1196,6 +1197,13 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "failure", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
     ("covered by a failed shard in a replaced rerun is red", ["success", None, None, "not acquired", None], 1,
      REPLACED, "failure", False, 6, {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    # a later rerun that found no runner again ran no test: its own receipt is red, the code it covers is not
+    ("not acquired again on the rerun is red on its own receipt", ["success", None, None, "not acquired", None], 3,
+     USED, "success", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
+    ("covered skips a later red with no tests", ["success", None, None, "not acquired", "success"], 1, USED,
+     "success", False, 0, {"macos_covered_by": 4}),
+    ("covered by only a red with no tests waits", ["success", None, None, "not acquired", None], 1, USED,
+     "success", False, 5, {}),
     ("not acquired at the tip is rerun once", ["success", None, None, None, "not acquired"], 4, FRESH, "success",
      False, 5, {"macos_rerun": 4}),
 ])
