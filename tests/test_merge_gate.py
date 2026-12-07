@@ -25,11 +25,13 @@ MAC = "pytest (macos-latest)"
 PY312 = "pytest (ubuntu-latest)"  # main only, not required
 
 FAKE_GH = """\
-import fcntl, fnmatch, json, os, sys, time
+import fcntl, fnmatch, json, os, re, sys, time
 scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
 args = sys.argv[1:]
 if args[:2] == ["api", "--include"]:
-    key = args[3] + " " + args[4].removeprefix("repos/{owner}/{repo}/").split("?")[0]
+    path = args[4].removeprefix("repos/{owner}/{repo}/")
+    # a workflow-run listing is per commit only in its query; every other key drops the query
+    key = args[3] + " " + (path if path.startswith("actions/runs?") else path.split("?")[0])
 elif args[0] == "api":  # a raw read such as a job log; real gh refuses a log with escapes without the flag
     if args[1] != "--allow-escape-sequences":
         sys.exit("the response contains terminal escape sequences; pass --allow-escape-sequences")
@@ -59,6 +61,11 @@ with open(scenario_path + ".lock", "a") as lock:
     number = key.removeprefix("GET pulls/")
     if number.isdigit() and "merged " + number in counts and isinstance(reply.get("body"), dict):
         reply = {**reply, "body": {**reply["body"], "merged": True, "merge_commit_sha": counts["merged " + number]}}
+    # like github, an event= query lists only the runs of that event
+    event = re.search(r"[?&]event=([a-z_]+)", key)
+    if event and isinstance(reply.get("body"), dict) and "workflow_runs" in reply["body"]:
+        kept = [run for run in reply["body"]["workflow_runs"] if run.get("event", "push") == event[1]]
+        reply = {**reply, "body": {**reply["body"], "workflow_runs": kept}}
     json.dump(counts, open(counts_path, "w"))
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
@@ -1127,6 +1134,7 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
     ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
     ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
     ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
+    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
      True, "green"),
     ("4a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
@@ -1194,6 +1202,13 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "failure", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
     ("covered by a failed shard in a replaced rerun is red", ["success", None, None, "not acquired", None], 1,
      REPLACED, "failure", False, 6, {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    # a later rerun that found no runner again ran no test: its own receipt is red, the code it covers is not
+    ("not acquired again on the rerun is red on its own receipt", ["success", None, None, "not acquired", None], 3,
+     USED, "success", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
+    ("covered skips a later red with no tests", ["success", None, None, "not acquired", "success"], 1, USED,
+     "success", False, 0, {"macos_covered_by": 4}),
+    ("covered by only a red with no tests waits", ["success", None, None, "not acquired", None], 1, USED,
+     "success", False, 5, {}),
     ("not acquired at the tip is rerun once", ["success", None, None, None, "not acquired"], 4, FRESH, "success",
      False, 5, {"macos_rerun": 4}),
 ])
@@ -1234,6 +1249,93 @@ def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
     got, output = gate.run("verify", commits[1], "--deadline-min", "0.02")
     assert got == 0 and gate.receipt(commits[1])["macos_covered_by"] == commits[3], output
     assert not [call for call in gate.calls() if call["key"].startswith("rerun")]
+
+
+def wf(status: str, conclusion: str | None, age: float = 0, jobs: int | None = 0) -> dict:
+    return {"status": status, "conclusion": conclusion, "age": age, "jobs": jobs}
+
+
+LONG = 21 * 60  # past the 20 min a workflow run gets to start its jobs
+
+
+@pytest.mark.parametrize("case, runs, landed_age, expected", [
+    ("1 a run with jobs decides, even red", [wf("completed", "failure", jobs=3)], LONG, "own"),
+    ("1 a cancelled run with jobs decides", [wf("startup_failure", "startup_failure"),
+                                             wf("completed", "cancelled", jobs=2)], LONG, "own"),
+    ("1 unreadable jobs never cover", [wf("completed", "success", jobs=None)], LONG, "own"),
+    ("1 a queued run with jobs decides", [wf("queued", None, LONG, jobs=1)], LONG, "own"),
+    ("2 no run yet", [], 60, "wait"),
+    ("2 no run 20 min after landing", [], LONG, "none"),
+    ("3 every run startup_failure", [wf("completed", "startup_failure")] * 2, 60, "none"),
+    ("3 completed with no jobs", [wf("completed", "cancelled")], 60, "none"),
+    ("3 queued with no jobs over 20 min", [wf("queued", None, LONG)], LONG, "none"),
+    ("3 the ca4a475c3 mix", [wf("completed", "startup_failure"), wf("queued", None, 105 * 60)], LONG, "none"),
+    ("4 queued with no jobs under 20 min", [wf("queued", None, 60)], LONG, "wait"),
+    ("4 one run may still start", [wf("completed", "startup_failure"), wf("queued", None, 60)], LONG, "wait"),
+])
+def test_own_result_applies_its_rules_in_order(case: str, runs: list, landed_age: float, expected: str) -> None:
+    assert load_gate_module().own_result(runs, landed_age) == expected
+
+
+def listed(workflow: str, run: int, status: str, conclusion: str | None, age: float = 0, event: str = "push",
+           created_age: float | None = None) -> dict:
+    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago)."""
+    def stamp(seconds: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds))
+
+    return {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
+            "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
+
+
+STARTUP = [listed("CI", 601, "completed", "startup_failure"), listed("CI py3.12", 602, "completed", "startup_failure")]
+MAC_ONLY = runs_reply((MAC, "completed", "success"))
+
+
+@pytest.mark.parametrize("case, own_checks, own_runs, later, code, covered_by", [
+    # verify c1 (#21); later lists the check runs of c2 and c3
+    ("startup_failure runs, later green covers", MAC_ONLY, STARTUP, [GREEN, GREEN], 0, 1),
+    ("zero-job queued over 20 min is covered", MAC_ONLY,
+     [listed("CI", 601, "queued", None, LONG), STARTUP[1]], [GREEN, GREEN], 0, 1),
+    ("zero-job queued under 20 min waits", MAC_ONLY,
+     [listed("CI", 601, "queued", None, 60), STARTUP[1]], [GREEN, GREEN], 5, None),
+    ("later red never covers, a further green does", MAC_ONLY, STARTUP,
+     [runs_reply(*[(name, "completed", "failure") for name in [*REQUIRED, PY312]]), GREEN], 0, 2),
+    ("no later green yet waits", MAC_ONLY, STARTUP, [MAC_ONLY, MAC_ONLY], 5, None),
+    ("own red run with jobs stays red", runs_reply(("ruff", "completed", "failure"), (MAC, "completed", "success"),
+                                                   (PY312, "completed", "success")),
+     [listed("CI", 601, "completed", "failure")], [GREEN, GREEN], 6, None),
+    # a check present on c1 is its own result: a later green never replaces it, and a dispatched run is own
+    ("own red from a dispatched run is never covered", runs_reply(
+        ("ruff", "completed", "failure"), (MAC, "completed", "success"), (PY312, "completed", "success")),
+     [*STARTUP, listed("CI", 601, "completed", "failure", event="workflow_dispatch")], [GREEN, GREEN], 6, None),
+    ("re-queued attempt with no jobs under 20 min since its start waits", MAC_ONLY,
+     [listed("CI", 601, "queued", None, 60, created_age=105 * 60), STARTUP[1]], [GREEN, GREEN], 5, None),
+    # the later green fills only the missing checks: ruff stays red
+    ("own red with no own run left is never replaced by a later green", runs_reply(
+        ("ruff", "completed", "failure"), (MAC, "completed", "success")),
+     [*STARTUP, listed("CI", 603, "queued", None, LONG)], [GREEN, GREEN], 6, 1),
+])
+def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
+    gate: Harness, case: str, own_checks: dict, own_runs: list, later: list, code: int, covered_by: int | None,
+) -> None:
+    commits = [land(gate, 21 + index) for index in range(3)]
+    gate.set(f"GET commits/{commits[0]}/check-runs", own_checks)
+    for sha, reply in zip(commits[1:], later):
+        gate.set(f"GET commits/{sha}/check-runs", reply)
+    gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": own_runs}})
+    gate.set("GET actions/runs/601/jobs", {"body": {"total_count": 2 if code == 6 else 0}})
+    gate.set("GET actions/runs/602/jobs", {"body": {"total_count": 0}})
+    gate.set("GET actions/runs/603/jobs", {"body": {"total_count": 0}})
+    put_receipt(gate, commits[0], "verifying", 21)
+    got, output = gate.run("verify", commits[0], "--deadline-min", "0.02")
+    receipt = gate.receipt(commits[0])
+    assert got == code, output
+    assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
+    if covered_by is None:
+        assert "checks_covered_by" not in receipt, receipt
+    else:
+        assert receipt["checks_covered_by"] == {"CI": commits[covered_by], "CI py3.12": commits[covered_by]}, receipt
+        assert f"CI from {commits[covered_by][:12]}" in output, output
 
 
 @pytest.mark.parametrize("case, macs, action, code, rng", [
