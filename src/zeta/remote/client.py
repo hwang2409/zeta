@@ -150,6 +150,7 @@ class RemoteSessionClient:
     ) -> None:
         decoder = BoundedLineDecoder()
         diagnostics = bytearray()
+        ending = "disconnected"
         try:
             while True:
                 item = await queue.get()
@@ -166,6 +167,9 @@ class RemoteSessionClient:
                 else:
                     for line in decoder.feed(item.data):
                         for event in decode_line(line):
+                            if isinstance(event, str):
+                                ending = event
+                                continue
                             if events.qsize() == _EVENT_BACKLOG:
                                 # One history frame can fill the backlog before a ready view runs.
                                 await asyncio.sleep(0)
@@ -175,7 +179,7 @@ class RemoteSessionClient:
         except Exception as exc:  # noqa: BLE001 - every failure must end the view with a visible reason
             events.put_nowait("fatal: " + (str(exc) or type(exc).__name__))
         else:
-            events.put_nowait("disconnected")
+            events.put_nowait(ending)
         finally:
             if self._queue is queue: self._queue = None
             await transport.close_async()
