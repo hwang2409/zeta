@@ -139,9 +139,8 @@ async def test_cancel_while_the_append_is_in_flight(
 async def test_cancel_while_an_ask_request_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The approval request row is underway when the asking task is
-    # canceled. A request that was published (on_pending ran) belongs to the
-    # caller's abort path; one that was never published must not stay open.
+    # The approval request row is underway when the asking task is canceled:
+    # the request was never published, so it is aborted at once.
     store = ConversationStore(tmp_path, session_id=SESSION, cwd=tmp_path)
     store.bind_owner_thread()
     policy = ApprovalPolicy(store=store)
@@ -168,14 +167,10 @@ async def test_cancel_while_an_ask_request_is_written(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
         decision = await store.approval_resolution(call.id)
-        if published:
-            # The caller (tool dispatch) aborts what it saw published.
-            assert decision is None
-            assert policy.abort(call.id)
-        else:
-            assert decision is not None and decision["decision"] == "abort"
+        assert published == []
+        assert decision is not None and decision["decision"] == "abort"
     finally:
         held.release.set()
-    store.close()
+        store.close()
     # The receipt for the synthetic call is the dispatcher's, not tested here.
     _assert_no_open_approval(tmp_path, paired=False)

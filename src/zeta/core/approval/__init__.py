@@ -1419,7 +1419,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     )
                     if task_is_cancelling():
                         # Canceled during the write: nobody saw this request yet.
-                        store.resolve_approval(request_id, "abort", reason="turn_canceled")
+                        if not store.closed:
+                            store.resolve_approval(request_id, "abort", reason="turn_canceled")
                         raise asyncio.CancelledError
                 else:
                     self._ephemeral[request_id] = (request, None)
