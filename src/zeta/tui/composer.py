@@ -50,6 +50,7 @@ from ._attachments import (
     paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
+from .checkpoints import StoredRowEcho
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,
@@ -890,7 +891,7 @@ class SubmissionMixin:
         elif output.startswith("[Image #"):
             self._insert_paste_token(output)
         elif output:
-            self._print_system(output)
+            self._print_system(output, echo=isinstance(output, StoredRowEcho))
 
     @property
     def _preprocessing_tasks(self) -> dict[int, asyncio.Task[Any]]:

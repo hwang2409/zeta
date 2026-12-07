@@ -160,6 +160,13 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
+class StoredRowEcho(str):
+    """A slash result that repeats the row its command just stored.
+
+    It prints as an echo, not a notice: a reload shows the stored row instead.
+    """
+
+
 class CheckpointTranscriptMixin:
     """Add checkpoint commands and active-branch transcript rebuilding."""
 
@@ -206,11 +213,11 @@ class CheckpointTranscriptMixin:
                 checkpoint_entry_id=entry.id,
             )
         except (WorkspaceSnapshotError, OSError) as exc:
-            return (
+            return StoredRowEcho(
                 f"checkpoint '{label}' at seq {entry.seq} "
                 f"(workspace snapshot skipped: {exc})"
             )
-        return _format_checkpoint_result(entry.seq, label, snapshot)
+        return StoredRowEcho(_format_checkpoint_result(entry.seq, label, snapshot))
 
     async def slash_compact(self) -> str:
         """Force one compaction through the context assembler."""
@@ -232,7 +239,7 @@ class CheckpointTranscriptMixin:
         if after == before:
             return "compact: nothing to compact"
         marker = self.loop.store.latest_compaction_marker()
-        return (
+        return StoredRowEcho(
             "compacted entries "
             f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
             f"tokens after: {context.token_count}"

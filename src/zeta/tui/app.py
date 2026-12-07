@@ -1277,16 +1277,22 @@ class TUIApp(
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
 
-    def _print_notice(self, renderable: RenderableType | None) -> None:
+    def _print_notice(
+        self, renderable: RenderableType | None, *, blank_before: bool | None = False
+    ) -> None:
         """Print a row the store never holds: the one path for every notice.
 
         Paging keeps a notice next to the stored row it follows. Other prints echo
         rows the store writes, and a reload shows those stored rows instead.
+        ``blank_before=None`` prints the row raw, with no unit spacing.
         """
 
         self._printing_notice = True
         try:
-            self._print_unit(renderable)
+            if blank_before is None:
+                self._print(renderable)
+            else:
+                self._print_unit(renderable, blank_before=blank_before)
         finally:
             self._printing_notice = False
 
@@ -1319,8 +1325,9 @@ class TUIApp(
             except (OSError, RuntimeError) as exc: return f"project instructions editor error: {exc} ({path})"
             return (f"project instructions editor error: exited with status {status} ({path})" if status else f"project instructions: {path} (applies to new and resumed sessions)")
         return run()
-    def _print_system(self, output: str) -> None:
-        self._print_notice(
+    def _print_system(self, output: str, *, echo: bool = False) -> None:
+        """``echo``: the row repeats one the store just wrote; a reload shows that row."""
+        (self._print_unit if echo else self._print_notice)(
             Text(
                 f"system · {output}",
                 style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,

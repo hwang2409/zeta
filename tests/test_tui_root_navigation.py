@@ -44,9 +44,12 @@ from zeta.accounts.usage import UsageState
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
+    ErrorInfo,
     Message,
     MessageOrigin,
     MessageRole,
+    StreamEvent,
+    StreamEventType,
     TextContent,
     ToolCall,
     ToolResult,
@@ -2347,6 +2350,85 @@ async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: R
         assert driver.top().strip() == "system · top notice", (
             f"the older load moved the view off the notice:\n{driver.screen()}"
         )
+
+
+@pytest.mark.asyncio
+async def test_background_and_remote_notices_come_back_in_place_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        app._handle_background_notice("zz background notice")
+        app._handle_background_event(
+            StreamEvent(StreamEventType.ERROR, error=ErrorInfo("backend_error", "zz background error"))
+        )
+        app._print_on_screen("zz remote notice")
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        lines = _lines(driver)
+        for notice in ("zz background notice", "zz background error", "system · zz remote notice"):
+            shown = [index for index, line in enumerate(lines) if notice in line]
+            assert len(shown) == 1, f"{notice!r} shown {len(shown)} times after the reload:\n{driver.screen()}"
+            assert lines.index("livemark 1") < shown[0] < lines.index("livemark 2"), (
+                f"{notice!r} is not under its row:\n{driver.screen()}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(80))
+        await driver.until(lambda: "livemark 79" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        for _press in range(20):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if driver.top().strip().startswith("livemark ") and "livemark 79" not in driver.screen():
+                break
+        else:
+            raise AssertionError(f"PageUp never left the tail:\n{driver.screen()}")
+        top = driver.top().strip()
+        # A reset reload (theme change) repaints from stored rows while the view
+        # top is a row printed live: the view stays on that row.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert driver.top().strip() == top, f"the reload moved the view off {top!r}:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_result_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        await driver.send("/checkpoint zzck" + ENTER)
+        await driver.until(lambda: "checkpoint 'zzck'" in driver.screen(), what="the checkpoint")
+        await driver.settle("idle after /checkpoint")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        # The result echoes the stored checkpoint row; the reload shows that row only.
+        shown = [line for line in _lines(driver) if "checkpoint 'zzck'" in line]
+        assert len(shown) == 1, f"the checkpoint shows {shown} after the reload:\n{driver.screen()}"
+
+
+def test_kept_notices_hold_the_newest_128_rows_and_1_mib() -> None:
+    pager = PagedTranscriptHistory(_RowPages())
+    for row in range(200):
+        pager.append_notice(f"n{row}", after="e1", position=1)
+    assert [unit.value for _after, unit, _size in pager._notices] == [
+        f"n{row}" for row in range(72, 200)
+    ]
+    assert pager._notice_bytes == sum(size for *_, size in pager._notices)
+    big = "x" * (400 * 1024)
+    for _row in range(3):
+        pager.append_notice(big, after="e1", position=1)
+    assert [unit.value for _after, unit, _size in pager._notices] == [big, big]
+    assert pager._notice_bytes == 2 * len(big)
 
 
 @pytest.mark.asyncio
