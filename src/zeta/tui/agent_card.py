@@ -7,7 +7,6 @@ import inspect
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import replace
 from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any
@@ -122,13 +121,12 @@ async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[
     return (page, await source.page(page.newer, direction="newer"))
 
 class AgentTranscriptControl(UIControl):
-    """Render the shared pager for the focused child view."""
+    """Select the retained root pager or the reusable child pager."""
     def __init__(self, history_pager: Any = None) -> None:
         from .transcript import TranscriptPresenter, TranscriptWidget
         from .transcript.paged_history import PagedTranscriptHistory
-        self._history_pager = (
-            history_pager if history_pager is not None else PagedTranscriptHistory(None)
-        )
+        self._root_pager = history_pager
+        self._child_pager = PagedTranscriptHistory(None)
         self.transcript = TranscriptWidget(max_lines=None)
         self.presenter = TranscriptPresenter(
             self.transcript,
@@ -167,12 +165,13 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path: Callable[[int], None] | None = None
         self._finish_path: Callable[[int], None] | None = None
         self._render_active: Callable[[], None] | None = None
-        self._root_endpoint: Callable[[], str | None] | None = None
         self._invalidate: Callable[[], None] | None = None
         self.on_history_edge: Callable[[str], None] | None = None
     @property
     def history_pager(self) -> Any:
-        return self._history_pager
+        if self._root_pager is not None and self._path in (None, self._root_path):
+            return self._root_pager
+        return self._child_pager
 
     @property
     def loading_path(self) -> Path | None:
@@ -208,7 +207,6 @@ class AgentTranscriptControl(UIControl):
         rollback_path: Callable[[int], None],
         finish_path: Callable[[int], None],
         render_active: Callable[[], None],
-        root_endpoint: Callable[[], str | None],
         invalidate: Callable[[], None],
     ) -> None:
         self._root_path = root_path
@@ -224,7 +222,6 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path = rollback_path
         self._finish_path = finish_path
         self._render_active = render_active
-        self._root_endpoint = root_endpoint
         self._invalidate = invalidate
     def start_search(
         self,
@@ -238,7 +235,7 @@ class AgentTranscriptControl(UIControl):
         if self.search_task is not None:
             self.search_task.cancel()
         async def reveal_match() -> None:
-            matches = await self._history_pager.search(query) if query else ()
+            matches = await self.history_pager.search(query) if query else ()
             if not transcript.finder_active:
                 return
             if not matches:
@@ -249,12 +246,12 @@ class AgentTranscriptControl(UIControl):
             target = matches[0]
             resident = {
                 unit.entry_id
-                for page in self._history_pager.pages
+                for page in self.history_pager.pages
                 for unit in page.units
             }
             if (
                 target.entry_id not in resident
-                and not (await self._history_pager.reveal(target.entry_id)).segments
+                and not (await self.history_pager.reveal(target.entry_id)).segments
             ):
                 # A later reveal or reset owns the view now.
                 return
@@ -279,7 +276,7 @@ class AgentTranscriptControl(UIControl):
         async def reveal() -> None:
             # n/N run after the finder closed; the search itself must still be shown.
             if (
-                not (await self._history_pager.reveal(target.entry_id)).segments
+                not (await self.history_pager.reveal(target.entry_id)).segments
                 or not transcript.search_active
             ):
                 return
@@ -314,7 +311,7 @@ class AgentTranscriptControl(UIControl):
         if self._render_active is not None:
             self._render_active()
         else:
-            self.render_pages(self._history_pager.pages)
+            self.render_pages(self.history_pager.pages)
 
     def _active_transcript(self) -> Any:
         return self._root_transcript if self._path == self._root_path else self.transcript
@@ -342,14 +339,14 @@ class AgentTranscriptControl(UIControl):
             anchor = self.transcript.durable_scroll_anchor
             follow_tail = self.transcript.follow_tail
             latest = await source.page(None, direction="older")
-            resident = self._history_pager.pages
+            resident = self.history_pager.pages
             newest = resident[-1] if resident else None
             # A scrolled window above the tail stays as is: its rows are durable,
             # newer paging reaches appends, and stale cursors reset in load().
             stale = newest is None or (
                 latest.repair_generation != newest.repair_generation
                 or (
-                    not self._history_pager.can_load_newer
+                    not self.history_pager.can_load_newer
                     and latest.endpoint_id != newest.endpoint_id
                 )
             )
@@ -429,7 +426,7 @@ class AgentTranscriptControl(UIControl):
             self.search_task.cancel()
             tasks.append(self.search_task)
         self.search_task = None
-        tasks.extend(self._history_pager.cancel_pending())
+        tasks.extend(self.history_pager.cancel_pending())
         if self._prompt_history is not None:
             tasks.extend(self._prompt_history.cancel_pending())
         return tuple(dict.fromkeys(tasks))
@@ -499,11 +496,11 @@ class AgentTranscriptControl(UIControl):
         restore a place the same way (ux r5 M7).
         """
 
-        self._history_pager.reset(endpoint_id=endpoint)
+        self.history_pager.reset(endpoint_id=endpoint)
         for index, page in enumerate(pages):
-            self._history_pager.adopt(page, direction="newer" if index else "older")
+            self.history_pager.adopt(page, direction="newer" if index else "older")
         if anchor is not None:
-            self._history_pager.set_anchor(*anchor)
+            self.history_pager.set_anchor(*anchor)
         self._render_resident()
         transcript = self._active_transcript()
         if anchor is not None and transcript is not None:
@@ -542,40 +539,21 @@ class AgentTranscriptControl(UIControl):
                 return
 
             state = self._saved_view(path)
-            if path == self._root_path:
-                prepared_source = self._root_source
-            else:
+            returning_root = path == self._root_path
+            anchor = state.anchor if state is not None else None
+            prepared_pages: tuple[Any, ...] = ()
+            if not returning_root:
                 worker = asyncio.create_task(asyncio.to_thread(ChildLogHistorySource, path))
                 try:
                     prepared_source = await asyncio.shield(worker)
                 except asyncio.CancelledError:
                     prepared_source = await worker
-                    await prepared_source.close()
                     raise
+                prepared_pages = await _anchored_pages(prepared_source, anchor)
             if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None:
                     await prepared_source.close()
                 return
-
-            prepared_pages: tuple[Any, ...] = ()
-            if prepared_source is not None:
-                prepared_pages = await _anchored_pages(
-                    prepared_source, state.anchor if state is not None else None
-                )
-            if generation != self._activation_generation:
-                if prepared_source not in {None, self._root_source}:
-                    await prepared_source.close()
-                return
-            endpoint = (
-                self._root_endpoint()
-                if prepared_source is self._root_source and self._root_endpoint
-                else None
-            )
-            if prepared_pages and endpoint is not None and not prepared_pages[0].endpoint_id:
-                prepared_pages = (
-                    replace(prepared_pages[0], endpoint_id=endpoint),
-                    *prepared_pages[1:],
-                )
 
             committed = (
                 self._commit_path(path, prepared_navigation, generation)
@@ -583,27 +561,29 @@ class AgentTranscriptControl(UIControl):
                 else True
             )
             if not committed:
-                if prepared_source not in {None, self._root_source}:
+                if prepared_source is not None:
                     await prepared_source.close()
                 return
 
             previous = self._source
-            previous_path = self._path
-            if previous_path == self._root_path and self._root_transcript is not None:
-                self._root_transcript.clear()
-            elif previous_path is not None:
+            if previous is not None:
                 self.presenter.clear()
                 self._tool_calls.clear()
+                self._live_text = ""
+                self._live_unit = None
 
             self._path = path
-            self._source = None if prepared_source is self._root_source else prepared_source
+            self._source = prepared_source
             self._source_revision = None
-            self._history_pager.source = prepared_source
-            anchor = state.anchor if state is not None else None
-            self.show_pages(prepared_pages, anchor, endpoint=endpoint)
+            self._child_pager.source = prepared_source
+            if returning_root:
+                self._child_pager.reset()
+            else:
+                self.show_pages(prepared_pages, anchor)
             restored = state or _InactiveViewState(None, "", 0, None, None, "", 0)
             if self._prompt_history is not None:
-                self._prompt_history.bind(path, prepared_source, endpoint)
+                pager = self.history_pager
+                self._prompt_history.bind(path, pager.source, pager.endpoint_id)
                 self._prompt_history.restore_navigation(
                     restored.prompt_cursor,
                     restored.prompt_text,
@@ -629,7 +609,7 @@ class AgentTranscriptControl(UIControl):
             if transcript is not None and restored.finder_query:
                 transcript.open_finder()
                 transcript.finder_set_query(restored.finder_query)
-            if anchor is not None and transcript is not None:
+            if not returning_root and anchor is not None and transcript is not None:
                 self._restore_anchor(transcript, anchor)
                 asyncio.get_running_loop().call_soon(
                     self._restore_anchor, transcript, anchor
@@ -644,20 +624,20 @@ class AgentTranscriptControl(UIControl):
         except asyncio.CancelledError:
             if committed and self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             raise
         except (ConversationIntegrityError, OSError, SessionError, ValueError):
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             if self._invalidate is not None:
                 self._invalidate()
         except Exception:
             if self._rollback_path is not None:
                 self._rollback_path(generation)
-            if prepared_source not in {None, self._root_source, self._source}:
+            if prepared_source is not None and prepared_source is not self._source:
                 await prepared_source.close()
             raise
         finally:
@@ -726,7 +706,7 @@ class AgentTranscriptControl(UIControl):
         text = (
             live_child_text(path)
             if path is not None and path != self._root_path
-            and not self._history_pager.can_load_newer
+            and not self.history_pager.can_load_newer
             else ""
         )
         if text == self._live_text:
@@ -782,9 +762,9 @@ class AgentTranscriptControl(UIControl):
         self._rollback_path = None
         self._finish_path = None
         self._render_active = None
-        self._root_endpoint = None
         self._invalidate = None
         self.on_history_edge = None
+        await self._child_pager.close()
         source, self._source = self._source, None
         try:
             if source is not None:

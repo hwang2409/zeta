@@ -331,9 +331,7 @@ class TurnConsumerMixin:
                                     retry_message=retry_message,
                                 )
                             else:
-                                self._print_event_row(
-                                    event, rendered, in_turn=True, blank_before=None
-                                )
+                                self._print_event_row(event, rendered, blank_before=None)
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
                     self._invalidate_prompt()
@@ -387,14 +385,7 @@ class TurnConsumerMixin:
             return False, None
         visible = projected is not NotificationDisposition.SUPPRESSED
         if visible:
-            # Not in_turn: the receipt owner holds every notification row during a child view.
-            self._print_event_row(
-                event,
-                projected,
-                in_turn=False,
-                blank_before=blank_before,
-                receipt_id=notification_id if isinstance(notification_id, str) else None,
-            )
+            self._print_event_row(event, projected, blank_before=blank_before)
         marker = self._settle_tui_notifications([notification_id]) if durable else None
         return visible, marker
 
@@ -422,7 +413,6 @@ class TurnConsumerMixin:
             self._print_event_row(
                 event,
                 rendered,
-                in_turn=True,
                 blank_before=False,
                 stored=self._failed_turn_stored(event.error),
             )
@@ -462,7 +452,7 @@ class TurnConsumerMixin:
         except Exception:
             message = "unexpected ui error"
         event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
-        self._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
+        self._print_event_row(event, render_event(event), blank_before=False)
 
 
 @dataclass(frozen=True, slots=True)

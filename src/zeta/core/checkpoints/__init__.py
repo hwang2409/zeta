@@ -303,6 +303,7 @@ class CheckpointForkMixin:
 
         with self._append_lock():
             self._load()
+            self._load_session_state_file()  # another store instance may have changed todo_dismissed
             if not self.is_turn_boundary():
                 raise ConversationIntegrityError(
                     "cannot create a checkpoint while a turn is in flight"

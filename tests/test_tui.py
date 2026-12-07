@@ -17758,10 +17758,9 @@ async def test_root_tui_paging_render_path_table(
                 )
                 assert Text.from_ansi(app._transcript.render(120)).plain.strip()
                 owner = navigation.transcript_control
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "root and child retained more than the one global page budget"
-                )
+                root_pages = owner.history_pager.descriptors
+                assert 0 < len(root_pages) <= 4
+                assert not owner._child_pager.descriptors
 
                 session.layout.focus(session.default_buffer)
                 session.app.key_processor.feed(KeyPress(Keys.Down))
@@ -17778,13 +17777,10 @@ async def test_root_tui_paging_render_path_table(
                     "returning to a child lost its parked durable anchor"
                 )
                 assert owner.history_pager.source is owner._source
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "active child retained root descriptors outside the global page budget"
-                )
-                assert not app._transcript.units, (
-                    "active child left rendered units in the inactive root widget"
-                )
+                assert 0 < len(owner.history_pager.descriptors) <= 4
+                assert app._root_pager.descriptors == root_pages
+                assert app._transcript.durable_scroll_anchor == root_anchor
+                assert app._transcript.units, "active child discarded the parked root paint"
 
                 navigation.refresh(force=True)
                 await navigation.wait_for_publication()
@@ -18530,7 +18526,7 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         rendered = Text.from_ansi(app._transcript.render(120)).plain
         assert navigation.current_path == navigation.root_path
         assert navigation._path_stack == [navigation.root_path]
-        assert navigation.transcript_control._history_pager.source is app._history_source
+        assert navigation.transcript_control.history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
 
