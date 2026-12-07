@@ -1277,7 +1277,7 @@ class TUIApp(
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
 
-    def _print_notice(self, renderable: RenderableType | None, *, blank_before: bool = False) -> None:
+    def _print_notice(self, renderable: RenderableType | None) -> None:
         """Print a row the store never holds: the one path for every notice.
 
         Paging keeps a notice next to the stored row it follows. Other prints echo
@@ -1286,7 +1286,7 @@ class TUIApp(
 
         self._printing_notice = True
         try:
-            self._print_unit(renderable, blank_before=blank_before)
+            self._print_unit(renderable)
         finally:
             self._printing_notice = False
 
