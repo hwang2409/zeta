@@ -464,7 +464,8 @@ class BackgroundAgentOwner:
 
         A failure does not stop the join: the caller closes the child-store
         leases next, so every watcher must end first. The first failure is
-        raised after the join.
+        raised after the join. A registration still stuck at the timeout is
+        not waited on; its setup is canceled and the timeout is raised.
         """
         self._setup_closed = True
         if not self._child_recovery_enabled:
@@ -474,18 +475,19 @@ class BackgroundAgentOwner:
         for owner in self._runs.values():
             owner.quiesce()
         await self.provider_recovery.close()
+        errors: list[Exception] = []
+        pending: set[asyncio.Task[Any]] = set()
         # asyncio.wait never propagates shutdown cancellation into a marker commit.
         if self._registrations:
             _, pending = await asyncio.wait(
                 tuple(self._registrations), timeout=_CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
             )
             if pending:
-                raise TimeoutError("child registration did not settle at shutdown")
+                errors.append(TimeoutError("child registration did not settle at shutdown"))
         owned_setups = set(self._watchers.values())
         for setup in self._setup_tasks - owned_setups:
             setup.cancel()
         current = asyncio.current_task()
-        errors: list[Exception] = []
         remaining = {child for child, watcher in self._watchers.items() if watcher is not current}
         while remaining:
             leaves = remaining - {self._parent_ids.get(child) for child in remaining}
@@ -505,7 +507,8 @@ class BackgroundAgentOwner:
                 if watcher is not None and watcher is not current:
                     await asyncio.gather(asyncio.shield(watcher), return_exceptions=True)
             remaining -= leaves
-        await self.wait()
+        if not pending:  # wait() joins setups too, and a stuck registration holds its setup
+            await self.wait()
         if errors:
             for later in errors[1:]:
                 errors[0].add_note(f"another child suspension also failed: {later!r}")

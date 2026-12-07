@@ -40,7 +40,9 @@ next run or verify settles its receipt from the PR state.
 A cancelled required run is rerun at most twice before the merge, but a
 whole-run cancel leaves the aggregate checks skipped, which is a failure:
 exit 1 (fail-closed). On main a cancelled check is red; nothing is rerun or
-cancelled there.
+cancelled there. Before the queue, a failed PR macOS run whose shard GitHub
+cancelled as "not acquired by Runner" gets its failed jobs rerun once (attempt
+1 only), then the run requeues (exit 3).
 
 Transition interface for the old shell callers (merge-lock.sh take/renew/
 release/leave/status, same wording and exit codes): `take` is non-blocking
@@ -76,6 +78,8 @@ REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
 RECEIPT_STATES = ("merging", "verifying", "green", "red")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
+MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
+NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted runner took the job
 # Main-push-only aggregate (ci-py312.yml): the Python 3.12 shards (ZETA-70) and the main-only quarantine job.
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
@@ -414,10 +418,43 @@ def macos_precondition(gate: Gate, pr: dict) -> str | None:
     if MACOS_LABEL not in labels:
         return None
     for head in dict.fromkeys(h for h in (pr["head"]["sha"], gate.args.macos_head) if h):
-        if outcome(gate.check_runs(head).get(MACOS_CHECK)) == "success":
+        check = gate.check_runs(head).get(MACOS_CHECK)
+        if outcome(check) == "success":
             say(f"macOS green on {head[:12]}")
             return head
+        if head == pr["head"]["sha"] and outcome(check) == "failure":
+            rerun_not_acquired(gate, head, check)
     raise GateExit(REQUEUE, "macOS not green on a head with all PR changes")
+
+
+def rerun_not_acquired(gate: Gate, head: str, check: dict) -> None:
+    """Rerun the failed jobs of a PR macOS run once when GitHub found no runner for a shard."""
+    match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
+    if not match:
+        return
+    run_id = match.group(1)
+    status, run = gate.api(f"actions/runs/{run_id}")
+    # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
+    if status != 200 or not isinstance(run, dict) or run.get("status") != "completed" or run.get("run_attempt") != 1:
+        return
+    status, body = gate.api(f"actions/runs/{run_id}/jobs?per_page=100")
+    jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
+    if not isinstance(jobs, list) or not any(
+        isinstance(job, dict) and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)
+        and job.get("conclusion") == "cancelled" and not_acquired(gate, job.get("id"))
+        for job in jobs
+    ):
+        return
+    if gate.command(["gh", "run", "rerun", run_id, "--failed"]).returncode:
+        raise GateExit(REQUEUE, f"macOS shard not acquired by a runner on {head[:12]}; gh run rerun {run_id} failed")
+    say(f"macOS shard not acquired by a runner on {head[:12]}; reran failed jobs of run {run_id} (attempt 2)")
+
+
+def not_acquired(gate: Gate, job_id: object) -> bool:
+    status, notes = gate.api(f"check-runs/{job_id}/annotations")
+    return status == 200 and isinstance(notes, list) and any(
+        isinstance(note, dict) and NOT_ACQUIRED in str(note.get("message", "")) for note in notes
+    )
 
 
 def join_queue(gate: Gate) -> None:

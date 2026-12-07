@@ -136,7 +136,7 @@ async def run_prompt_toolkit(
             stack = message
         message = f"{message} (details in {log_path})"
         event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
-        app._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
+        app._print_event_row(event, render_event(event), blank_before=False)
         app._invalidate_prompt()
         _schedule_diagnostic(log_path, _error_record("ui_error", stack, app))
 

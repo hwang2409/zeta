@@ -721,14 +721,9 @@ class AgentStateMixin:
 
         if not parent_tool_call_id:
             raise ValueError("parent tool call id must be nonempty")
-        live_lifecycle = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load()
-            self._load_session_state()
-            if self._agent_lifecycle is not None and live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
-                    if field in live_lifecycle:
-                        self._agent_lifecycle[field] = live_lifecycle[field]
+            self._load_session_state_with_live_lifecycle()
             agent_type = self.agent_type()
             self._agent_parent = None
             self._agent_canceled = {
@@ -882,14 +877,11 @@ class AgentStateMixin:
         """Durably record this child's provider switch, then publish its row."""
         resolve_recorded_child_model({"model": model})
         _validate_provider_switch({"provider_switch": record})
-        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return
-            if live is not None and live.get("handle") == lifecycle.get("handle"):
-                lifecycle.update(live)  # keep live progress the writer has not saved yet
             lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
             if current_step is not None:
                 lifecycle["current_step"] = current_step
@@ -962,15 +954,12 @@ class AgentStateMixin:
             post_child_progress(self, self._agent_lifecycle)
 
     def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> None:
-        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
                 return
-            if (state, turns, current_step) == (None, None, None) and (live or self._agent_lifecycle)["state"] != "running":
+            if (state, turns, current_step) == (None, None, None) and self._agent_lifecycle["state"] != "running":
                 return  # a progress save queued behind a rest must not write the rested state
-            if live is not None:
-                self._agent_lifecycle.update(live)
             self.update_agent_lifecycle(
                 state=state, turns_used=turns,
                 current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
@@ -986,21 +975,16 @@ class AgentStateMixin:
     ) -> dict[str, Any] | None:
         if not self.child_recovery_enabled:
             raise ValueError("child recovery is unavailable at this epoch")
-        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return None
             if provider_retry is not None or retry_progress:
                 if not self.provider_recovery_enabled:
                     raise ValueError("provider recovery is unavailable at this epoch")
-                if live is not None:
-                    lifecycle.update(live)
                 _apply_provider_retry(lifecycle, None if retry_progress else provider_retry)
             elif reason is not None and lifecycle["state"] != "suspended":
-                if live is not None:
-                    lifecycle.update(live)
                 lifecycle.update(
                     state="suspended", current_step="suspended", suspended_at=(now := _now()), last_progress_at=now,
                     suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
@@ -1069,16 +1053,11 @@ class AgentStateMixin:
         }
         if not valid_killed_task_fields(killed_task_fields):
             raise ValueError("invalid killed task fields")
-        live_lifecycle = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_with_live_lifecycle()
             if self._agent_lifecycle is None:
                 return
-            if live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
-                    if field in live_lifecycle:
-                        self._agent_lifecycle[field] = live_lifecycle[field]
             if self._agent_lifecycle.get("finished_at") is not None:
                 return
             persisted_killed_task_fields = {
@@ -1246,6 +1225,18 @@ class AgentStateMixin:
             )
         )
         return tuple(transferred)
+
+    def _load_session_state_with_live_lifecycle(self) -> None:
+        """Reload session state and lifecycle, then lay this process's unsaved live lifecycle over a running one."""
+
+        self._load_session_state()
+        lifecycle = self._agent_lifecycle
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
+        if (
+            lifecycle is not None and live is not None and lifecycle.get("finished_at") is None
+            and live.get("handle") == lifecycle.get("handle")
+        ):
+            lifecycle.update(live)
 
     def _write_agent_lifecycle(self) -> None:
         """Atomically write lifecycle data without changing session state bytes."""
