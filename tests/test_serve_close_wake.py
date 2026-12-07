@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path
@@ -98,7 +99,7 @@ def _session_with_undelivered_notification(home: Path) -> str:
         provider="codex", model="stub", cwd=home, auto_project=False
     )
     try:
-        opened.store.append_agent_notification(
+        seed_completion(opened.store,
             "child:1",
             child_session_path=str(home / "child"),
             description="child",

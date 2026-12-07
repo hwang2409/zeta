@@ -17,6 +17,7 @@ from ..core.abort import AbortSignal
 from ..protocol.types import (
     StructuredToolResult,
     ToolContentBlock,
+    _validate_json_value,
     validate_tool_content_block,
 )
 from ..telemetry import SpanHandle, Telemetry
@@ -351,24 +352,6 @@ def translate_call_result(value: object) -> StructuredToolResult:
     else:
         structured_content = None
     return {"content": blocks, "isError": is_error, "structuredContent": structured_content}
-
-
-def _validate_json_value(value: object) -> None:
-    if value is None or type(value) in {str, int, bool, float}:
-        if type(value) is float and not math.isfinite(value):
-            raise ValueError("floating point values must be finite")
-        return
-    if type(value) is list:
-        for item in value:
-            _validate_json_value(item)
-        return
-    if type(value) is dict:
-        for key, item in value.items():
-            if type(key) is not str:
-                raise ValueError("object keys must be strings")
-            _validate_json_value(item)
-        return
-    raise ValueError("must contain JSON values")
 
 
 def parse_rpc_response(value: object, request_id: int) -> dict[str, object]:

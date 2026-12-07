@@ -22,6 +22,10 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import (
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
@@ -442,7 +446,7 @@ class _BlockingNotificationBackend(CompletionBackend):
 
 def _notification_app(tmp_path: Path, backend: CompletionBackend) -> TUIApp:
     store = ConversationStore(tmp_path / "sessions")
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -742,7 +746,7 @@ async def test_new_wake_after_permanent_failure_dispatches_normally(
     # test-contract: seam notification wake has no public completion future
     app._submissions.wake()
     await _await(stopped)
-    app.loop.store.append_agent_notification(
+    seed_completion(app.loop.store,
         "child-2",
         child_session_path="/tmp/child-2",
         description="child",
@@ -852,7 +856,7 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         "notification_ack"
     ) == 1
 
-    app.loop.store.append_agent_notification(
+    seed_completion(app.loop.store,
         "child-2",
         child_session_path="/tmp/child-2",
         description="child",
@@ -1722,7 +1726,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1:1",
         child_session_path="/child/one/conversation.jsonl",
         description="first",
@@ -1759,7 +1763,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
         assembler.estimate_messages(retry.messages) <= assembler.estimator_token_budget
     )
 
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:2:1",
         child_session_path="/child/two/conversation.jsonl",
         description="second",

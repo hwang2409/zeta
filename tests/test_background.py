@@ -32,6 +32,10 @@ from tests.support.fake_backend import (
     PerActorFakeBackend,
     ScriptedTurn,
 )
+from tests.support.notification_fixtures import (
+    seed_child_idle,
+    seed_completion,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import (
     _group_exists,
@@ -1624,7 +1628,7 @@ async def test_tui_presented_notification_remains_available_to_notification_wake
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "macro:shutdown",
         child_session_path="/tmp/macro.log",
         description="/matrix",
@@ -1691,7 +1695,7 @@ def test_store_replay_accepts_task_and_unknown_notification_kinds(
             "text": "done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",

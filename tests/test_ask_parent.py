@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.pending_delivery import StepDeliveryFlow
@@ -41,6 +42,7 @@ def _setup(tmp_path: Path):
         parent_store=parent,
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = getattr(owner, "conversation_channel", None)
     if channel is not None:
         channel.register_loop(handle)
@@ -349,6 +351,7 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
         ),
     )
 
+    bind_notice_owner(owner, grandchild, "root:1:1")
     await channel.publish_question(
         child_instance_id="root:1:1",
         question_id="direct",
@@ -398,6 +401,7 @@ def _setup_without_loop(tmp_path: Path):
         description="worker",
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = owner.conversation_channel
     channel.register_delivery_flow(
         None,

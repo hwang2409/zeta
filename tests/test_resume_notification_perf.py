@@ -13,6 +13,7 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import seed_completion
 from zeta.agent.background_lifecycle import recover_agent_children
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -27,7 +28,7 @@ from zeta.tui.app import TUIApp
 def _append_notification(
     store: ConversationStore, child_instance_id: str
 ) -> str:
-    return store.append_agent_notification(
+    return seed_completion(store,
         child_instance_id,
         child_session_path=f"/tmp/{child_instance_id}",
         description=f"notification {child_instance_id}",
@@ -201,7 +202,7 @@ def test_recovery_notification_index_keeps_first_duplicate(
         child_instance_id=child_id,
     )
     _append_notification(store, child_id)
-    store.append_agent_notification(
+    seed_completion(store,
         child_id,
         child_session_path=str(child_path),
         description="duplicate canceled notification",

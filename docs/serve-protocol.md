@@ -967,6 +967,13 @@ and the session does not open. The message names the lock and any observed
 holders. A client must not retry automatically: a human must verify that the
 holder has exited before resuming.
 
+An external ACP child with an interrupted process checkpoint or lock record
+fails with `state_unavailable: external_tree_unproven` and requires manual
+cleanup. Recovery settles its pending approvals but does not signal the old
+process or launch a replacement. External child sessions with a clean process
+checkpoint can restore the recorded ACP session and model without replaying
+the interrupted prompt.
+
 ```json
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123"}}
 ```
@@ -1946,12 +1953,23 @@ status change); a record written before the field existed has null.
 `seconds_since_progress` is its age when the row was projected, and null when
 unknown or when the run is finished. A failed child can also
 have `terminal_error: TerminalError` (see below), including on `child_ended`.
+`accepts_follow_ups` is the profile capability of a background run; external
+runs follow their profile like native runs. Every row of a live run, including
+the `child_run_events` `child` row, reports it, and every terminal row reports
+`false`.
 `tool_count` is the total for the whole
 child run, cumulative across its follow-up segments, and never decreases. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
-exposed. If `child_recovery` is negotiated with `child_runs`, a suspended run
-has `status: "suspended"`; clients without it receive `status: "running"`.
+exposed. Every child row, including lifecycle event rows, has
+`execution_kind` (`"native"` or `"external"`) and `harness` (`null` for native
+runs, `"agy"` for the supported external harness), plus `model: string | null`.
+A string is the exact effective model; `null` means the recorded harness used
+its launch-time default selection mode, not a known model slug. Terminal rows
+may include a bounded `final_result` and a structured `terminal_error`. This identity is display
+metadata, not vendor output or the profile name. With `child_recovery`, a
+suspended run has `status: "suspended"`; clients without it receive
+`status: "running"`.
 The negotiated `child_recovered` event carries a durable display-only notification
 with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
 A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
@@ -2319,6 +2337,16 @@ the committed message object with `role` and `content`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false},"data":{}}}
 ```
 
+An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
+home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
+child list, send, cancel, and completion paths as native children. It requires an
+explicit `model`: `gemini-4-neon-low`, `gemini-4-neon-medium`,
+`gemini-4-neon-high`, or `gemini-4-neon-xhigh`. The native child path does not
+accept these models, including as preset or inherited defaults. The external
+child does not accept zeta tools, MCP servers, or explicit finish. The external process
+runs with the local user's authority; ACP does not sandbox it. Recoverable sessions reapply and verify the recorded model before work. ACP permission requests use the durable
+delegated approval flow described below.
+
 When a served session reaches the configured provider-turn limit, the
 terminal error event is:
 
@@ -2336,8 +2364,10 @@ This is the only serve protocol currently implemented by zeta; there is no
 separate ACP or app-server mapping. The `max_turns` error code is preserved
 on the wire.
 
-`approval_request` carries `request_id` and `tool_call`. It also carries
-`delegated: true` and `agent_instance_id` for delegated approvals. It may also
+`approval_request` carries `request_id` and `tool_call`. Requests attributed to
+an external child also include `harness` (currently `"agy"`); other requests
+omit it. Delegated approvals carry `delegated: true` and `agent_instance_id`.
+An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
@@ -2351,6 +2381,14 @@ are `controller_disconnected`, `turn_canceled`, `child_cleanup`,
 `grace_expired`, or `server_restarted`. For delegated approvals, the request ID
 is an opaque server-issued key, even when the parent and child use the same raw
 tool call ID.
+
+An ACP child permission is a delegated approval whose `tool_call.name` is
+`external_operation`. Its arguments expose the vendor's `tool_call` and all
+offered `options`. `approve` and `deny` return only the unambiguous offered
+`allow_once` and `reject_once` option IDs, respectively. Canceled requests and
+missing or ambiguous matches (including always-only offers) return `cancelled`;
+unknown option kinds fail validation. Zeta never infers vendor-always scope
+or remembers these decisions as Zeta rules.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
@@ -2371,12 +2409,23 @@ and below it a reasonless `abort` that older readers accept.
 
 `usage` carries the provider usage object. `compaction_start` and
 `compaction_end` carry loop `data`; the latter can include `token_count`.
-On protocol 1.0 and 1.1, `sub_agent_receipt` carries every durable notification
-kind. On protocol 1.2, `sub_agent_receipt` carries agent completion notifications
-and unknown future kinds; `task_exit_notification`,
-`project_inbox_notification`, `child_question`, `child_question_withdrawn`,
-`child_idle`, and `child_hold` carry their durable notification `data` object
-with the matching known kind. On protocol 1.2, `project_inbox_health` carries
+Child lifecycle notifications snapshot the bounded external `harness`
+(currently `"agy"`) when written. Completion (including cancel, crash repair,
+and turn limit), question and withdrawal, idle and note, hold, suspension, and
+recovery all carry that same stored value in live `data` and in the
+`session_history` `notification` object. Native and historical notifications
+without a stored harness omit the field; it is never inferred during replay.
+Completion data also exposes `model: string | null`. A stored completion
+without `model` meant launch-time harness default and projects to `null`; it is
+never rewritten or assigned a guessed model. Approval requests carry the same child identity in the separate approval flow.
+
+On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
+`child_suspended`, which has its own event for clients with `child_recovery`.
+On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
+kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+`child_question_withdrawn`, `child_idle`, `child_hold`, `child_suspended`, and
+`child_recovered` have dedicated event names. Suspension and recovery events
+require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
 the project inbox poller state; its data has `kind` (`project_inbox_health`),
 `state` (`healthy` or `degraded`), `session_id`, and an optional `reason`
 (at most 200 characters, present only when degraded). It is live only: it is
@@ -2581,12 +2630,12 @@ Every family returns `-32000` with the fixed message
 | `child_run_spawn` | `1.0` | `child_run_control_v1` | `controller_write` |
 | `child_run_cancel` | `1.0` | `child_run_control_v1` | `controller_write` |
 
-`child_run_spawn {session_id, agent_type, task, cwd?, background?}` starts a
+`child_run_spawn {session_id, agent_type, task, cwd?, background?, model?}` starts a
 background child in the attached session when its parent is idle. `agent_type`
 is a session preset name (up to 256 UTF-8 bytes). `task` is nonblank and at most
 64 KiB of UTF-8. If supplied, `cwd` is an existing absolute directory (up to
-4096 UTF-8 bytes) and `background` must be `true`. No model or tool overrides
-are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
+4096 UTF-8 bytes) and `background` must be `true`. The `model` selector follows the same policy as the `agent` tool; it is
+required for `agy`. No tool overrides are accepted. The response is `{data: {accepted: true, run_id}}`. `run_id` is
 the same handle as in `child_run_list`; the existing `child_started`,
 `child_progress`, and `child_ended` events describe the run when negotiated.
 
@@ -3460,7 +3509,7 @@ Event fields are:
 | `tool_start` | `event`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, `data: object` | `session_id` |
 | `tool_end` | `event`, `tool_call: ToolCall`, `tool_result: ToolResult or null`, `data: object` | `session_id` |
-| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only) |
+| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only), `harness: string` (external child only) |
 | `approval_end` | `event`, `request_id: string`, `tool_call: ToolCall`, `data: object` | `session_id` |
 | `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
 | `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
@@ -3469,7 +3518,7 @@ Event fields are:
 | `task_exit_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_notification` | `event`, `data: object` | `session_id` |
 | `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id` |
+| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (when stored; see lifecycle notifications above) |
 | `child_question_withdrawn` | `event`, `data: object` | `session_id` |
 | `child_suspended` | `event`, `data: object` | `session_id` |
 | `child_recovered` | `event`, `data: object` | `session_id` |

@@ -4,25 +4,31 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..accounts.session import account_provider, api_key_mode
+from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.store._async_writes import (
+    _CheckpointExternalChildCommand,
+    _ChildActivityCommand,
     _CloseChildApprovalHistoryCommand,
     _RepairChildInterruptionCommand,
     _SelectChildAccountsCommand,
 )
 from ..protocol.types import ToolCall
-from ..runtime.approval_recovery import _end_payload
+from ..runtime.approval_recovery import delegated_approval_ends, recover_store_approvals
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
-from .background_lifecycle import _recoverable_marker
+from .background_lifecycle import _recoverable_marker, finish_background_child
 from .child_context import resolve_child_backend
 from .child_run_owner import ChildControlError
+from .presets import AgentPreset
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset
 from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
@@ -48,12 +54,14 @@ async def repair_interrupted_child(root: ConversationStore, store: ConversationS
     notes = await asyncio.to_thread(tool_process_record.check_interrupted_tool_processes, store)
     await store._commit_storage_command(_RepairChildInterruptionCommand(notes=notes))
     await asyncio.to_thread(tool_process_record.sweep, store.session_dir)
-    for wire_id, tool_call in root.delegated_unmatched_requests(run_id):
-        request_id = tool_call.get("id")
-        if isinstance(request_id, str) and (resolution := store.approval_resolution_now(request_id)) is not None:
-            await root._commit_storage_command(_CloseChildApprovalHistoryCommand(
-                payload=_end_payload(wire_id, tool_call, resolution),
-            ))
+    await _close_child_approval_history(root, store, run_id)
+
+
+async def _close_child_approval_history(
+    root: ConversationStore, store: ConversationStore, run_id: str,
+) -> None:
+    for payload in delegated_approval_ends(root, store, run_id):
+        await root._commit_storage_command(_CloseChildApprovalHistoryCommand(payload=payload))
 
 
 async def resume_agent_children(loop: AgentLoop) -> None:
@@ -69,7 +77,9 @@ async def resume_agent_children(loop: AgentLoop) -> None:
                 acquire_recovery_subtree, loop.store, path, leases, stores, retained=retained,
             )
             if acquired and path in stores:
-                await _resume_child(loop, marker, stores[path], stores, retained)
+                current = loop.store.agent_children().get(marker["child_instance_id"])
+                if current is not None and current["child_session_path"] == str(path) and "resume" in current:
+                    await _resume_child(loop, current, stores[path], stores, retained)
         finally:
             await await_joined_offload(leases.close)
 
@@ -82,7 +92,12 @@ async def _resume_child(
     run_id = marker["child_instance_id"]
     if tree.owns_running(run_id) or not await await_joined_offload(_recoverable_marker, marker, store, parent.store):
         return
+    # Set before any suspension or recovery row posts progress from this store.
+    store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
     saved = marker["resume"]
+    if "harness" in saved:
+        await _resume_external_child(parent, marker, store, retained)
+        return
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
     pins = saved["selected_accounts"]
@@ -97,7 +112,7 @@ async def _resume_child(
         if store.agent_lifecycle() is None:
             await store._to_thread_store(lambda: store.start_agent_lifecycle(
                 handle=run_id, started_at=_now(), depth=saved["depth"], agent_type=preset.name,
-                description=description, cwd=saved["cwd"], selected_accounts=pins or None,
+                description=description, cwd=saved["cwd"], selected_accounts=pins or None, model=saved["model"],
             ))
 
     task = asyncio.current_task()
@@ -159,7 +174,6 @@ async def _resume_child(
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved child runtime could not be reconstructed")
             return
-        store.accepts_follow_ups = saved["follow_up"]
         child.agent_background = True
         tree.project_context_loops[store.session_id] = child
         tree.track_store(store)
@@ -203,5 +217,146 @@ async def _resume_child(
             tree.conversation_channel.unregister_loop(run_id)
             tree.unregister(run_id)
         elif not activation.is_set():
+            await owner.suspend()
+            await tree.wait_for_descendant_watchers(run_id)
+
+
+async def _resume_external_child(
+    parent: AgentLoop, marker: dict[str, Any], store: ConversationStore, retained: set[ConversationStore],
+) -> None:
+    saved = marker["resume"]
+    run_id = marker["child_instance_id"]
+    description = saved["description"]
+    call = ToolCall.from_dict(marker["tool_call"])
+    tree = parent._background_owner
+    lifecycle = store.agent_lifecycle()
+    turns = max(marker["turns_used"], (lifecycle or {}).get("turns_used", 0))
+    control = turn_control_for(saved["effective_max_turns"], str(store.session_dir))
+    if control is not None:
+        control.restore_used(turns)
+
+    async def initialize() -> None:
+        # Recovery cannot manufacture launch identity.
+        pass
+
+    def build_result(text: str, error: bool, status: str) -> dict[str, object]:
+        return {"content": [{"type": "text", "text": text}], "isError": error}
+
+    async def fail(reason: str) -> None:
+        async def settle() -> dict[str, object]:
+            return build_result(f"state_unavailable: {reason}", True, "error")
+
+        async def close_child(_: str) -> tuple[str, ...]:
+            return ()
+
+        await finish_background_child(
+            child_task=asyncio.create_task(settle()), child_store=store, parent_store=parent.store,
+            tool_call=call, child_instance_id=run_id, child_path=str(store.session_dir),
+            description=description, child_turns=lambda: turns, build_result=build_result,
+            validate_result=validated_tool_result, publish_event=parent._publish_background_event,
+            cleanup=lambda: None, close_child=close_child, error_message=str,
+            background_owner=tree, marker_key=run_id, agent_instance_id=parent.agent_instance_id,
+            run_owner=owner,
+        )
+
+    task = asyncio.current_task()
+    assert task is not None
+    owner = tree.begin_run(
+        run_id, store, call.id, task, initialize, parent_store=parent.store,
+        parent_instance_id=parent.agent_instance_id, description=description,
+        explicit_finish=False, background=True,
+    )
+    from .pending_delivery import StepDeliveryFlow
+
+    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes)
+    activation = asyncio.Event()
+    installed = False
+    try:
+        try:
+            if lifecycle is None or lifecycle.get("handle") != run_id:
+                raise ValueError("missing child lifecycle identity")
+            identity = resolve_recorded_child_model(lifecycle)
+            if identity.harness != saved["harness"]:
+                raise ValueError("child harness mismatch")
+        except ValueError:
+            await fail("external_session_nonrecoverable")
+            return
+        await flow.initialize()
+        tree.conversation_channel.register_delivery_flow(run_id, flow)
+        state = await owner.persist_suspension("owner_lost")
+        if state is None:
+            return
+        await owner._withdraw_external_questions()
+        # The leased child store is not bound yet; the resident root stays on its owner.
+        await await_joined_offload(recover_store_approvals, store, store.observed_storage_epoch)
+        await _close_child_approval_history(owner.history_store, store, run_id)
+        try:
+            record = None
+            if saved["process"] is not None:
+                record = tool_process_record.ExternalProcessRecord.parse(saved["process"])
+                if (record.run_id, record.harness) != (run_id, saved["harness"]):
+                    raise tool_process_record.ExternalTreeUnproven()
+            await await_joined_offload(tool_process_record.check_interrupted_external_process, store.session_dir, record)
+        except tool_process_record.ExternalTreeUnproven as exc:
+            await fail(str(exc))
+            return
+
+        await parent.store._commit_storage_command(_CheckpointExternalChildCommand(
+            run_id=run_id, checkpoint={"process": None, "prompt_state": (
+                "interrupted" if saved["prompt_state"] == "pending" else saved["prompt_state"]
+            )},
+        ))
+        # A one-shot child resumes only by a send it would reject, so it cannot recover.
+        if saved["session_id"] is None or marker.get("accepts_follow_ups") is not True:
+            await fail("external_session_nonrecoverable")
+            return
+        try:
+            external = await _ExternalChild.select(parent, saved["harness"], background=True, selected_model=identity.model)
+            ready = asyncio.get_running_loop().create_future()
+            external = replace(external, session_id=saved["session_id"], prompt_seq=saved["prompt_seq"], ready=ready)
+            preset = AgentPreset(marker["agent_type"], frozenset(), "", "", harness=saved["harness"])
+            await tree.conversation_channel.unregister_delivery_flow(run_id)
+            store.cwd = saved["cwd"]
+            store.bind_owner_thread()
+            child, policy = await _build_child_loop(
+                parent, child_backend=None, child_store=store, child_instance_id=run_id,
+                child_depth=saved["depth"], preset=preset, model=identity.model, cwd_override=Path(saved["cwd"]),
+                follow_up_loop=True, description=description, child_account_context=None, run_owner=owner,
+                child_turn_control=control, recovered_explicit_finish=False,
+            )
+        except (ChildControlError, OSError, ValueError, RuntimeError):
+            await tree.conversation_channel.unregister_delivery_flow(run_id)
+            tree.conversation_channel.register_delivery_flow(run_id, flow)
+            await fail("external_session_nonrecoverable")
+            return
+        child.agent_background = True
+        tree.project_context_loops[store.session_id] = child
+        tree.track_store(store)
+        retained.add(store)
+        parent._agent_child_stores[call.id] = store
+        parent._agent_child_turns[call.id] = turns
+        parent._agent_child_types[call.id] = preset.name
+        await _run_installed_child(
+            parent, child, store, owner, call, prompt="", description=description, preset=preset,
+            child_depth=saved["depth"], child_instance_id=run_id, background=True, follow_up_loop=True,
+            child_policy=policy, child_account_pins=None, external=False, abort_signal=AbortSignal(),
+            publisher=None, validate_result=validated_tool_result, error_message=str, execution_context=None,
+            activation=activation, resumed_idle=True, external_child=external,
+        )
+        installed = True
+        watcher = parent._background_child_watchers[call.id]
+        done, _ = await asyncio.wait((ready, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            watcher.result()
+            return
+        await owner.activate_recovered(parent, description, state["suspension_episode"])
+        await store._commit_storage_command(_ChildActivityCommand(state="idle"))
+        activation.set()
+    finally:
+        if not installed:
+            await tree.conversation_channel.unregister_delivery_flow(run_id)
+            tree.conversation_channel.unregister_loop(run_id)
+            tree.unregister(run_id)
+        elif not activation.is_set() and tree.owns_running(run_id):
             await owner.suspend()
             await tree.wait_for_descendant_watchers(run_id)

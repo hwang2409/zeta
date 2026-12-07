@@ -316,7 +316,7 @@ async def test_child_registry_clone_gets_its_own_backend_owner(
     child_store = ConversationStore(tmp_path / "child")
     child_loop = None
     try:
-        resolved, error = child_context.resolve_child_backend(parent_loop, None)
+        resolved, error = child_context.resolve_child_backend(parent_loop, parent.model)
         assert error is None
         child_loop, policy = await _within(
             agent_runner._build_child_loop(

@@ -19,7 +19,11 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_question,
+    seed_completion,
+)
 from zeta import storage_format
 from zeta.core import agent_state, transcript_recovery
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
@@ -1019,7 +1023,7 @@ def test_append_rejects_invalid_killed_task_fields(
 ) -> None:
     store = ConversationStore(tmp_path)
     with pytest.raises(ValueError, match="killed task fields"):
-        store.append_agent_notification(
+        seed_completion(store,
             "parent:1",
             child_session_path="/child",
             description="child",
@@ -1027,24 +1031,6 @@ def test_append_rejects_invalid_killed_task_fields(
             text="done",
             **_notification_kwargs(**fields),
         )
-
-
-def test_append_agent_notification_rejects_oversized_text_without_writing(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path)
-    before = store.path.read_bytes() if store.path.exists() else b""
-
-    with pytest.raises(ValueError, match="invalid agent notification"):
-        store.append_agent_notification(
-            "parent:1",
-            child_session_path="/child",
-            description="child",
-            status="completed",
-            text="x" * (MAX_AGENT_NOTIFICATION_TEXT + 1),
-        )
-
-    assert (store.path.read_bytes() if store.path.exists() else b"") == before
 
 
 @pytest.mark.parametrize(
@@ -1107,27 +1093,24 @@ def test_notification_append_uses_loader_payload_validation(
     assert (store.path.read_bytes() if store.path.exists() else b"") == before
 
 
-def test_append_accepts_legacy_notification_without_killed_task_fields(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "harness", ["other", "x" * 10_000, 3], ids=["unknown", "oversize", "non-string"]
+)
+def test_agent_notification_rejects_invalid_supplied_harness(
+    tmp_path: Path, harness: object
 ) -> None:
-    store = ConversationStore(tmp_path)
-    store.append_agent_notification(
-        "parent:1",
-        child_session_path="/child",
-        description="child",
-        status="completed",
-        text="done",
-    )
-    assert ConversationStore(
-        tmp_path, session_id=store.session_id
-    ).agent_notifications()
+    with ConversationStore(tmp_path) as store:
+        with pytest.raises(ValueError, match="invalid recorded child harness"):
+            store.append_agent_notification_if_absent({
+                **notification_payloads()["agent_completion"], "harness": harness,
+            })
 
 
 def test_load_accepts_legacy_notifications_without_origin(tmp_path: Path) -> None:
     """Rows written before notifications recorded ``origin`` still load."""
 
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1172,7 +1155,7 @@ def test_load_rejects_corrupt_killed_task_fields(
     tmp_path: Path, field_value: tuple[str, object]
 ) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1195,7 +1178,7 @@ def test_load_rejects_corrupt_killed_task_fields(
 @pytest.mark.parametrize("value", ["yes", 1, False, {"x": 1}, None])
 def test_load_rejects_malformed_display_only(tmp_path: Path, value: object) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "parent:1",
         child_session_path="/child",
         description="child",
@@ -1218,7 +1201,7 @@ def test_load_rejects_malformed_display_only(tmp_path: Path, value: object) -> N
 def test_append_rejects_non_boolean_display_only(tmp_path: Path, value: object) -> None:
     store = ConversationStore(tmp_path)
     with pytest.raises(ValueError, match="invalid agent notification"):
-        store.append_agent_notification(
+        seed_completion(store,
             "parent:1",
             child_session_path="/child",
             description="child",
@@ -1230,7 +1213,7 @@ def test_append_rejects_non_boolean_display_only(tmp_path: Path, value: object) 
 
 def _start_agent_lifecycle(store: ConversationStore) -> None:
     store.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-30T00:00:00+00:00",
         depth=1,
         agent_type="agent",
@@ -1518,7 +1501,7 @@ def test_tui_notification_presentation_is_durable_but_not_consumption(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path, session_id="presented")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="background macro",
@@ -2479,7 +2462,7 @@ async def test_durable_publish_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -2538,7 +2521,7 @@ async def test_off_loop_refresh_preserves_newer_owner_state(
             store.mark_agent_parent("owner-parent", agent_type="worker")
         else:
             store.start_agent_lifecycle(
-                handle="root:1",
+                model="offline", handle="root:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",
@@ -2862,7 +2845,7 @@ async def test_async_batch_is_never_partially_visible_in_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ConversationStore(tmp_path, session_id="atomic-delivery")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2936,7 +2919,7 @@ def test_notification_delivery_batch_matches_separate_row_order(
     tmp_path: Path,
 ) -> None:
     separate = ConversationStore(tmp_path, session_id="separate-delivery")
-    separate_notification = separate.append_agent_notification(
+    separate_notification = seed_completion(separate,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2947,7 +2930,7 @@ def test_notification_delivery_batch_matches_separate_row_order(
     separate.acknowledge_agent_notification(separate_notification.id)
 
     batched = ConversationStore(tmp_path, session_id="batched-delivery")
-    batched_notification = batched.append_agent_notification(
+    batched_notification = seed_completion(batched,
         child_instance_id="child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -2977,7 +2960,7 @@ def test_notification_delivery_batch_matches_separate_row_order(
 
 def test_legacy_notification_defaults_to_unpresented_in_tui(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         child_instance_id="legacy-child",
         child_session_path="/tmp/legacy-child",
         description="legacy notification",
@@ -4125,28 +4108,28 @@ def _apply_delivery_script(store: ConversationStore) -> None:
             Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER
         )
     )
-    completion_a = store.append_agent_notification(
+    completion_a = seed_completion(store,
         "child-a",
         child_session_path="/c/a",
         description="a",
         status="completed",
         text="done a",
     )
-    store.append_agent_notification(
+    seed_completion(store,
         "child-b",
         child_session_path="/c/b",
         description="b1",
         status="completed",
         text="done b1",
     )
-    store.append_agent_notification(
+    seed_completion(store,
         "child-b",
         child_session_path="/c/b",
         description="b2",
         status="completed",
         text="done b2",
     )
-    store.append_child_question(
+    seed_child_question(store,
         child_instance_id="child-q", question_id="q1", question="why?"
     )
     store.mark_agent_notification_presented_to_tui(completion_a.id)
@@ -4264,7 +4247,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             )
         elif route == "async_commands":
             target = ConversationStore(root, session_id=session_id)
-            notification = target.append_agent_notification(
+            notification = seed_completion(target,
                 "child-a",
                 child_session_path="/c/a",
                 description="a",
@@ -4333,7 +4316,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             assert target.has_outstanding_tool_calls() is True
             # Keep the pending call before a fold-neutral append so this row
             # detects dropping an already-open call during installation.
-            target.append_agent_notification(
+            seed_completion(target,
                 "fold-neutral",
                 child_session_path="/fold-neutral",
                 description="fold-neutral",
@@ -4386,7 +4369,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
             assert await asyncio.to_thread(reload_reached.wait, 10)
             # Owner swaps its fold to an equal-valued object before the reload.
             target.append_checkpoint("cp")
-            external_notification = writer.append_agent_notification(
+            external_notification = seed_completion(writer,
                 "child-ext",
                 child_session_path="/c/ext",
                 description="ext",
@@ -4759,7 +4742,7 @@ def test_all_agent_notifications_copy_only_notification_rows(
     store = ConversationStore(tmp_path)
     for index in range(50):
         store.append_message(message(MessageRole.USER, f"message {index}"))
-    store.append_agent_notification(
+    seed_completion(store,
         "root:1",
         child_session_path="/sessions/root/agents/1",
         description="worker",

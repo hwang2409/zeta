@@ -102,6 +102,33 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     # Child processes launched by tools are distinguishable from direct user
     # commands. This blocks accidental model authorization through the shell.
     environment["ZETA_TOOL_SUBPROCESS"] = "1"
+    _apply_subprocess_defaults(environment)
+    if overrides is not None:
+        environment.update(overrides)
+    return environment
+
+
+_EXTERNAL_ENV_NAMES = frozenset(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA"])
+
+
+def external_subprocess_env() -> dict[str, str]:
+    env = {}
+    for name in os.environ:
+        if name not in _EXTERNAL_ENV_NAMES:
+            continue
+        if (is_credential_env_name(name) or name.startswith((
+            "ANTHROPIC_", "OPENAI_", "CODEX_", "GOOGLE_", "AWS_", "AZURE_", "ZETA_",
+            "GIT_CONFIG_", "LD_", "DYLD_",
+        )) or name.endswith("_PROXY") or name in {"SSH_AUTH_SOCK", "GIT_ASKPASS"}):
+            continue
+        try:
+            env[name] = os.environ[name]
+        except KeyError:
+            pass  # The name was removed concurrently.
+    return env
+
+
+def _apply_subprocess_defaults(environment: dict[str, str]) -> None:
     environment.setdefault("GIT_TERMINAL_PROMPT", "0")
     environment.setdefault("DEBIAN_FRONTEND", "noninteractive")
     environment.setdefault("PAGER", "cat")
@@ -115,9 +142,6 @@ def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]
     environment.pop("TMUX_PANE", None)
     if "TMUX_TMPDIR" not in environment:
         environment["TMUX_TMPDIR"] = _tmux_tmpdir()
-    if overrides is not None:
-        environment.update(overrides)
-    return environment
 
 
 def _tmux_tmpdir() -> str:
