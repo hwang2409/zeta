@@ -116,6 +116,10 @@ class RemoteViewState:
                 text = assistant_text(event.message)
                 if text and text == self.live_text:
                     self.presenter.finish_assistant_message(render_markdown(text))
+                # the truncation note follows the finished reply.
+                rendered = self.presenter.render_event(event)
+                if rendered is not None:
+                    self.presenter.print_unit(rendered)
             elif event.message.role is MessageRole.SYSTEM:
                 self.presenter.print_unit(system_row(assistant_text(event.message)))
             else:

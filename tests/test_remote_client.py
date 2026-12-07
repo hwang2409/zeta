@@ -296,6 +296,25 @@ def test_live_remote_text_finishes_as_markdown_and_skips_child_tool_events() -> 
     assert "a bold word" in rendered and "**" not in rendered, rendered
 
 
+def test_remote_view_shows_truncated_reply_note_from_the_serve_frame() -> None:
+    from tests.support.serve_contract import validate_frame
+
+    end = StreamEvent(
+        StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT, [TextContent("partial")]),
+        data={"truncated": True, "dropped_tool_calls": 2, "usage": {"input_tokens": 1}},
+    )
+    frame = bytes(FrameCodec().notification(
+        EventDescriptor.ASSISTANT_MESSAGE, "abc123", **event_contract.assistant_message(end)))
+    params = json.loads(frame)["params"]
+    assert params.get("data") == {"truncated": True, "dropped_tool_calls": 2}, params
+    validate_frame(json.loads(frame))
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for event in decode_line(frame):
+        state.render(event)
+    rendered = state.transcript.render(120)
+    assert "response truncated (stream ended early; dropped 2 incomplete tool calls)" in rendered, rendered
+
+
 def _remote_app(tmp_path: Path, transport) -> RemoteViewMixin:
     class App(RemoteViewMixin):
         def __init__(self) -> None:
