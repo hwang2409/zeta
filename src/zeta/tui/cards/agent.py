@@ -271,7 +271,7 @@ class AgentCard:
 
     @classmethod
     def _agent_type(cls, call: ToolCall) -> str:
-        value = call.arguments.get("agent_type")
+        value = call.arguments.get("agent_type") or call.arguments.get("preset")
         return value if isinstance(value, str) and value else ""
 
     @classmethod
@@ -453,7 +453,7 @@ class AgentCard:
                     nested_tail = cls._tail_lines(
                         tree,
                         nested_path,
-                        max(1, limit - len(lines)),
+                        limit,
                         seen,
                         identities,
                     )
@@ -599,11 +599,11 @@ class AgentCard:
                 if tool_calls_text.removesuffix(" tool calls").isdigit()
                 else None
             )
-        agent_type = cls._agent_type(call)
+        agent_type = cls._agent_type(call) or structured.get("agent_type")
         description = Text(str(structured.get("description", cls._description(call))))
         description.truncate(MAX_RECEIPT_DESCRIPTION, overflow="ellipsis")
         lead = [description.plain]
-        if agent_type:
+        if isinstance(agent_type, str) and agent_type:
             lead.insert(0, agent_type)
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
@@ -1047,7 +1047,9 @@ class AgentRunCommandMixin:
         )
         if not eligible:
             self._print_system(
-                "agent does not accept messages; press h to return to main"
+                "messages go to direct children only; open its parent"
+                if target is None
+                else "agent does not accept messages; press h to return to main"
             )
             return False
         sends = getattr(self, "_child_send_tasks", None)

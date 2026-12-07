@@ -1978,6 +1978,8 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             "query": "sample",
             "prompt": "sample",
             "description": f"{name} sample",
+            # agent_status without a handle is the list view, which names no child.
+            **({"handle": "sample"} if name == "agent_status" else {}),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -2274,7 +2276,7 @@ def test_scrollback_stream_events_render() -> None:
         ),
         StreamEventType.CHILD_MESSAGE_DELIVERED: StreamEvent(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
-            data={"child_label": "root:1", "preview": "check the retry"},
+            data={"agent_instance_id": "root:1", "child_label": "root:1", "preview": "check the retry"},
         ),
         StreamEventType.ACCOUNT_LIMIT: StreamEvent(
             StreamEventType.ACCOUNT_LIMIT,
@@ -6113,13 +6115,13 @@ def test_child_message_delivered_background_event_renders_parent_receipt(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
             data={
                 "agent_instance_id": "root:1",
-                "child_label": "worker",
+                "child_label": "root:1",
                 "preview": "check the retry",
             },
         )
     )
 
-    assert "delivered to worker: check the retry" in output.getvalue()
+    assert "delivered to child :1: check the retry" in output.getvalue()
 
 
 def test_nested_stalled_idle_background_event_renders_last_message(

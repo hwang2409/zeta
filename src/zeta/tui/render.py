@@ -32,6 +32,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    agent_header,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -777,16 +778,17 @@ def render_event(
         )
     if event.type is StreamEventType.CHILD_MESSAGE_DELIVERED:
         preview = event.data.get("preview", "")
-        if not isinstance(preview, str):
+        handle = event.data.get("agent_instance_id")
+        if not isinstance(preview, str) or not isinstance(handle, str):
             return Text("delivered child message unavailable", style=theme.ERROR)
+        identity = (identity_index or AgentIdentityIndex()).resolve(handle)
         answer_to = short_answer_id(preview)
         if answer_to is None:
-            label = event.data.get("child_label", "child")
-            return Text(f"delivered to {label}: {preview}", style=theme.DIM)
-        header = Text("receive ← parent", style=theme.AGENT_MAIN)
-        header.append(f" · answer to {answer_to}", style=theme.NOTICE)
-        header.append(" · delivered", style=theme.SUCCESS)
-        return render_agent_message(header, body=preview)
+            return Text(f"delivered to {identity.label}: {preview}", style=theme.DIM)
+        return render_agent_message(
+            agent_header("send", "→", identity, state="delivered", answer_to=answer_to),
+            body=preview,
+        )
     if event.type is StreamEventType.ACCOUNT_LIMIT:
         account = event.data.get("account", "account")
         reset = event.data.get("reset_local", event.data.get("resets_at", "unknown"))
