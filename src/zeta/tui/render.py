@@ -184,7 +184,7 @@ def _receipt_arguments(
     return _arguments(arguments)
 
 
-def render_error_card(event: StreamEvent) -> Panel:
+def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
     """Render a bounded error with a retry affordance when supported."""
 
     error = event.error
@@ -233,7 +233,7 @@ def render_error_card(event: StreamEvent) -> Panel:
         )
     elif reason:
         content.append(_safe_text(f"{label}: {reason}", style=theme.BODY, wrap=True))
-    if retryable:
+    if retryable and retry_hint:
         content.append(Text("retry: ctrl+y", style=theme.AFFORDANCE))
     return Panel(
         Group(*content),

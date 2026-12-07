@@ -52,6 +52,7 @@ from .render import (
     BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
     NotificationDisposition,
     is_retryable_error,
+    render_error_card,
     render_markdown,
     render_thought,
 )
@@ -772,6 +773,7 @@ class CheckpointTranscriptMixin:
             print_user=self._print_user,
             print_system=self._print_system,
             provider=source.replay_provider if source is not None else None,
+            offer_retry=True,
         )
         transcript = getattr(self, "_transcript", None)
         for entry in branch:
@@ -799,6 +801,7 @@ class HistoryEntryRenderer:
         print_user: Callable[[Message], None],
         print_system: Callable[[str], None],
         provider: str | None,
+        offer_retry: bool,
         include_thoughts: bool = False,
         replay_tool_results: bool = False,
         replay_tool_starts: bool = False,
@@ -808,6 +811,7 @@ class HistoryEntryRenderer:
         self._print_user = print_user
         self._print_system = print_system
         self._provider = provider
+        self._offer_retry = offer_retry
         self._include_thoughts = include_thoughts
         self._replay_tool_results = replay_tool_results
         self._replay_tool_starts = replay_tool_starts
@@ -914,7 +918,9 @@ class HistoryEntryRenderer:
         else:
             self.failed_turn = None
         self._print_unit(
-            self._presenter.render_event(StreamEvent(StreamEventType.ERROR, error=error))
+            render_error_card(
+                StreamEvent(StreamEventType.ERROR, error=error), retry_hint=self._offer_retry
+            )
         )
 
 

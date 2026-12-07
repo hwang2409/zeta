@@ -79,6 +79,7 @@ from .cards.shared import (
 )
 from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
 from .checkpoints import HistoryEntryRenderer
+from .render import system_row
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
 
@@ -678,10 +679,10 @@ class AgentTranscriptControl(UIControl):
             presenter=self.presenter,
             print_unit=self.presenter.print_unit,
             print_user=self._print_user,
-            print_system=lambda text: self.presenter.print_unit(
-                Text(f"system · {text}", style=theme.CHROME)
-            ),
+            print_system=lambda text: self.presenter.print_unit(system_row(text)),
             provider=self._source.replay_provider if self._source is not None else None,
+            # ctrl+y retries the root's failed turn, so the child card offers no retry.
+            offer_retry=False,
             include_thoughts=True,
             replay_tool_results=True,
             replay_tool_starts=True,

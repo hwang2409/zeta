@@ -2486,6 +2486,8 @@ async def test_subagent_view_renders_stored_non_message_rows_like_root(
 
     assert "do the work" in rendered
     assert "login expired" in rendered
+    # ctrl+y retries the root's turn, so the child card must not offer it.
+    assert "retry: ctrl+y" not in rendered
     assert "[zeta] budget: half the budget is used" in rendered
     assert "sleep 9" in rendered
     assert "turn stopped by the user" in rendered
