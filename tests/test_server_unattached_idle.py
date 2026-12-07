@@ -1,6 +1,7 @@
 """Serve reclaims connections that finish hello but never attach.
 
-Real unix and websocket sockets. The idle deadline is a server attribute the
+In multi-controller mode only an observer without a subscription is unattached:
+the controller role is a claim. Real unix and websocket sockets. The idle deadline is a server attribute the
 tests shorten; every wait is bounded and no test sleeps.
 """
 
@@ -54,26 +55,43 @@ async def _close(server: Any, clients: list[ReplayClient]) -> None:
     await asyncio.wait_for(server.close(), 10)
 
 
+async def _connected(server: Any, transport: Transport, clients: list[ReplayClient], **hello: Any) -> ReplayClient:
+    client = await connect_replay(server, transport)
+    clients.append(client)
+    assert "result" in await negotiate(client, **{"replay": False, **hello})
+    return client
+
+
+async def _unattached_observer(
+    server: Any, transport: Transport, clients: list[ReplayClient], replay: bool = False
+) -> ReplayClient:
+    """A multi-mode observer with no subscription; the caller made the server multi first."""
+    return await _connected(server, transport, clients, observer=True, replay=replay)
+
+
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
 @pytest.mark.asyncio
 async def test_unattached_client_gets_typed_error_then_close(tmp_path: Path, transport: Transport) -> None:
     server = replay_server(tmp_path, transport, _backend_factory)
     server.unattached_idle_timeout = DEADLINE
     await server.start()
-    client, peer = await connect_peer(server, transport)
+    clients: list[ReplayClient] = []
     try:
-        assert "result" in await negotiate(client, replay=False, extra=MULTI)
+        await _connected(server, transport, clients, extra=MULTI)
+        client, peer = await connect_peer(server, transport)
+        clients.append(client)
+        assert "result" in await negotiate(client, replay=False, observer=True)
         assert await _next_frame(client) == IDLE_EXPIRED, "the unattached connection was not expired"
         assert await _next_frame(client) is None, "the expired connection stayed open"
         await _until(lambda: peer not in server.connections.clients(), "expired client unregistered")
     finally:
-        await _close(server, [client])
+        await _close(server, clients)
     # a repeated close after the expiry close is a no-op
     await asyncio.wait_for(server.close(), 10)
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
-@pytest.mark.parametrize("claim", ("session", "subscription"))
+@pytest.mark.parametrize("claim", ("controller", "subscription"))
 @pytest.mark.asyncio
 async def test_attached_idle_client_outlives_an_unattached_deadline(
     tmp_path: Path, transport: Transport, claim: str
@@ -81,28 +99,48 @@ async def test_attached_idle_client_outlives_an_unattached_deadline(
     server = replay_server(tmp_path, transport, _backend_factory)
     server.unattached_idle_timeout = DEADLINE
     await server.start()
-    owner = await connect_replay(server, transport)
-    clients = [owner]
+    clients: list[ReplayClient] = []
     try:
-        assert "result" in await negotiate(owner, replay=False, extra=MULTI)
-        created = await owner.request(2, "new_session", {})
-        attached = owner
+        # a multi controller with no session (a hosted tab with no chat yet) holds the controller role
+        attached = owner = await _connected(server, transport, clients, extra=MULTI)
         if claim == "subscription":
-            attached = await connect_replay(server, transport)
-            clients.append(attached)
-            assert "result" in await negotiate(attached, observer=True)
+            created = await owner.request(2, "new_session", {})
+            attached = await _unattached_observer(server, transport, clients, replay=True)
             joined = await attached.request(2, "session_history_and_subscribe", {
                 "session_id": created["result"]["session"]["session_id"],
             })
             assert "result" in joined, joined
         # the probe's deadline starts after the attached client went idle, so it expires later
-        probe = await connect_replay(server, transport)
-        clients.append(probe)
-        assert "result" in await negotiate(probe, replay=False, extra=MULTI)
+        probe = await _unattached_observer(server, transport, clients)
         assert await _next_frame(probe) == IDLE_EXPIRED
         assert "result" in await attached.request(3, "status", {}), "an attached idle client was closed"
     finally:
         await _close(server, clients)
+
+
+@pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.asyncio
+async def test_a_legacy_observer_without_a_subscription_outlives_the_deadline(
+    tmp_path: Path, transport: Transport
+) -> None:
+    legacy = replay_server(tmp_path / "legacy", transport, _backend_factory)
+    clock = replay_server(tmp_path / "clock", transport, _backend_factory)
+    for server in (legacy, clock):
+        server.unattached_idle_timeout = DEADLINE
+        await server.start()
+    legacy_clients: list[ReplayClient] = []
+    clock_clients: list[ReplayClient] = []
+    try:
+        await _connected(legacy, transport, legacy_clients)
+        observer = await _unattached_observer(legacy, transport, legacy_clients)
+        # a multi server started after the legacy observer went idle measures its deadline
+        await _connected(clock, transport, clock_clients, extra=MULTI)
+        probe = await _unattached_observer(clock, transport, clock_clients)
+        assert await _next_frame(probe) == IDLE_EXPIRED
+        assert "result" in await observer.request(2, "status", {}), "a legacy observer was closed for idleness"
+    finally:
+        await _close(clock, clock_clients)
+        await _close(legacy, legacy_clients)
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
@@ -114,28 +152,27 @@ async def test_a_request_before_attaching_restarts_the_deadline(
     server.unattached_idle_timeout = DEADLINE
     await server.start()
     started, gate = asyncio.Event(), asyncio.Event()
-    status = registry.HANDLERS[MethodDescriptor.STATUS]
+    list_sessions = registry.HANDLERS[MethodDescriptor.LIST_SESSIONS]
 
     async def gated(client: Any, request_id: Any, params: Any, controller: Any) -> object:
         if not gate.is_set():
             started.set()
-            await await_or_fail(gate.wait(), what="probe expiry releases the gated status")
-        return await status(client, request_id, params, controller)
+            await await_or_fail(gate.wait(), what="probe expiry releases the gated list_sessions")
+        return await list_sessions(client, request_id, params, controller)
 
-    monkeypatch.setitem(registry.HANDLERS, MethodDescriptor.STATUS, gated)
-    active = await connect_replay(server, transport)
-    probe = await connect_replay(server, transport)
-    clients = [active, probe]
+    monkeypatch.setitem(registry.HANDLERS, MethodDescriptor.LIST_SESSIONS, gated)
+    clients: list[ReplayClient] = []
     try:
-        assert "result" in await negotiate(active, replay=False, extra=MULTI)
-        assert "result" in await negotiate(probe, replay=False, extra=MULTI)
-        await active.send(2, "status", {})
-        await await_or_fail(started.wait(), what="gated status started")
-        # the probe connected after the active client, so its deadline proves the active one's elapsed
+        await _connected(server, transport, clients, extra=MULTI)
+        active = await _unattached_observer(server, transport, clients)
+        await active.send(2, "list_sessions", {})
+        await await_or_fail(started.wait(), what="gated list_sessions started")
+        # the probe connects after the request started, so its expiry proves a full deadline passed during it
+        probe = await _unattached_observer(server, transport, clients)
         assert await _next_frame(probe) == IDLE_EXPIRED
         gate.set()
         assert "result" in await active.response(2)
-        assert "result" in await active.request(3, "status", {}), "the deadline did not restart after a request"
+        assert "result" in await active.request(3, "list_sessions", {}), "the deadline counted time inside a request"
         # with no further request the restarted deadline still closes it
         assert await _next_frame(active) == IDLE_EXPIRED
     finally:
@@ -151,9 +188,10 @@ async def test_shutdown_with_a_pending_deadline_closes_once_without_the_idle_err
     server = replay_server(tmp_path, transport, _backend_factory)
     server.unattached_idle_timeout = 60  # pending for the whole test
     await server.start()
-    client = await connect_replay(server, transport)
+    clients: list[ReplayClient] = []
     try:
-        assert "result" in await negotiate(client, replay=False, extra=MULTI)
+        await _connected(server, transport, clients, extra=MULTI)
+        client = await _unattached_observer(server, transport, clients)
         connections = server.connections
         closing = asyncio.create_task(server.close())
         frames = []
@@ -164,4 +202,4 @@ async def test_shutdown_with_a_pending_deadline_closes_once_without_the_idle_err
         assert all(frame.get("params", {}).get("event") == "server_closing" for frame in frames), frames
         assert connections.clients() == (), "shutdown left the unattached client registered"
     finally:
-        await _close(server, [client])
+        await _close(server, clients)

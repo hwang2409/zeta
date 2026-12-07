@@ -678,7 +678,7 @@ class _Client:
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
         self.handshaken = False
-        # sticky: a claimed session, legacy role, or subscription exempts it from the unattached idle deadline
+        # sticky: a legacy hello, the controller role, or a subscription exempts it from the unattached idle deadline
         self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
@@ -751,29 +751,14 @@ class _Client:
     async def _next_request(self) -> dict[str, Any] | None:
         """Read and parse the next request; None ends the connection."""
         while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
-            if self.handshaken and not self._attached:
-                self._attached = self._claims_attachment()
             if self._pending:
                 request = self._pending.popleft()[0]
                 if isinstance(request, dict):
                     return request
                 await self._write(self.codec.error_response(request.request_id, request.descriptor, request.message, request.data))
                 continue
-            if not self.handshaken:
-                line = await self.read_frame_before(self.server.hello_timeout, "hello")
-            elif self._attached:
-                line = await self._read_frame() or b""
-            else:
-                line = await self.read_frame_before(self.server.unattached_idle_timeout, "unattached idle")
-            if self.connections.frozen:
-                return None
-            if line is None:
-                if self.handshaken:
-                    await self._write(self.codec.error_response(
-                        None, ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT, "unattached connection idle deadline expired"
-                    ))
-                else:
-                    self._transport_failed = True
+            line = await self._read_line()
+            if self.connections.frozen or line is None:
                 return None
             if not line:
                 self._release_dead_connection()
@@ -787,6 +772,24 @@ class _Client:
                 if not self.handshaken:
                     return None
         return None
+
+    async def _read_line(self) -> bytes | None:
+        """The next frame, b"" at EOF; None when the hello or unattached idle deadline ends the connection."""
+        if not self.handshaken:
+            line = await self.read_frame_before(self.server.hello_timeout, "hello")
+            if line is None:
+                self._transport_failed = True
+            return line
+        if not self._attached:
+            self._attached = self._claims_attachment()
+        if self._attached:
+            return await self._read_frame() or b""
+        line = await self.read_frame_before(self.server.unattached_idle_timeout, "unattached idle")
+        if line is None and not self.connections.frozen:
+            await self._write(self.codec.error_response(
+                None, ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT, "unattached connection idle deadline expired"
+            ))
+        return line
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
         """Run one ordinary request, and the control requests read meanwhile, to
@@ -1047,11 +1050,10 @@ class _Client:
             await self.writer.wait_closed()
 
     def _claims_attachment(self) -> bool:
-        """A legacy hello role binds the server's one session; a multi-mode client claims a session or subscription."""
-        controllers = self.server.controllers
+        """A legacy hello binds the server's one session; in multi mode the controller role or a subscription is a claim."""
         return (
-            controllers.controller_mode != "multi"
-            or controllers.holds_session(self)
+            self.server.controllers.controller_mode != "multi"
+            or self.role == "controller"
             or self.connections.replay.scope_for(self) is not None
         )
 

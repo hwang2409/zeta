@@ -316,9 +316,6 @@ class SessionControllers:
     def controller_for(self, connection: Any) -> SessionController | None:
         return self._by_connection.get(connection, self._hello_records.get(connection))
 
-    def holds_session(self, connection: Any) -> bool:
-        return connection in self._by_connection
-
     def records_charged_to(self, connection: object) -> tuple[SessionController, ...]:
         """Snapshot every attached, provisional, parked, or reserved record once."""
         return tuple(
