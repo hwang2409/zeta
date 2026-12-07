@@ -1,0 +1,69 @@
+name: CI macOS main
+
+# Main-only macOS checks (ZETA-295), on the runner's newest CPython (no pin).
+# The account runs at most 5 macOS jobs at once, so main runs macOS on the
+# newest commit only: one run active, one pending, and a newer push replaces
+# the pending run. The group is workflow-level on purpose: a replaced pending
+# run leaves no check runs, while a job-level group leaves cancelled
+# `pytest (macos-latest)` checks that read as red. The merge gate takes a
+# commit's macOS result from the nearest later main commit that ran it.
+# The group is per ref, so a manual dispatch on another branch never
+# replaces a pending main run.
+# `pytest (macos-latest)` is not a required check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-main-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos-shards:
+    name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/workflows/pytest
+        with:
+          shard: ${{ matrix.shard }}
+          shard-count: 2
+      - name: Start fresh zeta on old home
+        id: fresh-old-home
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: python scripts/smoke_old_home.py
+      - name: Compare stored-format predecessor
+        id: storage-format
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.fresh-old-home.outcome == 'success' }}
+        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
+      - name: Archive stored-format selection and probes
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.storage-format.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-format-macos-latest-${{ github.sha }}
+          path: |
+            storage-format-artifacts/storage-format-predecessor-sha
+            storage-format-artifacts/storage-format-predecessor.json
+            storage-format-artifacts/storage-format-candidate.json
+            storage-format-artifacts/uv.lock
+
+  macos:
+    name: pytest (macos-latest)
+    needs: macos-shards
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.macos-shards.result }}
+        run: test "$SHARD_RESULT" = success
