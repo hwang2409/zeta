@@ -718,6 +718,47 @@ async def test_tui_marks_staged_rows_and_counts_them_until_flush(
 
 
 @pytest.mark.asyncio
+async def test_tui_close_from_fyi_tab_flushes_staged_action_replies(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(tmp_path)
+    project = await asyncio.to_thread(
+        manager.project_registry.create_project, "alpha", "git"
+    )
+    owner = await asyncio.to_thread(_session, tmp_path, project.project_id)
+    records = await await_or_fail(
+        asyncio.to_thread(_records, owner, project.project_id),
+        what="create attention records",
+    )
+    app = await _make_app(tmp_path, owner, owner.store.session_id)
+    replies = AttentionReplies(tmp_path, owner.store.session_id)
+    try:
+        async with owned_app(app):
+            await app._decisions_tick()
+            _press(app, "1")
+            await await_or_fail(
+                asyncio.to_thread(_wait_for_staged, replies, 1), what="stage first"
+            )
+            _press(app, "f")
+            assert app._decisions_panel.fyi
+            _press(app, "escape")
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    _wait_for_records,
+                    tmp_path,
+                    owner.store.session_id,
+                    {records[0].id},
+                ),
+                10,
+            )
+            await await_or_fail(
+                asyncio.to_thread(_wait_for_staged, replies, 0), what="staged cleared"
+            )
+    finally:
+        owner.store.close()
+
+
+@pytest.mark.asyncio
 async def test_tui_broken_record_with_staged_reply_is_not_counted_as_staged(
     tmp_path: Path,
 ) -> None:

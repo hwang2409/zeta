@@ -182,7 +182,13 @@ def assistant_message(event: StreamEvent) -> dict[str, object]:
         return {}
     message = event.message.to_dict()
     message.pop("metadata", None)
-    return {"message": message}
+    fields: dict[str, object] = {"message": message}
+    # a stream that ended early: the reply is cut and incomplete tool calls were dropped
+    if event.data.get("truncated") is True:
+        fields["data"] = {
+            key: event.data[key] for key in ("truncated", "dropped_tool_calls") if key in event.data
+        }
+    return fields
 
 
 def _project_tool_call(tool_call: dict[str, object] | None) -> dict[str, object] | None:

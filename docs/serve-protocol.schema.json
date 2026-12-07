@@ -2375,6 +2375,20 @@
           "agent_instance_id": {
             "type": "string"
           },
+          "data": {
+            "properties": {
+              "dropped_tool_calls": {
+                "type": "integer"
+              },
+              "truncated": {
+                "const": true
+              }
+            },
+            "required": [
+              "truncated"
+            ],
+            "type": "object"
+          },
           "event": {
             "const": "assistant_message"
           },

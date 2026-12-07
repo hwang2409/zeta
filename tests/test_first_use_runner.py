@@ -1626,11 +1626,11 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
     turn = Mock(wraps=_child._turn)
     history = []
 
-    async def send_prompt(_text):
+    async def send_prompt(_text, _on_tool):
         child_loop = turn.call_args.args[4]
         store = child_loop.store
         history.extend(store.entry(ref).data["message"] for ref in store.branch_refs() if ref.type == "message")
-        return "offline", 0
+        return "offline"
 
     prompt = AsyncMock(side_effect=send_prompt)
     # test-contract: seam replace ACP I/O and observe the entry to real _turn without changing its input
@@ -1654,7 +1654,8 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
     # test-contract: seam catch composition errors before delivery can change the text
     assert [call.args[5] for call in turn.call_args_list] == [expected]
     # test-contract: seam check delivery sends the same text once, with nothing staged twice
-    prompt.assert_awaited_once_with(expected)
+    prompt.assert_awaited_once()
+    assert prompt.await_args.args[0] == expected
     [user] = history
     assert user["role"] == "user"
     assert user["metadata"][MESSAGE_ORIGIN_METADATA] == MessageOrigin.AGENT_PROMPT.value
