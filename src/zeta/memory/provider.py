@@ -82,7 +82,7 @@ async def complete_reconciliation(
     try:
         async for event in completion:
             if hold_listener is not None:
-                # the hold ends at the reset, on a re-login, or on an account switch
+                # the hold ends at the reset or on a re-login
                 hold = event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold"
                 if hold:
                     hold_listener(str(event.data["text"]))
