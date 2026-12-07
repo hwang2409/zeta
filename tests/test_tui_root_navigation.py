@@ -398,21 +398,24 @@ class Driver:
     def _reader_state(self) -> str:
         """Where the pipe's reader stands in the loop (ZETA-133); only built on a hang."""
 
-        fd = self._fds[0][0]
-        key = asyncio.get_running_loop()._selector.get_map().get(fd)
-        reader = None if key is None else key.data[0]
-        poller = self._poller_file()
         try:
-            with open(f"/proc/self/fdinfo/{poller[0]}") as info:
-                polled = [int(line.split()[1]) for line in info if line.startswith("tfd:")]
-            in_poller: bool | str = fd in polled
-        except OSError as exc:
-            in_poller = f"n/a ({exc.strerror})"
-        return (
-            f"selector key={key is not None}"
-            f" reader={'none' if reader is None else ('cancelled ' if reader.cancelled() else 'live ') + repr(reader._callback)}"
-            f" fd in epoll={in_poller}; poller {self._poller} -> {poller}"
-        )
+            fd = self._fds[0][0]
+            key = asyncio.get_running_loop()._selector.get_map().get(fd)
+            reader = None if key is None else key.data[0]
+            poller = self._poller_file()
+            try:
+                with open(f"/proc/self/fdinfo/{poller[0]}") as info:
+                    polled = [int(line.split()[1]) for line in info if line.startswith("tfd:")]
+                in_poller: bool | str = fd in polled
+            except OSError as exc:
+                in_poller = f"n/a ({exc.strerror})"
+            return (
+                f"selector key={key is not None}"
+                f" reader={'none' if reader is None else ('cancelled ' if reader.cancelled() else 'live ') + repr(reader._callback)}"
+                f" fd in epoll={in_poller}; poller {self._poller} -> {poller}"
+            )
+        except Exception as exc:  # noqa: BLE001 - the probe must never hide the hang message
+            return f"probe error: {type(exc).__name__}: {exc}"
 
     def _unread(self) -> bool | str:
         try:
