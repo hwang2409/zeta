@@ -5,11 +5,12 @@ usage() {
     cat <<'USAGE'
 usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
 
-Sync this worktree's .venv (uv sync --locked), run focused tests from it with
-an import check, and write a record under ${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH,
-select each test file under tests/ or src/**/tests/ the branch changed (since
-the origin/main merge base, uncommitted, or untracked), run each alone, then all together. Explicit
-TEST_PATHs replace that selection and must exist.
+Sync this worktree's .venv (uv sync --locked), run focused tests with its
+python after an import check, and write a record under
+${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH, select
+each test file under tests/ or src/**/tests/ that the branch changed (since the
+origin/main merge base, uncommitted, or untracked), run each alone, then all
+together. Explicit TEST_PATHs replace that selection and must exist.
 
 Every run writes a JSON plan next to the record (RECORD minus .txt plus
 .plan.json): {"head", "dirty", "dirty_tree_digest", "status",
@@ -139,7 +140,7 @@ else
         git diff --diff-filter=ACMRTUXB --name-only | reason "uncommitted change"
         git ls-files --others --exclude-standard -- tests src | reason "untracked test file"
     } | awk -F "$tab" '$1 ~ "^(src/.+/)?tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
-    # Untracked files are scratch, not a branch change, unless they are test files.
+    # Untracked non-test files are scratch, not a branch change.
     non_test_changes=$(git diff --name-only "$base" | grep -v '^tests/' || true)
 fi
 targets=$(printf '%s\n' "$planned" | cut -f1 | sed '/^$/d')
