@@ -183,7 +183,10 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "compaction_end": ({"data": _object({"turn": INTEGER, "token_count": INTEGER})}, {}),
     "message_start": (_DATA, {}),
     "assistant_delta": ({"delta": STRING, "kind": STRING}, _CHILD_STREAM),
-    "assistant_message": ({"message": _ref("Message")}, _CHILD_STREAM),
+    # data only when the provider stream ended early
+    "assistant_message": ({"message": _ref("Message")}, {**_CHILD_STREAM, "data": _object(
+        {"truncated": {"const": True}}, {"dropped_tool_calls": INTEGER},
+    )}),
     # every retry builder sends display text; the rest depends on the retry kind
     "retry": ({"data": _object({"text": STRING})}, {}),
     "assistant_reset": ({}, {**_DATA, **_CHILD_STREAM}),
