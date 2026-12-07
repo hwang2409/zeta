@@ -449,6 +449,37 @@ async def test_held_child_switches_once_and_finishes_on_the_target(tmp_path: Pat
         await tree.close()
 
 
+@pytest.mark.asyncio
+async def test_completed_switched_background_child_receipt_keeps_switched_from(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from zeta.tui.cards.agent import AgentCard
+
+    tree_ref: list[Tree] = []
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
+    target = TargetBackend("claude", OPUS, tree_ref)
+    tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
+    tree_ref.append(tree)
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, target)
+    background: list[StreamEvent] = []
+    tree.loop.set_background_event_sink(background.append)
+    try:
+        await tree.start()
+        await tree.ended()
+        assert tree.lifecycle()["provider_switch"]["state"] == "switched"
+        # the terminal event arrives after the live lifecycle is unpublished
+        (terminal,) = [
+            event for event in background
+            if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_call.name == "agent"
+        ]
+        receipt = AgentCard.render_receipt(terminal)
+        assert receipt is not None
+        assert "switched from gpt-6.2-sol" in receipt.plain, receipt.plain
+    finally:
+        await tree.close()
+
+
 async def _held_notice(tree: Tree, child: ChildBackend) -> dict[str, object]:
     await tree.start()
     await await_or_fail(child.held.wait(), what="child hold")
