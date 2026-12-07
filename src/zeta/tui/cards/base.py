@@ -216,8 +216,9 @@ def tool_body(
     event: StreamEvent,
     *,
     scan: BoundedToolOutput | None = None,
+    content: str | None = None,
 ) -> Text | None:
-    content = tool_content(event)
+    content = tool_content(event) if content is None else content
     rendered = Text(style=theme.BODY, overflow="ellipsis", no_wrap=True)
     cut = False
     for label, section in split_tool_output(content, scan=scan):

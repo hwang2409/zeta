@@ -35,6 +35,7 @@ from .shared import (
 ToolCardRenderer = Callable[[StreamEvent, bool], RenderableType]
 TOOL_CARD_REGISTRY: dict[str, ToolCardRenderer] = {}
 DIFF_CONTEXT_LINES = 3
+LEADING_EXIT_CODE_RE = re.compile(r"\Aexit_code:[^\n]*\n?")
 
 
 def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCardRenderer]:
@@ -419,7 +420,8 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     structured = result.structured_content
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
-    body = tool_body(event)
+    # Old exec results open with an `exit_code:` line; the header already states it.
+    body = tool_body(event, content=LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1))
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (
