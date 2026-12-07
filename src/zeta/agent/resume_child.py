@@ -29,6 +29,7 @@ from .background_lifecycle import _recoverable_marker, finish_background_child
 from .child_context import resolve_child_backend
 from .child_run_owner import ChildControlError
 from .presets import AgentPreset
+from .provider_failover import reconcile_after_restart
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import restore_preset
 from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
@@ -130,6 +131,7 @@ async def _resume_child(
             return
 
         await owner.repair_activation_notice(parent, description, state)
+        await reconcile_after_restart(store, saved)
 
         def load_backend() -> tuple[Any, Any, dict[str, str] | None]:
             context = getattr(parent, "account_context", None)

@@ -91,6 +91,7 @@ from .presets import (
     resolve_child_profile_tools,
     valid_max_turns,
 )
+from .provider_failover import ChildFailover
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -512,8 +513,9 @@ async def _build_child_loop(
         )
 
         def record_child_usage(usage: Mapping[str, Any]) -> None:
+            model = getattr(child_loop.backend, "model", None) if child_loop is not None else None  # after a switch, the new model
             loop.context_assembler.record_descendant_usage(
-                {**usage, "_zeta_model": usage.get("_zeta_model", child_model)}
+                {**usage, "_zeta_model": usage.get("_zeta_model", model or child_model)}
             )
 
         child_context = await await_joined_offload(
@@ -1303,6 +1305,8 @@ async def _run_installed_child(
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
+            None if child_account_pins is None
+            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store, description),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
