@@ -338,11 +338,6 @@ async def consume_child(
                 finish_gate_state,
                 delivering_prompt_id,
             )
-            if gate_result.outcome == "task_safety_expired":
-                child_loop.tool_registry.background_tasks.begin_shutdown(
-                    f"finish-gate task safety bound expired after {child_loop._background_owner.finish_gate_task_timeout:g} seconds",
-                    phase="task_kill",
-                )
             if finish_gate_state is not None:
                 finish_gate_state.terminal_admitted = True
             if gate_result.handoff is not None:
@@ -356,19 +351,6 @@ async def consume_child(
                         )
                     ],
                 )
-            elif gate_result.reason is not None and (owned_children() or owned_tasks()):
-                if owned_tasks():
-                    fallback_message = Message(
-                        MessageRole.ASSISTANT,
-                        [
-                            TextContent(
-                                assistant_text(fallback_message)
-                                + f"\n{gate_result.reason}; "
-                                "running background tasks were killed."
-                            )
-                        ],
-                    )
-                final_message = fallback_message
             elif final_message is None:
                 final_message = fallback_message
     except asyncio.CancelledError:

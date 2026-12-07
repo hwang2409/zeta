@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import threading
+from collections.abc import Awaitable, Callable
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,7 +68,11 @@ from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools._shared.background_log_writer import _OrderedLogWriter
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
-from zeta.tools._shared.background_task_types import TaskExitInput, _BackgroundRecord
+from zeta.tools._shared.background_task_types import (
+    BackgroundTaskInfo,
+    TaskExitInput,
+    _BackgroundRecord,
+)
 from zeta.tools._shared.process import BackgroundTaskRegistry
 from zeta.tui.render import format_status, render_agent_notification, render_event
 
@@ -3578,50 +3583,143 @@ async def test_registry_setup_ignores_corrupt_background_state(
     await registry.close()
 
 
-@pytest.mark.asyncio
-async def test_explicit_finish_task_safety_deadline_names_cause_for_every_task(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+class _FakeClock:
+    now = 0.0
+
+
+class _TimelineTasks:
+    """Fake task registry: a task becomes visible once the clock reaches its start."""
+
+    def __init__(self, clock: _FakeClock, starts: dict[str, float]) -> None:
+        self.clock = clock
+        self.starts = starts
+        self.epoch = 0.0
+        self.kills: dict[str, tuple[float, str]] = {}
+
+    def snapshot(self) -> tuple[BackgroundTaskInfo, ...]:
+        return tuple(
+            BackgroundTaskInfo(
+                task_id=task_id, command=f"watch {task_id}", pid=1, owner="run_background",
+                running=task_id not in self.kills, exit_code=None, note=None,
+                terminal_phase=None, started_at=self.epoch + start, ended_at=None,
+                output_bytes=0, output_lines=0,
+            )
+            for task_id, start in self.starts.items()
+            if start <= self.clock.now
+        )
+
+    async def kill(self, task_id: str, *, cause: str) -> dict[str, object]:
+        self.kills[task_id] = (self.clock.now, cause)
+        return {}
+
+
+class _TimelineChannel:
+    def __init__(self) -> None:
+        self.wake = asyncio.Event()
+        self.waiting = asyncio.Event()
+
+    async def wait(self, _instance_id: str) -> None:
+        self.waiting.set()
+        await await_or_fail(self.wake.wait(), what="fake clock step")
+        self.wake.clear()
+
+
+_BOUND = 3600.0
+# task A starts at t0, task B 55 minutes later; each must die only at its own bound
+_TASK_STARTS = {"A": 0.0, "B": 55 * 60.0}
+_TIMELINE = [
+    (61 * 60.0, {"A"}),
+    (55 * 60.0 + _BOUND, {"A", "B"}),
+]
+
+
+async def _drive_explicit_finish_timer(
+    clock: _FakeClock, tasks: _TimelineTasks, monkeypatch: pytest.MonkeyPatch
+) -> bool:
     from zeta.agent import explicit_finish
 
-    deadline = asyncio.Event()
-    sleep_started = asyncio.Event()
-
-    async def injected_deadline(timeout: float) -> None:
-        assert timeout == 7
-        sleep_started.set()
-        await asyncio.wait_for(deadline.wait(), 10)
+    async def advance(delay: float) -> None:
+        clock.now += delay
 
     monkeypatch.setattr(
-        explicit_finish, "asyncio", SimpleNamespace(sleep=injected_deadline)
+        explicit_finish,
+        "asyncio",
+        SimpleNamespace(
+            sleep=advance,
+            get_running_loop=lambda: SimpleNamespace(time=lambda: clock.now),
+        ),
     )
-    wake = asyncio.Event()
-    store = ConversationStore(tmp_path)
-    registry = _notification_registry(store, wake_sink=lambda _source: wake.set())
-    first_id, _ = await asyncio.wait_for(
-        registry.start(_python("import time; time.sleep(60)"), tmp_path), 10
+    await await_or_fail(
+        explicit_finish.kill_tasks_after_deadline(tasks, _BOUND),  # type: ignore[arg-type]
+        what="explicit-finish task safety timer",
     )
-    kill = asyncio.create_task(
-        explicit_finish.kill_tasks_after_deadline(registry, 7)
-    )
-    await asyncio.wait_for(sleep_started.wait(), 10)
-    second_id, _ = await asyncio.wait_for(
-        registry.start(_python("import time; time.sleep(60)"), tmp_path), 10
-    )
+    return True
 
-    deadline.set()
-    killed = await asyncio.wait_for(kill, 30)
-    await asyncio.wait_for(wake.wait(), 10)
-    events = store.agent_notifications(pending_only=False)
-    cause = (
-        "explicit-finish child task safety deadline expired after 7 seconds"
+
+async def _drive_finish_gate(
+    clock: _FakeClock, tasks: _TimelineTasks, _monkeypatch: pytest.MonkeyPatch
+) -> bool:
+    from zeta.agent.finish_gate import FinishGateState, await_owned_work
+
+    loop = asyncio.get_running_loop()
+    channel = _TimelineChannel()
+    child = SimpleNamespace(
+        agent_instance_id=None,
+        tool_registry=SimpleNamespace(background_tasks=tasks),
+        _background_owner=SimpleNamespace(
+            finish_gate_timeout=600.0,
+            finish_gate_task_timeout=_BOUND,
+            finish_gate_max_turns=8,
+            conversation_channel=channel,
+        ),
     )
-    assert killed == (first_id, second_id)
-    assert [event.data["task_id"] for event in events] == [first_id, second_id]
-    assert all(event.data["background_phase"] == "task_kill" for event in events)
-    assert all(event.data["note"] == cause for event in events)
-    await asyncio.wait_for(registry.close(), 10)
-    store.close()
+    # the fake clock moves task starts back so real event-loop deadlines see their age
+    tasks.epoch = loop.time()
+    gate = asyncio.create_task(await_owned_work(child, FinishGateState()))  # type: ignore[arg-type]
+    try:
+        await await_or_fail(channel.waiting.wait(), what="finish gate to wait")
+        for at, _killed in _TIMELINE:
+            clock.now = at
+            tasks.epoch = loop.time() - at
+            channel.waiting.clear()
+            channel.wake.set()
+            await await_or_fail(
+                asyncio.wait(
+                    [gate, asyncio.ensure_future(channel.waiting.wait())],
+                    return_when=asyncio.FIRST_COMPLETED,
+                ),
+                what="finish gate to handle the clock step",
+            )
+        return gate.done()
+    finally:
+        gate.cancel()
+        await await_or_fail(asyncio.gather(gate, return_exceptions=True), what="gate cleanup")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drive", [_drive_explicit_finish_timer, _drive_finish_gate],
+    ids=["explicit_finish", "finish_gate"],
+)
+async def test_task_safety_bound_kills_each_task_at_its_own_age(
+    drive: Callable[..., Awaitable[bool]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _FakeClock()
+    tasks = _TimelineTasks(clock, dict(_TASK_STARTS))
+    drained = await drive(clock, tasks, monkeypatch)
+
+    for at, expected_killed in _TIMELINE:
+        killed = {task_id for task_id, (when, _) in tasks.kills.items() if when <= at}
+        assert killed == expected_killed, (
+            f"at t0+{at / 60:g} min killed {sorted(killed)}, expected "
+            f"{sorted(expected_killed)}: each task must die at its own bound"
+        )
+    for task_id, (when, cause) in tasks.kills.items():
+        age = when - _TASK_STARTS[task_id]
+        assert age >= _BOUND, f"task {task_id} killed at age {age:g}, before its bound"
+        assert f"task {task_id} (watch {task_id})" in cause
+        assert f"running {age:.0f} seconds" in cause
+    assert drained, "the safety owner kept waiting after every task was killed"
 
 
 @pytest.mark.asyncio
