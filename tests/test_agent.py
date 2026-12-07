@@ -299,7 +299,8 @@ class _HeldFinishGateTaskDeadlines:
             self._active.pop(id(state))
 
     def expire_model_bound(self, state: FinishGateState) -> None:
-        self._released.add(id(state))
+        # only the running turn expires; a later turn stays held, so a slow
+        # runner cannot hit its real model bound
         now = asyncio.get_running_loop().time()
         state.child_deadline = now
         self._expire_active(state, now=now)
