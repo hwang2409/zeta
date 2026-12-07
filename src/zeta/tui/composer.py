@@ -350,6 +350,7 @@ class TurnConsumerMixin:
             self._loop_state = "idle"
             self._print_ui_error(exc, suppress=suppress_errors)
         finally:
+            self._end_answer_anchoring()
             self._usage_tracker.record_compaction(self.model)
             self._presenter.clear_active_tool_calls()
             self._discard_tool_region()

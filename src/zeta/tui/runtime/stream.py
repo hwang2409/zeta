@@ -225,6 +225,8 @@ class StreamEventMixin:
         incoming_kind, incoming_identity = stream_key(event)
         if incoming_kind is None:
             return
+        # Streamed output belongs to the assistant row the runtime stores next.
+        self._answer_position = self.loop.store.active_branch_length()
         if self._stream_kind is not None and (incoming_kind, incoming_identity) != (
             self._stream_kind,
             self._stream_identity,

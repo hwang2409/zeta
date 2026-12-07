@@ -310,6 +310,10 @@ class TUIApp(
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
         self._printing_notice = False
+        # Branch index of the streamed answer while it is on screen but not stored,
+        # and the notices printed under it: (notice id, that index).
+        self._answer_position: int | None = None
+        self._notices_under_answer: list[tuple[str, int]] = []
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -1251,12 +1255,18 @@ class TUIApp(
             self._transcript.append(renderable)
             return
         pager = self._agent_navigation.transcript_control.history_pager
+        self._anchor_notices_under_answer()
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
         position = self.loop.store.active_branch_length()
         unit_ordinal = 0
         if self._printing_notice:
             entry_id = pager.append_notice(renderable, after=entry_id, position=position)
+            if self._answer_position == position:
+                # The answer above is not stored yet: its row is the anchor.
+                # shortcut: assumes no other row is stored mid-stream; key by row
+                # identity if the runtime starts storing rows during a stream.
+                self._notices_under_answer.append((entry_id, position))
         elif entry_id is None or entry_id == pager.endpoint_id:
             self._live_sequence += 1
             entry_id = f"live:{self._live_sequence}"
@@ -1274,6 +1284,28 @@ class TUIApp(
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
+
+    def _anchor_notices_under_answer(self) -> None:
+        """Anchor notices printed under a streamed answer to its row once stored."""
+
+        length = self.loop.store.active_branch_length()
+        stored = [item for item in self._notices_under_answer if item[1] < length]
+        if not stored:
+            return
+        pager = self._agent_navigation.transcript_control.history_pager
+        refs = self.loop.store.branch_refs()
+        for notice_id, position in stored:
+            pager.anchor_notice(notice_id, after=refs[position].id)
+        self._notices_under_answer = [
+            item for item in self._notices_under_answer if item[1] >= length
+        ]
+
+    def _end_answer_anchoring(self) -> None:
+        """At turn end: an answer row not stored by now never will be."""
+
+        self._anchor_notices_under_answer()
+        self._notices_under_answer.clear()
+        self._answer_position = None
 
     def _print_notice(
         self, renderable: RenderableType | None, *, blank_before: bool | None = False
