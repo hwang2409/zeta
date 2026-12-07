@@ -1907,6 +1907,8 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             "query": "sample",
             "prompt": "sample",
             "description": f"{name} sample",
+            # agent_status without a handle is the list view, which names no child.
+            **({"handle": "sample"} if name == "agent_status" else {}),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
