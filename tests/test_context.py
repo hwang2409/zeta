@@ -1405,6 +1405,47 @@ async def test_emergency_eviction_targets_half_provider_limit(
     assert compacted.token_count * assembler.calibration_ratio < 90
 
 
+def _lone_tool_result_assembler(root: Path, result_floor: int) -> ContextAssembler:
+    store = ConversationStore(root)
+    store.bind_owner_thread()
+    store.append_message(
+        Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("c1", "line\n" * 4_000))
+    )
+
+    def count(message: Message) -> int:
+        result = message.tool_result
+        return 10 if result is None else result_floor + len(result.content) // 10
+
+    return ContextAssembler(store, token_budget=400, retained_tail=1, token_counter=count)
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_truncates_lone_tool_result(context_root: Path) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 10)
+    try:
+        assembled = await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+    (message,) = assembled.messages
+    assert message.tool_result is not None
+    assert "recall_history seq_start=" in message.tool_result.content
+    assert assembled.token_count == 10 + len(message.tool_result.content) // 10
+    assert assembled.token_count <= assembler.estimator_token_budget == 400
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_truncation_cannot_fit(
+    context_root: Path,
+) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 500)
+    try:
+        with pytest.raises(BudgetExceeded, match="exceed"):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+
 def test_summary_usage_does_not_change_context_calibration(
     context_root: Path,
 ) -> None:

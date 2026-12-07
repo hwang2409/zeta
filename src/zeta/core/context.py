@@ -550,7 +550,18 @@ class ContextAssembler(ContextMarkerMixin):
         if evicted is not None:
             return evicted
         if emergency:
-            return self._save(all_messages, False)
+            # overflow recovery stays deterministic: no summary, only truncation
+            truncated = truncate_tool_results(
+                all_messages, assembly_budget, result_seqs, self.token_counter
+            )
+            if truncated is None:
+                if committed_tokens > assembly_budget:
+                    self._raise_committed_budget(committed_tokens)
+                raise BudgetExceeded(
+                    f"context ({preparation.context.token_count} tokens) exceeds "
+                    f"the token budget ({assembly_budget}) after tool-result truncation"
+                )
+            return self._save(truncated, False)
         if not candidates and adaptive_tail:
             truncated = truncate_tool_results(
                 committed_messages,
