@@ -522,6 +522,11 @@ class ConversationLogMixin:
     def _finish_entries_installed(self: ConversationStore) -> None:
         self._installed_callback_local.defer = False
         self._installed_callback_local.flock_held = False
+        # Derived history-index updates queued under the append lock (ZETA-270).
+        updates = getattr(self._installed_callback_local, "derived_after_unlock", ())
+        self._installed_callback_local.derived_after_unlock = []
+        for update in updates:
+            update()
         if getattr(self._installed_callback_local, "drain_after_unlock", False):
             del self._installed_callback_local.drain_after_unlock
             self._drain_entries_installed()
