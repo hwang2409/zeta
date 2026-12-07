@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import json
+import logging
 import os
 import tempfile
 import time
@@ -73,8 +74,11 @@ _ROW_SEEK_BLOCK_BYTES = 64 * 1024
 _MAX_REQUEST_BYTES = 64 * 1024
 _REPAIR_PROMPT_BYTES = 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
+_LOG = logging.getLogger(__name__)
 # resume catches up only this much recent transcript; older backlog gets a skip receipt
 _CATCH_UP_WINDOW_TOKENS = 200_000
+# shortcut: raw transcript bytes per extraction call, a rough figure for the skip receipt
+_SKIPPED_BYTES_PER_CALL = 28 * 1024
 
 
 def _failure_summary(error: Exception) -> str:
@@ -83,6 +87,11 @@ def _failure_summary(error: Exception) -> str:
     ):
         return str(error)
     return type(error).__name__
+
+
+def _log_diagnostic_failure(write: asyncio.Future[None]) -> None:
+    if not write.cancelled() and (error := write.exception()) is not None:
+        _LOG.warning("memory diagnostics row was not written: %s", type(error).__name__)
 
 
 class _ConcurrentMemoryUpdate(Exception):
@@ -526,7 +535,9 @@ class AutoMemoryReconciler:
     async def _worker(self) -> None:
         while True:
             try:
-                if await self._worker_iteration():
+                stop = await self._worker_iteration()
+                self._stall = None
+                if stop:
                     return
             except Exception as exc:  # noqa: BLE001 - one failed step must not end memory for the session
                 await self._record_stall(type(exc).__name__)
@@ -539,8 +550,13 @@ class AutoMemoryReconciler:
                     pass
 
     async def _record_stall(self, error_type: str) -> None:
-        self._stall = f"{error_type} while scheduling"
+        cause = f"{error_type} while scheduling"
         self._stall_events += 1
+        if cause == self._stall:
+            # the same stall again: the status already shows it
+            self._drained.set()
+            return
+        self._stall = cause
         await asyncio.to_thread(
             self.state.record_stall,
             stall_code="scheduling_error",
@@ -559,7 +575,7 @@ class AutoMemoryReconciler:
         self._stall_events += 1
         self._drained.set()
         # one diagnostics row per hold notice, written off the event loop
-        asyncio.get_running_loop().run_in_executor(
+        write = asyncio.get_running_loop().run_in_executor(
             None,
             functools.partial(
                 self.state.record_stall,
@@ -568,6 +584,7 @@ class AutoMemoryReconciler:
                 occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
             ),
         )
+        write.add_done_callback(_log_diagnostic_failure)
         if self.notice is not None and not self._closing:
             self.notice(f"automatic project-memory reconciliation stalled: {self._provider_hold}")
 
@@ -591,13 +608,18 @@ class AutoMemoryReconciler:
             self._early_deadline = None
             self._early_window_started_at = None
         if self._resume_catch_up:
-            self._resume_catch_up = False
             latest_seq, _, transcript_tokens = await self._scan_state()
             if latest_seq > self.last_reconciled_seq:
                 await asyncio.to_thread(self._skip_stale_backlog, transcript_tokens)
-                self._add_pending(
-                    self.last_reconciled_seq + 1, latest_seq, "resume"
-                )
+                # queued retries and evictions must not extract rows the skip closed
+                cursor = self.last_reconciled_seq
+                self._pending = [
+                    _PendingRange(max(item.start, cursor + 1), item.end, item.reasons, item.key)
+                    for item in self._pending
+                    if item.end > cursor and (item.key is None or item.start > cursor)
+                ]
+                self._add_pending(cursor + 1, latest_seq, "resume")
+            self._resume_catch_up = False
         generation = self._activity_generation
         if generation != self._seen_activity_generation:
             (
@@ -1273,8 +1295,9 @@ class AutoMemoryReconciler:
     def _skip_stale_backlog(self, transcript_tokens: int) -> None:
         """Close unreconciled rows older than the catch-up window with a skip receipt."""
         window_start = transcript_tokens - _CATCH_UP_WINDOW_TOKENS
+        covered = self.state.covered_ranges()
         skip_end: tuple[int, int, int] | None = None
-        tokens = 0
+        skipped_rows = skipped_bytes = tokens = 0
         try:
             with (self.session_dir / "conversation.jsonl").open("rb") as handle:
                 for raw in handle:
@@ -1285,20 +1308,28 @@ class AutoMemoryReconciler:
                         continue
                     tokens += estimated_text_tokens(raw.decode("utf-8"))
                     skip_end = (seq, handle.tell(), tokens)
+                    while covered and covered[0][1] < seq:
+                        covered.pop(0)
+                    if seq > self.state.seq and not (covered and covered[0][0] <= seq):
+                        skipped_rows += 1
+                        skipped_bytes += len(raw)
         except FileNotFoundError:
             return
-        if skip_end is None or skip_end[0] <= self.state.seq:
+        if skip_end is None or skip_end[0] <= self.state.seq or not skipped_rows:
             return
         seq_end, end_offset, end_tokens = skip_end
+        seq_start = self.state.seq + 1
         self.state.record_skip(
-            seq_start=self.state.seq + 1,
+            seq_start=seq_start,
             seq_end=seq_end,
             end_offset=end_offset,
             end_tokens=end_tokens,
             summary=(
-                f"skipped on resume: older than the {_CATCH_UP_WINDOW_TOKENS}-token "
-                "catch-up window"
+                f"skipped on resume: {skipped_rows} unextracted rows in seq "
+                f"{seq_start}-{seq_end} were older than the "
+                f"{_CATCH_UP_WINDOW_TOKENS}-token catch-up window"
             ),
+            estimated_calls=-(-skipped_bytes // _SKIPPED_BYTES_PER_CALL),
             occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
 

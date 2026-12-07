@@ -24,6 +24,7 @@ from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
 from zeta.memory.provider import complete_reconciliation
 from zeta.oauth import OAuthTokens
+from zeta.project_memory_commands import run_memory_command
 from zeta.project_registry import ProjectRegistryError
 from zeta.providers.codex import CodexBackend
 from zeta.runtime.loop import AgentLoop
@@ -160,18 +161,35 @@ async def test_resume_extracts_only_the_recent_window_and_receipts_the_rest(
         sum(estimated_text_tokens(line) for line in lines[-3:]),
         raising=False,
     )
+    # an earlier process extracted row 5 and left a ready retry for rows 2-3
+    runner.state.record_success(
+        seq_start=5,
+        seq_end=5,
+        reason="tokens",
+        end_offset=sum(len(line.encode()) for line in lines[:5]),
+        end_tokens=sum(estimated_text_tokens(line) for line in lines[:5]),
+    )
+    runner.state.record_failure(
+        seq_start=2, seq_end=3, validation_summary="provider failed", reason="tokens",
+        usage={}, retry_backoff_seconds=0, now=0, occurred_at="2026-12-01T00:00:00+00:00",
+    )
     try:
         runner.catch_up()
+        # an eviction queued before the first resume step, inside the skipped rows
+        runner.before_eviction(4, 6)
         await await_or_fail(runner.drain(), what="resume drain")
+        listing = await asyncio.to_thread(run_memory_command, registry, project_id, "retry", runner)
     finally:
         await runner.close()
 
     assert calls and min(start for start, _end in calls) == 8, calls
     assert runner.last_reconciled_seq == 10
     receipts = runner.terminal_receipts()
+    window = auto_memory._CATCH_UP_WINDOW_TOKENS
     assert [(item.seq_start, item.seq_end, item.validation_summary) for item in receipts] == [
-        (1, 7, f"skipped on resume: older than the {auto_memory._CATCH_UP_WINDOW_TOKENS}-token catch-up window")
+        (1, 7, f"skipped on resume: 6 unextracted rows in seq 1-7 were older than the {window}-token catch-up window")
     ]
+    assert listing == f"{receipts[0].key} skipped on resume: rows 1-7 (~1 calls if retried)"
     assert [(row["seq_start"], row["seq_end"]) for row in _diagnostics(runner) if row["outcome"] == "skipped"] == [(1, 7)]
 
     calls.clear()

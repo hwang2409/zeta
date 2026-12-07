@@ -111,7 +111,7 @@ class ReconciliationWork:
 
 @dataclass(frozen=True, slots=True)
 class TerminalReceipt:
-    """A content-free terminal failure receipt available for explicit retry."""
+    """A content-free terminal receipt available for explicit retry."""
 
     key: str
     seq_start: int
@@ -119,6 +119,8 @@ class TerminalReceipt:
     attempt_count: int
     validation_summary: str
     occurred_at: str
+    # estimated provider calls to extract a resume-window skip; None for a failure
+    skipped_calls: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +487,7 @@ class ReconciliationState:
         end_offset: int,
         end_tokens: int,
         summary: str,
+        estimated_calls: int,
         occurred_at: str,
     ) -> None:
         """Close a range without extraction and keep a terminal receipt that names it."""
@@ -502,6 +505,7 @@ class ReconciliationState:
             "validation_summary": self._sanitize_summary(summary),
             "retry_after": None,
             "reason": "resume-window",
+            "estimated_calls": estimated_calls,
             "usage": {},
             "end_offset": end_offset,
             "end_tokens": end_tokens,
@@ -695,8 +699,8 @@ class ReconciliationState:
             result.append((cursor, end))
         return tuple(result)
 
-    def unreconciled_rows(self, latest: int) -> int:
-        """Count rows up to `latest` that no completed range or receipt covers."""
+    def covered_ranges(self) -> list[tuple[int, int]]:
+        """Return sorted ranges above the cursor that a completed range or receipt closes."""
         covered = [
             (int(item["seq_start"]), int(item["seq_end"]))
             for name in ("completed_ranges", "terminal_receipts")
@@ -706,9 +710,13 @@ class ReconciliationState:
             (int(item["seq_start"]), int(item["seq_end"]))
             for item in self._archived_receipts
         )
+        return sorted(item for item in covered if item[1] > self.seq)
+
+    def unreconciled_rows(self, latest: int) -> int:
+        """Count rows up to `latest` that no completed range or receipt covers."""
         rows = 0
         cursor = self.seq + 1
-        for left, right in sorted(covered):
+        for left, right in self.covered_ranges():
             if right < cursor:
                 continue
             if left > latest:
@@ -1378,4 +1386,7 @@ class ReconciliationState:
             attempt_count=int(value["attempt_count"]),
             validation_summary=str(value["validation_summary"]),
             occurred_at=str(value["occurred_at"]),
+            skipped_calls=(
+                int(value["estimated_calls"]) if value.get("reason") == "resume-window" else None
+            ),
         )
