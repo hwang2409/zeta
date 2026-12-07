@@ -896,6 +896,8 @@ def format_status(
     plan_state: str | None = None,
     background_count: int = 0,
     decisions_count: int = 0,
+    decisions_elsewhere: int = 0,
+    decisions_fyi: int = 0,
     decisions_error: str | None = None,
     decisions_staged: int = 0,
     main_active: bool = False,
@@ -922,13 +924,19 @@ def format_status(
     else:
         value = str(context_tokens)
     context_text = f"{value} ({percent}%)"
-    decisions_marker = None
+    attention = []
     if decisions_staged > 0:
-        open_count = decisions_count - decisions_staged
-        decisions_marker = f"● {open_count} open, {decisions_staged} staged"
+        attention.append(f"{decisions_count - decisions_staged} open, {decisions_staged} staged")
     elif decisions_count > 0:
-        noun = "attention item" if decisions_count == 1 else "attention items"
-        decisions_marker = f"● {decisions_count} {noun}"
+        attention.append(f"{decisions_count} decision{'s' * (decisions_count != 1)}")
+    if decisions_elsewhere > 0:
+        attention.append(
+            f"+{decisions_elsewhere} in other projects" if attention
+            else f"{decisions_elsewhere} decision{'s' * (decisions_elsewhere != 1)} in other projects"
+        )
+    if decisions_fyi > 0:
+        attention.append(f"{decisions_fyi} FYI")
+    decisions_marker = "● " + " · ".join(attention) if attention else None
 
     state = (
         loop_state

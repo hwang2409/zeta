@@ -31,6 +31,7 @@ class DecisionItem:
     project_id: str | None
     project_name: str
     record: AttentionRecord | Broken
+    other_project: bool = False
 
     @property
     def is_fyi(self) -> bool:
@@ -188,7 +189,7 @@ def _project_names(registry: ProjectRegistry | None) -> dict[str, str]:
 
 
 def _decision_item(
-    session_id: str, record: AttentionRecord | Broken, names: dict[str, str]
+    session_id: str, record: AttentionRecord | Broken, names: dict[str, str], *, other_project: bool = False
 ) -> DecisionItem:
     if isinstance(record, Broken):
         return DecisionItem(session_id, None, "Unassigned", record)
@@ -197,14 +198,16 @@ def _decision_item(
         record.project_id,
         names.get(record.project_id or "", "Unassigned"),
         record,
+        other_project,
     )
 
 
-def _decision_sort_key(item: DecisionItem) -> tuple[bool, str]:
+def _decision_sort_key(item: DecisionItem) -> tuple[bool, str, str, bool, str]:
+    group = (item.project_name, item.project_id or "") if item.other_project else ("", "")
     record = item.record
     if isinstance(record, Broken):
-        return True, record.path
-    return not record.requires_action, record.created_at
+        return item.other_project, *group, True, record.path
+    return item.other_project, *group, not record.requires_action, record.created_at
 
 
 def open_decisions(
@@ -212,7 +215,7 @@ def open_decisions(
     session_id: str,
     registry_state: ProjectRegistryState | None = None,
 ) -> tuple[DecisionItem, ...]:
-    """Show the queue for the viewed session's project."""
+    """Show the viewed project's queue, then open decisions of other projects."""
     home = Path(home)
     try:
         project_id = read_session_metadata(home / "sessions", session_id).project_id
@@ -224,7 +227,15 @@ def open_decisions(
         _decision_item(item.session_id, item.record, names)
         for item in open_attention_items(home, project_id, unassigned_session=session_id if project_id is None else None)
     )
-    return tuple(sorted(items, key=_decision_sort_key))
+    # A decision only the user can make stalls its project with no signal elsewhere.
+    elsewhere = (
+        _decision_item(item.session_id, item.record, names, other_project=True)
+        for item in open_attention_items(home, None)
+        if isinstance(item.record, AttentionRecord)
+        and item.record.requires_action
+        and item.record.project_id not in (None, project_id)
+    )
+    return tuple(sorted((*items, *elsewhere), key=_decision_sort_key))
 
 
 def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) -> str:
@@ -232,13 +243,17 @@ def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) 
         items = tuple(item for item in items if item.is_fyi == fyi)
     if not items:
         return "no open FYI items" if fyi else "no open attention items"
-    title = "open FYI items:" if fyi else "open attention items:"
-    return title + "\n" + "\n".join(
-        f"  {record.id} [broken] {record.path}: {record.reason}"
-        if isinstance(record := item.record, Broken)
-        else f"  {record.id} [{record.kind}] {record.title} [{item.project_name} · {item.session_id[:8]}]"
-        for item in items
-    )
+    lines = ["open FYI items:" if fyi else "open attention items:"]
+    for index, item in enumerate(items):
+        if item.other_project and not (index and items[index - 1].other_project):
+            lines.append("open decisions in other projects:")
+        record = item.record
+        lines.append(
+            f"  {record.id} [broken] {record.path}: {record.reason}"
+            if isinstance(record, Broken)
+            else f"  {record.id} [{record.kind}] {record.title} [{item.project_name} · {item.session_id[:8]}]"
+        )
+    return "\n".join(lines)
 
 
 __all__ = ["DecisionItem", "open_decisions"]
