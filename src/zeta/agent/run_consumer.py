@@ -333,11 +333,39 @@ async def consume_run(
                 )
                 continue
             if idle:
+                content = result.get("content")
+                ended_with_text = (
+                    isinstance(content, list)
+                    and bool(content)
+                    and isinstance(content[0], dict)
+                    and bool(str(content[0].get("text", "")).strip())
+                )
+                # The reminder turn runs before the idle notice, so the parent
+                # is told only once the child is really idle, with its last text.
+                if (
+                    ended_with_text
+                    and not isinstance(recoverable_error, dict)
+                    and await idle_lifecycle.reserve_immediate_reminder(
+                        child_loop._child_run_owner
+                    )
+                ):
+                    await _transition_running(child_loop, child_store)
+                    result = await consume_child(
+                        child_loop,
+                        _IMMEDIATE_FINISH_REMINDER,
+                        origin=MessageOrigin.HARNESS_NUDGE,
+                        harness_notice_message=harness_notice(
+                            "finish reminder",
+                            _IMMEDIATE_FINISH_REMINDER,
+                            event="agent_finish_reminder",
+                        ),
+                        **kwargs,
+                    )
+                    continue
                 if getattr(getattr(child_loop, "_child_run_owner", None), "recoverable", False):
                     await child_store._commit_storage_command(_ChildActivityCommand(state="idle"))
                 else:
                     _transition_idle(child_store)
-                content = result.get("content")
                 text = "child is idle"
                 if (
                     isinstance(content, list)
@@ -391,32 +419,6 @@ async def consume_run(
                             )
                         )
                         ordinary_idle_presented = True
-                ended_with_text = (
-                    isinstance(content, list)
-                    and bool(content)
-                    and isinstance(content[0], dict)
-                    and bool(str(content[0].get("text", "")).strip())
-                )
-                if (
-                    ended_with_text
-                    and not isinstance(recoverable_error, dict)
-                    and await idle_lifecycle.reserve_immediate_reminder(
-                        child_loop._child_run_owner
-                    )
-                ):
-                    await _transition_running(child_loop, child_store)
-                    result = await consume_child(
-                        child_loop,
-                        _IMMEDIATE_FINISH_REMINDER,
-                        origin=MessageOrigin.HARNESS_NUDGE,
-                        harness_notice_message=harness_notice(
-                            "finish reminder",
-                            _IMMEDIATE_FINISH_REMINDER,
-                            event="agent_finish_reminder",
-                        ),
-                        **kwargs,
-                    )
-                    continue
                 if running_tasks and (safety_task is None or safety_task.done()):
                     safety_task = asyncio.create_task(
                         kill_tasks_after_deadline(
