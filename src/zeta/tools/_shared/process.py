@@ -938,7 +938,10 @@ class BackgroundTaskRegistry:
         delivery = self._exit_delivery_tasks.get(item.task_id)
         if delivery is None:
             self._begin_exit_delivery(item.task_id)
-            delivery = asyncio.create_task(self._persist_exit(sink, item))
+            # eager: the receipt starts in the same step as the terminal publish
+            delivery = asyncio.Task(
+                self._persist_exit(sink, item), loop=asyncio.get_running_loop(), eager_start=True
+            )
             self._exit_delivery_tasks[item.task_id] = delivery
             delivery.add_done_callback(
                 lambda done: self._exit_delivery_done(item.task_id, done)
