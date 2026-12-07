@@ -513,12 +513,12 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
             def card() -> list[str]:
                 lines = [line.strip(" │") for line in Text.from_ansi(tui._transcript.render(160)).plain.splitlines()]
                 header = next((i for i, line in enumerate(lines) if line.endswith(f"{model} · running")), None)
-                body = [] if header is None else lines[header + 1:header + 6]
+                body = [] if header is None else lines[header + 1:header + 5]
                 return [re.sub(r"^last progress .+ ago$", "last progress <age> ago", line) for line in body]
 
             # ZETA-95: the external child's durable progress age reaches serve and the TUI card.
             assert type(row["last_progress_at"]) is str and type(row["seconds_since_progress"]) is float, row
-            body = [row["current_step"], "last progress <age> ago", "user: Offline fixture.", "user:", f"user: {task}"]
+            body = [row["current_step"], "last progress <age> ago", "user: Offline fixture.", f"user: {task}"]
 
             while card() != body:
                 painted.clear()
