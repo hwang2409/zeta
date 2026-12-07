@@ -18,6 +18,7 @@ from tests.support.login import (
     isolated_logins,
 )
 from tests.support.owned import await_or_fail
+from tests.support.processes import readline_ready
 from tests.support.serve_close import close_serve
 from tests.support.storage_homes import initialize_storage_home
 from tests.test_server import _connect, _request
@@ -219,7 +220,7 @@ async def test_login_start_reports_shared_provider_lock_contention(tmp_path, mon
         str(home), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     ), 10)
     try:
-        assert await asyncio.wait_for(holder.stdout.readline(), 10) == b"locked\n"
+        assert await readline_ready(holder.stdout, what="login lock holder") == b"locked\n"
         for features in ((), ("account_list_idle_v1",)):
             server, reader, writer, _ = await connect(tmp_path, features=features)
             try:

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from tests.support.branch_reads import branch_messages
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, join_spawned, wait_ready
 from zeta.core import session_execution
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import (
@@ -28,23 +29,14 @@ from zeta.core.session_execution import (
 )
 from zeta.storage_format import drain_releases
 
-_WAIT_TIMEOUT_SECONDS = 10.0
-
 
 def _recv(connection: Any) -> Any:
-    assert connection.poll(_WAIT_TIMEOUT_SECONDS), (
-        "timed out waiting for process result"
-    )
+    wait_ready(connection, what="process result")
     return connection.recv()
 
 
 def _join(process: multiprocessing.Process) -> None:
-    process.join(_WAIT_TIMEOUT_SECONDS)
-    if process.is_alive():
-        process.kill()
-        process.join(_WAIT_TIMEOUT_SECONDS)
-        pytest.fail(f"process {process.pid} did not exit before the deadline")
-    assert not process.is_alive(), f"process {process.pid} could not be reaped"
+    join_spawned(process, what=f"process {process.pid}")
 
 
 def _cleanup_process(process: multiprocessing.Process | None) -> None:
@@ -59,7 +51,7 @@ def _cleanup_process(process: multiprocessing.Process | None) -> None:
 def _read_fifo(path: Path) -> bytes:
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
     try:
-        readable, _, _ = select.select([fd], [], [], _WAIT_TIMEOUT_SECONDS)
+        readable, _, _ = select.select([fd], [], [], SPAWN_DEADLINE_SECONDS)
         assert readable, f"timed out reading {path}"
         data = os.read(fd, 4096)
         assert data, f"{path} closed without data"
@@ -69,7 +61,7 @@ def _read_fifo(path: Path) -> bytes:
 
 
 def _write_fifo(path: Path, data: bytes) -> None:
-    deadline = time.monotonic() + _WAIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while True:
         try:
             fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
@@ -85,7 +77,7 @@ def _write_fifo(path: Path, data: bytes) -> None:
 
 
 def _wait_for_stopped(pid: int) -> int:
-    deadline = time.monotonic() + _WAIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while time.monotonic() < deadline:
         waited_pid, status = os.waitpid(pid, os.WUNTRACED | os.WNOHANG)
         if waited_pid == pid:
@@ -95,7 +87,7 @@ def _wait_for_stopped(pid: int) -> int:
 
 
 def _wait_for_pid_exit(pid: int) -> None:
-    deadline = time.monotonic() + _WAIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
@@ -107,7 +99,7 @@ def _wait_for_pid_exit(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    cleanup_deadline = time.monotonic() + _WAIT_TIMEOUT_SECONDS
+    cleanup_deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while time.monotonic() < cleanup_deadline:
         try:
             os.kill(pid, 0)
@@ -125,7 +117,7 @@ def _hold_session(home: str, session_id: str, ready: Any, release: Any) -> None:
     manager = SessionManager(home)
     with manager.open(session_id).store as store:
         ready.send(("owned", _epoch(store)))
-        assert release.poll(_WAIT_TIMEOUT_SECONDS)
+        assert release.poll(SPAWN_DEADLINE_SECONDS)
         release.recv()
 
 
@@ -191,7 +183,7 @@ def _production_spawn_owner(
     with SessionManager(home).open(session_id).store as store:
         child_pid = asyncio.run(start())
         ready.send((child_pid, _epoch(store)))
-        assert release.poll(_WAIT_TIMEOUT_SECONDS)
+        assert release.poll(SPAWN_DEADLINE_SECONDS)
         release.recv()
 
 
@@ -269,7 +261,7 @@ def test_release_unlocks_before_registry_removal_and_close(
     def pause_target_close(fd: int) -> None:
         if fd == target_fd:
             close_started.set()
-            if not release_close.wait(_WAIT_TIMEOUT_SECONDS):
+            if not release_close.wait(SPAWN_DEADLINE_SECONDS):
                 raise AssertionError("timed out waiting to release the old lease")
         real_close(fd)
 
@@ -281,7 +273,7 @@ def test_release_unlocks_before_registry_removal_and_close(
     replacement: SessionExecutionLease | None = None
     closing.start()
     try:
-        assert close_started.wait(_WAIT_TIMEOUT_SECONDS), (
+        assert close_started.wait(SPAWN_DEADLINE_SECONDS), (
             "timed out at the release/close ordering seam"
         )
         replacement = SessionExecutionLease.acquire(
@@ -291,7 +283,7 @@ def test_release_unlocks_before_registry_removal_and_close(
         )
     finally:
         release_close.set()
-        closing.join(_WAIT_TIMEOUT_SECONDS)
+        closing.join(SPAWN_DEADLINE_SECONDS)
         if closing.is_alive():
             pytest.fail("lease close thread did not finish before the deadline")
         if replacement is not None:
@@ -329,7 +321,7 @@ def test_release_unlock_and_registry_removal_share_mutex(
             assert session_execution._REGISTRY_LOCK._lock.locked()
             assert session_execution._REGISTRY.get(lease._owned.identity) is lease._owned
             unlock_started.set()
-            if not release_unlock.wait(_WAIT_TIMEOUT_SECONDS):
+            if not release_unlock.wait(SPAWN_DEADLINE_SECONDS):
                 raise AssertionError("timed out waiting to release the lock seam")
         real_flock(fd, operation)
 
@@ -337,12 +329,12 @@ def test_release_unlock_and_registry_removal_share_mutex(
     closing = threading.Thread(target=lease.close, daemon=True)
     closing.start()
     try:
-        assert unlock_started.wait(_WAIT_TIMEOUT_SECONDS), (
+        assert unlock_started.wait(SPAWN_DEADLINE_SECONDS), (
             "timed out at the unlock/registry ordering seam"
         )
     finally:
         release_unlock.set()
-        closing.join(_WAIT_TIMEOUT_SECONDS)
+        closing.join(SPAWN_DEADLINE_SECONDS)
         if closing.is_alive():
             pytest.fail("lease close thread did not finish before the deadline")
         os.close(directory_fd)
@@ -586,7 +578,7 @@ def test_tui_real_render_refuses_owned_session(tmp_path: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
-            timeout=_WAIT_TIMEOUT_SECONDS,
+            timeout=SPAWN_DEADLINE_SECONDS,
             check=False,
         )
 
@@ -613,7 +605,7 @@ def test_headless_refuses_owned_session(tmp_path: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
-            timeout=_WAIT_TIMEOUT_SECONDS,
+            timeout=SPAWN_DEADLINE_SECONDS,
             check=False,
         )
 
@@ -723,7 +715,7 @@ def test_takeover_waits_for_detached_write_to_drain(
     @functools.wraps(real_append)
     def blocked_append(self: Any, *args: Any, **kwargs: Any) -> Any:
         write_started.set()
-        if not release_write.wait(_WAIT_TIMEOUT_SECONDS):
+        if not release_write.wait(SPAWN_DEADLINE_SECONDS):
             raise TimeoutError("timed out waiting to release detached write")
         return real_append(self, *args, **kwargs)
 
@@ -738,8 +730,8 @@ def test_takeover_waits_for_detached_write_to_drain(
         close: asyncio.Task[None] | None = None
         try:
             started = await asyncio.wait_for(
-                asyncio.to_thread(write_started.wait, _WAIT_TIMEOUT_SECONDS),
-                _WAIT_TIMEOUT_SECONDS,
+                asyncio.to_thread(write_started.wait, SPAWN_DEADLINE_SECONDS),
+                SPAWN_DEADLINE_SECONDS,
             )
             assert started
             loop = asyncio.get_running_loop()
@@ -754,7 +746,7 @@ def test_takeover_waits_for_detached_write_to_drain(
 
             condition.wait = report_close_wait
             close = asyncio.create_task(asyncio.to_thread(store.close))
-            await asyncio.wait_for(close_waiting, _WAIT_TIMEOUT_SECONDS)
+            await asyncio.wait_for(close_waiting, SPAWN_DEADLINE_SECONDS)
             assert store._closing
 
             result_recv, result_send = multiprocessing.Pipe(duplex=False)
@@ -773,13 +765,13 @@ def test_takeover_waits_for_detached_write_to_drain(
                 contender.close()
         finally:
             release_write.set()
-            await asyncio.wait_for(write, _WAIT_TIMEOUT_SECONDS)
+            await asyncio.wait_for(write, SPAWN_DEADLINE_SECONDS)
             if close is None:
                 await asyncio.wait_for(
-                    asyncio.to_thread(store.close), _WAIT_TIMEOUT_SECONDS
+                    asyncio.to_thread(store.close), SPAWN_DEADLINE_SECONDS
                 )
             else:
-                await asyncio.wait_for(close, _WAIT_TIMEOUT_SECONDS)
+                await asyncio.wait_for(close, SPAWN_DEADLINE_SECONDS)
 
     asyncio.run(exercise())
     with SessionManager(home).open(session_id).store as successor:
@@ -869,10 +861,10 @@ def test_format_socket_and_execution_lock_order_across_processes(
             try:
                 with pytest.raises(RuntimeError, match="already listening"):
                     await asyncio.wait_for(
-                        blocked_server.start(), _WAIT_TIMEOUT_SECONDS
+                        blocked_server.start(), SPAWN_DEADLINE_SECONDS
                     )
             finally:
-                await asyncio.wait_for(blocked_server.close(), _WAIT_TIMEOUT_SECONDS)
+                await asyncio.wait_for(blocked_server.close(), SPAWN_DEADLINE_SECONDS)
 
         try:
             asyncio.run(fail_before_session_open())

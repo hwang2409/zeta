@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -827,7 +827,11 @@ async def finish_background_child(
             StreamEvent(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=tool_call,
-                tool_result=validate_result(terminal_payload, tool_call.id),
+                tool_result=replace(
+                    validate_result(terminal_payload, tool_call.id),
+                    # the live lifecycle is already unpublished; cards read the durable one
+                    lifecycle_projection=child_store.agent_lifecycle() or {},
+                ),
                 data=event_data,
                 row_seq=notification.seq,
             )

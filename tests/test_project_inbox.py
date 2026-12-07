@@ -25,6 +25,7 @@ import zeta.storage_format as storage_format_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_ready
 from zeta.cli.inbox import run as run_inbox_cli
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
@@ -2517,7 +2518,7 @@ def test_stale_loaded_process_adopts_broken_ledger_without_republishing(
     child.close()
     corrupt = b'{"schema_version":1,"records":"broken"}'
     try:
-        assert parent.poll(10), "stale writer did not load the healthy ledger"
+        wait_ready(parent, what="stale writer loads the healthy ledger")
         assert parent.recv() == "loaded"
         ledger.write_bytes(corrupt)
         parent.send("write")

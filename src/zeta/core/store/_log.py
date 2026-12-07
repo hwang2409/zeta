@@ -1031,7 +1031,8 @@ class ConversationLogMixin:
         )
         try:
             stat = os.fstat(fd) if observation is None else observation.stat
-            if self._history_index is not None:
+            # An observation must stream every row: status reads its entries and store_validated.
+            if observation is None and self._history_index is not None:
                 snapshot = self._history_index.warm_snapshot(stat)
                 if snapshot is not None:
                     raw_rows, raw_payloads, facts = snapshot

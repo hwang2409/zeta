@@ -79,7 +79,7 @@ def capture_slash_status(
                 MappingProxyType(dict(item)) for item in loop.connection_setup_counts()
             ),
             max_agent_depth=loop.max_agent_depth,
-            automatic_memory_failure=(
+            automatic_memory=(
                 loop.memory_reconciler.automatic_memory_status
                 if loop.memory_reconciler is not None
                 else None

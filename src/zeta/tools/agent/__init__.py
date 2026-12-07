@@ -9,7 +9,6 @@ import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1091,24 +1090,21 @@ class PresetModelPolicy:
     implicit_model: str | None
     implicit_allowed: bool
 
-    def provider_condition(self) -> dict[str, object]:
-        selection = [
-            {"required": [key], "properties": {key: {"const": self.preset.name}}}
-            for key in ("preset", "agent_type")
-        ]
-        if self.preset.name == GENERAL_PRESET.name:
-            selection.append({"not": {"anyOf": [{"required": [key]} for key in ("preset", "agent_type")]}})
-        model: dict[str, object] = {}
+    def provider_rule(self) -> str:
+        """State the model rule that admit() enforces, for the model-facing description."""
+        if self.rule == "model_forbidden":
+            return f"{self.preset.name}: do not pass model"
         if self.explicit_models is None:
-            model["not"] = {"enum": list(NEON_MODELS)}
+            allowed = "any non-Neon model"
         elif self.explicit_models:
-            model["enum"] = list(self.explicit_models)
+            allowed = "one of: " + ", ".join(self.explicit_models)
+        elif self.implicit_allowed:
+            return f"{self.preset.name}: do not pass model (default {self.implicit_model})"
         else:
-            model = {"not": {}}
-        then: dict[str, object] = {"properties": {"model": model}}
-        if not self.implicit_allowed:
-            then["required"] = ["model"]
-        return {"if": {"anyOf": selection}, "then": then}
+            return f"{self.preset.name}: unavailable, no allowed model"
+        if self.implicit_allowed:
+            return f"{self.preset.name}: model optional (default {self.implicit_model}), {allowed}"
+        return f"{self.preset.name}: model required, {allowed}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1124,7 +1120,6 @@ class AgentModelPolicy:
     registered_description: str
     registered_parameters: dict[str, object]
     provider_description: str
-    provider_parameters: dict[str, object]
     presets: tuple[PresetModelPolicy, ...]
 
     def admit(self, arguments: Mapping[str, object]) -> AgentModelAdmission:
@@ -1254,12 +1249,13 @@ def agent_model_policy(
         "required": ["prompt", "description"],
         "additionalProperties": False,
     }
-    provider = deepcopy(parameters)
-    provider["allOf"] = [
-        {"not": {"required": ["preset", "agent_type"]}},
-        *(rule.provider_condition() for rule in rules),
-    ]
-    return AgentModelPolicy(description, parameters, description, provider, tuple(rules))
+    # Provider schema subsets differ (Anthropic rejects top-level allOf/anyOf/oneOf), so the
+    # model rules go to the model as text; admit() enforces them on every call.
+    provider_description = (
+        f"{description} Pass only one of preset and agent_type. Model rules per preset: "
+        + "; ".join(rule.provider_rule() for rule in rules) + "."
+    )
+    return AgentModelPolicy(description, parameters, provider_description, tuple(rules))
 
 
 def register(registry: ToolRegistry) -> None:
@@ -1283,7 +1279,8 @@ def register(registry: ToolRegistry) -> None:
             "lost or unreadable records. Other finished children are omitted from "
             "list responses; query by handle for their results. "
             "Without a handle, shows session account selections and cached usage before "
-            "fan-out. Child account status is a snapshot from spawn or hold. A zero "
+            "fan-out. Child account status is a snapshot from spawn or hold; a held "
+            "child may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "

@@ -44,7 +44,12 @@ from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import isolated_logins, reject_provider_token_exchange
 from tests.support.owned import await_or_fail
-from tests.support.processes import child_handshake, reap_process
+from tests.support.processes import (
+    child_handshake,
+    join_spawned,
+    reap_process,
+    wait_ready,
+)
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
@@ -1439,7 +1444,7 @@ def test_concurrent_migration_in_two_processes_keeps_one_login(tmp_path: Path) -
         process.start()
     start.set()
     for process in processes:
-        process.join(timeout=10)
+        join_spawned(process, what="migration process")
         assert process.exitcode == 0
 
     store = AccountStore(tmp_path)
@@ -1557,8 +1562,8 @@ def test_concurrent_login_is_rejected_per_provider(tmp_path: Path) -> None:
         target=_login_lock_worker, args=(str(tmp_path), ready, release)
     )
     process.start()
-    assert ready.wait(timeout=10)
     try:
+        wait_ready(ready, what="login lock holder")
         with (
             pytest.raises(AccountError, match="login.*already in progress"),
             AccountStore(tmp_path).provider_login_lock("anthropic"),
@@ -1645,9 +1650,9 @@ def test_cli_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
     monkeypatch.setenv("ZETA_HOME", str(home))
     try:
+        wait_ready(ready, what="provider login lock holder")
         assert cli_main.main(["login", "anthropic", "--account", "work"]) == 1
         assert capsys.readouterr().err == (
             "login failed: a login for this provider is already in progress; "
@@ -2630,10 +2635,7 @@ def _run_killed_logout(home: Path, account: AccountId, point: str) -> None:
     context = multiprocessing.get_context("spawn")
     process = context.Process(target=crash_logout, args=(str(home), account, point))
     process.start()
-    process.join(timeout=5)
-    if process.is_alive():
-        process.kill()
-        process.join(timeout=5)
+    join_spawned(process, what=f"logout killed at {point}")
     assert process.exitcode == -signal.SIGKILL
     process.close()
 
@@ -2929,7 +2931,7 @@ def test_migrate_never_sweeps_registered_account_during_login(
 
     thread = threading.Thread(target=migrate)
     try:
-        assert ready.wait(timeout=10)
+        wait_ready(ready, what="account credential lock holder")
         thread.start()
         assert migration_waiting.wait(timeout=10)
         assert not migration_done.is_set()

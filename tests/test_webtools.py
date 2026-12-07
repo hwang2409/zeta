@@ -1497,6 +1497,37 @@ async def test_fetch_pins_connection_to_first_validated_address(
 
 
 @pytest.mark.asyncio
+async def test_fetch_dials_next_validated_address_when_first_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # localhost resolves to ::1 first on macOS; the server listens on IPv4 only.
+    server = _KeepAliveServer()
+    await server.start()
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", _ASYNC_HANDLE_REQUEST
+    )
+    monkeypatch.setattr(
+        fetch_tool.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (fetch_tool.socket.AF_INET6, fetch_tool.socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0)),
+            (fetch_tool.socket.AF_INET, fetch_tool.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ],
+    )
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        result = await registry.execute(
+            ToolCall("fetch-1", "fetch", {"url": f"http://localhost:{server.port}/"})
+        )
+        assert result["isError"] is False, result
+        assert server.accepted == 1
+        assert server.request_headers[0]["host"] == f"localhost:{server.port}"
+    finally:
+        await registry.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
 async def test_fetch_output_is_paginated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

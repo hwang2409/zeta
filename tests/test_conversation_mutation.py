@@ -13,6 +13,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries, resident_entries
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_ready
 from zeta.core.checkpoints import mutation as mutation_module
 from zeta.core.store import (
     AppendConversationRows,
@@ -778,10 +779,10 @@ async def test_address_commit_owner_refusal_writes_nothing(
     )
     process.start()
     try:
-        assert (
-            await asyncio.wait_for(asyncio.to_thread(parent_control.recv), 11)
-            == "ready"
+        await asyncio.to_thread(
+            wait_ready, parent_control, what="conversation owner holder"
         )
+        assert parent_control.recv() == "ready"
         with pytest.raises(ConversationTargetOwned) as raised:
             await commit_conversation_async(
                 ConversationAddress("project", "root", "root"),

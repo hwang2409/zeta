@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.processes import wait_ready
 from zeta.agent.receipt import receipt_tool_result
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
@@ -590,7 +591,7 @@ def test_resolve_attention_refuses_owner_that_starts_after_lookup(
     def start_owner_after_lookup(registry, attention_id):
         matches = real_matches(registry, attention_id)
         process.start()
-        assert ready.wait(10), "timed out waiting for the predecessor to restart"
+        wait_ready(ready, what="restarted predecessor")
         return matches
 
     # test-contract: seam force the predecessor startup after exact-id lookup
