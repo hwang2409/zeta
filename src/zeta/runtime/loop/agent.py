@@ -381,9 +381,7 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                policy = self.child_model_policy()
-                schema["description"] = policy.provider_description
-                schema["parameters"] = policy.provider_parameters
+                schema["description"] = self.child_model_policy().provider_description
                 break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
