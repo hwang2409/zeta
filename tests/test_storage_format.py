@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.processes import join_spawned
 from zeta import storage_format
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.workspace import WorkspaceSnapshotStore
@@ -49,15 +50,16 @@ def _first_open(home: str, connection) -> None:
         connection.close()
 
 
-def _try_exclusive_lock(home: str, result: multiprocessing.Queue[str]) -> None:
+def _try_exclusive_lock(home: str) -> str:
+    # flock binds to the open file description, so this fresh fd conflicts with
+    # a lease of this process exactly as with a lease of another process
     fd = os.open(Path(home) / ".storage-format.lock", os.O_RDWR)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            result.put("active writers")
-        else:
-            result.put("exclusive lock acquired")
+            return "active writers"
+        return "exclusive lock acquired"
     finally:
         os.close(fd)
 
@@ -97,7 +99,7 @@ def _closed_owner_allows_exclusive_lock(home: str, owner: str, result) -> None:
         except ConversationIntegrityError:
             pass
     root_lease.close()
-    _try_exclusive_lock(home, result)
+    result.put(_try_exclusive_lock(home))
 
 
 def _assert_closed_owner_allows_exclusive_lock(tmp_path: Path, owner: str) -> None:
@@ -108,8 +110,7 @@ def _assert_closed_owner_allows_exclusive_lock(tmp_path: Path, owner: str) -> No
         args=(str(tmp_path), owner, result),
     )
     process.start()
-    process.join(10)
-    assert process.exitcode == 0
+    assert join_spawned(process, what="closed owner lock probe") == 0
     assert result.get(timeout=1) == "exclusive lock acquired"
     result.close()
     result.join_thread()
@@ -383,17 +384,10 @@ def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None
 def test_advance_is_exclusive_across_processes(tmp_path: Path) -> None:
     advance(tmp_path, expected_epoch=0)
     lease = open_writer(tmp_path)
-    context = multiprocessing.get_context("spawn")
-    result = context.Queue()
-    process = context.Process(target=_try_exclusive_lock, args=(str(tmp_path), result))
-    process.start()
-    process.join(10)
-    assert process.exitcode == 0
-    assert result.get(timeout=1) == "active writers"
-    result.close()
-    result.join_thread()
-    process.close()
-    lease.close()
+    try:
+        assert _try_exclusive_lock(str(tmp_path)) == "active writers"
+    finally:
+        lease.close()
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
 
 

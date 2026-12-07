@@ -160,7 +160,7 @@ def background_notice(
         message = notice.message if not isinstance(notice, str) else notice
     if message is not None:
         try:
-            app._print(Text(message, style=_theme.DIM))
+            app._print_notice(Text(message, style=_theme.DIM), blank_before=None)
             app._invalidate_background_prompt()
         except (ValueError, BrokenPipeError, OSError):
             pass
@@ -707,7 +707,6 @@ def _create_app_with_root(
         key_remap=config.keybindings,
         project_dir=repo_root,
         project_eligible=discovery.eligible and discovery.primary_root is not None,
-        resumed=resuming,
         on_session_close=recency.flush,
         foreground_event_publisher=foreground_event_publisher,
         observer_host=observer_host,

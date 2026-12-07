@@ -198,10 +198,14 @@ from zeta.tui.layout import (
 )
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.render import (
+    BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
+    EVENT_ROWS,
     STREAM_EVENTS_HANDLED_ELSEWHERE,
     STREAM_EVENTS_HIDDEN,
     STREAM_EVENTS_RENDERED,
+    EventRow,
     _render_tool_output,
+    event_row,
     format_status,
     format_thought,
     infer_language,
@@ -972,6 +976,30 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     assert not store.is_agent_notification_presented_to_tui(entry.id)
     assert store.agent_notifications() == [entry]
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        entry = seed_completion(store,
+            "macro:zz-exit",
+            child_session_path="/tmp/macro.log",
+            description="/zzdeploy",
+            status="canceled",
+            text="background macro /zzdeploy canceled",
+            background_metadata=("background_macro", "session_shutdown"),
+        )
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            # zeta exits while a child view owns the transcript.
+            app._agent_navigation.current_path = tmp_path / "child"
+            assert app._agent_navigation.child_view_active
+
+            surface_shutdown_notifications(app, set())
+
+        assert "/zzdeploy" in Text.from_ansi(output.getvalue()).plain, output.getvalue()
+        assert store.is_agent_notification_presented_to_tui(entry.id)
 
 
 @pytest.mark.asyncio
@@ -2096,6 +2124,35 @@ def test_every_stream_event_has_one_tui_owner() -> None:
 
     assert set().union(*owners) == set(StreamEventType)
     assert sum(len(owner) for owner in owners) == len(set(StreamEventType))
+
+
+def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
+    # TURN_START (wake) and TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
+    rendered = (
+        STREAM_EVENTS_RENDERED
+        | BACKGROUND_EVENTS_RENDERED_IMMEDIATELY
+        | {StreamEventType.TURN_START, StreamEventType.TURN_END}
+    )
+    assert set(EVENT_ROWS) == rendered
+    for kind in rendered:
+        for stored in (True, False):
+            assert event_row(StreamEvent(kind), stored=stored) in set(EventRow), kind
+
+    def row(event_type: StreamEventType, *, stored: bool = False, **data: object) -> EventRow:
+        return event_row(StreamEvent(event_type, data=data), stored=stored)
+
+    assert row(StreamEventType.MESSAGE_END, truncated=True) is EventRow.NOTICE
+    assert row(StreamEventType.MESSAGE_END) is EventRow.ECHO
+    assert row(StreamEventType.TURN_END, completion="refusal") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END, completion="content_filter") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END) is EventRow.ECHO
+    assert row(StreamEventType.ERROR, stored=True) is EventRow.ECHO
+    assert row(StreamEventType.ERROR) is EventRow.NOTICE
+    assert row(StreamEventType.RETRY, kind="output_limit_recovery") is EventRow.ECHO
+    assert row(StreamEventType.RETRY, kind="provider_rate_limit_hold") is EventRow.NOTICE
+    assert row(StreamEventType.AGENT_NOTIFICATION, kind="harness_notice") is EventRow.ECHO
+    assert row(StreamEventType.AGENT_NOTIFICATION, status="completed") is EventRow.NOTICE
+    assert row(StreamEventType.CONFIG_CHANGED) is EventRow.ECHO
 
 
 def test_rate_limit_hold_renders_as_waiting_text() -> None:
@@ -9859,7 +9916,6 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         AgentLoop(FakeBackend([]), root, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     monkeypatch.setattr(
         "zeta.tui.runtime.prompt.start_tui_stall_watchdog", lambda *args, **kwargs: None
@@ -9971,7 +10027,7 @@ async def test_empty_session_activation_does_not_construct_recovery_store(
 
 
 @pytest.mark.asyncio
-async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
+async def test_exit_aborts_startup_replay_before_mcp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
@@ -9985,10 +10041,8 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     mcp_calls: list[None] = []
-    freeze_calls: list[None] = []
     replay_started = asyncio.Event()
     release_replay = asyncio.Event()
     source_page = app._history_source.page
@@ -10005,11 +10059,6 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
     monkeypatch.setattr(app.loop, "ensure_mcp_servers", ensure_mcp)
     # test-contract: seam Pause after the bounded page read, before TUI paint.
     monkeypatch.setattr(app._history_source, "page", observed_page)
-    # test-contract: seam Observe the production heap-freeze boundary.
-    monkeypatch.setattr(
-        "zeta.tui.checkpoints.freeze_long_lived_heap",
-        lambda: freeze_calls.append(None),
-    )
 
     with create_pipe_input() as pipe:
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
@@ -10028,7 +10077,6 @@ async def test_exit_aborts_startup_replay_before_mcp_and_freeze(
 
     assert "99" not in Text.from_ansi(app._transcript.render(120)).plain
     assert mcp_calls == []
-    assert freeze_calls == []
 
 
 @pytest.mark.asyncio
@@ -10045,7 +10093,6 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     replay_started = asyncio.Event()
     release_replay = asyncio.Event()
@@ -10104,65 +10151,37 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
     assert store.directory_fd == -1
 
 
-@pytest.mark.asyncio
-async def test_async_rebuild_freezes_once_per_process_only_for_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from zeta.tui import checkpoints
+def test_tui_heap_policy_freezes_full_collection_survivors_and_bounds_frozen_garbage() -> None:
+    # A subprocess keeps the frozen generation out of the pytest process.
+    script = """
+import gc, weakref
+from zeta.core.gc_policy import tui_heap_policy
 
-    freezes: list[None] = []
-    monkeypatch.setattr(checkpoints, "_PROCESS_HEAP_FROZEN", False, raising=False)
-    monkeypatch.setattr(
-        checkpoints, "freeze_long_lived_heap", lambda: freezes.append(None)
-    )
+class Node:
+    pass
 
-    def make_app(name: str, *, resumed: bool) -> TUIApp:
-        store = ConversationStore(tmp_path / name)
-        for index in range(25):
-            store.append_message(
-                with_message_origin(
-                    Message(MessageRole.USER, [TextContent(f"message {index}")]),
-                    MessageOrigin.USER,
-                )
-            )
-        return TUIApp(
-            AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-            provider="codex",
-            model="offline",
-            resumed=resumed,
-        )
-
-    fresh = make_app("fresh", resumed=False)
-    await fresh._rebuild_transcript_async(batch_size=8)
-    assert freezes == []
-
-    resumed = make_app("resumed", resumed=True)
-    await resumed._rebuild_transcript_async(batch_size=8)
-    await resumed._rebuild_transcript_async(batch_size=8)
-    assert freezes == [None]
-
-    second_resume = make_app("second-resume", resumed=True)
-    await second_resume._rebuild_transcript_async(batch_size=8)
-    new_session = make_app("new-session", resumed=False)
-    await new_session._rebuild_transcript_async(batch_size=8)
-    assert freezes == [None]
-    for app in (fresh, resumed, second_resume, new_session):
-        await app.close()
-
-
-def test_gc_freeze_helper_populates_permanent_generation() -> None:
+callbacks = len(gc.callbacks)
+with tui_heap_policy():
+    node = Node()
+    node.cycle = node
+    ref = weakref.ref(node)
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    assert baseline > 0, "survivors of a full collection are frozen"
+    del node
+    gc.collect()
+    assert ref() is not None, "a frozen cycle waits for the rescan"
+    grown = [[] for _ in range(baseline)]
+    gc.collect()
+    gc.collect()
+    assert gc.get_freeze_count() == 0, "frozen growth past the bound starts a rescan"
+    gc.collect()
+    assert ref() is None, "the rescan reclaims cycles that died while frozen"
+    assert gc.get_freeze_count() > 0
+assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
+"""
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import gc; from zeta.core.gc_policy import freeze_long_lived_heap; "
-                "freeze_long_lived_heap(); assert gc.get_freeze_count() > 0"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
 
@@ -14675,7 +14694,7 @@ async def test_mcp_prompt_error_restores_draft_and_attachments(
         ]
     )
     rendered: list[Text] = []
-    app._print_unit = rendered.append
+    app._print_unit = lambda value, **_kwargs: rendered.append(value)
 
     async def fail(_name: str, _arguments: dict[str, str]) -> str:
         raise RuntimeError("prompt unavailable")
@@ -16723,7 +16742,6 @@ async def test_root_history_finder_pages_to_oldest_prompt(tmp_path: Path) -> Non
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
     buffer = Buffer(document=Document("prompt-0"))
@@ -16791,7 +16809,6 @@ async def test_cold_prompt_history_keys_follow_owned_navigation(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     started = asyncio.Event()
     release = asyncio.Event()
@@ -16970,7 +16987,6 @@ async def test_root_prompt_history_skips_non_user_pages_in_one_scan(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -17259,7 +17275,6 @@ async def test_root_tui_resume_keeps_unresolved_lifecycle_history_bounded(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -17529,7 +17544,6 @@ async def test_root_tui_paging_render_path_table(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -18423,7 +18437,6 @@ async def test_root_tui_page_uses_nearest_duplicate_tool_call_dependency(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
 
@@ -18460,7 +18473,6 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
     )
     app._active_session = app._make_session()
     started = asyncio.Event()

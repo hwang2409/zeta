@@ -26,6 +26,11 @@ ApprovalHook = Callable[
 AdvanceGeneration = Callable[[AbortSignal], AbortSignal]
 
 
+def _denied(tool_call_id: str, reason: str | None) -> ToolResult:
+    message = f"tool execution denied: {reason}" if reason else "tool execution denied"
+    return ToolResult(tool_call_id, message, True)
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalGateResult:
     result: ToolResult | None
@@ -114,8 +119,10 @@ class ApprovalGate:
             return ApprovalGateResult(
                 result, execution_signal if signal is None else signal, approval_origin
             )
-        if self.policy is not None and skip_approval and await self.policy.matches_explicit_deny(capability):
-            return done(ToolResult(tool_call.id, "tool execution denied", True))
+        if self.policy is not None and skip_approval:
+            denied = await self.policy.explicit_deny(capability)
+            if denied is not None:
+                return done(_denied(tool_call.id, denied.reason))
         if self.policy is not None and not skip_approval:
             publication = _ApprovalLifecycle(lifecycle, span)
 
@@ -151,13 +158,9 @@ class ApprovalGate:
                 if execution_signal.is_set():
                     return done(canceled_result(tool_call.id))
             if decision is ApprovalDecision.DENY:
-                message = "tool execution denied"
                 denial_reason = getattr(self.policy, "denial_reason", None)
-                if callable(denial_reason):
-                    reason = denial_reason(tool_call.id)
-                    if reason:
-                        message = f"{message}: {reason}"
-                return done(ToolResult(tool_call.id, message, True))
+                reason = denial_reason(tool_call.id) if callable(denial_reason) else None
+                return done(_denied(tool_call.id, reason))
         if execution_signal.is_set():
             return done(canceled_result(tool_call.id))
         return done(None)

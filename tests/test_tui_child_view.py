@@ -453,7 +453,7 @@ async def _run_root_paint_case(
         receipts: list[StreamEvent] = []
         policy = ApprovalPolicy(default="ask", store=store) if producer == "approval" else None
         loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty(), approval_policy=policy)
-        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=home, approval_policy=policy)
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=home, approval_policy=policy)
 
         async def foreground_turn(*args, **kwargs):
             for receipt in receipts:
@@ -822,7 +822,7 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                 child.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"child {child_id}")]))
                 parent = child.session_dir
         loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
-        app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=tmp_path)
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=tmp_path)
         output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
             session = app._make_session()
@@ -889,7 +889,7 @@ async def test_finder_return_respects_new_navigation(
     )
     app = TUIApp(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-        provider="codex", model="offline", resumed=True, zeta_home=fixture.home,
+        provider="codex", model="offline", zeta_home=fixture.home,
     )
     output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
     release = asyncio.Event()
@@ -1033,7 +1033,6 @@ async def test_real_tui_child_view_journey(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
         zeta_home=fixture.home,
     )
     output_stream = StringIO()
@@ -1621,7 +1620,6 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
         zeta_home=fixture.home,
     )
     output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)

@@ -144,12 +144,12 @@ class RemoteViewMixin:
         await self.slash_detach("")
         self._remote_session_client = None
 
-    def _screen_presenter(self) -> TranscriptPresenter:
-        """the transcript the user sees: the remote view hides the local one."""
-        return self._remote_view.presenter if self._remote_view is not None else self._presenter
-
     def _print_on_screen(self, text: str) -> None:
-        self._screen_presenter().print_unit(Text(f"system · {text}", style=theme.CHROME))
+        """Print into the transcript the user sees: the remote view hides the local one."""
+        if self._remote_view is None:
+            self._print_system(text)
+        else:
+            self._remote_view.presenter.print_unit(self._system_row(text))
 
     @property
     def remote_picker_active(self) -> bool:

@@ -898,7 +898,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
             assert row['run_id'] == run_id and row['accepts_send']
             loop = server.controllers.attached().runtime.loop
             app = await asyncio.to_thread(
-                TUIApp, loop, provider='codex', model='offline', resumed=True,
+                TUIApp, loop, provider='codex', model='offline',
                 zeta_home=tmp_path, console=Console(file=StringIO(), width=120),
             )
             nav = app._agent_navigation

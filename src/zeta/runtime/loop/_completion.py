@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Self
 
 import httpx
 
+from ...accounts import account_provider
+from ...models.catalog import provider_for_model
 from ...protocol.types import (
     ContentBlock,
     ErrorInfo,
@@ -114,12 +116,41 @@ def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorI
     )
 
 
-def _sanitize_account_message(message: Message) -> Message:
-    content = [
-        ThinkingContent(block.text) if isinstance(block, ThinkingContent) else block
-        for block in message.content
-        if not isinstance(block, RedactedThinkingContent)
-    ]
+def _issuing_provider(message: Message) -> str | None:
+    provider = message.metadata.get("account_provider")
+    if provider is not None:
+        return provider
+    model = message.metadata.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    try:
+        provider = provider_for_model(model)
+    except ValueError:
+        return None
+    return account_provider(provider) or provider
+
+
+def account_safe_message(message: Message, provider: str, sequence: int) -> Message:
+    """Remove reasoning blobs the active provider account cannot verify."""
+    issuer = _issuing_provider(message)
+    if issuer is not None and issuer != provider:
+        # Only the issuing provider can read its signature or encrypted_content.
+        content = [
+            block
+            for block in message.content
+            if not isinstance(block, (ThinkingContent, RedactedThinkingContent))
+        ]
+    elif sequence and not (
+        message.metadata.get("account_provider") == provider
+        and message.metadata.get("account_switch_sequence") == sequence
+    ):
+        content = [
+            ThinkingContent(block.text) if isinstance(block, ThinkingContent) else block
+            for block in message.content
+            if not isinstance(block, RedactedThinkingContent)
+        ]
+    else:
+        return message
     return Message(
         message.role,
         content,

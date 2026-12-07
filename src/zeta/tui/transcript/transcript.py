@@ -189,7 +189,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         max_lines: int | None = None,
     ) -> None:
         self._units: list[_TranscriptUnit] = []
-        self._insert = self._insert_unit
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
@@ -289,17 +288,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._search_cache.clear()
         self._highlight_cache = None
 
-    def bind_insert_owner(self, owner: Callable) -> None:
-        """Bind the widget's insertion policy once, before the first paint."""
-        assert not self._next_key and self._insert == self._insert_unit
-        self._insert = owner(self._insert_unit)
-
     def _append_unit(self, value: RenderableType | _ToolUnit | None) -> _TranscriptUnit:
-        return self._insert(value)
-
-    def _insert_unit(
-        self, value: RenderableType | _ToolUnit | None,
-    ) -> _TranscriptUnit:
         history_identity = None
         if self._history_entry_id is not None and value is not None:
             history_identity = (self._history_entry_id, self._history_unit_ordinal)

@@ -25,6 +25,8 @@ from rich.text import Text
 from ..core.abort import AbortSignal
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
+    FAILED_TURN_ERROR,
+    FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
     ErrorInfo,
     ImageContent,
@@ -34,6 +36,7 @@ from ..protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    is_passive_harness_message,
     with_message_origin,
 )
 from ..submission.notification_retry import NotificationFailure, NotificationOutcome
@@ -50,6 +53,7 @@ from ._attachments import (
     paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
+from .checkpoints import StoredRowEcho
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,
@@ -291,7 +295,7 @@ class TurnConsumerMixin:
                         if not turn_failed:
                             self._failed_turn = None
                         if not self._turn_had_visible_output and not notification:
-                            self._print_unit(Text("no response", style=theme.CHROME))
+                            self._print_notice(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
                     if event.type is StreamEventType.AGENT_NOTIFICATION:
                         _, marker = self._present_agent_notification(event, blank_before=True)
@@ -322,7 +326,7 @@ class TurnConsumerMixin:
                                     retry_message=retry_message,
                                 )
                             else:
-                                self._print(rendered)
+                                self._print_event_row(event, rendered, blank_before=None)
                     if event.type is StreamEventType.ACCOUNT_LIMIT:
                         self._handle_account_limit(event)
                     self._invalidate_prompt()
@@ -375,7 +379,7 @@ class TurnConsumerMixin:
             return False, None
         visible = projected is not NotificationDisposition.SUPPRESSED
         if visible:
-            self._print_unit(projected, blank_before=blank_before)
+            self._print_event_row(event, projected, blank_before=blank_before)
         marker = self._settle_tui_notifications([notification_id]) if durable else None
         return visible, marker
 
@@ -400,7 +404,12 @@ class TurnConsumerMixin:
         retry_message: Message,
     ) -> bool:
         if not (suppress_errors and event.type is StreamEventType.ERROR):
-            self._print_unit(rendered)
+            self._print_event_row(
+                event,
+                rendered,
+                blank_before=False,
+                stored=self._failed_turn_stored(event.error),
+            )
             if event.type is StreamEventType.ERROR:
                 self._turn_had_visible_output = True
         if event.type is not StreamEventType.ERROR or not is_retryable_error(
@@ -411,6 +420,24 @@ class TurnConsumerMixin:
         self._turn_had_visible_output = True
         return True
 
+    def _failed_turn_stored(self, error: ErrorInfo | None) -> bool:
+        """The loop stores a failed-turn row before it yields most, not all, turn errors."""
+        if error is None:
+            return False
+        store = self.loop.store
+        for ref in reversed(store.branch_refs()):
+            if ref.type != "message":
+                continue
+            message = Message.from_dict(store.entry(ref).data["message"])
+            # Skip only the cancelled tool results and harness rows the loop appends after the failed row.
+            if message.role is MessageRole.TOOL_RESULT or (
+                message.role is MessageRole.SYSTEM and is_passive_harness_message(message)
+            ):
+                continue
+            metadata = message.metadata
+            return bool(metadata.get(FAILED_TURN_MARKER)) and metadata.get(FAILED_TURN_ERROR) == error.to_dict()
+        return False
+
     def _print_ui_error(self, exc: Exception, *, suppress: bool) -> None:
         if suppress:
             return
@@ -418,14 +445,8 @@ class TurnConsumerMixin:
             message = str(exc).strip() or type(exc).__name__
         except Exception:
             message = "unexpected ui error"
-        self._print_unit(
-            render_event(
-                StreamEvent(
-                    StreamEventType.ERROR,
-                    error=ErrorInfo("ui_error", message),
-                )
-            )
-        )
+        event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
+        self._print_event_row(event, render_event(event), blank_before=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -718,7 +739,7 @@ class ComposerAttachmentMixin:
                 or self._loop_state
                 not in {"streaming", "compacting", "tool-running", "approval"}
             ):
-                self._print_unit(
+                self._print_notice(
                     Text("undo unavailable: turn already completed", style=theme.DIM)
                 )
                 return
@@ -885,6 +906,9 @@ class SubmissionMixin:
             self._fork_rebuilt = False
         elif output.startswith("[Image #"):
             self._insert_paste_token(output)
+        elif isinstance(output, StoredRowEcho):
+            # The command stored this row: print an echo, so a reload shows it once.
+            self._print_unit(self._system_row(output))
         elif output:
             self._print_system(output)
 

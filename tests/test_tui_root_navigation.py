@@ -15,7 +15,7 @@ import re
 import select
 import shutil
 import traceback
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import StringIO
@@ -37,6 +37,7 @@ from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.main_only import main_only
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
@@ -45,20 +46,27 @@ from zeta.accounts.usage import UsageState
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
+    CompletionBackend,
+    ErrorInfo,
     Message,
     MessageOrigin,
     MessageRole,
+    StreamEvent,
+    StreamEventType,
     TextContent,
     ToolCall,
     ToolResult,
+    ToolSchema,
     ToolUseContent,
 )
+from zeta.providers.completion import owned_completion
 from zeta.remote.client import RemoteSessionClient
 from zeta.remote.discovery import RemoteSession
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
 from zeta.tui.cards.picker_card import SELECTED_MARKER
+from zeta.tui.render import render_event
 from zeta.tui.transcript.paged_history import (
     HistoryCursor,
     PagedTranscriptHistory,
@@ -597,7 +605,6 @@ async def running_tui(
         AgentLoop(backend or FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
         zeta_home=home.home,
     )
     output = Vt100_Output(StringIO(), lambda: size, enable_cpr=False)
@@ -2268,6 +2275,475 @@ async def test_text_streamed_under_the_head_row_survives_an_older_load(
         assert "streamed under the head" in driver.screen(), (
             f"an older load replaced the streamed text with its stored row:\n{driver.screen()}"
         )
+
+
+def _store_and_print(app: TUIApp, rows: range) -> None:
+    for row in rows:
+        app.loop.store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+        )
+        app._print(Text(f"livemark {row}"))
+
+
+def _lines(driver: Driver) -> list[str]:
+    return [row.strip() for row in driver.rows() if row.strip()]
+
+
+@pytest.mark.asyncio
+async def test_notices_of_a_long_turn_come_back_in_place_after_an_older_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        for row in range(600):
+            _store_and_print(app, range(row, row + 1))
+            if row % 50 == 49:
+                app._print_system(f"notice after {row}")
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        # PageUp to the startup rows: the older load there reads stored pages
+        # around them and drops every printed segment of the turn.
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if not any(d.key.startswith("live:") for d in pager.descriptors):
+                break
+        else:
+            raise AssertionError(f"PageUp never reloaded older rows:\n{driver.screen()}")
+        seen: set[str] = set()
+        for _press in range(300):
+            lines = _lines(driver)
+            for index, line in enumerate(lines):
+                if line.startswith("system · notice after "):
+                    row = line.rsplit(" ", 1)[1]
+                    seen.add(row)
+                    assert index == 0 or lines[index - 1] == f"livemark {row}", (
+                        f"notice after {row} is not under its row:\n{driver.screen()}"
+                    )
+            if "livemark 599" in driver.screen() and not pager.can_load_newer:
+                break
+            await driver.send(PAGE_DOWN)
+            await driver.settle("idle after PageDown")
+        else:
+            raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
+        assert seen == {str(row) for row in range(49, 600, 50)}, (
+            f"notices lost after the older reload: {sorted(seen, key=int)}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
+    root_home: RootHome,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-once")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-once" + ENTER)
+        await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
+        app._print_system("notice zz-once")
+        await driver.settle("idle after the turn")
+        # The theme change path: a reset reload from the stored rows.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        screen = driver.screen()
+        # The prompt and answer printed during the turn are echoes of stored rows.
+        assert screen.count("prompt zz-once") == 1, f"prompt shown twice or lost:\n{screen}"
+        assert screen.count("answer zz-once") == 1, f"answer shown twice or lost:\n{screen}"
+        assert screen.count("notice zz-once") == 1, f"the notice was lost:\n{screen}"
+        lines = _lines(driver)
+        assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
+
+
+@pytest.mark.asyncio
+async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        assert not any(d.key.startswith("live:") for d in pager.descriptors), pager.descriptors
+        segment = pager.max_segment_rows
+        # One full printed segment; the next one starts with the notice.
+        _store_and_print(app, range(segment))
+        app._print_system("top notice")
+        # Three more full segments: the first one and the startup page leave.
+        _store_and_print(app, range(segment, 4 * segment))
+        await driver.until(
+            lambda: f"livemark {4 * segment - 1}" in driver.screen(), what="the live tail"
+        )
+        await driver.settle("idle at the live tail")
+        # Any page load repaints the view from the pager; then the notice is its top row.
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+        # One more segment evicts the notice's segment; the view still shows it.
+        _store_and_print(app, range(4 * segment, 5 * segment))
+        await driver.settle("idle after more rows")
+        oldest = pager.descriptors[0].key
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.descriptors[0].key != oldest:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
+        assert driver.top().strip() == "system · top notice", (
+            f"the older load moved the view off the notice:\n{driver.screen()}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_background_and_remote_notices_come_back_in_place_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        app._handle_background_notice("zz background notice")
+        app._handle_background_event(
+            StreamEvent(StreamEventType.ERROR, error=ErrorInfo("backend_error", "zz background error"))
+        )
+        app._print_on_screen("zz remote notice")
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        lines = _lines(driver)
+        for notice in ("zz background notice", "zz background error", "system · zz remote notice"):
+            shown = [index for index, line in enumerate(lines) if notice in line]
+            assert len(shown) == 1, f"{notice!r} shown {len(shown)} times after the reload:\n{driver.screen()}"
+            assert lines.index("livemark 1") < shown[0] < lines.index("livemark 2"), (
+                f"{notice!r} is not under its row:\n{driver.screen()}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_background_config_change_shows_once_with_its_stored_row_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        # The live config owner shows the change now and stores its harness row at the next boundary.
+        app.loop._live_config_notices.append("skills: zzadded")
+        app._handle_background_event(
+            StreamEvent(StreamEventType.CONFIG_CHANGED, data={"message": "skills: zzadded"})
+        )
+        await app.loop._flush_live_config_notices()
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        shown = [line for line in _lines(driver) if "zzadded" in line]
+        assert len(shown) == 1, f"the config change shown {len(shown)} times:\n{driver.screen()}"
+
+
+async def _rows_before_and_after_a_reload(
+    driver: Driver, shown: Callable[[str], bool]
+) -> tuple[list[str], list[str]]:
+    await driver.settle("idle before the reload")
+    before = [line for line in _lines(driver) if shown(line)]
+    driver.app._rebuild_transcript()
+    await driver.settle("idle after the reload")
+    return before, [line for line in _lines(driver) if shown(line)]
+
+
+@pytest.mark.asyncio
+async def test_an_output_limit_recovery_shows_once_after_a_reload(root_home: RootHome) -> None:
+    backend = FakeBackend(
+        [ScriptedTurn(stop_reason="max_tokens"), ScriptedTurn(content=[TextContent("answer zzol")])]
+    )
+    async with running_tui(root_home, backend) as driver:
+        await driver.send("prompt zz-ol" + ENTER)
+        await driver.until(lambda: "answer zzol" in driver.screen(), what="the answer")
+        before, after = await _rows_before_and_after_a_reload(
+            driver, lambda line: "output token limit" in line or "output-limit" in line
+        )
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the recovery shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_error_with_no_stored_row_survives_a_reload(root_home: RootHome) -> None:
+    # max_turns stops the turn without a failed-turn row.
+    backend = FakeBackend([ScriptedTurn(tool_calls=[ToolCall("zzc1", "nosuchtool", {})])] * 3)
+    async with running_tui(root_home, backend) as driver:
+        driver.app.loop.max_turns = 1
+        await driver.send("prompt zz-maxturns" + ENTER)
+        await driver.until(lambda: "max_turns" in driver.screen(), what="the error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "max_turns" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+class _FailingBackend(CompletionBackend):
+    """A provider error: the loop stores its failed-turn row first."""
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo("backend_error", "zz provider down"))
+
+
+@pytest.mark.asyncio
+async def test_a_turn_error_with_a_stored_row_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _FailingBackend()) as driver:  # type: ignore[arg-type]
+        await driver.send("prompt zz-fail" + ENTER)
+        await driver.until(lambda: "zz provider down" in driver.screen(), what="the error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zz provider down" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+class _ToolCallThenCutBackend(CompletionBackend):
+    """A stream cut after a tool call: the loop stores the failed row, then a cancelled tool result."""
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(MessageRole.ASSISTANT, [ToolUseContent(ToolCall("zzt1", "read", {"path": "x"}))]),
+            data={"truncated": True},
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_with_a_tool_call_shows_its_error_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _ToolCallThenCutBackend()) as driver:  # type: ignore[arg-type]
+        await driver.send("prompt zz-cut" + ENTER)
+        await driver.until(lambda: "stream_error" in driver.screen(), what="the error card")
+        store = driver.app.loop.store
+        assert store.entry(store.last_message_ref()).data["message"]["role"] == "tool_result"
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "stream_error" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_new_error_after_an_older_failed_row_survives_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _FailingBackend()) as driver:  # type: ignore[arg-type]
+        app = driver.app
+        await driver.send("prompt zz-fail" + ENTER)
+        await driver.until(lambda: "zz provider down" in driver.screen(), what="the error card")
+        await driver.settle("idle after the failed turn")
+        # As after /retry: no new row, so the head is still the older failed row with another error.
+        event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("max_turns", "zz new error"))
+        await await_or_fail(
+            app._print_special_event(
+                event,
+                render_event(event),
+                suppress_errors=False,
+                user_text="",
+                retry_message=Message(MessageRole.USER, []),
+            ),
+            what="the new error row",
+        )
+        await driver.until(lambda: "zz new error" in driver.screen(), what="the new error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zz new error" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the new error shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_presented_completion_card_survives_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                        description="zzchild", status="completed", text="zz done")
+        flow = await app.loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = app.loop._delivery_publication_events(flow.active_publications)[0]
+        visible, marker = app._present_agent_notification(event, blank_before=True)
+        assert visible and marker is not None
+        await await_or_fail(app._await_notification_presentation(marker), what="the presented marker")
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zzchild" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_relay_notice_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        app.loop._notice_relay("rejoined")
+        await await_or_fail(app.loop._relay_notice_task, what="the relay notice")
+        await driver.until(lambda: "joined again" in driver.screen(), what="the relay notice row")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "joined again" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the relay notice shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+class _EarlyCloseOnceBackend(CompletionBackend):
+    """The first stream ends early, so the completion owner retries and says so."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def _completion_wait(self, delay: float) -> None:
+        del delay
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        self.calls += 1
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        if self.calls == 1:
+            return
+        reply = Message(MessageRole.ASSISTANT, [TextContent("answer zz-retry")])
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=reply.content[0])
+        yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_row_of_a_turn_comes_back_in_place_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home, _EarlyCloseOnceBackend()) as driver:  # type: ignore[arg-type]
+        app = driver.app
+        await driver.send("prompt zz-retry" + ENTER)
+        await driver.until(lambda: "answer zz-retry" in driver.screen(), what="the answer")
+        await driver.settle("idle after the turn")
+        assert "retry scheduled" in driver.screen(), driver.screen()
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        lines = _lines(driver)
+        shown = [index for index, line in enumerate(lines) if "retry scheduled" in line]
+        assert len(shown) == 1, f"the retry row shown {len(shown)} times:\n{driver.screen()}"
+        prompt = next(index for index, line in enumerate(lines) if "prompt zz-retry" in line)
+        assert prompt < shown[0] < lines.index("answer zz-retry"), driver.screen()
+
+
+@pytest.mark.asyncio
+async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(80))
+        await driver.until(lambda: "livemark 79" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        for _press in range(20):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if driver.top().strip().startswith("livemark ") and "livemark 79" not in driver.screen():
+                break
+        else:
+            raise AssertionError(f"PageUp never left the tail:\n{driver.screen()}")
+        top = driver.top().strip()
+        # A reset reload (theme change) repaints from stored rows while the view
+        # top is a row printed live: the view stays on that row.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert driver.top().strip() == top, f"the reload moved the view off {top!r}:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_result_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        await driver.send("/checkpoint zzck" + ENTER)
+        await driver.until(lambda: "checkpoint 'zzck'" in driver.screen(), what="the checkpoint")
+        await driver.settle("idle after /checkpoint")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        # The result echoes the stored checkpoint row; the reload shows that row only.
+        shown = [line for line in _lines(driver) if "checkpoint 'zzck'" in line]
+        assert len(shown) == 1, f"the checkpoint shows {shown} after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_revealing_a_notice_reveals_the_stored_row_it_follows() -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(10))
+    notice = pager.append_notice("n5", after="e5", position=6)
+    await pager.reveal(notice)
+    resident = _resident(pager)
+    assert resident[resident.index("e5") + 1] == notice, resident
+
+
+def test_kept_notices_hold_the_newest_128_rows_and_1_mib() -> None:
+    pager = PagedTranscriptHistory(_RowPages())
+    for row in range(200):
+        pager.append_notice(f"n{row}", after="e1", position=1)
+    assert [unit.value for _after, unit, _size in pager._notices] == [
+        f"n{row}" for row in range(72, 200)
+    ]
+    assert pager._notice_bytes == sum(size for *_, size in pager._notices)
+    big = "x" * (400 * 1024)
+    for _row in range(3):
+        pager.append_notice(big, after="e1", position=1)
+    assert [unit.value for _after, unit, _size in pager._notices] == [big, big]
+    assert pager._notice_bytes == 2 * len(big)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_load_keeps_the_view_on_the_same_row_of_a_multi_row_entry(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        pager = app._agent_navigation.transcript_control.history_pager
+        segment = pager.max_segment_rows
+        # Five printed segments; the fourth ends with 60 printed rows of one entry.
+        _store_and_print(app, range(4 * segment - 60))
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("entry head")]))
+        for row in range(60):
+            app._print(Text(f"entry row {row}"))
+        _store_and_print(app, range(4 * segment, 5 * segment))
+        await driver.until(
+            lambda: f"livemark {5 * segment - 1}" in driver.screen(), what="the live tail"
+        )
+        await driver.settle("idle at the live tail")
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+
+        def place() -> tuple[int, int]:
+            top = driver.top().strip()
+            kind, _, number = top.rpartition(" ")
+            assert kind in {"livemark", "entry row"}, f"unexpected top row {top!r}"
+            return (int(number), 0) if kind == "livemark" else (4 * segment - 60, int(number) + 1)
+
+        # PageUp to the widget top: the older load evicts the newest segment,
+        # so the window ends before the tail with the entry's rows still resident.
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.can_load_newer:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
+        # PageDown to the window's end and past it: the newer load repaints with
+        # the entry's rows on top, and the press moves on from the same row.
+        before = place()
+        for _press in range(200):
+            await driver.send(PAGE_DOWN)
+            await driver.settle("idle after PageDown")
+            after = place()
+            assert after >= before, (
+                f"PageDown moved the view up from {before} to {after}:\n{driver.screen()}"
+            )
+            before = after
+            if not pager.can_load_newer:
+                break
+        else:
+            raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
 
 
 @pytest.mark.asyncio
