@@ -1131,7 +1131,7 @@ async def test_approval_binding_lifecycle(
                 # test-contract: fail a publication adapter without changing the caller
                 with monkeypatch.context() as patch:
                     if case == "persist_failure":
-                        patch.setattr(store, "append_message_with_approval_requests", fail)
+                        patch.setattr(store, "append_message_with_approval_requests_async", fail)
                     elif case == "register_failure":
                         register = root.register_delegated
 

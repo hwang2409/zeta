@@ -21,6 +21,7 @@ from ...protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from ...runtime._async_close import task_is_cancelling
 from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
 from ._path import (
@@ -1409,13 +1410,17 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         try:
             if new_request:
                 if persist_request:
-                    store.append_message_with_approval_requests(
+                    await store.append_message_with_approval_requests_async(
                         Message(
                             MessageRole.ASSISTANT, [ToolUseContent(request.tool_call)],
                             metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC},
                         ),
                         [request.audit_record()],
                     )
+                    if task_is_cancelling():
+                        # Canceled during the write: nobody saw this request yet.
+                        store.resolve_approval(request_id, "abort", reason="turn_canceled")
+                        raise asyncio.CancelledError
                 else:
                     self._ephemeral[request_id] = (request, None)
             if isinstance(key, tuple):

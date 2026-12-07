@@ -19,6 +19,7 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, owned_app
@@ -1229,7 +1230,7 @@ async def test_unmapped_durable_approval_is_finalized(
     _write_command(home / "commands", "inspect", "value !`printf ready`")
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
     old_call = ToolCall("old-request", "danger", {})
-    store.append_approval_request(old_call.id, old_call)
+    seed_approval_request(store, old_call.id, old_call)
     policy = ApprovalPolicy(store=store, default=ApprovalDecision.ASK)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
 
