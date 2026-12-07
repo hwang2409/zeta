@@ -61,10 +61,15 @@ _BRANCHES = [
         pytest.param({"type": "object", "oneOf": _BRANCHES}, ["verbose"], id="oneOf"),
         pytest.param({"type": "object", "allOf": _BRANCHES}, ["id", "slug", "verbose"], id="allOf"),
         pytest.param({"type": "object", "anyOf": _BRANCHES, "required": [{}]}, None, id="malformed-required"),
+        pytest.param(
+            {"type": "object", "properties": {"meta": True, "id": {"type": "string"}}, "required": ["id"]},
+            "unchanged",
+            id="boolean-property",
+        ),
     ],
 )
 async def test_mcp_top_level_combinator_is_lifted_off_every_provider_wire(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: dict[str, object], required: list[str] | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: dict[str, object], required: list[str] | str | None
 ) -> None:
     server = _SchemaServer([
         {"name": "lookup", "description": "find a page", "inputSchema": lookup},
@@ -94,6 +99,9 @@ async def test_mcp_top_level_combinator_is_lifted_off_every_provider_wire(
                 assert "wiki__lookup" not in wire, provider
                 continue
             schema = wire["wiki__lookup"]
+            if required == "unchanged":
+                assert json.dumps(schema) == json.dumps(lookup), provider
+                continue
             assert not _FORBIDDEN & set(schema), f"{provider}: {schema}"
             assert schema["type"] == "object", provider
             assert set(schema["properties"]) == {"id", "slug", "verbose"}, provider

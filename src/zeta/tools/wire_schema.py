@@ -39,13 +39,15 @@ def wire_parameters(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _object_shape(schema: object, where: str) -> tuple[dict[str, Any], list[str]]:
-    """Validate one object schema from outside input and return its properties and required names."""
+    """Validate the parts of one schema from outside input that the lift reads."""
+    if type(schema) is bool:
+        return {}, []  # a boolean schema names no properties and requires none
     if not isinstance(schema, Mapping) or schema.get("type", "object") != "object":
         raise ValueError(f"{where} is not an object schema")
     properties = schema.get("properties", {})
     required = schema.get("required", [])
-    if not isinstance(properties, Mapping) or any(not isinstance(child, Mapping) for child in properties.values()):
-        raise ValueError(f"{where} properties must be an object of schemas")
+    if not isinstance(properties, Mapping):
+        raise ValueError(f"{where} properties must be an object")  # noqa: TRY004 - _filter_tools catches ValueError only
     if type(required) is not list or any(type(name) is not str for name in required):
         raise ValueError(f"{where} required must be an array of strings")
     return dict(properties), list(required)
