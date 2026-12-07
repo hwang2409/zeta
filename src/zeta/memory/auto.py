@@ -212,7 +212,9 @@ class AutoMemoryReconciler:
         self._drained.set()
         self._worker_task: asyncio.Task[None] | None = None
         self._closing = False
-        self._paused_for_login = False
+        # set while the memory provider needs a login; the next trigger retries it
+        self._login_pause: str | None = None
+        self._login_pause_announced = False
         self._busy = False
         self._in_flight: tuple[int, int] | None = None
         self._activity_generation = 0
@@ -251,7 +253,7 @@ class AutoMemoryReconciler:
         return self.state.scanner_failure
 
     @property
-    def automatic_memory_status(self) -> str | None:
+    def automatic_memory_status(self) -> str:
         broken = self.state.broken
         if broken is not None:
             return broken.status_line()
@@ -263,17 +265,29 @@ class AutoMemoryReconciler:
                 f"{cause} (seq {seq}); reconciliation will resume only after "
                 "the transcript is readable."
             )
+        parts = []
+        if self._login_pause is not None:
+            parts.append(
+                f"paused: {self._login_pause}; log in with "
+                f"`zeta accounts login {self.config.provider} <name>`"
+            )
         stall = self._provider_hold or self._stall
-        parts = [] if stall is None else [f"stalled: {stall}"]
+        if stall is not None:
+            parts.append(f"stalled: {stall}")
+        never = self.last_reconciled_seq == 0
         rows = self.state.unreconciled_rows(self._latest_seq)
         quiet = self._retry_clock() - self._last_progress
-        if rows and (stall is not None or quiet >= self.config.idle_seconds):
+        if rows and (parts or never or quiet >= self.config.idle_seconds):
             since = datetime.fromtimestamp(self._last_progress, UTC)
             parts.append(f"behind: {rows} rows since {since.isoformat(timespec='seconds')}")
+        elif rows:
+            parts.append(f"pending: {rows} rows")
         failure = self.last_failure
         if failure is not None:
             parts.append(failure.status_line())
-        return "; ".join(parts) or None
+        if never and not parts:
+            parts.append("behind: no reconcile yet")
+        return "; ".join(parts) or "healthy"
 
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
@@ -281,11 +295,7 @@ class AutoMemoryReconciler:
 
     def retry_terminal(self, key: str) -> bool:
         """Re-queue one terminal receipt for this session."""
-        if (
-            self._paused_for_login
-            or self.state.broken is not None
-            or self.scanner_failure is not None
-        ):
+        if self.state.broken is not None or self.scanner_failure is not None:
             return False
         queued = self.state.retry_terminal(key, now=self._retry_clock())
         if queued and not self._closing:
@@ -366,7 +376,6 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self._paused_for_recovery
             or self.state.broken is not None
             or (seq is not None and self._recovery_cutoff is not None and seq <= self._recovery_cutoff)
@@ -387,7 +396,6 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self.state.broken is not None
             or seq_end < seq_start
         ):
@@ -400,11 +408,7 @@ class AutoMemoryReconciler:
 
     async def drain(self) -> None:
         """Wait until all work currently caused by activity has settled."""
-        if (
-            not self.config.enabled
-            or self._paused_for_login
-            or self.state.broken is not None
-        ):
+        if not self.config.enabled or self.state.broken is not None:
             return
         self._begin_work_cycle()
         self._ensure_worker()
@@ -449,7 +453,6 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self.state.broken is not None
         ):
             return
@@ -680,14 +683,27 @@ class AutoMemoryReconciler:
                     self._in_flight = None
                 self._conflict_retries = 0
                 self._stall = None
+                self._login_pause = None
+                self._login_pause_announced = False
                 self._last_progress = self._retry_clock()
             except ProviderLoginRequiredError:
-                await asyncio.to_thread(
-                    self.state.record_pause,
-                    provider=self.config.provider,
-                    occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
-                )
-                self._pause_for_login()
+                self.pause_for_login()
+                if not self._login_pause_announced:
+                    self._login_pause_announced = True
+                    await asyncio.to_thread(
+                        self.state.record_pause,
+                        provider=self.config.provider,
+                        occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+                    )
+                    if self.notice is not None:
+                        self.notice(
+                            "automatic project-memory reconciliation paused: "
+                            f"{self._login_pause}. Run `zeta accounts login "
+                            f"{self.config.provider} <name>`, set `[memory] model` "
+                            "in settings.toml to a model on a logged-in provider, or set "
+                            "`[memory] auto = false`. Reconciliation retries on the next "
+                            "turn after you log in."
+                        )
                 return True
             except _ConcurrentMemoryUpdate:
                 self._conflict_retries += 1
@@ -720,7 +736,7 @@ class AutoMemoryReconciler:
                 self._busy = False
                 self._last_request_finished = self._clock()
                 self._idle_deadline = self._clock() + self.config.idle_seconds
-                if self._paused_for_login:
+                if self._login_pause is not None:
                     self._drained.set()
             return False
         self._drained.set()
@@ -1046,35 +1062,26 @@ class AutoMemoryReconciler:
             f"in Completed transcript rows.\n{prompt}"
         )
 
-    def _pause_for_login(self) -> None:
-        self._paused_for_login = True
+    def pause_for_login(self) -> None:
+        """Stop work until the next activity, eviction, or retry tries the provider again."""
+        provider = self.config.provider
+        self._login_pause = (
+            f"model {self.config.model} uses provider {provider}, but {provider} is not logged in"
+        )
         self._pending.clear()
         self._resume_catch_up = False
         self._early_pending_end = None
         self._early_deadline = None
         self._early_window_started_at = None
-        if self.notice is not None:
-            model = self.config.model
-            provider = self.config.provider
-            self.notice(
-                "automatic project-memory reconciliation paused: "
-                f"model {model} uses provider {provider}, but {provider} is not "
-                "logged in. Run "
-                f"`zeta accounts login {provider} <name>`, set `[memory] model` "
-                "in settings.toml to a model on a logged-in provider, or set "
-                "`[memory] auto = false`. Reconciliation will retry when this "
-                "session next starts."
-            )
 
     def _publish_failure_notice(self) -> None:
         if self.notice is not None and not self._closing:
             status = self.automatic_memory_status
-            if status is not None:
-                self.notice(
-                    status
-                    if self.scanner_failure is not None
-                    else f"memory update failed: {status}"
-                )
+            self.notice(
+                status
+                if self.scanner_failure is not None
+                else f"memory update failed: {status}"
+            )
 
     def _append_failure_log(self, failure: ReconciliationFailure) -> None:
         self._append_diagnostic_record(

@@ -257,6 +257,8 @@ class AgentLoop(
         self._turn_stop_reason: str | None = None
         self._turn_output_tokens: int | None = None
         self.memory_reconciler: AutoMemoryReconciler | None = None
+        # the /status automatic_memory text while no reconciler runs
+        self.automatic_memory_off = "off"
         self._turn_provider_retry_records: list[dict[str, object]] = []
         self.tool_registry = select_tool_registry(
             store,

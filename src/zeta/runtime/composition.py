@@ -247,12 +247,16 @@ def compose_runtime(
             tool_policy = tool_policy.narrowed_by(ATTENTION_FORK_POLICY)
         hooks_restricted = tool_policy.restricted
         project_registry = manager.project_registry
-        memory_enabled = (
-            attention_fork is None
-            and config.memory_auto
-            and metadata.project_id is not None
-            and project_registry is not None
+        memory_off = (
+            "unavailable: attention forks do not reconcile memory"
+            if attention_fork is not None
+            else "off"
+            if not config.memory_auto
+            else "unavailable: session has no project"
+            if metadata.project_id is None or project_registry is None
+            else None
         )
+        memory_enabled = memory_off is None
         memory_account = None
         if memory_enabled:
             memory_provider = provider_for_model(config.memory_model)
@@ -396,6 +400,8 @@ def compose_runtime(
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
         memory_reconciler = None
+        if memory_off is not None:
+            loop.automatic_memory_off = memory_off
         if memory_enabled:
             memory_backend: CompletionBackend | None = None
             memory_backend_lock = asyncio.Lock()
@@ -443,6 +449,8 @@ def compose_runtime(
                 storage_lease=memory_storage_lease,
             )
             loop.memory_reconciler = memory_reconciler
+            if memory_account is not None and not account_context.store.contains(memory_account):
+                memory_reconciler.pause_for_login()
             loop.context_assembler.on_before_eviction = (
                 memory_reconciler.before_eviction
             )
