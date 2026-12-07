@@ -1,5 +1,6 @@
 
 import asyncio
+import fcntl
 import gc
 import json
 import os
@@ -21123,7 +21124,7 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
                     {"child_instance_id": child_handle, "message": "wake child"},
                 )
             )
-            assert sent["isError"] is False
+            assert sent["isError"] is False, sent["content"]
             await asyncio.wait_for(backend.follow_up_seen.wait(), 10)
             await asyncio.wait_for(backend.child_idle.wait(), 10)
 
@@ -21159,6 +21160,72 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
         await loop.close()
         if child_store is not None:
             child_store.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_send_waits_out_child_store_lock_held_past_one_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child append holds its store lock across fsync, which took 1.1 s on a loaded host."""
+    backend = CancelIdleTreeBackend(with_grandchild=False)
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    transition_idle = run_consumer_module._transition_idle
+
+    def observe_idle(child_store: ConversationStore) -> None:
+        transition_idle(child_store)
+        lifecycle = child_store.agent_lifecycle() or {}
+        handle = lifecycle.get("handle")
+        if isinstance(handle, str) and handle.count(":") == 1:
+            backend.child_idle.set()
+
+    # test-contract: seam observes the exact idle transition without a sleep
+    monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        skill_catalog=SkillCatalog.empty(),
+        max_agent_depth=3,
+    )
+    loop.explicit_finish = True
+    lock_fd: int | None = None
+    release: asyncio.TimerHandle | None = None
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await asyncio.wait_for(backend.child_idle.wait(), 10)
+        child_handle = _run_handle_from_receipt(store)
+        child_path = Path(store.agent_children()[child_handle]["child_session_path"])
+        lock_fd = os.open(child_path / ".lock", os.O_RDWR | os.O_CREAT)
+        await asyncio.wait_for(
+            asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
+        )
+        # test-contract: latency the child's store lock stays held past the old 1.0 s commit deadline
+        release = asyncio.get_running_loop().call_later(
+            1.25, fcntl.flock, lock_fd, fcntl.LOCK_UN
+        )
+        backend.child_idle.clear()
+        sent = await loop.tool_registry.execute(
+            ToolCall(
+                "send-while-locked",
+                "agent_send",
+                {"child_instance_id": child_handle, "message": "wake child"},
+            )
+        )
+        assert sent["isError"] is False, sent["content"]
+        await asyncio.wait_for(backend.follow_up_seen.wait(), 10)
+    finally:
+        if release is not None:
+            release.cancel()
+        if lock_fd is not None:
+            os.close(lock_fd)
+        loop._background_owner.cancel_all()
+        await asyncio.wait_for(loop._background_owner.wait(), 10)
+        await loop.close()
         store.close()
 
 
