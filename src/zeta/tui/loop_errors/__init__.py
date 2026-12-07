@@ -54,17 +54,22 @@ def tui_error_log() -> Path:
     return env_home() / "logs" / _TUI_ERROR_LOG
 
 
-def _error_record(kind: str, stack: str, session_id: str | None) -> dict[str, Any]:
+def _error_record(kind: str, stack: str, app: Any) -> dict[str, Any]:
     time = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    # Failure paths can see a partly built app (or none): the record must not raise.
+    try:
+        session_id = app.loop.store.session_id
+    except AttributeError:
+        session_id = None
     return {"type": kind, "time": time, "session_id": session_id, "traceback": stack}
 
 
-def log_tui_crash(error: BaseException, session_id: str | None) -> Path:
+def log_tui_crash(error: BaseException, app: Any) -> Path:
     """Log a fatal TUI error and return the log path for one short exit line."""
 
     path = tui_error_log()
     stack = "".join(traceback.format_exception(error))
-    write_tui_diagnostic(path, _error_record("crash", stack, session_id))
+    write_tui_diagnostic(path, _error_record("crash", stack, app))
     return path
 
 
@@ -133,7 +138,7 @@ async def run_prompt_toolkit(
         event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
         app._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
         app._invalidate_prompt()
-        _schedule_diagnostic(log_path, _error_record("ui_error", stack, app.loop.store.session_id))
+        _schedule_diagnostic(log_path, _error_record("ui_error", stack, app))
 
     loop.set_exception_handler(handle_exception)
     try:

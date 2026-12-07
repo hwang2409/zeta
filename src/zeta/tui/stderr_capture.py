@@ -34,8 +34,11 @@ _STAMPED.converter = time.gmtime
 
 def _stamped(hook: Any) -> Any:
     def write_header_then(*args: Any) -> None:
-        if sys.stderr is not None:  # None late in interpreter shutdown
+        # The stamp is optional; the traceback the hook writes is not.
+        try:
             sys.stderr.write(time.strftime("--- %Y-%m-%dT%H:%M:%SZ ---\n", time.gmtime()))
+        except (AttributeError, OSError, ValueError):  # None at shutdown, or closed
+            pass
         hook(*args)
 
     return write_header_then
