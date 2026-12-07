@@ -249,6 +249,27 @@ async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        output = "head" + "x" * 4000 + "tail"
+        for message in tool_pair("bash", "call-large", output):
+            store.append_message(message)
+        context = await ContextAssembler(
+            store, token_budget=240, retained_tail=8
+        ).assemble_context()
+        note = context.messages[-1].tool_result.content
+        match = re.search(r"full output is in the session log at seq (\d+)\]$", note)
+        assert match, note
+        seq = int(match.group(1))
+        recalled = recall_history(store, seq_start=seq, seq_end=seq, max_chars=10_000)
+        assert "head" + "x" * 4000 + "tail" in recalled, recalled
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
