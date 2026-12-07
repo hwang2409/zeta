@@ -79,7 +79,6 @@ from .models import MODEL_CATALOGS
 from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
-from .root_notices import RootNoticeRows
 from .runtime.overlay_opener import OverlayOpenerMixin
 from .runtime.prompt import PromptRuntimeMixin
 from .runtime.stream import StreamEventMixin
@@ -299,7 +298,8 @@ class TUIApp(
             self.loop.store,
             replay_provider_loader=lambda: session_replay_provider(session_dir),
         )
-        history_pager = PagedTranscriptHistory(self._history_source)
+        self._root_pager = PagedTranscriptHistory(self._history_source)
+        self._root_rebuild: object | None = None
         self._user_nav_presses: deque[str] = deque()
         self._user_nav_task: asyncio.Task[None] | None = None
         # Root view from before the finder opened: (follow tail, top row, pages).
@@ -396,8 +396,7 @@ class TUIApp(
         self._mcp_manager = MCPManager(self.loop._mcp_management)
         self._status_restore_text = ""
         self._status_restore_cursor = 0
-        self._agent_navigation = AgentNavigation(self.loop.store, history_pager)
-        self._root_notices = RootNoticeRows(app)
+        self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
@@ -412,7 +411,6 @@ class TUIApp(
             rollback_path=self._agent_navigation._rollback_view_transition,
             finish_path=self._agent_navigation._finish_view_transition,
             render_active=lambda: app._render_active_resident_history(),
-            root_endpoint=lambda: self.loop.store.active_branch_head_id(),
             invalidate=lambda: app._invalidate_prompt(),
         )
         self._agent_navigation.transcript_control.on_history_edge = (
@@ -724,14 +722,17 @@ class TUIApp(
                 self._agent_navigation.transcript_control.history_pager.pages
             )
         else:
-            self._render_resident_history()
-            if self._loop_state == "approval":
-                self._approval_units.clear()
-                self._present_pending_approvals()
+            self._render_root_resident_history()
         # The redraw replaced the units an open finder's rows point at.
         transcript = self._viewed_transcript()
         if self._active_finder is transcript and transcript.finder_active:
             self._publish_history_search_target(transcript, None, self._finder_field.text)
+
+    def _render_root_resident_history(self) -> None:
+        self._render_resident_history()
+        if self._loop_state == "approval":
+            self._approval_units.clear()
+            self._present_pending_approvals()
 
     def _request_history_edge(self, direction: str) -> None:
         """Load the page at the edge the viewed transcript met."""
@@ -800,7 +801,9 @@ class TUIApp(
     async def _reveal_adjacent_user(self, direction: str) -> None:
         """Page to the adjacent prompt the resident rows cannot put on the top row."""
 
-        pager = self._agent_navigation.transcript_control.history_pager
+        owner = self._agent_navigation.transcript_control
+        pager = owner.history_pager
+        path = self._viewed_session_path()
         transcript = self._viewed_transcript()
         if direction == "newer" and not pager.can_load_newer:
             # The session tail is resident, so the next prompt is too close to
@@ -814,6 +817,7 @@ class TUIApp(
                 # A later reveal or reset owns the view now.
                 return
         else:
+            generation = pager.generation
             durable = [
                 unit.entry_id
                 for page in pager.pages
@@ -824,6 +828,10 @@ class TUIApp(
                 target = await pager.navigate_user(
                     durable[0 if direction == "older" else -1], direction
                 )
+            if target is None and generation != pager.generation:
+                return
+        if path != self._viewed_session_path() or pager is not owner.history_pager:
+            return
         if target is not None:
             self._render_active_resident_history()
             if transcript.restore_durable_scroll_anchor((target, 0, 0)):
@@ -831,8 +839,9 @@ class TUIApp(
                 return
         if direction == "newer":
             await self._load_transcript_page(reset=True)
-            transcript.scroll_to_bottom()
-            self._invalidate_prompt()
+            if path == self._viewed_session_path() and pager is owner.history_pager:
+                transcript.scroll_to_bottom()
+                self._invalidate_prompt()
 
     def _resident_page_keys(self) -> tuple[str, ...]:
         pager = self._agent_navigation.transcript_control.history_pager
@@ -995,7 +1004,9 @@ class TUIApp(
             if self._terminal_restored
             else None
         )
-        await self._agent_navigation.transcript_control.history_pager.close()
+        self._transcript.release_card_sources()
+        self._agent_navigation.transcript_control.transcript.release_card_sources()
+        await self._root_pager.close()
 
     def _restore_closed_history(self) -> None:
         snapshot = getattr(self, "_closed_history_snapshot", None)
@@ -1248,13 +1259,13 @@ class TUIApp(
         self._agent_navigation.focus_list()
 
     def _append_transcript(self, renderable: RenderableType | None) -> None:
-        # The shared pager holds the child's pages; root reloads from its anchor on return.
-        if renderable is None or self._agent_navigation.child_view_active:
+        # The root widget and pager stay live while a child view is shown.
+        if renderable is None:
             return
         if self._rendering_history:
             self._transcript.append(renderable)
             return
-        pager = self._agent_navigation.transcript_control.history_pager
+        pager = self._root_pager
         self._anchor_notices_under_answer()
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
@@ -1305,7 +1316,8 @@ class TUIApp(
         )
         if answer is None:
             return
-        pager = self._agent_navigation.transcript_control.history_pager
+        # The notices are root rows: a child view may be on screen.
+        pager = self._root_pager
         for notice_id in self._notices_under_answer:
             pager.anchor_notice(notice_id, after=answer.id)
         self._notices_under_answer.clear()
@@ -1342,22 +1354,13 @@ class TUIApp(
         event: StreamEvent,
         rendered: RenderableType | None,
         *,
-        in_turn: bool,
         blank_before: bool | None,
-        receipt_id: str | None = None,
         stored: bool = False,
     ) -> None:
-        """Print one rendered event row: ``render.event_row`` picks notice or echo.
+        """Print one rendered event row: ``render.event_row`` picks notice or echo."""
 
-        Notices, receipts and background echoes wait out a child view; an in-turn
-        echo does not, because the reload on return paints its stored twin.
-        """
-
-        notice = render.event_row(event, stored=stored) is render.EventRow.NOTICE
-        if notice or receipt_id is not None or not in_turn:
-            self._root_notices.publish(
-                rendered, receipt_id=receipt_id, blank_before=blank_before, notice=notice
-            )
+        if render.event_row(event, stored=stored) is render.EventRow.NOTICE:
+            self._print_notice(rendered, blank_before=blank_before)
         elif blank_before is None:
             self._print(rendered)
         else:
