@@ -1,9 +1,11 @@
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
 
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
+from zeta.core.approval._sessions_guard import SESSIONS_PROTECTED
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 
@@ -43,6 +45,7 @@ async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
         ("write", {"path": f"{s}/s1/meta.json", "content": "{}"}, DENY),
         ("edit", {"path": "link/s1/conversation.jsonl", "old_string": "{}", "new_string": ""}, DENY),
         ("bash", {"command": f"cat {log}"}, ALLOW),
+        ("bash", {"command": f"cat > {scratch}/doc.md <<'X'\n- `cp -al <root>/<session> <scratch>`\nX"}, ALLOW),
         ("bash", {"command": f"tail -n 5 {log} 2>/dev/null"}, ALLOW),
         ("bash", {"command": f"rg rm {s}"}, ALLOW),
         ("bash", {"command": f"cp -R {s}/s1 {scratch}/copy"}, ALLOW),
@@ -61,9 +64,15 @@ async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
         for tool, arguments, expected in rows:
             capability = registry.resolve_call(tool, arguments)
             assert guarded.decide(capability) is expected, (tool, arguments)
+            reason = SESSIONS_PROTECTED if expected is DENY else None
             # Calls that skip approval reach the same guard through the deny check.
-            denied = await asyncio.wait_for(guarded.matches_explicit_deny(capability), 10)
-            assert denied is (expected is DENY), arguments
+            denied = await asyncio.wait_for(guarded.explicit_deny(capability), 10)
+            assert (denied and denied.reason) == reason, arguments
+            # Allow-mode top-level and delegated-child calls authorize here.
+            child_cwd = os.path.join(work, str(arguments.get("cwd", "")))
+            for delegated, cwd in ((False, None), (True, child_cwd)):
+                decision = guarded._evaluate_capability(capability, str(work), cwd, delegated)
+                assert (decision.decision, decision.reason) == (expected, reason), arguments
             assert unguarded.decide(capability) is ALLOW, arguments
     finally:
         await registry.close()

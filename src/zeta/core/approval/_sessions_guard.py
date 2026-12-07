@@ -2,7 +2,7 @@
 
 Defense in depth, not a boundary: the 2026-12-06 root death was an agent's
 `cp -al` of a live session. Zeta's own storage writes never pass through
-approval, so only model tool calls are checked here.
+approval, so only tool calls (model, `!cmd`, custom-command spans) are checked.
 """
 
 from __future__ import annotations
@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from itertools import pairwise
 from pathlib import PurePath
@@ -20,21 +21,15 @@ from ..bash_commands import _BASH_COMMAND_SEPARATORS, _parse_bash_commands
 from ._path import _canonical_path
 
 SESSIONS_PROTECTED = (
-    "zeta session files are protected; use scripts/bench/replay_session.py "
-    "to copy or replay a session, or the zeta CLI to manage sessions"
+    "zeta session files are protected: delete a session with `zeta session delete <id>`, "
+    "copy or replay one with scripts/bench/replay_session.py; a terminal outside zeta "
+    "is not guarded"
 )
 
 _WRITE_TOOLS = frozenset({"write", "edit"})
-_WRITERS = frozenset({
-    "rm", "rmdir", "unlink", "mv", "ln", "link", "shred", "truncate", "touch", "tee",
-    "chmod", "chown", "chflags", "mkdir", "install",
-})
-_COPIERS = frozenset({"cp", "rsync", "ditto"})
 _WRAPPERS = frozenset({"sudo", "env", "nohup", "nice", "time", "command", "exec"})
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
-
 
 class _Capability(Protocol):
     tool: str
@@ -59,9 +54,10 @@ def capability_mutates_sessions(capability: _Capability, cwd: str | None, sessio
     if cwd is None:
         cwd = capability.path_cwd
         requested = capability.arguments.get("cwd") if kind == "cwd" else None
-        if isinstance(requested, str) and requested:
-            requested = os.path.expanduser(requested)
-            cwd = requested if cwd is None else os.path.join(cwd, requested)
+        if isinstance(requested, str) and requested and cwd is not None:
+            # shortcut: mirrors tools/_shared/sandbox.resolve_shell_cwd, which core
+            # cannot import (core never imports tools); move it to core if a third owner appears.
+            cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(requested)))
     if kind == "path":
         return (capability.tool in _WRITE_TOOLS and isinstance(value, str)
                 and path_in_sessions(value, cwd, sessions))
@@ -73,24 +69,27 @@ def capability_mutates_sessions(capability: _Capability, cwd: str | None, sessio
     )
 
 
-def path_in_sessions(word: str, cwd: str | None, sessions: str) -> bool:
-    """Report whether a path is the guarded root, inside it, or contains it."""
+def path_in_sessions(word: str, cwd: str | None, sessions: str, *, ancestor: bool = True) -> bool:
+    """Report whether a path is the guarded root or inside it, or (`ancestor`) contains it."""
     try:
-        target = _canonical_path(word, cwd)
+        parts = PurePath(_canonical_path(word, cwd)).parts
     except (OSError, ValueError, RecursionError):
+        return False
+    root = PurePath(sessions).parts
+    if not ancestor and len(parts) < len(root):
         return False
     # Missing glob components stay literal; zip compares the shared prefix, so a
     # sibling such as `~/.zeta/scratch` differs at its last component.
     return all(
-        fnmatchcase(root.casefold(), part.casefold())
-        for part, root in zip(PurePath(target).parts, PurePath(sessions).parts)
+        fnmatchcase(name.casefold(), part.casefold()) for part, name in zip(parts, root)
     )
 
 
 def command_mutates_sessions(command: str, cwd: str | None, sessions: str) -> bool:
     """Classify each simple command, tracking `cd` for later relative paths."""
     for argv, redirects in _simple_commands(command, sessions):
-        if any(path_in_sessions(target, cwd, sessions) for target in redirects):
+        # A redirect writes one file, so only the root or a path inside it counts.
+        if any(path_in_sessions(target, cwd, sessions, ancestor=False) for target in redirects):
             return True
         if argv and argv[0] == "cd" and len(argv) == 2 and argv[1] != "-":
             try:
@@ -135,33 +134,44 @@ def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
         words.pop(0)
     if not words:
         return False
-    name = os.path.basename(words[0])
-    args = words[1:]
-    if name == "zeta":
-        return False  # zeta's own CLI keeps the storage invariants.
+    family = _FAMILIES.get(os.path.basename(words[0]))
+    if family is None:
+        return False  # includes `zeta`: its own CLI keeps the storage invariants.
+    return family(_Command(os.path.basename(words[0]), words[1:], cwd, sessions))
 
-    def guarded(word: str) -> bool:
-        return path_in_sessions(word, cwd, sessions)
 
-    if name in _SHELLS:
-        for flag, script in pairwise(args):
-            if flag.startswith("-") and not flag.startswith("--") and "c" in flag:
-                return command_mutates_sessions(script, cwd, sessions)
-        return False
+@dataclass(frozen=True, slots=True)
+class _Command:
+    name: str
+    args: list[str]
+    cwd: str | None
+    sessions: str
+
+    def guarded(self, word: str) -> bool:
+        return path_in_sessions(word, self.cwd, self.sessions)
+
+
+def _writer(command: _Command) -> bool:
+    return any(command.guarded(arg) for arg in command.args if not arg.startswith("-"))
+
+
+def _dd(command: _Command) -> bool:
+    return any(arg.startswith("of=") and command.guarded(arg[3:]) for arg in command.args)
+
+
+def _find(command: _Command) -> bool:
+    args, guarded = command.args, command.guarded
+    roots = []
+    for arg in args:
+        if arg.startswith(("-", "(", "!")):
+            break
+        roots.append(arg)
+    return bool(_FIND_ACTIONS.intersection(args)) and any(guarded(root) for root in roots)
+
+
+def _copier(command: _Command) -> bool:
+    args, guarded = command.args, command.guarded
     paths = [arg for arg in args if not arg.startswith("-")]
-    if name in _WRITERS:
-        return any(guarded(path) for path in paths)
-    if name == "dd":
-        return any(arg.startswith("of=") and guarded(arg[3:]) for arg in args)
-    if name == "find":
-        roots = []
-        for arg in args:
-            if arg.startswith(("-", "(", "!")):
-                break
-            roots.append(arg)
-        return bool(_FIND_ACTIONS.intersection(args)) and any(guarded(root) for root in roots)
-    if name not in _COPIERS:
-        return False
     options = [arg for arg in args if arg.startswith("-")]
     values = [arg.split("=", 1)[1] for arg in options if arg.startswith("--") and "=" in arg]
     destinations = [paths[-1]] if len(paths) >= 2 else []
@@ -173,7 +183,26 @@ def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
         return True
     links_source = any(
         arg == "--link" or arg.startswith(("--link-dest", "--remove-source-files"))
-        or (name == "cp" and not arg.startswith("--") and "l" in arg)
+        or (command.name == "cp" and not arg.startswith("--") and "l" in arg)
         for arg in options
     )
     return links_source and any(guarded(path) for path in (*paths, *values))
+
+
+def _shell(command: _Command) -> bool:
+    for flag, script in pairwise(command.args):
+        if flag.startswith("-") and not flag.startswith("--") and "c" in flag:
+            return command_mutates_sessions(script, command.cwd, command.sessions)
+    return False
+
+
+_FAMILIES: dict[str, Callable[[_Command], bool]] = {
+    **dict.fromkeys((
+        "rm", "rmdir", "unlink", "mv", "ln", "link", "shred", "truncate", "touch", "tee",
+        "chmod", "chown", "chflags", "mkdir", "install",
+    ), _writer),
+    "dd": _dd,
+    "find": _find,
+    **dict.fromkeys(("cp", "rsync", "ditto"), _copier),
+    **dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh"), _shell),
+}

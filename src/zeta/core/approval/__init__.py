@@ -603,16 +603,24 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return ApprovalDecision.ALLOW
         return self.default
 
-    async def matches_explicit_deny(
+    async def explicit_deny(
         self, capability: ApprovalCapability, *,
         delegated_cwd: tuple[str, Callable[[], str]] | None = None,
-    ) -> bool:
+    ) -> Authorization | None:
+        """Return the deny that holds even for calls that skip approval."""
         if self._sessions_dir is not None and await asyncio.to_thread(
             lambda: self._mutates_sessions(
                 capability, None if delegated_cwd is None else delegated_cwd[1]()
             )
         ):
-            return True
+            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
+        denied = await self._matches_deny_rule(capability, delegated_cwd)
+        return Authorization(ApprovalDecision.DENY) if denied else None
+
+    async def _matches_deny_rule(
+        self, capability: ApprovalCapability,
+        delegated_cwd: tuple[str, Callable[[], str]] | None,
+    ) -> bool:
         if not self._always_deny:
             return False
         if capability.tool == "bash":
