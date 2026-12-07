@@ -646,7 +646,7 @@ class SlashHandlerMixin:
         self._dismiss_accounts_picker()
         if context.account_state_unknown:
             event = StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN)
-            self._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
+            self._print_event_row(event, render_event(event), blank_before=False)
         else:
             self._print_system(f"account: {account}")
 
