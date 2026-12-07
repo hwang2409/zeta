@@ -668,8 +668,6 @@ class BackgroundTaskRegistry:
     async def _terminate_owned(
         self,
         processes: Sequence[ToolProcess],
-        *,
-        after_signal: Callable[[], None] | None = None,
     ) -> None:
         cancelled = False
 
@@ -688,7 +686,6 @@ class BackgroundTaskRegistry:
             processes,
             self.term_grace,
             finish=finish_step,
-            after_signal=after_signal,
         )
         if cancelled:
             raise asyncio.CancelledError
@@ -721,23 +718,13 @@ class BackgroundTaskRegistry:
                 )
             )
             processes = [owner.process for owner in owners if owner.process is not None]
-
-            output_drain: asyncio.Task[None] | None = None
-
-            async def finish_output_drain() -> None:
-                await asyncio.sleep(BACKGROUND_OUTPUT_DRAIN_TIMEOUT)
-                for owner in owners:
-                    owner.finish_close_output_drain()
-
-            def schedule_output_drain() -> None:
-                nonlocal output_drain
-                output_drain = asyncio.create_task(finish_output_drain())
-
+            await finish(self._terminate_owned(processes))
+            # Every leader is reaped now, so the drain deadline starts at exit, not at the signal.
             await finish(
-                self._terminate_owned(processes, after_signal=schedule_output_drain)
+                asyncio.gather(
+                    *(owner.drain_output(BACKGROUND_OUTPUT_DRAIN_TIMEOUT) for owner in owners)
+                )
             )
-            if output_drain is not None:
-                await finish(output_drain)
             await finish(
                 asyncio.gather(*(owner.wait_until_durable() for owner in owners))
             )
