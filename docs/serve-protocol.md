@@ -340,8 +340,28 @@ The limits are fixed, not settings:
   connections count from accept; TCP connections count only after their token
   `hello` succeeds. This replaces the previous limit of 10 for all clients;
   legacy role limits and refusal behavior are unchanged. The 33rd connection
-  closes without a JSON-RPC response. Until `hello` succeeds, Serve closes the
-  connection if reading any request frame takes more than 10 seconds.
+  receives one `-32001` error (`connection limit reached`) and then closes.
+  Its `id` is the TCP `hello` id, or `null` on a Unix socket or WebSocket,
+  where the error is sent at accept before any request. Until `hello`
+  succeeds, Serve closes the connection if reading any request frame takes
+  more than 10 seconds.
+- 300 seconds of idle time for a connection that completed `hello` but has
+  never attached. A connection attaches when it holds the controller role
+  (a multi-controller `hello` as controller, with or without a session),
+  joins a subscription (`session_history_and_subscribe`,
+  `session_interaction_join`, or `child_run_events`), or completes `hello`
+  while the server is not in multi-controller mode, where the `hello` role
+  itself binds the server's one session. In practice only a multi-mode
+  observer with no subscription is unattached. Once attached, the connection
+  is exempt for good, even after it leaves that session or subscription;
+  attached idle controllers and observers are never closed for idleness.
+  Before it attaches, the deadline counts only time with no request in
+  progress and restarts after each request, so a client that keeps reading
+  state is not closed. When the deadline expires, serve sends one error with
+  `id: null`, `code: -32001`, and `data.code: "unattached_idle_timeout"`, then
+  closes the connection. Shutdown does not send this error. Controller and
+  relay leases, and session reconnect grace, are separate and unchanged.
+  serve-only: no TUI surface.
 - 32 pending TCP connections that have not yet sent a valid token `hello`.
   A new TCP connection past this limit closes the oldest pending one without a
   JSON-RPC response; admitted connections are never closed for this limit.
@@ -3331,7 +3351,8 @@ Error descriptors are:
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
 | `internal_error` | `-32000` | none | unexpected server or storage failure |
-| `connection_capacity` | `-32001` | none | requested controller or observer connection role is at capacity |
+| `connection_capacity` | `-32001` | none | the server connection limit or the requested controller or observer role is at capacity |
+| `unattached_idle_timeout` | `-32001` | `unattached_idle_timeout` | the connection never claimed a session, role, or subscription and was idle past the deadline |
 | `session_controlled` | `-32014` | `session_controlled` | the requested session is controlled by another client; the connection stays open |
 | `protocol_mismatch` | `-32002` | none | handshake is missing or the protocol version does not match |
 | `authentication_required` | `-32015` | none | TCP serve token is missing or invalid |
