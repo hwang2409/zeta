@@ -91,7 +91,7 @@ from .presets import (
     resolve_child_profile_tools,
     valid_max_turns,
 )
-from .provider_failover import ChildFailover
+from .provider_failover import child_failover
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -513,8 +513,7 @@ async def _build_child_loop(
         )
 
         def record_child_usage(usage: Mapping[str, Any]) -> None:
-            # read at call time: a provider switch books later tokens under the new model
-            model = getattr(child_loop.backend, "model", None) if child_loop is not None else None
+            model = getattr(child_loop.backend, "model", None) if child_loop is not None else None  # after a switch, the new model
             loop.context_assembler.record_descendant_usage(
                 {**usage, "_zeta_model": usage.get("_zeta_model", model or child_model)}
             )
@@ -1303,19 +1302,11 @@ async def _run_installed_child(
         restoring = external_child is not None and resumed_idle
         if spawn_ready is not None and not restoring:
             await spawn_ready.wait()
-        failover = (
-            ChildFailover(
-                loop, child_loop, preset_name=preset.name, run_id=child_instance_id,
-                child_store=child_store, description=description,
-            )
-            if external_child is None and child_account_pins is not None
-            and getattr(loop, "account_context", None) is not None
-            else None
-        )
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
-            failover,
+            None if external_child is not None or child_account_pins is None else
+            child_failover(loop, child_loop, preset.name, child_instance_id, child_store, description),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.

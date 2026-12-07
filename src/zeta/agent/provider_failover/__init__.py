@@ -14,25 +14,25 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from ..accounts.session import SessionAccountContext, account_provider, api_key_mode
-from ..accounts.status import AccountStatus
-from ..accounts.store import AccountError
-from ..accounts.usage import read_usage
-from ..core.store._async_writes import (
+from ...accounts.session import SessionAccountContext, account_provider, api_key_mode
+from ...accounts.status import AccountStatus
+from ...accounts.store import AccountError
+from ...accounts.usage import read_usage
+from ...core.store._async_writes import (
     _RecordProviderSwitchCommand,
     _SwitchChildModelCommand,
 )
-from ..media.image_policy import image_policy_for_provider
-from ..models.catalog import provider_for_model
-from ..protocol.types import is_owned_completion_backend
-from ..runtime.backend_state import PreparedBackendState
-from ..runtime.offload import await_joined_offload
-from .child_context import _child_model_and_budget, resolve_child_backend
-from .presets import AgentPreset
+from ...media.image_policy import image_policy_for_provider
+from ...models.catalog import provider_for_model
+from ...protocol.types import is_owned_completion_backend
+from ...runtime.backend_state import PreparedBackendState
+from ...runtime.offload import await_joined_offload
+from ..child_context import _child_model_and_budget, resolve_child_backend
+from ..presets import AgentPreset
 
 if TYPE_CHECKING:
-    from ..core.store import ConversationStore
-    from ..runtime.loop import AgentLoop
+    from ...core.store import ConversationStore
+    from ...runtime.loop import AgentLoop
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,18 @@ class SwitchOutcome:
 
 def _bounded(text: str) -> str:
     return text if len(text) <= MAX_SWITCH_DETAIL else text[: MAX_SWITCH_DETAIL - 1] + "…"
+
+
+def child_failover(
+    parent: AgentLoop, child: AgentLoop, preset_name: str, run_id: str,
+    child_store: ConversationStore, description: str,
+) -> ChildFailover | None:
+    """The failover of one native child with account pins; None without parent accounts."""
+    if getattr(parent, "account_context", None) is None:
+        return None
+    return ChildFailover(
+        parent, child, preset_name=preset_name, run_id=run_id, child_store=child_store, description=description,
+    )
 
 
 class ChildFailover:
