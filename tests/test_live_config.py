@@ -781,12 +781,11 @@ async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp
         registered = loop.tool_registry.definitions_by_name['agent'].schema()['parameters']
         assert 'neon-review' in registered['properties']['preset']['enum']
         assert 'allOf' not in registered
-        schema = next(tool for tool in loop._active_tool_schemas() if tool['name'] == 'agent')['parameters']
-        cases = [clause for clause in schema['allOf'] if 'neon-review' in repr(clause)]
-        assert len(cases) == 1
-        assert cases[0]['then']['required'] == ['model']
-        models = cases[0]['then']['properties']['model']['enum']
-        assert models == ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+        schema = next(tool for tool in loop._active_tool_schemas() if tool['name'] == 'agent')
+        assert 'allOf' not in schema['parameters']
+        assert 'neon-review' in schema['parameters']['properties']['preset']['enum']
+        models = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+        assert f"neon-review: model required, one of: {', '.join(models)}" in schema['description']
         policy = loop.child_model_policy()
         for model in models:
             assert policy.admit({'agent_type': 'neon-review', 'model': model}).effective_model == model
