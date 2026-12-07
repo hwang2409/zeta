@@ -37,6 +37,8 @@ dev = [
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.8.0",
     "ruff>=0.16.6",
+    # Local runs need the extras CI installs, or extra-gated tests fail or skip.
+    "zeta[otel,code]",
 ]
 
 [build-system]
