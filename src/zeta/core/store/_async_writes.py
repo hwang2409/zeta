@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
 from ...protocol.terminal_error import TerminalError
+from ..agent_progress import remove_live_agent_lifecycle
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import (
     CommittedDelta,
@@ -860,8 +861,17 @@ class AsyncDurableWritesMixin:
 
     def _install_patch_fields(self: ConversationStore, delta: CommittedDelta[Any]) -> None:
         for field, value in delta._resident_patch.values.items():
-            if getattr(self, field) == delta._resident_patch.expected[field]:
+            current = getattr(self, field)
+            if current == delta._resident_patch.expected[field]:
                 setattr(self, field, _copy_patch_value(field, value))
+            elif (
+                field == "_agent_lifecycle" and value is not None and value.get("finished_at") is not None
+                and (current or {}).get("finished_at") is None
+            ):
+                # A terminal lifecycle is final: live progress that raced its commit
+                # must not hide it from child_ended or leave a live row behind.
+                setattr(self, field, _copy_patch_value(field, value))
+                remove_live_agent_lifecycle(self.agent_lifecycle_path)
 
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
