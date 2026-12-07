@@ -13117,12 +13117,13 @@ async def test_low_capacity_notice_wire_path(tmp_path: Path) -> None:
                     "child_session_path": "p" * 200,
                     "description": "d" * 120,
                     "status": "completed",
-                    "text": "x" * 256,
+                    # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+                    "text": "界" * 256,
                     "report": {
                         "status": "done",
                         "verdict": "pass",
                         "head_sha": "a" * 40,
-                        "summary": "x" * 256,
+                        "summary": "界" * 256,
                         "pr_number": 1_111_111_111,
                     },
                 },
