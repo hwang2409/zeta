@@ -12,6 +12,7 @@ from ..core.store import (
     ConversationStore,
 )
 from ..core.store._async_writes import _ChildActivityCommand
+from ..core.store._rows import MessageFacts
 from ..protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -34,11 +35,12 @@ if TYPE_CHECKING:
 
 _IMMEDIATE_FINISH_REMINDER = (
     "you ended your turn without calling `finish`. call `finish` now with your report, "
-    "or continue the work."
+    "or continue the work. if your contract says to wait for your parent, hand in your "
+    "current result or question with `ask_parent` and end your turn."
 )
 _IDLE_NUDGE_PROMPT = (
     "you have been idle for 10 minutes. call `finish` if the contract is complete, "
-    "call `ask_parent` if you are waiting on a decision, or continue the work."
+    "or continue the work."
 )
 
 
@@ -50,6 +52,24 @@ async def _transition_running(child_loop: AgentLoop, child_store: ConversationSt
             state="running",
             current_step="running follow-up",
         )
+
+
+def _turn_called_ask_parent(child_store: ConversationStore) -> bool:
+    """Whether the child's messages since its last user message include an ask_parent call."""
+    # shortcut: a notification delivered after the call (a user message) hides it; the child then gets one reminder.
+    for ref in reversed(child_store.branch_refs()):
+        if ref.type != "message" or not isinstance(ref.facts, MessageFacts):
+            continue
+        if ref.facts.is_user:
+            return False
+        message = child_store.entry(ref).data["message"]
+        if any(
+            block.get("type") == "tool_use"
+            and (block.get("tool_call") or {}).get("name") == "ask_parent"
+            for block in message.get("content", ())
+        ):
+            return True
+    return False
 
 
 def _transition_idle(child_store: ConversationStore) -> None:
@@ -342,9 +362,12 @@ async def consume_run(
                 )
                 # The reminder turn runs before the idle notice, so the parent
                 # is told only once the child is really idle, with its last text.
+                # A child that just handed in through ask_parent is waiting on its
+                # parent, so it is not reminded.
                 if (
                     ended_with_text
                     and not isinstance(recoverable_error, dict)
+                    and not _turn_called_ask_parent(child_store)
                     and await idle_lifecycle.reserve_immediate_reminder(
                         child_loop._child_run_owner
                     )

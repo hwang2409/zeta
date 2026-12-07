@@ -39,7 +39,6 @@ class _AssemblyPreparation:
     items: list[_ContextItem]
     result_seqs: dict[int, int]
     boundary: int
-    system_prompt: Message | None
     system_messages: list[Message]
     latest_user: int | None
     committed_messages: list[Message]
