@@ -199,6 +199,7 @@ class StepDeliveryFlow:
         if cached is not None and cached[0] == list(tool_schemas):
             return cached[1]
         tokens = await asyncio.to_thread(assembler.estimate_tool_schemas, tool_schemas)
+        # a copy: registry schemas are edited in place, which would hide a change
         self._tool_reserve = (copy.deepcopy(list(tool_schemas)), tokens)
         return tokens
 
