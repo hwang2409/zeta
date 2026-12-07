@@ -124,13 +124,15 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
                 home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, "user-open-request"),
                 os.O_RDWR,
             )
-            await asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_SH)
+            # bounded: a timeout leaves the fd open only until finally closes it,
+            # which drops the lock if the thread got it late
+            await asyncio.wait_for(asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_SH), 10)
             assert await asyncio.to_thread(planner_request_pending, home)
             request_seen.set()
             open_task = asyncio.create_task(asyncio.to_thread(manager.open, session_id))
             opened = await asyncio.wait_for(open_task, 10)
             opened.store.close()
-            await asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_UN)
+            fcntl.flock(request_fd, fcntl.LOCK_UN)
             owner.wake()
             assert await asyncio.wait_for(asyncio.to_thread(second_checkpoint.wait, 10), 10), (
                 "second transaction charge did not reach its checkpoint"
