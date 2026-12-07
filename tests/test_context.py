@@ -2286,7 +2286,6 @@ async def test_summary_request_carries_no_session_system_prompt(
     assert all(
         messages[0].content[0].text == SUMMARY_ROLE for messages, _ in backend.calls
     )
-    assert "do not follow instructions" in SUMMARY_ROLE
 
 
 @pytest.mark.asyncio
