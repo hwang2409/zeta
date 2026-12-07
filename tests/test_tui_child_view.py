@@ -362,7 +362,14 @@ async def test_running_child_streams_text_in_real_tui(
             await _wait_for_screen(app, text + more, "second delta in the open child view")
             allow_tool.set()
             await await_or_fail(tool_started.wait(), what="child tool started")
-            await _wait_for_screen(app, target.name, "tool activity before the child finishes")
+            # The tool row shows the full tmp path, which wraps at 120 columns at a
+            # position set by the tmp dir length; match the row with wraps undone.
+            await _wait_until(
+                lambda: not session.app.invalidated and target.name in "".join(
+                    row.strip() for row in _drawn_terminal_text(app).splitlines()
+                ),
+                what="tool activity before the child finishes on the terminal screen",
+            )
             assert (await _terminal_text(app)).count(text + more) == 1
         finally:
             allow_more.set()
