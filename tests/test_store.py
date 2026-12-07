@@ -701,6 +701,58 @@ async def test_close_catches_up_rows_an_on_loop_append_left_out_of_the_index(
 
 
 @pytest.mark.asyncio
+async def test_close_never_indexes_rows_another_writer_appended_after_the_last_load(
+    tmp_path: Path,
+) -> None:
+    session_id = "history-index-close-foreign"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "mine")), 10
+        )
+        other = await asyncio.wait_for(
+            asyncio.to_thread(
+                ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+            ),
+            10,
+        )
+        try:
+            # Both appends run on the loop, so neither writer updates the index.
+            store.append_message(message(MessageRole.ASSISTANT, "mine on loop"))
+            other.append_message(message(MessageRole.USER, "theirs"))
+            # This store closes while its resident rows lack "theirs".
+            await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+        finally:
+            # A writer that exits without its own catch-up, like a killed process.
+            other.close()
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore,
+            tmp_path,
+            session_id=session_id,
+            _must_exist=True,
+            _read_only=True,
+        ),
+        10,
+    )
+    try:
+        texts = [
+            entry.data["message"]["content"][0]["text"]
+            for entry in resident_entries(observer)
+            if entry.type == "message"
+        ]
+        assert texts == ["mine", "mine on loop", "theirs"]
+    finally:
+        observer.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
 async def test_off_loop_catch_up_rebuilds_after_a_concurrent_writer(
     tmp_path: Path,
 ) -> None:

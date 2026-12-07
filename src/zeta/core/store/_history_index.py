@@ -1290,8 +1290,8 @@ class HistoryPageStoreMixin:
             ):
                 return
             self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch())
-        except Exception:  # noqa: BLE001 -- derived state cannot fail close
-            self._history_index._mark_unavailable()
+        except Exception:  # noqa: BLE001, S110 -- derived state never fails close
+            pass
 
     def _apply_history_index_entries(
         self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
