@@ -68,7 +68,44 @@ def _run(store: ConversationStore) -> None:
             store._history_rebuild = None
 
 
-def history_index_ready(store: ConversationStore) -> bool:
+def _catch_up_after_unlock(
+    store: ConversationStore, index: HistoryIndex, cancel: threading.Event | None
+) -> bool:
+    """Catch the writable store's sidecar up to its log; False sends the
+    caller to the shared background rebuild (also when cancelled).
+
+    Each try snapshots under the append lock and catches up after it, like a
+    commit's derived update; a raced try adds only the new suffix next time.
+    """
+    for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
+        if cancel is not None and cancel.is_set():
+            return False
+        writer = store._new_persistent_durable_writer()
+        try:
+            with writer._append_lock():
+                facts = store._history_index_facts()
+                generation = index.generation
+                branch = store._resident_rows.lazy_branch()
+        finally:
+            writer.close()
+        caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
+        if caught_up is not None:
+            return caught_up
+    # Appends kept racing: one last catch-up under the lock cannot race, and
+    # the suffix left after the tries above is small.
+    writer = store._new_persistent_durable_writer()
+    try:
+        with writer._append_lock():
+            return index.catch_up_validated(
+                store._history_index_facts(), store._resident_rows.lazy_branch()
+            )
+    finally:
+        writer.close()
+
+
+def history_index_ready(
+    store: ConversationStore, cancel: threading.Event | None = None
+) -> bool:
     """Make the sidecar current without a full rebuild on the reader's thread.
 
     A writer appends only the rows the index missed. Anything more starts, or
@@ -82,25 +119,8 @@ def history_index_ready(store: ConversationStore) -> bool:
         settled = store._history_index_owner and not store._history_rebuild_open
         if store._history_rebuild is not None or settled or store._closing or store._closed:
             return False
-        if not store._read_only:
-            # The catch-up runs after the lock, like a commit's derived update.
-            # A raced append (None) retries; each retry adds only the new suffix.
-            for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
-                writer = store._new_persistent_durable_writer()
-                try:
-                    with writer._append_lock():
-                        facts = store._history_index_facts()
-                        generation = index.generation
-                        branch = store._resident_rows.lazy_branch()
-                finally:
-                    writer.close()
-                caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
-                if caught_up is not None:
-                    break
-            else:
-                return False  # appends kept racing; readers use resident rows
-            if caught_up:
-                return True
+        if not store._read_only and _catch_up_after_unlock(store, index, cancel):
+            return True
         if store._history_rebuild_open:
             store._history_rebuild = threading.Thread(
                 target=_run,
@@ -116,14 +136,14 @@ def join_history_index(
     store: ConversationStore, cancel: threading.Event | None = None
 ) -> bool:
     """Wait for the store's one rebuild instead of starting a second one."""
-    if history_index_ready(store):
+    if history_index_ready(store, cancel):
         return True
     rebuild = store._history_rebuild
     while rebuild is not None and rebuild.is_alive():
         if cancel is not None and cancel.is_set():
             return False
         rebuild.join(0.05)
-    return history_index_ready(store)
+    return history_index_ready(store, cancel)
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:

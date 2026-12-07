@@ -425,19 +425,23 @@ def test_mark_during_deferred_update_keeps_the_index_unavailable(
 def test_search_finds_rows_when_appends_race_the_reader_catch_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A search during an active turn retries a raced catch-up, not '()'."""
+    """A search during sustained on-loop appends still finds the row, not '()'."""
     store = ConversationStore(tmp_path, session_id="s")
     try:
         store.append_message(_user("needle"))
         store.append_message(_user("hay"))
         catch_up = HistoryIndex._catch_up_unlocked
-        raced = [2]
 
         def racing(index: HistoryIndex, *args: object) -> bool:
             done = catch_up(index, *args)
-            if raced[0]:
-                raced[0] -= 1
-                index._mark_unavailable()  # what an on-loop append does meanwhile
+            # An on-loop append marks the index whenever it can take .lock.
+            with open(store.lock_path, "r+") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return done
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            index._mark_unavailable()
             return done
 
         # test-contract: seam race an on-loop append against the reader catch-up
