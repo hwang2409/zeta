@@ -41,6 +41,7 @@ from ...core.store import (
     UserTurnMessageAfter,
 )
 from ...protocol.types import MessageOrigin
+from ..event_contract import NOTIFICATION_WIRE_EVENTS
 from ..protocol import EventDescriptor
 
 logger = logging.getLogger(__name__)
@@ -156,16 +157,9 @@ def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
     return "durable" if "notification_id" in _data(fields) else "display"
 
 
-_NOTIFICATION_EVENTS = (
-    EventDescriptor.SUB_AGENT_RECEIPT,
-    EventDescriptor.CHILD_IDLE,
-    EventDescriptor.CHILD_RECOVERED,
-    EventDescriptor.CHILD_SUSPENDED,
-    EventDescriptor.TASK_EXIT_NOTIFICATION,
-    EventDescriptor.PROJECT_INBOX_NOTIFICATION,
-    EventDescriptor.CHILD_QUESTION,
-    EventDescriptor.CHILD_QUESTION_WITHDRAWN,
-)
+# every notification kind serve publishes gets its route here, so a new kind
+# cannot reach a replay stream unrouted (an unrouted frame ends the session's streams)
+_NOTIFICATION_EVENTS = tuple(dict.fromkeys(NOTIFICATION_WIRE_EVENTS.values()))
 _VARIANTS: dict[EventDescriptor, Classifier] = {
     EventDescriptor.TURN_START: lambda fields, facts, owner: "durable" if facts.seq is not None else "",
     EventDescriptor.USER_MESSAGE: _user_message,
@@ -180,8 +174,6 @@ NOT_PUBLISHED = frozenset(
     {
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
-        EventDescriptor.CHILD_HOLD,
-        EventDescriptor.PROJECT_INBOX_HEALTH,
         EventDescriptor.SERVER_CLOSING,
     }
 )

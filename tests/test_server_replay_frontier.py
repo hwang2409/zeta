@@ -48,6 +48,7 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
+from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
 from zeta.server.session_replay import DeferredFrame, rows
 
@@ -739,6 +740,29 @@ def test_every_serve_event_kind_has_a_route_or_is_never_published() -> None:
     routed = {event for event, _variant in rows.ROUTES}
     assert set(EventDescriptor) - routed - rows.NOT_PUBLISHED == set()
     assert routed & rows.NOT_PUBLISHED == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_every_notification_kind_reaches_every_replay_stream(tmp_path: Path, transport: Transport) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    try:
+        clients = (serve.controller, serve.observer)
+        streams = [(await serve.join(client))["replay"]["stream_id"] for client in clients]
+        payloads = {
+            **notification_payloads(),
+            "project_inbox_health": {"kind": "project_inbox_health", "state": "degraded", "session_id": serve.session_id},
+        }
+        control = serve.server.controllers.attached().control
+        for kind in NOTIFICATION_WIRE_EVENTS:
+            await control._event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payloads[kind]), session_id=serve.session_id)
+        for client, stream_id in zip(clients, streams, strict=True):
+            frames = await serve.live(client)
+            assert [(frame["event"], frame.get("stream_id")) for frame in frames] == [
+                (event.value, stream_id) for event in NOTIFICATION_WIRE_EVENTS.values()
+            ], "a notification kind ended or skipped a replay stream"
+    finally:
+        await _close(serve)
 
 
 async def _turn_start(serve: Serve) -> None:
