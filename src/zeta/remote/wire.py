@@ -10,9 +10,9 @@ import json
 from collections.abc import Mapping
 from functools import cache
 
+from ..protocol import MAX_FRAME_BYTES
 from ..protocol.types import Message, StreamEvent, StreamEventType
 
-MAX_FRAME_BYTES = 256 * 1024
 MAX_HISTORY_ROWS = 4096
 HISTORY_REQUEST_ID = 2
 # the link-ended reason a server_closing frame sets; EOF follows it
@@ -98,6 +98,11 @@ def history_events(result: Mapping[str, object]) -> tuple[StreamEvent, ...]:
         raise RemoteWireError("invalid remote history")
     events: list[StreamEvent] = []
     for row in messages:
+        notification = row.get("notification") if isinstance(row, dict) else None
+        if isinstance(notification, dict):
+            # a stored notification replays as the same card its live event shows.
+            events.append(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notification))
+            continue
         try:
             message = Message.from_dict(
                 # the server sends "tool_result": null on every non-tool row; Message rejects a null.

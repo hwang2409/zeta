@@ -331,6 +331,7 @@ def test_non_waking_child_notification_leaves_no_scrollback_unit(
         ({"kind": "harness_notice"}, "notification text"),
         ({"kind": "project_inbox"}, "notification text"),
         ({"kind": "project_inbox_health", "state": "healthy"}, "project inbox healthy"),
+        ({"kind": "project_registry_busy"}, "notification text"),
         ({"kind": "task_exited", "task_id": "t1", "exit_code": 0}, "task t1 exited (0)"),
         ({"kind": "task_exited", "task_id": "t1", "background_phase": "session_shutdown"}, "background tasks killed on session exit: t1"),
         ({"kind": "agent_completion", "background_owner": "background_macro"}, f"{DESCRIPTION} · completed"),
