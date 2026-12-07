@@ -332,22 +332,36 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_pause(tmp_path: Path) -> None:
-    logged_in = False
+    now = [1_000.0]
+    credential = ["logged-out"]
+    calls: list[str] = []
 
     def invoke(prompt: str, budget=None) -> str:
-        if not logged_in:
+        calls.append(credential[0])
+        if credential[0] == "logged-out":
             raise ProviderLoginRequiredError("not logged in")
         return _no_op_proposal(prompt)
 
     runner, _registry, _project_id, notices = await asyncio.to_thread(
-        _runner, tmp_path, invoke, token_threshold=1, minimum_interval=0, provider="codex"
+        _runner,
+        tmp_path,
+        invoke,
+        token_threshold=1,
+        minimum_interval=0,
+        retry_backoff_seconds=60,
+        retry_clock=lambda: now[0],
+        credential_generation=lambda: credential[0],
     )
+
+    async def settle(what: str) -> None:
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what=what)
+
     try:
         assert await _status_lines(tmp_path, None) == ("off", "off")
         assert await _status_lines(tmp_path, runner) == ("behind: no reconcile yet",) * 2
 
-        runner.activity(4)
-        await await_or_fail(runner.drain(), what="paused drain")
+        await settle("first attempt")
         tui, serve = await _status_lines(tmp_path, runner)
         assert tui == serve
         assert tui.startswith(
@@ -355,15 +369,23 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
             "log in with `zeta accounts login codex <name>`; behind: 4 rows since "
         ), tui
 
-        # a second attempt while still logged out stays paused and does not repeat the notice
-        runner.activity(4)
-        await await_or_fail(runner.drain(), what="still paused drain")
-        assert (await _status_lines(tmp_path, runner))[0].startswith("paused: "), notices
-        assert len(notices) == 1 and notices[0].startswith("automatic project-memory reconciliation paused: ")
+        # inside the backoff, appends and drains do not reach the provider
+        for _ in range(10):
+            await settle("paused drain")
+        assert len(calls) == 1
 
-        logged_in = True
-        runner.activity(4)
-        await await_or_fail(runner.drain(), what="relogin drain")
+        # one attempt per backoff while still logged out, with no repeated notice
+        now[0] += 60
+        for _ in range(10):
+            await settle("backoff drain")
+        assert len(calls) == 2
+        assert len(notices) == 1 and notices[0].startswith("automatic project-memory reconciliation paused: ")
+        assert (await _status_lines(tmp_path, runner))[0].startswith("paused: ")
+
+        # a re-login reopens the gate at once, inside the backoff
+        credential[0] = "relogin"
+        await settle("relogin drain")
+        assert calls == ["logged-out", "logged-out", "relogin"]
         assert runner.last_reconciled_seq == 4
         assert await _status_lines(tmp_path, runner) == ("healthy", "healthy")
     finally:

@@ -183,6 +183,7 @@ class AutoMemoryReconciler:
         idle_wait: IdleWait = _wait_for_idle,
         retry_clock: Clock = time.time,
         storage_lease: WriterLease | None = None,
+        credential_generation: Callable[[], object] = lambda: None,
     ) -> None:
         self.registry = registry
         self.project_id = project_id
@@ -194,6 +195,7 @@ class AutoMemoryReconciler:
         self._clock = clock
         self._idle_wait = idle_wait
         self._retry_clock = retry_clock
+        self._credential_generation = credential_generation
         self.position_path = self.session_dir / "memory-reconcile.json"
         self.failure_log_path = self.session_dir / "memory-reconcile-errors.jsonl"
         self._storage_lease = storage_lease or open_writer(registry.root.parent)
@@ -212,9 +214,14 @@ class AutoMemoryReconciler:
         self._drained.set()
         self._worker_task: asyncio.Task[None] | None = None
         self._closing = False
-        # set while the memory provider needs a login; the next trigger retries it
+        # set while the memory provider needs a login; see _login_gate_closed
         self._login_pause: str | None = None
         self._login_pause_announced = False
+        self._login_retry_at = 0.0
+        self._login_credential: object = None
+        self._provider_calls = 0
+        # a resume skip moved the cursor, but nothing was extracted yet
+        self._skip_only = False
         self._busy = False
         self._in_flight: tuple[int, int] | None = None
         self._activity_generation = 0
@@ -274,7 +281,7 @@ class AutoMemoryReconciler:
         stall = self._provider_hold or self._stall
         if stall is not None:
             parts.append(f"stalled: {stall}")
-        never = self.last_reconciled_seq == 0
+        never = self.last_reconciled_seq == 0 or self._skip_only
         rows = self.state.unreconciled_rows(self._latest_seq)
         quiet = self._retry_clock() - self._last_progress
         if rows and (parts or never or quiet >= self.config.idle_seconds):
@@ -297,6 +304,7 @@ class AutoMemoryReconciler:
         """Re-queue one terminal receipt for this session."""
         if self.state.broken is not None or self.scanner_failure is not None:
             return False
+        self._login_retry_at = 0.0
         queued = self.state.retry_terminal(key, now=self._retry_clock())
         if queued and not self._closing:
             self._begin_work_cycle()
@@ -384,6 +392,8 @@ class AutoMemoryReconciler:
         # the worker reads the authoritative durable sequence itself.
         if seq is not None:
             self._latest_seq = max(self._latest_seq, seq)
+        if self._login_gate_closed():
+            return
         self._begin_work_cycle()
         self._activity_generation += 1
         self._idle_deadline = self._clock() + self.config.idle_seconds
@@ -398,6 +408,7 @@ class AutoMemoryReconciler:
             or self._closing
             or self.state.broken is not None
             or seq_end < seq_start
+            or self._login_gate_closed()
         ):
             return
         self._begin_work_cycle()
@@ -408,7 +419,7 @@ class AutoMemoryReconciler:
 
     async def drain(self) -> None:
         """Wait until all work currently caused by activity has settled."""
-        if not self.config.enabled or self.state.broken is not None:
+        if not self.config.enabled or self.state.broken is not None or self._login_gate_closed():
             return
         self._begin_work_cycle()
         self._ensure_worker()
@@ -454,6 +465,7 @@ class AutoMemoryReconciler:
             not self.config.enabled
             or self._closing
             or self.state.broken is not None
+            or self._login_gate_closed()
         ):
             return
         self._begin_work_cycle()
@@ -675,6 +687,7 @@ class AutoMemoryReconciler:
                 self._drained.set()
                 return True
             self._busy = True
+            provider_calls = self._provider_calls
             try:
                 try:
                     with report_provider_holds(self._provider_held):
@@ -683,11 +696,13 @@ class AutoMemoryReconciler:
                     self._in_flight = None
                 self._conflict_retries = 0
                 self._stall = None
-                self._login_pause = None
-                self._login_pause_announced = False
+                if self._provider_calls != provider_calls:
+                    self._login_pause = None
+                    self._login_pause_announced = False
+                    self._skip_only = False
                 self._last_progress = self._retry_clock()
             except ProviderLoginRequiredError:
-                self.pause_for_login()
+                self._pause_for_login()
                 if not self._login_pause_announced:
                     self._login_pause_announced = True
                     await asyncio.to_thread(
@@ -701,8 +716,9 @@ class AutoMemoryReconciler:
                             f"{self._login_pause}. Run `zeta accounts login "
                             f"{self.config.provider} <name>`, set `[memory] model` "
                             "in settings.toml to a model on a logged-in provider, or set "
-                            "`[memory] auto = false`. Reconciliation retries on the next "
-                            "turn after you log in."
+                            "`[memory] auto = false`. Reconciliation resumes on its own after "
+                            "`zeta accounts login`; until then it retries at most once per "
+                            f"{self.config.retry_backoff_seconds:g} s."
                         )
                 return True
             except _ConcurrentMemoryUpdate:
@@ -840,7 +856,7 @@ class AutoMemoryReconciler:
                                 project_id=self.project_id,
                                 transcript=raw_transcript,
                                 reconciliation_key=self.state.reconciliation_key,
-                                invoke=self.invoke,
+                                invoke=self._call_provider,
                                 cas_retries=self.config.cas_retries,
                                 as_of=today,
                                 now=datetime.now(UTC)
@@ -1027,17 +1043,23 @@ class AutoMemoryReconciler:
             if failures:
                 self._publish_failure_notice()
 
+    def _call_provider(
+        self, prompt: str, budget: CompletionRetryBudget
+    ) -> InvokeResult | Awaitable[InvokeResult]:
+        """Count every provider call; a login pause clears only after a counted success."""
+        self._provider_calls += 1
+        try:
+            inspect.signature(self.invoke).bind(prompt, budget)
+        except TypeError:
+            return self.invoke(prompt)  # type: ignore[call-arg]
+        return self.invoke(prompt, budget)
+
     async def _invoke_request(
         self, prompt: str, budget: CompletionRetryBudget
     ) -> tuple[str, dict[str, int]]:
         if self._closing:
             raise asyncio.CancelledError
-        try:
-            inspect.signature(self.invoke).bind(prompt, budget)
-        except TypeError:
-            raw = self.invoke(prompt)  # type: ignore[call-arg]
-        else:
-            raw = self.invoke(prompt, budget)
+        raw = self._call_provider(prompt, budget)
         if inspect.isawaitable(raw):
             # test-contract: seam provider completion owns its request deadlines
             raw = await raw
@@ -1062,17 +1084,26 @@ class AutoMemoryReconciler:
             f"in Completed transcript rows.\n{prompt}"
         )
 
-    def pause_for_login(self) -> None:
-        """Stop work until the next activity, eviction, or retry tries the provider again."""
+    def _pause_for_login(self) -> None:
         provider = self.config.provider
         self._login_pause = (
             f"model {self.config.model} uses provider {provider}, but {provider} is not logged in"
         )
+        self._login_retry_at = self._retry_clock() + self.config.retry_backoff_seconds
+        self._login_credential = self._credential_generation()
         self._pending.clear()
         self._resume_catch_up = False
         self._early_pending_end = None
         self._early_deadline = None
         self._early_window_started_at = None
+
+    def _login_gate_closed(self) -> bool:
+        """While paused for login, open for one attempt per backoff, or at once after a re-login."""
+        return (
+            self._login_pause is not None
+            and self._retry_clock() < self._login_retry_at
+            and self._credential_generation() == self._login_credential
+        )
 
     def _publish_failure_notice(self) -> None:
         if self.notice is not None and not self._closing:
@@ -1326,6 +1357,7 @@ class AutoMemoryReconciler:
             return
         seq_end, end_offset, end_tokens = skip_end
         seq_start = self.state.seq + 1
+        self._skip_only = self._skip_only or self.state.seq == 0
         self.state.record_skip(
             seq_start=seq_start,
             seq_end=seq_end,

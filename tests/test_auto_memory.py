@@ -430,6 +430,7 @@ def _runner(
     clock = config.pop("clock", None)
     idle_wait = config.pop("idle_wait", None)
     retry_clock = config.pop("retry_clock", None)
+    credential_generation = config.pop("credential_generation", None)
     runner = AutoMemoryReconciler(
         registry=registry,
         project_id=project.project_id,
@@ -441,6 +442,7 @@ def _runner(
         **({"clock": clock} if clock is not None else {}),
         **({"idle_wait": idle_wait} if idle_wait is not None else {}),
         **({"retry_clock": retry_clock} if retry_clock is not None else {}),
+        **({"credential_generation": credential_generation} if credential_generation is not None else {}),
     )
     return runner, registry, project.project_id, notices
 
@@ -450,7 +452,7 @@ def _runner(
     ("provider", "driver_type"),
     [("anthropic", AnthropicCredentialDriver), ("codex", CodexCredentialDriver)],
 )
-async def test_refresh_invalid_grant_pauses_once_and_retries_on_the_next_trigger(
+async def test_refresh_invalid_grant_pauses_session_without_retry_or_cursor_advance(
     tmp_path: Path, provider: str, driver_type: type
 ) -> None:
     calls = 0
@@ -477,7 +479,6 @@ async def test_refresh_invalid_grant_pauses_once_and_retries_on_the_next_trigger
         model="gpt-5.6-luna",
         provider=provider,
         minimum_interval=0,
-        retry_backoff_seconds=0,
     )
 
     try:
@@ -493,7 +494,8 @@ async def test_refresh_invalid_grant_pauses_once_and_retries_on_the_next_trigger
             f"uses provider {provider}, but {provider} is not logged in. Run "
             f"`zeta accounts login {provider} <name>`, set `[memory] model` in settings.toml "
             "to a model on a logged-in provider, or set `[memory] auto = false`. "
-            "Reconciliation retries on the next turn after you log in."
+            "Reconciliation resumes on its own after `zeta accounts login`; until then it "
+        "retries at most once per 60 s."
         )
         assert notices == [expected_notice]
         diagnostics = runner.registry.root.parent / "logs" / "memory-reconciliation.jsonl"
@@ -512,8 +514,8 @@ async def test_refresh_invalid_grant_pauses_once_and_retries_on_the_next_trigger
         runner.before_eviction(2, 2)
         await runner.drain()
 
-        # the next trigger retries the login; a repeat failure adds no notice or diagnostic
-        assert calls == 2
+        # inside the login backoff the next trigger does not call the provider
+        assert calls == 1
         assert runner.last_reconciled_seq == 0
         assert len(notices) == 1
         assert diagnostics.read_text(encoding="utf-8").splitlines() == records
