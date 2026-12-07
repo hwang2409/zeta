@@ -836,7 +836,8 @@ class AgentStateMixin:
             raise ValueError("agent lifecycle live state is invalid")
         if idle_since is not None and not isinstance(idle_since, str):
             raise ValueError("agent lifecycle idle timestamp is invalid")
-        if self._agent_lifecycle is None:
+        # A finished lifecycle is final: a late turn-end or progress write must not reopen or republish it.
+        if self._agent_lifecycle is None or self._agent_lifecycle.get("finished_at") is not None:
             return
         before = (
             self._agent_lifecycle.get("current_step"),

@@ -270,3 +270,32 @@ async def test_cancel_reaches_child_ended_when_live_progress_lands_before_its_in
     finally:
         unregister()
         child.close()
+
+
+@pytest.mark.asyncio
+async def test_progress_writes_after_a_terminal_install_leave_the_lifecycle_final(tmp_path) -> None:
+    from zeta.core.agent_progress import live_agent_lifecycle, publish_child_ended, register_child_run_sink
+
+    child = ConversationStore(tmp_path / "sessions" / "agents", session_id="1")
+    ended: list[tuple[str, object]] = []
+    unregister = register_child_run_sink(
+        lambda kind, run_id, row, _number, _store: kind == "ended" and ended.append((run_id, row["status"]))
+    )
+    try:
+        child.start_agent_lifecycle(
+            model="offline", handle="parent:1", started_at="2026-12-07T00:00:00+00:00",
+            depth=1, agent_type="general", description="child",
+        )
+        await asyncio.wait_for(child.mark_agent_canceled_async("call-1", current_step="canceled"), 10)
+        terminal = child.agent_lifecycle()
+        # The turn ends after the cancel returns (_abort_runtime, run_consumer._transition_idle), then late progress.
+        child.update_agent_lifecycle(state="idle", current_step="idle, waiting for follow-up", idle_since="2026-12-07T00:00:01+00:00")
+        child.update_agent_lifecycle(current_step="late step", turns_used=3, tool_calls=1, progress=True)
+        child.update_agent_lifecycle()
+        assert child.agent_lifecycle() == terminal
+        assert live_agent_lifecycle(child.agent_lifecycle_path) is None
+        publish_child_ended("parent:1", 1, child.agent_lifecycle())
+        assert ended == [("parent:1", "canceled")]
+    finally:
+        unregister()
+        child.close()
