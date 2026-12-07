@@ -49,13 +49,17 @@ class HealthyMemoryProjection:
     snapshot: MemorySnapshot | EntryMemorySnapshot
     memory: tuple[MemoryContextEntry, ...]
 
-    def view(self, *, byte_cap: int | None = None) -> dict[str, object] | dict[str, str]:
+    def view(
+        self, *, byte_cap: int | None = None, kind: str | None = None, offset: int = 0
+    ) -> dict[str, object] | dict[str, str]:
         if byte_cap is not None and (
             type(byte_cap) is not int or byte_cap < 0 or byte_cap > MAX_RECORD_SIZE
         ):
             raise ProjectRegistryError("invalid memory byte cap")
         if self.format == 1:
             assert isinstance(self.snapshot, MemorySnapshot)
+            if kind is not None or offset:
+                raise ProjectRegistryError("format-1 project memory has no entry kinds to page")
             remaining = byte_cap
             result: dict[str, str] = {}
             for name, content in self.snapshot.contents.items():
@@ -70,6 +74,8 @@ class HealthyMemoryProjection:
             **inspect_value(
                 self.snapshot.state,
                 byte_cap=None if byte_cap is None else max(1024, byte_cap - 256),
+                kind=kind,
+                offset=offset,
             ),
             "digest": self.digest,
             "version_id": self.generation,

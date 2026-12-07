@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import io
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from rich.console import Console
 
 from zeta.agent.runner import _child_base_system_prompt
+from zeta.agent.tool_results import validated_tool_result
 from zeta.core.project_context import load_project_context
 from zeta.core.session import SessionManager
 from zeta.memory.entry_store import (
@@ -22,10 +25,14 @@ from zeta.memory.entry_store import (
 )
 from zeta.memory.prompt_projection import MEMORY_PROMPT_BYTE_CAP, render_entry_memory
 from zeta.project_registry import ProjectRegistry
+from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.project_registry_state import ProjectRegistryState
+from zeta.server import event_contract
 from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
+from zeta.tools.project import _inspect_project
+from zeta.tui.render import render_event
 
 load_project_context = partial(
     load_project_context, registry=ProjectRegistryState(None)
@@ -216,6 +223,96 @@ def test_prompt_cap_keeps_complete_entries_and_reports_omissions(
     assert projection.omitted_count > 0
     assert f"omitted entries: {projection.omitted_count}" in projection.block
     assert not projection.block.endswith("x")
+
+
+def _fill(registry: ProjectRegistry, project_id: str, operations: tuple[AddOperation, ...]):
+    state = registry._entry_memory_state(project_id).state
+    for offset in range(0, len(operations), 50):
+        state = _add(registry, project_id, operations[offset : offset + 50]).state
+    return state
+
+
+def test_prompt_cap_reserves_room_for_state_behind_99_large_decisions(
+    tmp_path: Path,
+) -> None:
+    _home, _workspace, registry, project_id = _entry_project(tmp_path)
+    state = _fill(
+        registry,
+        project_id,
+        tuple(
+            AddOperation("decisions", f"decision-{index:03d}-" + "d" * 600, _source(index + 1))
+            for index in range(99)
+        )
+        + tuple(
+            AddOperation("state", f"state-{index}-" + "s" * 300, _source(200 + index))
+            for index in range(5)
+        ),
+    )
+
+    projection = render_entry_memory(state, now="2026-10-08T13:00:00Z")
+
+    assert len(projection.block.encode()) <= MEMORY_PROMPT_BYTE_CAP
+    assert all(f"state-{index}-" in projection.block for index in range(5)), "state left out of the prompt"
+    shown = sum(f"decision-{index:03d}-" in projection.block for index in range(99))
+    assert shown > 0
+    assert projection.omitted_count == 99 - shown
+    assert f"omitted entries: {99 - shown} (decisions: {99 - shown})" in projection.block
+
+
+def test_project_tool_pages_state_left_out_of_the_prompt(tmp_path: Path) -> None:
+    _home, _workspace, registry, project_id = _entry_project(tmp_path)
+    state = _fill(
+        registry,
+        project_id,
+        tuple(
+            AddOperation("decisions", f"decision-{index:03d}-" + "d" * 1_000, _source(index + 1))
+            for index in range(99)
+        )
+        + tuple(
+            AddOperation("state", f"state-{index:02d}-" + "s" * 1_000, _source(200 + index))
+            for index in range(60)
+        ),
+    )
+    block = render_entry_memory(state, now="2026-10-08T13:00:00Z").block
+    hidden = [
+        entry.id
+        for entry in state.entries.values()
+        if isinstance(entry, MemoryEntry) and entry.kind == "state" and entry.text not in block
+    ]
+    assert hidden
+    project = registry.show_project(project_id)
+    tools = SimpleNamespace(
+        project_registry=registry, project_id=project_id, cwd=Path(project.canonical_integration_root)
+    )
+    seen: list[str] = []
+    arguments: dict[str, object] = {"action": "inspect", "kind": "state"}
+    for _ in range(10):
+        result = asyncio.run(_inspect_project(tools, arguments))
+        assert result["isError"] is False
+        structured = result["structuredContent"]
+        seen.extend(entry["id"] for entry in structured["memory"]["entries"])
+        if structured.get("next_offset") is None:
+            break
+        arguments = {"action": "inspect", "kind": "state", "offset": structured["next_offset"]}
+    assert set(hidden) <= set(seen), "state left out of the prompt is unreachable through project"
+    assert len(seen) == 60 and arguments.get("offset")
+
+    # The paged call and its result reach the TUI and the serve wire unchanged.
+    call = ToolCall("project-call", "project", arguments)
+    end = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=validated_tool_result(result, "project-call"),
+    )
+    output = io.StringIO()
+    Console(file=output, width=200, force_terminal=False).print(render_event(end))
+    rendered = output.getvalue()
+    assert f"kind=state offset={arguments['offset']}" in rendered
+    assert f"state entries from offset {arguments['offset']}" in rendered
+    assert "no more" in rendered
+    wire = event_contract.tool_end(end)
+    assert wire["tool_call"]["arguments"] == arguments
+    assert wire["tool_result"]["structured_content"]["next_offset"] is None
 
 
 def test_format_one_prompt_block_is_byte_identical_golden(tmp_path: Path) -> None:
