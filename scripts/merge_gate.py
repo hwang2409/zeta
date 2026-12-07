@@ -26,9 +26,7 @@ with a completed one (`macos_covered_by`); only a completed success is green. A
 red macOS names every PR in its range (from the last commit with its own macOS
 result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR is
-green on macOS itself. A commit with no `CI` workflow run 20 minutes after it
-landed takes its CI checks from the nearest later main commit with a CI run
-(`covered_by`); a CI run that exists is always the commit's own result.
+green on macOS itself. Every other check is the commit's own result.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
@@ -93,8 +91,6 @@ NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted ru
 # Main-push-only aggregate (ci-py312.yml): the Python 3.12 shards (ZETA-70) and the main-only quarantine job.
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
-CI_WORKFLOW = "ci.yml"  # runs the required checks and main macOS; ci-py312.yml stays per commit
-CI_MISSING_SECONDS = 20 * 60  # a commit with no CI run this long after it landed never gets one
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
@@ -483,23 +479,6 @@ def later_main(gate: Gate, sha: str) -> list[str]:
     on_main, _ = gate.git("merge-base", "--is-ancestor", sha, "origin/main")
     code, out = gate.git("rev-list", "--first-parent", "--reverse", f"{sha}..origin/main")
     return out.split()[:MAIN_WALK] if not code and not on_main else []
-
-
-def ci_source(gate: Gate, sha: str, runs: dict[str, dict], names: list[str]) -> str | None:
-    """sha, or the nearest later main commit with CI checks when sha got no CI run at all
-    (7579be545); None while no later commit has one."""
-    if any(name in runs for name in names if name != MAIN_PY312_CHECK):
-        return sha
-    code, landed = gate.git("show", "-s", "--format=%ct", sha)
-    if code or time.time() - int(landed) < CI_MISSING_SECONDS:
-        return sha
-    status, body = gate.api(f"actions/workflows/{CI_WORKFLOW}/runs?head_sha={sha}")
-    if status != 200 or not isinstance(body, dict) or body.get("total_count") != 0:
-        return sha  # a CI run exists (or cannot be read): only its own checks count
-    for later in later_main(gate, sha):
-        if any(name in gate.check_runs(later) for name in names if name != MAIN_PY312_CHECK):
-            return later
-    return None
 
 
 def macos_result(gate: Gate, sha: str, runs: dict[str, dict]) -> tuple[str, dict | None]:
@@ -912,14 +891,7 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
 def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | None:
     """Write and return green or red once main's checks on sha finish; None while any is pending."""
     runs = gate.check_runs(sha)
-    source = ci_source(gate, sha, runs, names)
-    if source is None:
-        say(f"main {sha[:12]}: no CI run, and no later main commit has one yet")
-        return None
-    if source != sha:
-        receipt |= {"covered_by": source, "cover_reason": "ci-run-missing"}
-        runs = {**gate.check_runs(source), MAIN_PY312_CHECK: runs.get(MAIN_PY312_CHECK)}
-    mac_sha, runs[MACOS_CHECK] = macos_result(gate, source, runs)
+    mac_sha, runs[MACOS_CHECK] = macos_result(gate, sha, runs)
     states = {name: outcome(runs.get(name)) for name in names}
     failing = [name for name, state in states.items() if state in ("failure", "cancelled")]
     mac = runs.get(MACOS_CHECK) or {}
