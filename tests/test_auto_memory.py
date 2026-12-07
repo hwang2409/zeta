@@ -430,7 +430,6 @@ def _runner(
     clock = config.pop("clock", None)
     idle_wait = config.pop("idle_wait", None)
     retry_clock = config.pop("retry_clock", None)
-    credential_generation = config.pop("credential_generation", None)
     runner = AutoMemoryReconciler(
         registry=registry,
         project_id=project.project_id,
@@ -442,7 +441,6 @@ def _runner(
         **({"clock": clock} if clock is not None else {}),
         **({"idle_wait": idle_wait} if idle_wait is not None else {}),
         **({"retry_clock": retry_clock} if retry_clock is not None else {}),
-        **({"credential_generation": credential_generation} if credential_generation is not None else {}),
     )
     return runner, registry, project.project_id, notices
 

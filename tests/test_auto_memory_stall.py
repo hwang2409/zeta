@@ -350,7 +350,6 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
         minimum_interval=0,
         retry_backoff_seconds=60,
         retry_clock=lambda: now[0],
-        credential_generation=lambda: credential[0],
     )
 
     async def settle(what: str) -> None:
@@ -360,6 +359,8 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
     try:
         assert await _status_lines(tmp_path, None) == ("off", "off")
         assert await _status_lines(tmp_path, runner) == ("behind: no reconcile yet",) * 2
+        # set after the base-reachable assertions: the base reconciler has no such parameter
+        runner._credential_generation = lambda: credential[0]
 
         await settle("first attempt")
         tui, serve = await _status_lines(tmp_path, runner)
