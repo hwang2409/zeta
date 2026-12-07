@@ -529,7 +529,11 @@ def evicted_codex_call_only() -> list[Message]:
 
     outcome = evict_messages(records, fixed_tokens=0, target_tokens=10, token_counter=count)
     assert outcome.reached_target
-    return ContextAssembler._eviction_view_messages(eviction_view(records, outcome))
+    view = eviction_view(records, outcome)
+    stored = [item["message"].get("metadata", {}) for item in view]
+    assert [m["source_seq"] for m in stored if m.get("context_evicted")] == [2]
+    assert not any("codex_output_items" in m for m in stored if m.get("context_evicted"))
+    return ContextAssembler._eviction_view_messages(view)
 
 
 def legacy_stored_codex_receipt() -> list[Message]:

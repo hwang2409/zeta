@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     ContentBlock,
     Message,
     MessageRole,
@@ -24,9 +25,6 @@ DIGEST_LIMIT = 440
 WORKFLOW_MESSAGE_LIMIT = 4
 RECEIPT_KIND_METADATA = "eviction_receipt"
 RECEIPT_FIELDS_METADATA = "eviction_receipt_fields"
-# Codex replays these items instead of the message content, so a receipt that
-# kept them would still send the evicted arguments and reasoning.
-PROVIDER_REPLAY_METADATA = "codex_output_items"
 
 # The one grammar of free-text receipts: constructors format these, and
 # receipt_tokens parses them, so the two cannot drift apart.
@@ -129,8 +127,8 @@ def is_receipt_echo(message: Message) -> bool:
 
 
 def receipt_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
-    """Metadata a receipt may keep: everything except provider replay data."""
-    return {key: value for key, value in metadata.items() if key != PROVIDER_REPLAY_METADATA}
+    """Metadata a receipt may keep: Codex output items would resend the evicted output."""
+    return {key: value for key, value in metadata.items() if key != CODEX_OUTPUT_ITEMS_METADATA}
 
 
 def _valid_persisted_reasoning_receipt_metadata(value: Mapping[str, object]) -> bool:
