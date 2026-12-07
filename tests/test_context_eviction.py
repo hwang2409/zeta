@@ -2949,7 +2949,7 @@ async def test_evict_digests_old_completion_notifications_and_recall_restores(
     store.append_message(with_message_origin(text(MessageRole.USER, "latest request"), MessageOrigin.USER))
 
     context = await ContextAssembler(
-        store, token_budget=800, retained_tail=1
+        store, token_budget=2500, retained_tail=1
     ).assemble_context()
 
     receipt = rendered_text(context.messages)

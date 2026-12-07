@@ -163,6 +163,7 @@ def _coarse_receipt_unit(
         message.role is MessageRole.ASSISTANT
         and message.tool_result is None
         and not message.metadata.get("context_evicted")
+        and not message.metadata.get("compaction_summary")
         and not any(isinstance(block, ToolUseContent) for block in message.content)
     ):
         return _ReceiptUnit((records[index],), "assistant"), index + 1
