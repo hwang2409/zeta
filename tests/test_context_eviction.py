@@ -3308,7 +3308,8 @@ async def _pinned_request_eviction(
     old_call, old_result = tool_pair("read", "read-old", "old output\n" * 3000)
     store.append_message(old_call)
     store.append_message(old_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
     store.append_message(
         with_message_origin(
             text(MessageRole.USER, "latest request verbatim"), MessageOrigin.USER
@@ -3317,7 +3318,8 @@ async def _pinned_request_eviction(
     new_call, new_result = tool_pair("read", "read-new", "new output\n" * 100)
     store.append_message(new_call)
     store.append_message(new_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
 
     context = await assembler.assemble_context()
 

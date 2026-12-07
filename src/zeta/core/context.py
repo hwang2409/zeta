@@ -225,23 +225,6 @@ class ContextAssembler(ContextMarkerMixin):
     def _prompt_state(self) -> tuple[int, Message]:
         return self._prompt_generation, self.system_prompt
 
-    def needs_compaction(self, *, force: bool = False, system_append: str = "") -> bool:
-        """Return whether the next assembly must compact the active branch."""
-        if force:
-            return True
-        branch = tuple(self.store.entry(ref) for ref in self.store.context_refs())
-        items = self._visible_items(
-            branch, active_source_seqs=self.store.context_source_seqs()
-        )
-        self._track_token_counts(items)
-        system_prompt = self._system_prompt_message(system_append)
-        messages = [
-            *([] if system_prompt is None else [system_prompt]),
-            *(item.message for item in items),
-        ]
-        return self.compaction_policy.should_compact(
-            self._total_tokens(messages), self.trigger_token_budget
-        )
     @property
     def token_count(self) -> int | None:
         return self.last_context.token_count if self.last_context is not None else None
@@ -609,9 +592,11 @@ class ContextAssembler(ContextMarkerMixin):
         # Bound fallback characters with the same message accounting as the
         # final check. A zero bound is valid when no fallback prefix can fit;
         # the final check can then raise BudgetExceeded.
+        # summary requests carry no tool schemas: size chunks without the reserve
+        summary_budget = self._preparation_owner.budget(0)
         max_source_tokens = min(
             SUMMARY_SOURCE_TOKEN_LIMIT,
-            max(1, assembly_budget // 2, assembly_budget - 8_000),
+            max(1, summary_budget // 2, summary_budget - 8_000),
         )
         low, high = 0, max_source_tokens * 4
         while low < high:

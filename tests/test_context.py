@@ -128,31 +128,6 @@ async def _append_during_preparation(
     return assembled
 
 
-def test_needs_compaction_uses_resident_branch_without_replay(
-    tmp_path: Path,
-) -> None:
-    results: list[bool] = []
-    for name, offset in (("below", -1), ("at", 0), ("above", 1)):
-        store = ConversationStore(tmp_path / name)
-        tokens = [0]
-        assembler = ContextAssembler(
-            store,
-            token_budget=100,
-            token_counter=lambda _message, tokens=tokens: tokens[0],
-        )
-        tokens[0] = assembler.trigger_token_budget + offset
-        store.append_message(text(MessageRole.USER, name))
-        results.append(assembler.needs_compaction())
-
-    store = ConversationStore(tmp_path / "after-marker")
-    store.append_message(text(MessageRole.USER, "old"))
-    store.append_compaction_marker("summary", 1, 1)
-    assembler = ContextAssembler(store, token_budget=100, token_counter=lambda _: 1)
-    results.append(assembler.needs_compaction())
-
-    assert results == [False, False, True, False]
-
-
 @pytest.mark.asyncio
 async def test_prepared_context_is_consumed_once(owned_context_store, monkeypatch: pytest.MonkeyPatch) -> None:
     store = owned_context_store
@@ -794,6 +769,43 @@ async def test_after_tools_request_at_budget_edge_assembles_once(
     assert [e.error for e in events if e.type is StreamEventType.ERROR] == []
     assert len(backend.calls) == 2
     assert assemblies == 2
+
+
+@pytest.mark.asyncio
+async def test_delivery_retry_reserves_tool_schemas(tmp_path: Path) -> None:
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+
+    store = ConversationStore(tmp_path)
+    for index in range(7):
+        store.append_message(with_message_origin(text(MessageRole.USER, f"ask {index} " * 50), MessageOrigin.USER))
+        call = ToolCall(f"read-{index}", "read", {"path": f"f{index}"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=ToolResult(call.id, f"output {index}\n" * 60),
+            )
+        )
+        store.append_message(text(MessageRole.ASSISTANT, f"answer {index} " * 50))
+    # the tool schemas take more than the emergency target leaves free
+    tools = [{"name": "probe", "description": "d " * 4_800, "input_schema": {}}]
+    assembler = ContextAssembler(
+        store,
+        token_budget=4_000,
+        retained_tail=1,
+        backend=FakeBackend([ScriptedTurn([TextContent("summary")]) for _ in range(20)]),
+    )
+    flow = StepDeliveryFlow(store, context_assembler=assembler)
+    try:
+        # assembled without the reserve, so the request must take the delivery retry
+        assembled = await assembler.assemble()
+        assert assembler.estimate_request(assembled, tools) > assembler.estimator_token_budget
+        prepared = await flow.prepare_request("after_tools", assembled, tools)
+    finally:
+        store.close()
+
+    assert prepared.overflow_message is None
+    assert prepared.admitted_request is not None
 
 
 @pytest.mark.asyncio
@@ -2540,8 +2552,8 @@ async def test_ephemeral_host_instruction_counts_toward_context_budget_without_p
     )
     instruction = "host instruction " * 8
 
-    assert not assembler.needs_compaction()
-    assert assembler.needs_compaction(system_append=instruction)
+    assert not await assembler.prepare_context()
+    assert await assembler.prepare_context(system_append=instruction)
     assembled = await assembler.assemble_context(
         force=True,
         system_append=instruction,
@@ -2556,7 +2568,7 @@ TOOL_SCHEMAS = ({"name": "probe", "description": "d", "input_schema": {}},)
 
 
 async def _turn(assembler: ContextAssembler) -> tuple[bool, AssembledContext, int]:
-    needs = assembler.needs_compaction()
+    needs = await assembler.prepare_context()
     context = await assembler.assemble_context()
     return needs, context, assembler.estimate_request(context.messages, TOOL_SCHEMAS)
 
