@@ -137,6 +137,16 @@ async def test_failed_start_kills_process_when_abort_is_ignored(
     monkeypatch.setattr(
         asyncio.subprocess.Process, "send_signal", lambda process, signal: None
     )
+    # fail the first reap at once instead of waiting out its real 10 s bound
+    real_communicate = asyncio.subprocess.Process.communicate
+
+    async def reap_times_out_once(process: Any, *args: Any) -> Any:
+        monkeypatch.setattr(asyncio.subprocess.Process, "communicate", real_communicate)
+        raise TimeoutError("serve startup reap did not finish")
+
+    monkeypatch.setattr(
+        asyncio.subprocess.Process, "communicate", reap_times_out_once
+    )
     try:
         with pytest.raises(AssertionError, match="wrong readiness marker") as raised:
             await ServeContract.start(tmp_path, "unix")
