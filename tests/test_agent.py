@@ -17916,8 +17916,9 @@ async def test_idle_notice_waits_for_finish_reminder_and_carries_its_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_user_turn", [False, True])
 async def test_child_that_handed_in_through_ask_parent_gets_no_finish_reminder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later_user_turn: bool
 ) -> None:
     parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
         tmp_path
@@ -17935,6 +17936,14 @@ async def test_child_that_handed_in_through_ask_parent_gets_no_finish_reminder(
     child.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("handed in; waiting for review")])
     )
+    if later_user_turn:
+        # the hand-in belongs to an earlier turn, so this turn is reminded
+        child.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("next")]), MessageOrigin.AGENT_PROMPT
+            )
+        )
+        child.append_message(Message(MessageRole.ASSISTANT, [TextContent("done")]))
     run, _idle_waiting, prompts = await _run_until_idle_wait(
         loop, child, monkeypatch, replies=["handed in; waiting for review"]
     )
@@ -17944,9 +17953,13 @@ async def test_child_that_handed_in_through_ask_parent_gets_no_finish_reminder(
             for entry in parent.agent_notifications(pending_only=False)
             if entry.data.get("kind") == "child_idle"
         ]
-        assert prompts == ["work"]
+        if later_user_turn:
+            assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
+            assert notices[0].data["text"] == "later child message"
+        else:
+            assert prompts == ["work"]
+            assert notices[0].data["text"] == "handed in; waiting for review"
         assert len(notices) == 1
-        assert notices[0].data["text"] == "handed in; waiting for review"
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
