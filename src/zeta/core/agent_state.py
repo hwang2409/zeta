@@ -760,9 +760,36 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
-        publish_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        """Persist initial status, then publish start before the first progress fact."""
+        """Persist initial status, then publish it as the first progress fact."""
+
+        self.record_agent_lifecycle_start(
+            handle=handle,
+            started_at=started_at,
+            depth=depth,
+            agent_type=agent_type,
+            description=description,
+            cwd=cwd,
+            selected_accounts=selected_accounts,
+            harness=harness,
+            model=model,
+        )
+        self.announce_agent_lifecycle_start()
+
+    def record_agent_lifecycle_start(
+        self,
+        *,
+        handle: str,
+        started_at: str,
+        depth: int,
+        agent_type: str,
+        description: str,
+        cwd: str | None = None,
+        selected_accounts: dict[str, str] | None = None,
+        harness: str | None = None,
+        model: str,
+    ) -> None:
+        """Persist initial status, with the child's identity, and publish nothing."""
 
         _validate_lifecycle_start(
             handle=handle,
@@ -801,12 +828,19 @@ class AgentStateMixin:
                 ),
             }
             self._write_agent_lifecycle()
-            publish_live_agent_lifecycle(
-                self.agent_lifecycle_path, self._agent_lifecycle
-            )
+
+    def announce_agent_lifecycle_start(
+        self, publish_start: Callable[[dict[str, Any]], None] | None = None
+    ) -> None:
+        """Publish the recorded start, then its first progress fact."""
+
+        with self._append_lock():
+            lifecycle = self._agent_lifecycle
+            assert lifecycle is not None
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             if publish_start is not None:
-                publish_start(self._agent_lifecycle)
-            post_child_progress(self, self._agent_lifecycle)
+                publish_start(lifecycle)
+            post_child_progress(self, lifecycle)
 
     def update_agent_lifecycle(
         self,
