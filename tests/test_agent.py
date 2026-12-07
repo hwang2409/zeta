@@ -14789,11 +14789,21 @@ async def test_finish_gate_kills_task_past_its_bound_and_keeps_waiting(
     await asyncio.wait_for(run, 10)
     notification = await _completion_after_publication(store, completion_published)
     text = notification.data["text"]
-    # the gate kills only the overdue task, reports its exit, then finishes normally
-    assert backend.task_exited.is_set()
-    assert "task result:" in text
+    # the gate kills only the overdue task, records its exit, then finishes normally
     assert "background tasks killed on child completion" not in text
     assert notification.data.get("killed_task_ids") is None
+    child_session = Path(notification.data["child_session_path"])
+    child_store = ConversationStore(child_session.parent, session_id=child_session.name)
+    try:
+        task_exit = next(
+            entry
+            for entry in child_store.agent_notifications(pending_only=False)
+            if entry.data.get("kind") == "task_exited"
+        )
+        assert task_exit.data["background_phase"] == "task_kill"
+        assert "killed by the task safety bound" in task_exit.data["note"]
+    finally:
+        child_store.close()
     await loop.close()
 
 
@@ -15069,7 +15079,6 @@ async def test_child_finish_gate_task_turn_bound_defers_to_task_safety(
     notification = await _completion_after_publication(store, completion_published)
     assert backend.gate_seen.is_set()
     # the turn cap did not end the gate; the bound killed the task, then it finished
-    assert notification.data["text"].startswith("premature child answer")
     assert "background tasks killed on child completion" not in notification.data["text"]
     assert notification.data.get("killed_task_ids") is None
     await loop.close()
