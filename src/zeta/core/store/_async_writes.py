@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 _PATCH_FIELDS = (
     "cwd",
+    "bash_cwd",
     "_delivery_fold",
     "_task_notification_ids",
     "_sent_message_receipts",
@@ -353,6 +354,14 @@ class _ResolveApprovalCommand(_StoreMutationCommand):
 
     def apply(self, store: Any) -> None:
         store.resolve_approval(self.request_id, self.decision, reason=self.reason)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SetBashCwdCommand(_StoreMutationCommand):
+    cwd: str
+
+    def apply(self, store: Any) -> None:
+        store.set_bash_cwd(self.cwd)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1344,6 +1353,10 @@ class AsyncDurableWritesMixin:
                 request_id=request_id, decision=decision, reason=reason
             )
         )
+
+    async def set_bash_cwd_async(self: ConversationStore, cwd: str) -> None:
+        """Persist the shell cwd on the durable writer; the session flock never blocks the loop."""
+        await self._commit_storage_command(_SetBashCwdCommand(cwd=cwd))
 
     async def append_pending_prompt_async(self: ConversationStore, text: str) -> Any:
         return await self._commit_storage_command(

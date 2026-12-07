@@ -207,7 +207,6 @@ tests/test_agent.py::test_child_loop_inherits_argument_scoped_approval_rules::Co
 tests/test_agent.py::test_child_loop_inherits_argument_scoped_approval_rules::ToolRegistry=1
 tests/test_agent.py::test_child_policy_inherits_scoped_rules_and_delegates_prompts::ConversationStore=2
 tests/test_agent.py::test_child_profile_allowlist_applies_to_inherited_and_late_registered_tools::ConversationStore=1
-tests/test_agent.py::test_child_registry_isolates_todo_store_and_other_session_tools::ConversationStore=2
 tests/test_agent.py::test_child_registry_preserves_parent_pre_execution_hook::AgentLoop=1
 tests/test_agent.py::test_child_registry_preserves_parent_pre_execution_hook::BackgroundTaskRegistry=1
 tests/test_agent.py::test_child_registry_preserves_parent_pre_execution_hook::ConversationStore=3
@@ -637,8 +636,6 @@ tests/test_agent_control.py::test_owner_cancel_follows_reparented_deep_descendan
 tests/test_agent_control.py::test_owner_cancel_is_scoped_and_idempotent::ConversationStore=1
 tests/test_agent_control.py::test_owner_cancel_only_cancels_selected_subtree::ConversationStore=1
 tests/test_agent_control.py::test_owner_registration_does_not_wake_frontend::ConversationStore=1
-tests/test_agent_cwd_fd.py::test_delegated_shell_executes_in_open_approved_directory_after_path_swap[bash]::ConversationStore=2
-tests/test_agent_cwd_fd.py::test_delegated_shell_executes_in_open_approved_directory_after_path_swap[run_background]::ConversationStore=2
 tests/test_agent_cwd_toctou.py::test_delegated_bash_uses_approved_canonical_cwd_after_alias_swap::ConversationStore=2
 tests/test_agent_cwd_toctou.py::test_delegated_write_uses_approved_canonical_target_after_alias_swap::ConversationStore=2
 tests/test_agent_navigation.py::test_agent_list_paginates_six_entries_and_flips_with_selection::ConversationStore=1
@@ -1594,10 +1591,6 @@ tests/test_background.py::test_task_notification_dedupe_after_rewind_or_fork::Co
 tests/test_background.py::test_tui_presented_notification_remains_available_to_notification_wake::ConversationStore=2
 tests/test_background.py::test_unobserved_failed_store_close_is_not_retried::ConversationStore=1
 tests/test_background_start_shutdown.py::test_shutdown_joins_inflight_start[cleanup_failure]::BackgroundTaskRegistry=1
-tests/test_bash_cwd.py::test_delegated_shell_approval_uses_persisted_bash_cwd[bash]::ConversationStore=2
-tests/test_bash_cwd.py::test_delegated_shell_approval_uses_persisted_bash_cwd[run_background]::ConversationStore=2
-tests/test_bash_cwd.py::test_relative_cwd_override_uses_persisted_bash_cwd[child]::ConversationStore=2
-tests/test_bash_cwd.py::test_relative_cwd_override_uses_persisted_bash_cwd[session]::ConversationStore=1
 tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[bash]::BackgroundTaskRegistry=1
 tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[bash]::ToolRegistry=1
 tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[run_background]::BackgroundTaskRegistry=1
@@ -4280,9 +4273,6 @@ tests/test_tools.py::test_bash_lowers_child_priority_without_changing_parent::Ba
 tests/test_tools.py::test_bash_lowers_child_priority_without_changing_parent::ToolRegistry=1
 tests/test_tools.py::test_bash_output_cap_includes_final_content_boundary::BackgroundTaskRegistry=1
 tests/test_tools.py::test_bash_output_cap_includes_final_content_boundary::ToolRegistry=1
-tests/test_tools.py::test_bash_persistent_cwd_isolated_between_sessions::BackgroundTaskRegistry=2
-tests/test_tools.py::test_bash_persistent_cwd_isolated_between_sessions::ConversationStore=2
-tests/test_tools.py::test_bash_persistent_cwd_isolated_between_sessions::ToolRegistry=2
 tests/test_tools.py::test_bash_persists_cwd_across_calls::BackgroundTaskRegistry=1
 tests/test_tools.py::test_bash_persists_cwd_across_calls::ToolRegistry=1
 tests/test_tools.py::test_bash_persists_cwd_after_failed_command::BackgroundTaskRegistry=1

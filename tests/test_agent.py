@@ -7319,6 +7319,8 @@ async def test_child_registry_isolates_todo_store_and_other_session_tools(
 
     await child_loop.close()
     await registry.close()
+    child_store.close()
+    parent_store.close()
 
 
 @pytest.mark.asyncio

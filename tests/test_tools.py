@@ -471,14 +471,21 @@ async def test_bash_persists_cwd_across_calls(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_bash_persistent_cwd_isolated_between_sessions(tmp_path: Path) -> None:
     first_store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
-    first = ToolRegistry(tmp_path, session_store=first_store, skill_catalog=SkillCatalog.empty())
-    await first.execute(ToolCall("first-cd", "bash", {"cmd": "cd /tmp"}))
-
+    first_store.bind_owner_thread()
     second_store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    second_store.bind_owner_thread()
+    first = ToolRegistry(tmp_path, session_store=first_store, skill_catalog=SkillCatalog.empty())
     second = ToolRegistry(tmp_path, session_store=second_store, skill_catalog=SkillCatalog.empty())
-    result = await second.execute(ToolCall("second-pwd", "bash", {"cmd": "pwd"}))
+    try:
+        await first.execute(ToolCall("first-cd", "bash", {"cmd": "cd /tmp"}))
+        result = await second.execute(ToolCall("second-pwd", "bash", {"cmd": "pwd"}))
 
-    assert result["structuredContent"]["stdout"].strip() == str(tmp_path)
+        assert result["structuredContent"]["stdout"].strip() == str(tmp_path)
+    finally:
+        await first.close()
+        await second.close()
+        first_store.close()
+        second_store.close()
 
 
 @pytest.mark.asyncio
@@ -693,6 +700,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
     persisted_cwd.mkdir()
     root = tmp_path / "sessions"
     store = ConversationStore(root, cwd=session_cwd)
+    store.bind_owner_thread()  # production stores are bound to the loop thread
     registry = ToolRegistry(
         session_cwd, session_store=store, skill_catalog=SkillCatalog.empty()
     )
@@ -712,6 +720,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
 
     persisted_cwd.rmdir()
     reopened = ConversationStore(root, session_id=session_id)
+    reopened.bind_owner_thread()
     restarted = ToolRegistry(
         session_cwd,
         session_store=reopened,
