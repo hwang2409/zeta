@@ -1726,11 +1726,11 @@ async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state:
                 if _agy_card(obs, child, run_id, state, persisted):
                     return obs
                 titles = [card[0] for card in _cards(str(obs.value))]
-                ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} · ({'|'.join(Terminal)}) · .*", line))}
+                ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} \(agy\) · ({'|'.join(Terminal)}) · .*", line))}
                 if ended - {state}:
                     # The production card is terminal; waiting longer cannot produce the awaited card.
                     raise RunnerError(f"TUI shows the run terminal: {', '.join(sorted(ended))}")
-                if any(re.fullmatch(rf"{title}(?: :{leaf})? · .*", line) for line in titles):
+                if any(re.fullmatch(rf"{title}(?: :{leaf})? \(agy\) · .*", line) for line in titles):
                     shown = obs
                 await runtime.retry()
         except BaseException:
