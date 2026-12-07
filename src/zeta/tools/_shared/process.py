@@ -752,6 +752,15 @@ class BackgroundTaskRegistry:
             for record in notified_records:
                 record.notify_on_exit = True
                 await finish(self._notify_terminal_exit(record))
+        # A task that exited before close can still be delivering its exit; its
+        # receipt persist must finish before the directory descriptor closes.
+        exiting = [
+            owner.lifecycle
+            for owner in self._owners.values()
+            if owner.lifecycle is not None and not owner.lifecycle.done()
+        ]
+        if exiting:
+            await finish(asyncio.wait(exiting))
         if self._start_cleanup_error is not None:
             raise self._start_cleanup_error
         self._closing = False
