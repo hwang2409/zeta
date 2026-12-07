@@ -467,6 +467,43 @@ def test_macos_gate_uses_the_exact_check_name_and_never_queues_when_not_green(ga
     assert gate.merges() == []
 
 
+NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
+SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-12 exists"
+
+
+@pytest.mark.parametrize(("case", "attempt", "shard", "note"), [
+    ("not acquired", 1, "cancelled", NO_RUNNER),
+    ("already rerun", 2, "cancelled", NO_RUNNER),
+    ("test failure", 1, "failure", NO_RUNNER),
+    ("normal cancel", 1, "cancelled", SUPERSEDED),
+])
+def test_macos_shard_not_acquired_by_a_runner_is_rerun_once_on_a_pr_only(
+    gate: Harness, case: str, attempt: int, shard: str, note: str
+) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
+    red_mac = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
+                         ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"))
+    gate.set(f"GET commits/{h12}/check-runs", red_mac)
+    gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
+        {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
+        {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": shard},
+        {"id": 903, "name": MAC, "conclusion": "failure"},
+    ]}})
+    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": attempt}})
+    gate.set("GET check-runs/*/annotations", {"body": [{"message": note}]})
+    gate.set("rerun *", {})
+    code, output = gate.run("run", "12", "--lane", "a")
+    reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
+    assert code == 3 and "macOS not green" in output, output
+    assert "took the merge lock" not in output and gate.merges() == []
+    if case == "not acquired":
+        assert reruns == [["run", "rerun", "504", "--failed"]], reruns
+        assert f"macOS shard not acquired by a runner on {h12[:12]}; reran failed jobs of run 504" in output
+    else:
+        assert reruns == [], reruns
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
     gate: Harness, overlap: bool
