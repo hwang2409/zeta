@@ -273,6 +273,8 @@ class TurnConsumerMixin:
                             )
                         )
                     if event.type is StreamEventType.MESSAGE_UPDATE:
+                        # Streamed output belongs to the assistant row stored next.
+                        self._answer_position = self.loop.store.active_branch_length()
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue
