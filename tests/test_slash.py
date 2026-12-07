@@ -1044,11 +1044,11 @@ async def test_memory_recovery_pause_resume_uses_shared_command_path() -> None:
     assert reconciler.paused is False
 
 
-def test_status_shows_last_automatic_memory_failure() -> None:
+def test_status_shows_automatic_memory_status() -> None:
     failed_session = FakeSlashSession(
         replace(
             session().status,
-            automatic_memory_failure=(
+            automatic_memory=(
                 "2026-10-07T17:00:00+00:00 source range is not in the transcript "
                 "(seq 1281-1281; skipped)"
             ),
@@ -1060,7 +1060,7 @@ def test_status_shows_last_automatic_memory_failure() -> None:
     )
 
     assert output is not None
-    assert "automatic_memory_failure: 2026-10-07T17:00:00+00:00" in output
+    assert "automatic_memory: 2026-10-07T17:00:00+00:00" in output
     assert "source range is not in the transcript (seq 1281-1281; skipped)" in output
 
 

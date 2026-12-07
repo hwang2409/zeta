@@ -101,6 +101,8 @@ class AgentCatalog:
                 snapshot["harness"] = agent.harness
                 snapshot.pop("tools", None)
                 snapshot.pop("model", None)
+            elif agent.fallback_model is not None:
+                snapshot["fallback_model"] = agent.fallback_model
             if agent.requires_cwd:
                 snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
@@ -118,6 +120,7 @@ class AgentCatalog:
             description = item.get("description")
             tools = item.get("tools")
             model = item.get("model")
+            fallback_model = item.get("fallback_model")
             harness = _external_harness(item)
             preamble = item.get("preamble", "")
             allow_delegation = item.get("allow_delegation", True)
@@ -141,6 +144,7 @@ class AgentCatalog:
                     )
                 )
                 or (model is not None and type(model) is not str)
+                or (fallback_model is not None and type(fallback_model) is not str)
                 or type(preamble) is not str
                 or type(allow_delegation) is not bool
                 or type(accepts_follow_ups) is not bool
@@ -160,6 +164,7 @@ class AgentCatalog:
                     prompt_suffix="",
                     selection_guidance=description,
                     model=model,
+                    fallback_model=fallback_model,
                     source=source,
                     path=Path(path) if path is not None else None,
                     agents_root=Path(agents_root) if agents_root is not None else None,
@@ -199,9 +204,35 @@ def _external_harness(metadata: dict) -> str | None:
     harness = bounded_child_harness(metadata["harness"])
     if harness is None:
         raise ValueError("harness must be agy")
-    if {"model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
-        raise ValueError("external profiles cannot declare model, tools, MCP servers, or explicit finish")
+    if {"model", "fallback_model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
+        raise ValueError("external profiles cannot declare model, fallback_model, tools, MCP servers, or explicit finish")
     return harness
+
+
+def _fallback_model(
+    document: MarkdownDocument, model: str | None, notices: list[str] | None
+) -> str | None:
+    """The profile's model for the other provider; a held child switches to it once."""
+    fallback = document.metadata.get("fallback_model")
+    if fallback is None:
+        return None
+    if type(fallback) is not str or not fallback.strip():
+        raise ValueError(f"agent {document.path} frontmatter fallback_model must be a nonempty string")
+    try:
+        provider = provider_for_model(fallback)
+        problem = (
+            "fallback_model is on the same provider as model"
+            if model is not None and provider_for_model(model) == provider
+            else None
+        )
+    except ValueError:
+        problem = "unknown fallback_model"
+    if problem is None:
+        return fallback
+    notice = warn_discovery(document.path, f"{problem}; the agent will not switch provider", "agent")
+    if notices is not None:
+        notices.append(notice)
+    return None
 
 
 def build_agent(
@@ -228,6 +259,7 @@ def build_agent(
             if notices is not None:
                 notices.append(notice)
             model = None
+    fallback_model = _fallback_model(document, model, notices)
     allow_delegation = metadata.get("allow_delegation", True)
     if type(allow_delegation) is not bool:
         raise ValueError(
@@ -272,6 +304,7 @@ def build_agent(
         prompt_suffix=document.body,
         selection_guidance=description,
         model=model if isinstance(model, str) else None,
+        fallback_model=fallback_model,
         path=document.entry_path.absolute(),
         source=source,
         agents_root=document.root,

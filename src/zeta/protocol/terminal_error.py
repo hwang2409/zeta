@@ -23,14 +23,18 @@ def safe_provider_code(value: object) -> str:
     return value if isinstance(value, str) and value in _PROVIDER_CODES else "unknown"
 
 
+_REFUSAL_CODES = frozenset({"content_filter", "cyber_policy"})
+
+
 def provider_terminal_error(code: object, *, retryable: bool) -> TerminalError:
     code = safe_provider_code(code)
-    return {
-        "kind": "provider",
-        "code": code,
-        "retryable": retryable,
-        "message": f"{code}: stream error" if code != "unknown" else "provider stream error",
-    }
+    if code in _REFUSAL_CODES:
+        message = f"provider refused ({code}); {'retryable' if retryable else 'not retryable'}"
+    elif code != "unknown":
+        message = f"{code}: stream error"
+    else:
+        message = "provider stream error"
+    return {"kind": "provider", "code": code, "retryable": retryable, "message": message}
 
 
 def read_terminal_error(value: object) -> TerminalError | None:
@@ -40,4 +44,6 @@ def read_terminal_error(value: object) -> TerminalError | None:
     if type(retryable) is not bool:
         return None
     error = provider_terminal_error(value.get("code"), retryable=retryable)
-    return error if value == error else None
+    # Serve replays stored rows, so accept only generated text: current or the pre-refusal wording.
+    legacy = {**error, "message": f"{error['code']}: stream error"}
+    return error if value in (error, legacy) else None

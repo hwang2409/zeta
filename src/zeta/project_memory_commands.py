@@ -69,11 +69,20 @@ def _run_retry_command(
         receipts = reconciler.terminal_receipts()
         if not receipts:
             return "memory retry: no terminal receipts"
-        return "\n".join(
+        failures = [
             f"{item.key} seq {item.seq_start}-{item.seq_end} "
             f"attempts={item.attempt_count} {item.validation_summary}"
             for item in receipts
-        )
+            if item.skipped_calls is None
+        ]
+        # a resume skip is not a failure; retrying it can cost many calls
+        skips = [
+            f"{item.key} skipped on resume: rows {item.seq_start}-{item.seq_end} "
+            f"(~{item.skipped_calls} calls if retried)"
+            for item in receipts
+            if item.skipped_calls is not None
+        ]
+        return "\n".join(failures + skips)
     prefix = action.removeprefix("retry ").strip()
     if not prefix or " " in prefix:
         return usage

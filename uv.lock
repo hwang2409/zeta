@@ -1265,6 +1265,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-xdist" },
     { name = "ruff" },
+    { name = "zeta", extra = ["code", "otel"] },
 ]
 
 [package.metadata]
@@ -1298,4 +1299,5 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "ruff", specifier = ">=0.16.6" },
+    { name = "zeta", extras = ["otel", "code"] },
 ]

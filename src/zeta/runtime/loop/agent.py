@@ -99,8 +99,8 @@ from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     InferenceObservation,
     _error_info,
-    _sanitize_account_message,
     account_generation,
+    account_safe_message,
     can_retry_context,
     ensure_context_reduced,
     observed_completion,
@@ -389,18 +389,10 @@ class AgentLoop(
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
         provider = account_context.active_provider if account_context is not None else None
-        sequence = account_context.switch_sequence if account_context is not None else 0
-        if provider is None or sequence == 0:
+        if provider is None:
             return messages
-        return [
-            message
-            if (
-                message.metadata.get("account_provider") == provider
-                and message.metadata.get("account_switch_sequence") == sequence
-            )
-            else _sanitize_account_message(message)
-            for message in messages
-        ]
+        sequence = account_context.switch_sequence
+        return [account_safe_message(message, provider, sequence) for message in messages]
     def set_token_budget(self, token_budget: int) -> None:
         """Align compaction and provider-side context budgets."""
         token_budget = effective_backend_budget(self.backend, token_budget)
@@ -1161,6 +1153,8 @@ class AgentLoop(
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     await completion.aclose()  # type: ignore[union-attr]
+                    if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
+                        redispatch = "account"
                     if reload_child_profile:
                         redispatch = redispatch or "account"
                     else:

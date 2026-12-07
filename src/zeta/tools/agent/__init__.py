@@ -53,10 +53,11 @@ from ...core.checkpoints import (
 )
 from ...core.child_lifecycle import (
     NEON_MODELS,
+    resolve_recorded_child_model,
     select_legacy_child_lifecycle,
     valid_child_model,
 )
-from ...core.child_runs import progress_age, read_child_lifecycle
+from ...core.child_runs import progress_age, provider_switch_field, read_child_lifecycle
 from ...core.session_files import (
     child_directory,
     open_session_file,
@@ -551,6 +552,8 @@ def _project_agent_status(
         "agent_type": agent_type,
         "description": description,
         "cwd": cwd,
+        "model": resolve_recorded_child_model(lifecycle).model,
+        **provider_switch_field(lifecycle),
     }
     if state in _NONTERMINAL_AGENT_STATES and (
         account_status := project_account_status(lifecycle.get("account_status"))
@@ -630,6 +633,13 @@ def _progress_text(child: dict[str, StructuredContentValue]) -> str:
     return f"last_progress: {seconds:.1f}s ago; " if isinstance(seconds, float) else "last_progress: unknown; "
 
 
+def _provider_switch_text(record: object) -> str:
+    if type(record) is not dict:
+        return ""
+    source = record.get("from_model")
+    return f"; provider_switch: {record.get('state')}" + (f" from {source}" if source else "")
+
+
 def _status_response(
     children: list[dict[str, StructuredContentValue]],
     *,
@@ -669,6 +679,8 @@ def _status_response(
         + (f"; account: {account_status_text(status)}" if (
             status := project_account_status(child.get("account_status"))
         ) is not None else "")
+        + (f"; model: {child['model']}" if child.get("model") else "")
+        + _provider_switch_text(child.get("provider_switch"))
         for child in children
     )
     omission_notice = (
@@ -1123,6 +1135,11 @@ class AgentModelPolicy:
         if selected is None:
             names = ", ".join(entry.preset.name for entry in self.presets)
             return AgentModelAdmission(None, error=f"unknown agent_type/preset; expected one of: {names}")
+        pin_provider = arguments.get("pin_provider", False)
+        if type(pin_provider) is not bool:
+            return AgentModelAdmission(selected.preset, error="pin_provider must be a boolean")
+        if pin_provider and selected.preset.harness is not None:
+            return AgentModelAdmission(selected.preset, error="pin_provider applies only to native children")
         model = arguments.get("model")
         if "model" not in arguments:
             if selected.implicit_allowed:
@@ -1226,6 +1243,13 @@ def agent_model_policy(
                 "minimum": 1,
                 "description": "Maximum model completions across the child's lifetime.",
             },
+            "pin_provider": {
+                "type": "boolean",
+                "description": (
+                    "true keeps this child on its model even when its provider is held "
+                    "(for fixed-model experiments). Native children only."
+                ),
+            },
         },
         "required": ["prompt", "description"],
         "additionalProperties": False,
@@ -1259,7 +1283,8 @@ def register(registry: ToolRegistry) -> None:
             "lost or unreadable records. Other finished children are omitted from "
             "list responses; query by handle for their results. "
             "Without a handle, shows session account selections and cached usage before "
-            "fan-out. Child account status is a snapshot from spawn or hold. A zero "
+            "fan-out. Child account status is a snapshot from spawn or hold; a held "
+            "child may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "
