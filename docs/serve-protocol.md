@@ -1925,7 +1925,13 @@ attempt succeeds or fails, the server emits one terminal `approval_end` and
 removes the live approval record. If terminal persistence still fails, the
 loaded session remains unhealthy and rejects later mutations with `-32000`. If
 an authoritative read finds that the requested decision was durable despite
-the write error, the server completes it once as a normal success.
+the write error, the server completes it once as a normal success. If the
+decision write fails but the server's fail-closed abort of the request is
+durable, the decision did not take effect: `approve` or `deny` returns
+`-32000` with `data.code` `approval_persistence_failed`, the server emits one
+terminal `approval_end` with `decision: "abort"`, the tool does not run, and
+the session stays healthy. A result's `decision` is always the method's own
+`"approve"` or `"deny"`.
 
 A decision for a request that the server is already aborting (for example, a
 request recovered after a restart while the session closes) returns `-32006`.

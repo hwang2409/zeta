@@ -765,17 +765,19 @@ class ApprovalLifecycle:
                     ErrorDescriptor.INTERNAL_ERROR, f"approval persistence failed: {outcome.error}"
                 ) from outcome.error
             raise outcome.error
-        resolution = outcome.value
-        confirmed = resolution["decision"]
+        if outcome.value["decision"] != decision:
+            # the decision write failed and the fail-closed abort landed instead: the
+            # approval_end abort reports it; the caller's decision did not take effect
+            raise ProtocolError(
+                ErrorDescriptor.APPROVAL_PERSISTENCE_FAILED, "approval persistence failed"
+            )
         result: dict[str, object] = {
             "accepted": True,
             "request_id": request_id,
-            "decision": "approve" if confirmed == "allow" else confirmed,
+            "decision": method.value,
         }
-        if scope != "once" and confirmed == decision:
+        if scope != "once":
             result["scope"] = scope
-        if reason := resolution.get("reason"):
-            result["reason"] = reason
         return result, core_key
 
     def reject_if_unhealthy(self) -> None:
