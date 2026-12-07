@@ -471,20 +471,31 @@ NO_RUNNER = "The job was not acquired by Runner of type hosted even after multip
 SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-12 exists"
 
 
-@pytest.mark.parametrize(("case", "attempt", "shard", "note"), [
-    ("not acquired", 1, "cancelled", NO_RUNNER),
-    ("already rerun", 2, "cancelled", NO_RUNNER),
-    ("test failure", 1, "failure", NO_RUNNER),
-    ("normal cancel", 1, "cancelled", SUPERSEDED),
+@pytest.mark.parametrize(("route", "case", "attempt", "shard", "note"), [
+    *[(route, *row) for route in ("pr", "main") for row in [
+        ("not acquired", 1, "cancelled", NO_RUNNER),
+        ("already rerun", 2, "cancelled", NO_RUNNER),
+        ("test failure", 1, "failure", NO_RUNNER),
+        ("normal cancel", 1, "cancelled", SUPERSEDED),
+    ]],
+    ("main", "duplicate verify", 1, "cancelled", NO_RUNNER),
 ])
-def test_macos_shard_not_acquired_by_a_runner_is_rerun_once_on_a_pr_only(
-    gate: Harness, case: str, attempt: int, shard: str, note: str
+def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
+    gate: Harness, route: str, case: str, attempt: int, shard: str, note: str
 ) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
-    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
+    main = merge_sha(12)
+    gate.set("GET pulls/12", pr_reply(h12, ("macos",) if route == "pr" else ()))
     red_mac = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
-                         ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"))
-    gate.set(f"GET commits/{h12}/check-runs", red_mac)
+                         ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"),
+                         (PY312, "completed", "success"))
+    go = gate.tmp / "go-main"
+    if route == "pr":
+        gate.set(f"GET commits/{h12}/check-runs", red_mac)
+    elif case == "duplicate verify":  # GitHub lists the rerun's new check runs late: the cancelled one stays latest
+        gate.set(f"GET commits/{main}/check-runs", {**red_mac, "until": str(go)}, GREEN)
+    else:
+        gate.set(f"GET commits/{main}/check-runs", red_mac, GREEN)
     gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
         {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": shard},
@@ -493,15 +504,41 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once_on_a_pr_only(
     gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": attempt}})
     gate.set("GET check-runs/*/annotations", {"body": [{"message": note}]})
     gate.set("rerun *", {})
-    code, output = gate.run("run", "12", "--lane", "a")
-    reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
-    assert code == 3 and "macOS not green" in output, output
-    assert "took the merge lock" not in output and gate.merges() == []
-    if case == "not acquired":
-        assert reruns == [["run", "rerun", "504", "--failed"]], reruns
-        assert f"macOS shard not acquired by a runner on {h12[:12]}; reran failed jobs of run 504" in output
+
+    def reruns() -> list[list[str]]:
+        return [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
+
+    reran = f"macOS shard not acquired by a runner on {(h12 if route == 'pr' else main)[:12]}; reran failed jobs of run 504"
+    if route == "pr":
+        code, output = gate.run("run", "12", "--lane", "a")
+        assert code == 3 and "macOS not green" in output, output
+        assert "took the merge lock" not in output and gate.merges() == []
+    elif case == "duplicate verify":
+        a = gate.start("run", "12", "--lane", "a")
+        a.wait_for(reran)
+        # a concurrent verify of the same merge never polls it, so it cannot rerun it again
+        code, output = gate.run("verify", main)
+        assert code == 2 and "duplicate" in output, output
+        a.proc.send_signal(signal.SIGKILL)
+        assert a.finish() == -signal.SIGKILL
+        # a later verify still sees the cancelled run as latest: it waits, and never reruns it a second time
+        code, output = gate.run("verify", "--deadline-min", "0.02")
+        assert code == 5 and reran not in output, output
+        go.touch()
+        code, output = gate.run("verify")
+        assert code == 0 and f"main {main[:12]} (#12) green" in output, output
     else:
-        assert reruns == [], reruns
+        code, output = gate.run("run", "12", "--lane", "a")
+        if case == "not acquired":
+            assert code == 0 and f"main {main[:12]} (#12) green" in output, output
+        else:
+            assert code == 6 and f"main {main[:12]} (#12) red: {MAC}" in output, output
+            assert gate.receipt(main)["failing"] == [MAC]
+    if case in ("not acquired", "duplicate verify"):
+        assert reruns() == [["run", "rerun", "504", "--failed"]], reruns()
+        assert reran in output or case == "duplicate verify", output
+    else:
+        assert reruns() == [], reruns()
 
 
 @pytest.mark.parametrize("overlap", [False, True])

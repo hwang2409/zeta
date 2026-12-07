@@ -39,10 +39,11 @@ message says the merge call had started: then it may have landed, and the
 next run or verify settles its receipt from the PR state.
 A cancelled required run is rerun at most twice before the merge, but a
 whole-run cancel leaves the aggregate checks skipped, which is a failure:
-exit 1 (fail-closed). On main a cancelled check is red; nothing is rerun or
-cancelled there. Before the queue, a failed PR macOS run whose shard GitHub
+exit 1 (fail-closed). On main a cancelled check is red; nothing is cancelled
+there. One exception on both routes: a failed macOS run whose shard GitHub
 cancelled as "not acquired by Runner" gets its failed jobs rerun once (attempt
-1 only), then the run requeues (exit 3).
+1 only). Before the queue the PR run then requeues (exit 3); main verification
+records the rerun in the receipt and waits for its result.
 
 Transition interface for the old shell callers (merge-lock.sh take/renew/
 release/leave/status, same wording and exit codes): `take` is non-blocking
@@ -427,16 +428,16 @@ def macos_precondition(gate: Gate, pr: dict) -> str | None:
     raise GateExit(REQUEUE, "macOS not green on a head with all PR changes")
 
 
-def rerun_not_acquired(gate: Gate, head: str, check: dict) -> None:
-    """Rerun the failed jobs of a PR macOS run once when GitHub found no runner for a shard."""
+def rerun_not_acquired(gate: Gate, head: str, check: dict) -> bool:
+    """Rerun the failed jobs of a macOS run once when GitHub found no runner for a shard; True when it reran."""
     match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
     if not match:
-        return
+        return False
     run_id = match.group(1)
     status, run = gate.api(f"actions/runs/{run_id}")
     # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
     if status != 200 or not isinstance(run, dict) or run.get("status") != "completed" or run.get("run_attempt") != 1:
-        return
+        return False
     status, body = gate.api(f"actions/runs/{run_id}/jobs?per_page=100")
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list) or not any(
@@ -444,10 +445,12 @@ def rerun_not_acquired(gate: Gate, head: str, check: dict) -> None:
         and job.get("conclusion") == "cancelled" and not_acquired(gate, job.get("id"))
         for job in jobs
     ):
-        return
+        return False
     if gate.command(["gh", "run", "rerun", run_id, "--failed"]).returncode:
-        raise GateExit(REQUEUE, f"macOS shard not acquired by a runner on {head[:12]}; gh run rerun {run_id} failed")
+        say(f"macOS shard not acquired by a runner on {head[:12]}; gh run rerun {run_id} failed")
+        return False
     say(f"macOS shard not acquired by a runner on {head[:12]}; reran failed jobs of run {run_id} (attempt 2)")
+    return True
 
 
 def not_acquired(gate: Gate, job_id: object) -> bool:
@@ -786,6 +789,15 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     runs = gate.check_runs(sha)
     states = {name: outcome(runs.get(name)) for name in names}
     failing = [name for name, state in states.items() if state in ("failure", "cancelled")]
+    mac = runs.get(MACOS_CHECK) or {}
+    if "macos_rerun" in receipt and mac.get("id") == receipt["macos_rerun"]:
+        states[MACOS_CHECK] = "rerun"  # GitHub still lists the rerun run's old check: wait for the new one
+        failing = [name for name in failing if name != MACOS_CHECK]
+    elif failing == [MACOS_CHECK] and "macos_rerun" not in receipt and rerun_not_acquired(gate, sha, mac):
+        # the caller holds the verifier lock of sha, so this write is the only rerun of this merge
+        receipt["macos_rerun"] = mac.get("id")
+        gate.state.write_receipt(sha, receipt)
+        states[MACOS_CHECK], failing = "rerun", []
     if not failing and set(states.values()) != {"success"}:
         say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
         return None
