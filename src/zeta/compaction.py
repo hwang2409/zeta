@@ -117,6 +117,7 @@ from .protocol.types import (
 
 SUMMARY_SOURCE_TOKEN_LIMIT = 64_000
 SUMMARY_RETRIES = 2
+SUMMARY_ROLE = "You summarize a coding agent's conversation."
 _SUMMARY_MAX_PROVIDER_DEPTH = 8
 _logger = logging.getLogger(__name__)
 
@@ -204,7 +205,6 @@ class CompactionPolicy:
         messages: Sequence[Message],
         *,
         backend: CompletionBackend | None = None,
-        system_prompt: Message | None = None,
         max_source_tokens: int = SUMMARY_SOURCE_TOKEN_LIMIT,
         max_fallback_chars: int | None = None,
         on_success: Callable[[], Awaitable[None] | None] | None = None,
@@ -326,7 +326,6 @@ class CompactionPolicy:
                 sources[0],
                 max_chars,
                 backend,
-                system_prompt,
                 on_success,
                 record_usage,
                 record_retry,
@@ -349,7 +348,6 @@ class CompactionPolicy:
                         source,
                         max_chars,
                         backend,
-                        system_prompt,
                         on_success,
                         record_usage,
                         record_retry,
@@ -391,7 +389,6 @@ class CompactionPolicy:
                 combined,
                 max_chars,
                 backend,
-                system_prompt,
                 on_success,
                 record_usage,
                 record_retry,
@@ -407,7 +404,6 @@ class CompactionPolicy:
         source: str,
         max_chars: int,
         backend: CompletionBackend | None,
-        system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
         on_retry: Callable[[], None] | None = None,
@@ -438,7 +434,6 @@ class CompactionPolicy:
                     part,
                     max_chars,
                     backend,
-                    system_prompt,
                     on_success,
                     on_usage,
                     on_retry,
@@ -468,7 +463,6 @@ class CompactionPolicy:
                 combined,
                 max_chars,
                 backend,
-                system_prompt,
                 on_success,
                 on_usage,
                 on_retry,
@@ -482,7 +476,6 @@ class CompactionPolicy:
                 source,
                 max_chars=max_chars,
                 backend=backend,
-                system_prompt=system_prompt,
                 on_success=on_success,
                 on_usage=on_usage,
                 on_retry=on_retry,
@@ -509,7 +502,6 @@ class CompactionPolicy:
                 source,
                 smaller_cap,
                 backend,
-                system_prompt,
                 on_success,
                 on_usage,
                 on_retry,
@@ -525,7 +517,6 @@ class CompactionPolicy:
         *,
         max_chars: int,
         backend: CompletionBackend | None,
-        system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
         on_retry: Callable[[], None] | None = None,
@@ -538,7 +529,6 @@ class CompactionPolicy:
                 return await self._complete_source_once(
                     source,
                     backend=backend,
-                    system_prompt=system_prompt,
                     on_success=on_success,
                     on_usage=on_usage,
                     on_retry=on_retry,
@@ -574,7 +564,6 @@ class CompactionPolicy:
         source: str,
         *,
         backend: CompletionBackend | None,
-        system_prompt: Message | None,
         on_success: Callable[[], Awaitable[None] | None] | None,
         on_usage: Callable[[Mapping[str, Any]], None] | None,
         on_retry: Callable[[], None] | None,
@@ -597,10 +586,12 @@ class CompactionPolicy:
             MessageRole.USER,
             [TextContent(f"{instruction}\n\n{source}")],
         )
-        summary_messages: list[Message] = []
-        if system_prompt is not None:
-            summary_messages.append(_strip_thinking(system_prompt))
-        summary_messages.append(prompt)
+        # the session system prompt is agent rules, not summary input: resending
+        # it made it most of every summary request (ZETA-203)
+        summary_messages = [
+            Message(MessageRole.SYSTEM, [TextContent(SUMMARY_ROLE)]),
+            prompt,
+        ]
 
         partial: list[ContentBlock] = []
         completed: Message | None = None
