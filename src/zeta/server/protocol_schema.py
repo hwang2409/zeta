@@ -239,8 +239,9 @@ def errors_table() -> str:
 
 
 def events_table() -> str:
-    return _table(("event", "features", "access", "destination", "gated fields"), [
+    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields"), [
         (_code(item.value), _names(item.features), _code(item.access.value), item.destination,
+         "yes" if item.legacy_observers else "no",
          "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none")
         for item in EventDescriptor
     ])

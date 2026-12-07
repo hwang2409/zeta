@@ -3496,61 +3496,63 @@ Event = {
 Event routing is:
 
 <!-- generated:events -->
-| event | features | access | destination | gated fields |
-| --- | --- | --- | --- | --- |
-| `agent_start` | none | `read` | session | none |
-| `turn_start` | none | `read` | session | none |
-| `compaction_start` | none | `read` | session | none |
-| `compaction_end` | none | `read` | session | none |
-| `message_start` | none | `read` | session | none |
-| `assistant_delta` | none | `read` | session | none |
-| `assistant_message` | none | `read` | session | none |
-| `retry` | none | `read` | session | none |
-| `assistant_reset` | none | `read` | session | none |
-| `approval_request` | none | `read` | session | none |
-| `approval_end` | none | `read` | session | none |
-| `tool_start` | none | `read` | session | none |
-| `tool_output` | none | `read` | session | none |
-| `tool_end` | none | `read` | session | none |
-| `sub_agent_receipt` | none | `read` | session | none |
-| `child_idle` | none | `read` | session | none |
-| `child_recovered` | `child_recovery` | `read` | session | none |
-| `child_suspended` | `child_recovery` | `read` | session | none |
-| `child_hold` | none | `read` | session | none |
-| `task_exit_notification` | none | `read` | session | none |
-| `project_inbox_notification` | none | `read` | session | none |
-| `project_inbox_health` | none | `read` | session | none |
-| `child_question` | none | `read` | session | none |
-| `child_question_withdrawn` | none | `read` | session | none |
-| `child_message_delivered` | none | `read` | session | none |
-| `account_limit` | none | `read` | session | none |
-| `account_state_unknown` | none | `read` | session | none |
-| `turn_end` | none | `read` | session | none |
-| `served_turn_end` | none | `read` | session | none |
-| `agent_end` | none | `read` | session | none |
-| `error` | none | `read` | session | none |
-| `delivery_status` | `session_history_fidelity` | `read` | session | none |
-| `memory_updated` | `memory_updated` | `read` | session | none |
-| `turn_aborted` | none | `read` | session | none |
-| `usage` | none | `read` | session | none |
-| `user_message` | `user_message_event` | `read` | session | `delivery_id` needs `delivery_id`, `user_message_delivery_id` |
-| `session_grants_changed` | `session_grants` | `read` | session | none |
-| `session_settings_changed` | none | `read` | session | none |
-| `replay_stream_ended` | none | `read` | connection | none |
-| `config_changed` | `live_config_changed` | `read` | session | none |
-| `child_started` | `child_run_events` | `read` | session | none |
-| `child_progress` | `child_run_events` | `read` | session | none |
-| `child_ended` | `child_run_events` | `read` | session | none |
-| `background_task_updated` | `run_work` | `controller_read` | session | none |
-| `session_retention` | `session_retention` | `controller_read` | session | none |
-| `todo_updated` | `run_work` | `controller_read` | session | none |
-| `zeta_updated` | `zeta_updated` | `read` | global | none |
-| `server_closing` | none | `read` | global | none |
-| `parked_session_changed` | `session_park` | `controller_read` | connection | none |
+| event | features | access | destination | legacy observers | gated fields |
+| --- | --- | --- | --- | --- | --- |
+| `agent_start` | none | `read` | session | no | none |
+| `turn_start` | none | `read` | session | no | none |
+| `compaction_start` | none | `read` | session | no | none |
+| `compaction_end` | none | `read` | session | no | none |
+| `message_start` | none | `read` | session | no | none |
+| `assistant_delta` | none | `read` | session | no | none |
+| `assistant_message` | none | `read` | session | no | none |
+| `retry` | none | `read` | session | no | none |
+| `assistant_reset` | none | `read` | session | no | none |
+| `approval_request` | none | `read` | session | no | none |
+| `approval_end` | none | `read` | session | no | none |
+| `tool_start` | none | `read` | session | no | none |
+| `tool_output` | none | `read` | session | no | none |
+| `tool_end` | none | `read` | session | no | none |
+| `sub_agent_receipt` | none | `read` | session | no | none |
+| `child_idle` | none | `read` | session | no | none |
+| `child_recovered` | `child_recovery` | `read` | session | no | none |
+| `child_suspended` | `child_recovery` | `read` | session | no | none |
+| `child_hold` | none | `read` | session | no | none |
+| `task_exit_notification` | none | `read` | session | no | none |
+| `project_inbox_notification` | none | `read` | session | no | none |
+| `project_inbox_health` | none | `read` | session | no | none |
+| `child_question` | none | `read` | session | no | none |
+| `child_question_withdrawn` | none | `read` | session | no | none |
+| `child_message_delivered` | none | `read` | session | no | none |
+| `account_limit` | none | `read` | session | no | none |
+| `account_state_unknown` | none | `read` | session | no | none |
+| `turn_end` | none | `read` | session | no | none |
+| `served_turn_end` | none | `read` | session | no | none |
+| `agent_end` | none | `read` | session | no | none |
+| `error` | none | `read` | session | no | none |
+| `delivery_status` | `session_history_fidelity` | `read` | session | no | none |
+| `memory_updated` | `memory_updated` | `read` | session | no | none |
+| `turn_aborted` | none | `read` | session | no | none |
+| `usage` | none | `read` | session | no | none |
+| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` |
+| `session_grants_changed` | `session_grants` | `read` | session | yes | none |
+| `session_settings_changed` | none | `read` | session | yes | none |
+| `replay_stream_ended` | none | `read` | connection | no | none |
+| `config_changed` | `live_config_changed` | `read` | session | no | none |
+| `child_started` | `child_run_events` | `read` | session | no | none |
+| `child_progress` | `child_run_events` | `read` | session | no | none |
+| `child_ended` | `child_run_events` | `read` | session | no | none |
+| `background_task_updated` | `run_work` | `controller_read` | session | no | none |
+| `session_retention` | `session_retention` | `controller_read` | session | yes | none |
+| `todo_updated` | `run_work` | `controller_read` | session | no | none |
+| `zeta_updated` | `zeta_updated` | `read` | global | no | none |
+| `server_closing` | none | `read` | global | no | none |
+| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none |
 <!-- /generated:events -->
 
 A connection receives an event only if it negotiated every feature in
-`features`. A `controller_read` event is not copied to replay subscribers.
+`features`. A `controller_read` event is not copied to replay subscribers. A
+`legacy observers` event is also sent to read-only observers while the server
+is not in `multi_controller` mode.
 `destination` is `session` (the session's controller and its replay
 subscribers), `connection` (one connection), or `global` (every connection). A
 gated field is removed unless the connection negotiated every feature it needs.

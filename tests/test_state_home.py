@@ -218,7 +218,7 @@ async def test_state_port_gate(tmp_path, monkeypatch):
     try:
         async with _connect(server, negotiated=False) as client:
             assert (await client.request("missing", "state_storage"))["error"]["code"] == -32601
-        method_rows = [(item.wire, item.feature) for item in protocol.served_methods()]
+        method_rows = [(item.wire, item.feature) for item in protocol.MethodDescriptor]
 
         async def negotiate():
             ws = server._websocket
