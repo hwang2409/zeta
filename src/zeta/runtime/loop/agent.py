@@ -257,6 +257,8 @@ class AgentLoop(
         self._turn_stop_reason: str | None = None
         self._turn_output_tokens: int | None = None
         self.memory_reconciler: AutoMemoryReconciler | None = None
+        # the /status automatic_memory text while no reconciler runs
+        self.automatic_memory_off = "off"
         self._turn_provider_retry_records: list[dict[str, object]] = []
         self.tool_registry = select_tool_registry(
             store,
@@ -381,9 +383,7 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                policy = self.child_model_policy()
-                schema["description"] = policy.provider_description
-                schema["parameters"] = policy.provider_parameters
+                schema["description"] = self.child_model_policy().provider_description
                 break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
@@ -941,12 +941,18 @@ class AgentLoop(
                                 partial(account_context.ensure_account_state, self),
                             )
                             self._set_pre_dispatch_step("preparing context")
+                        # a tool result can announce new tools; give that refresh its capped wait
+                        await self._wait_for_pending_mcp_refreshes()
+                        active_tools = self._active_tool_schemas()
+                        # assembly leaves room for the tool schemas admission counts
+                        tool_reserve = await step_delivery.reserved_tool_tokens(active_tools)
                         try:
                             should_compact = await watchdog.wait(
                                 "context preparation", "preparing context",
                                 partial(
                                     self.context_assembler.prepare_context,
                                     force=retrying_context,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -961,6 +967,7 @@ class AgentLoop(
                                     backend=self.backend,
                                     force=retrying_context,
                                     emergency=retrying_context,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -975,6 +982,7 @@ class AgentLoop(
                                     backend=self.backend,
                                     force=True,
                                     emergency=True,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -996,9 +1004,6 @@ class AgentLoop(
                                     "token_count": context.token_count,
                                 },
                             )
-                        # a tool result can announce new tools; give that refresh its capped wait
-                        await self._wait_for_pending_mcp_refreshes()
-                        active_tools = self._active_tool_schemas()
                         notification_context = system_message if notification_turn else None
                         self._set_pre_dispatch_step("admitting request")
                         if owner is not None:
@@ -1153,6 +1158,8 @@ class AgentLoop(
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     await completion.aclose()  # type: ignore[union-attr]
+                    if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
+                        redispatch = "account"
                     if reload_child_profile:
                         redispatch = redispatch or "account"
                     else:

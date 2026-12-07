@@ -25,6 +25,7 @@ from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail, close_owned_app
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from tests.test_server_child_control import _session
 from zeta.acp import _child
 from zeta.acp import session as acp_session
@@ -50,6 +51,8 @@ from zeta.skills.agent_catalog import discover_session_agents
 from zeta.tui.app import TUIApp
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/first_use_runner.py"
+# The product's zeta import has the full spawn bound; the scenario itself stays short.
+_RUN_GUARD = SPAWN_DEADLINE_SECONDS + 10
 SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = runner
@@ -203,7 +206,7 @@ def scenario(journey, ids=(Check.FIRST,)):
 
 async def exercise(tmp_path, scenario, surface=runner.Surface.SERVE):
     path = tmp_path.resolve() / "proof"
-    result = await asyncio.wait_for(runner.run(scenario, path, surface), 10)
+    result = await asyncio.wait_for(runner.run(scenario, path, surface), _RUN_GUARD)
     final = path / "result.json"
     rows = [json.loads(line) for line in (path / "journal.jsonl").read_bytes().splitlines()]
     assert [row["sequence"] for row in rows] == list(range(1, len(rows) + 1))
@@ -1498,17 +1501,20 @@ def test_agy_real_preparation_passes_home_only_to_agy(tmp_path, monkeypatch, uns
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["kept", "missing", "denied", "changed", "leader-alive"])
 async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, monkeypatch, tmp_path, case):
-    protected = {"pid": 4242, "pgid": 4242, "start": [100, 5]}
-    leader = {"pid": 4343, "pgid": 4343, "start": [200, 7]}
-    seen = {4242: [None] if case == "missing" else [protected, {**protected, "start": [101, 0]}]
-            if case == "changed" else [protected, protected], 4343: [leader]}
+    # Fake PIDs above every pid_max (Linux <= 2**22, macOS 99998): the runner's real product
+    # child is signaled during the run and can never share one of these PIDs.
+    guard, lead = 2**22 + 4242, 2**22 + 4343
+    protected = {"pid": guard, "pgid": guard, "start": [100, 5]}
+    leader = {"pid": lead, "pgid": lead, "start": [200, 7]}
+    seen = {guard: [None] if case == "missing" else [protected, {**protected, "start": [101, 0]}]
+            if case == "changed" else [protected, protected], lead: [leader]}
     signaled = []
     kill, killpg = os.kill, os.killpg
 
-    def census(pid):
-        if case == "denied" and pid == 4242:
+    def census(asked):
+        if case == "denied" and asked == guard:
             raise PermissionError(1, "Operation not permitted")
-        return seen[pid].pop(0) if len(seen[pid]) > 1 else seen[pid][0]
+        return seen[asked].pop(0) if len(seen[asked]) > 1 else seen[asked][0]
 
     # test-contract: seam synthetic process metadata instead of a real unrelated process
     monkeypatch.setattr(runner, "_census", census)
@@ -1520,8 +1526,8 @@ async def test_protected_census_and_agy_leader_are_proven_without_signals(peer, 
         if case == "leader-alive":
             ctx._runtime.leaders.append(leader)
 
-    result, final, rows = await exercise(tmp_path, replace(scenario(journey), protect=4242))
-    assert 4242 not in signaled and 4343 not in signaled
+    result, final, rows = await exercise(tmp_path, replace(scenario(journey), protect=guard))
+    assert guard not in signaled and lead not in signaled
     if case in {"missing", "denied"}:
         assert (result.verdict, result.terminal_reason, final["claim"]) == ("FAIL", "protected_process_missing",
                                                                             "not_created")

@@ -294,6 +294,14 @@ class PagedTranscriptHistory:
         self.append_live(entry_id, value, position=position)
         return entry_id
 
+    def anchor_notice(self, notice_id: str, *, after: str) -> None:
+        """Move the printed notice ``notice_id`` to follow the stored row ``after``."""
+
+        self._notices = deque(
+            (after if notice.entry_id == notice_id else anchor, notice, size)
+            for anchor, notice, size in self._notices
+        )
+
     async def load_past(
         self, direction: Literal["older", "newer"], edge_row: str | None
     ) -> TUIHistoryPage:

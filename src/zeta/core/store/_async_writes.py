@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 _PATCH_FIELDS = (
     "cwd",
+    "bash_cwd",
     "_delivery_fold",
     "_task_notification_ids",
     "_sent_message_receipts",
@@ -356,6 +357,14 @@ class _ResolveApprovalCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _SetBashCwdCommand(_StoreMutationCommand):
+    cwd: str
+
+    def apply(self, store: Any) -> None:
+        store.set_bash_cwd(self.cwd)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _MarkAgentCanceledCommand(_StoreMutationCommand):
     tool_call_id: str
     current_step: str | None = None
@@ -414,6 +423,34 @@ class _SelectChildAccountsCommand(_StoreMutationCommand):
 
     def apply(self, store: Any) -> None:
         store.select_child_accounts(self.run_id, self.pins)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SwitchChildModelCommand(_StoreMutationCommand):
+    run_id: str
+    expected: tuple[str, str]
+    provider: str
+    model: str
+    pins: dict[str, str]
+
+    def apply(self, store: Any) -> None:
+        store.switch_child_model(
+            self.run_id, expected=self.expected, provider=self.provider, model=self.model, pins=self.pins,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RecordProviderSwitchCommand(_StoreMutationCommand):
+    model: str
+    selected_accounts: dict[str, str]
+    record: dict[str, str | None]
+    current_step: str | None = None
+
+    def apply(self, store: Any) -> None:
+        store.record_agent_provider_switch(
+            model=self.model, selected_accounts=self.selected_accounts,
+            record=self.record, current_step=self.current_step,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1316,6 +1353,10 @@ class AsyncDurableWritesMixin:
                 request_id=request_id, decision=decision, reason=reason
             )
         )
+
+    async def set_bash_cwd_async(self: ConversationStore, cwd: str) -> None:
+        """Persist the shell cwd on the durable writer; the session flock never blocks the loop."""
+        await self._commit_storage_command(_SetBashCwdCommand(cwd=cwd))
 
     async def append_pending_prompt_async(self: ConversationStore, text: str) -> Any:
         return await self._commit_storage_command(

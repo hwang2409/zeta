@@ -477,45 +477,49 @@ async def test_refresh_invalid_grant_pauses_session_without_retry_or_cursor_adva
         model="gpt-5.6-luna",
         provider=provider,
         minimum_interval=0,
-        retry_backoff_seconds=0,
     )
 
-    runner.before_eviction(1, 1)
-    await runner.drain()
+    try:
+        runner.before_eviction(1, 1)
+        await runner.drain()
 
-    assert calls == 1
-    assert runner.last_reconciled_seq == 0
-    assert runner.last_failure is None
-    assert not runner.failure_log_path.exists()
-    expected_notice = (
-        "automatic project-memory reconciliation paused: model gpt-5.6-luna "
-        f"uses provider {provider}, but {provider} is not logged in. Run "
-        f"`zeta accounts login {provider} <name>`, set `[memory] model` in settings.toml "
-        "to a model on a logged-in provider, or set `[memory] auto = false`. "
-        "Reconciliation will retry when this session next starts."
-    )
-    assert notices == [expected_notice]
-    diagnostics = runner.registry.root.parent / "logs" / "memory-reconciliation.jsonl"
-    records = diagnostics.read_text(encoding="utf-8").splitlines()
-    assert len(records) == 1
-    record = json.loads(records[0])
-    assert record == {
-        "timestamp": record["timestamp"],
-        "project_id": runner.project_id,
-        "session_id": SESSION,
-        "outcome": "paused",
-        "pause_code": "login_required",
-        "provider": provider,
-    }
+        assert calls == 1
+        assert runner.last_reconciled_seq == 0
+        assert runner.last_failure is None
+        assert not runner.failure_log_path.exists()
+        expected_notice = (
+            "automatic project-memory reconciliation paused: model gpt-5.6-luna "
+            f"uses provider {provider}, but {provider} is not logged in. Run "
+            f"`zeta accounts login {provider} <name>`, set `[memory] model` in settings.toml "
+            "to a model on a logged-in provider, or set `[memory] auto = false`. "
+            "Reconciliation resumes on its own after `zeta accounts login`; until then it "
+        "retries at most once per 60 s."
+        )
+        assert notices == [expected_notice]
+        diagnostics = runner.registry.root.parent / "logs" / "memory-reconciliation.jsonl"
+        records = diagnostics.read_text(encoding="utf-8").splitlines()
+        assert len(records) == 1
+        record = json.loads(records[0])
+        assert record == {
+            "timestamp": record["timestamp"],
+            "project_id": runner.project_id,
+            "session_id": SESSION,
+            "outcome": "paused",
+            "pause_code": "login_required",
+            "provider": provider,
+        }
 
-    runner.before_eviction(2, 2)
-    await runner.drain()
+        runner.before_eviction(2, 2)
+        await runner.drain()
 
-    assert calls == 1
-    assert runner.last_reconciled_seq == 0
-    assert len(notices) == 1
-    assert diagnostics.read_text(encoding="utf-8").splitlines() == records
-    assert not runner.position_path.exists()
+        # inside the login backoff the next trigger does not call the provider
+        assert calls == 1
+        assert runner.last_reconciled_seq == 0
+        assert len(notices) == 1
+        assert diagnostics.read_text(encoding="utf-8").splitlines() == records
+        assert not runner.position_path.exists()
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio
@@ -878,7 +882,7 @@ async def test_retry_of_terminal_receipt_held_behind_cursor_settles(
         assert [
             (item["seq_start"], item["seq_end"])
             for item in position["completed_ranges"]
-        ] == [(3, 3), (4, 4)]
+        ] == [(3, 4)]
         assert runner.last_failure is not None
         assert (runner.last_failure.seq_start, runner.last_failure.terminal) == (3, True)
     finally:
@@ -952,6 +956,71 @@ async def test_token_growth_position_is_durable_and_ignores_provider_usage(
     )
     assert replacement.state.transcript_tokens == position["transcript_tokens"]
     assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
+
+
+@pytest.mark.parametrize("hole", ["completed_past_backoff", "backoff_only"])
+@pytest.mark.asyncio
+async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
+    tmp_path: Path, hole: str
+) -> None:
+    calls: list[str] = []
+
+    def invoke(prompt: str, budget=None) -> str:
+        calls.append(prompt)
+        return _proposal(prompt)
+
+    def row(seq: int, text: str) -> str:
+        return json.dumps(
+            {"seq": seq, "id": f"m{seq}", "parent_id": f"m{seq - 1}", "type": "message",
+             "data": {"message": {"role": "user", "content": [{"type": "text", "text": text}]}}}
+        ) + "\n"
+
+    def append(line: str) -> None:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+
+    lines = [row(seq, f"long fact {seq} " + "x" * 400) for seq in range(1, 5)]
+    first_tokens = estimated_text_tokens(lines[0])
+    tokens = sum(estimated_text_tokens(line) for line in lines)
+    runner, _registry, _project_id, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, transcript_count=0, token_threshold=tokens,
+        minimum_interval=0, idle_seconds=86_400,
+    )
+    path = runner.session_dir / "conversation.jsonl"
+    for line in lines:
+        append(line)
+    # the rows in retry backoff hold the cursor at 0: 1 below completed 2-4, or all of 1-4
+    failed_end = 1 if hole == "completed_past_backoff" else 4
+    await asyncio.to_thread(
+        runner.state.record_failure, seq_start=1, seq_end=failed_end, validation_summary="held",
+        reason="test", usage={}, retry_backoff_seconds=10**6, now=runner._retry_clock(),
+        occurred_at="2026-12-07T00:00:00+00:00",
+        end_offset=len("".join(lines[:failed_end]).encode()),
+        end_tokens=first_tokens if failed_end == 1 else tokens,
+    )
+    if hole == "completed_past_backoff":
+        await asyncio.to_thread(
+            runner.state.record_success, seq_start=2, seq_end=4, reason="test",
+            end_offset=path.stat().st_size, end_tokens=tokens,
+        )
+    try:
+        for seq in (5, 6):
+            append(row(seq, f"short {seq}"))
+            runner.activity(seq)
+            await await_or_fail(runner.drain(), what=f"drain after row {seq}")
+        assert calls == [], "rows past the covered rows 1-4 stay below the token threshold"
+
+        append(row(7, "long fact 7 " + "x" * (4 * tokens)))
+        runner.activity(7)
+        await await_or_fail(runner.drain(), what="drain after threshold row")
+        assert len(calls) == 1 and '"seq": 5' in calls[0] and '"seq": 7' in calls[0]
+        ledger = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        assert ledger["seq"] == 0
+        assert [(r["seq_start"], r["seq_end"]) for r in ledger["completed_ranges"]] == (
+            [(2, 7)] if hole == "completed_past_backoff" else [(5, 7)]
+        )
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio
@@ -2513,7 +2582,7 @@ async def test_backlog_chunk_reads_forward_from_its_resume_position(
             ] == [(2, 2)]
             assert [
                 (item["seq_start"], item["seq_end"]) for item in position["completed_ranges"]
-            ] == [(seq, seq) for seq in range(3, rows_total + 1)]
+            ] == [(3, rows_total)]
             assert position["completed_ranges"][-1]["end_offset"] == fresh_bytes
             assert position["completed_ranges"][-1]["end_tokens"] == fresh_tokens
         else:

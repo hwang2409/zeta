@@ -82,7 +82,13 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
-from tests.support.processes import open_pty, read_pty_until, reap_process
+from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
+    open_pty,
+    read_pty_until,
+    reap_process,
+    wait_ready,
+)
 from tests.support.tui_render import render_full_screen as _render_full_screen
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from zeta.accounts import (
@@ -339,7 +345,7 @@ def _capture_until(
     marker: str,
     cleanup: Callable[[], None],
 ) -> str:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while True:
         capture = _capture_pane(socket, session)
         if marker in capture:
@@ -1794,7 +1800,10 @@ def _notification_payloads() -> dict[str, dict[str, object]]:
 
 
 def test_task_safety_kill_renders_cause() -> None:
-    cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    cause = (
+        "task task-safety (watch ci) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
@@ -7640,7 +7649,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "output_tokens_this_session: 50\ncontext:\n  window: 120 / 1050000\n"
         "  fill: [--------------------] 0%\ncompaction_history:\n  none\n"
         "context_files: /repo/AGENTS.md\n"
-        "hooks: stop: true\nautomatic_memory_failure: none\n"
+        "hooks: stop: true\nautomatic_memory: off\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
         "relay authority: information\n"
         "\0overlay-rule\0\n"
@@ -14408,7 +14417,10 @@ async def test_unhandled_loop_exception_shows_ui_error_without_leaking_secret(
                 break
         await asyncio.sleep(0.01)
     assert len(records) == 1
-    assert "sk-test-SECRET123" in json.loads(records[0])["traceback"]
+    record = json.loads(records[0])
+    assert "sk-test-SECRET123" in record["traceback"]
+    assert record["session_id"] == app.loop.store.session_id
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", record["time"]), record
     assert os.stat(log_path).st_mode & 0o777 == 0o600
     assert os.stat(log_path.parent).st_mode & 0o777 == 0o700
     await app.close()
@@ -16341,32 +16353,37 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
-    manager = SessionManager(home)
-    opened = await asyncio.to_thread(
-        manager.create, provider="codex", model="offline", cwd=tmp_path
-    )
-    account_context = await asyncio.to_thread(
-        SessionAccountContext.load, home, manager, opened.metadata
-    )
-    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
-    loop.account_context = account_context
-    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-    app._presenter.print_unit = lambda _renderable: None
     try:
-        result = await app._slash_commands.dispatch_async(
-            app, "/accounts login anthropic work"
+        # the holder bootstraps the fresh home; the test writer must not race its lease
+        wait_ready(ready, what="provider login lock holder")
+        manager = SessionManager(home)
+        opened = await asyncio.to_thread(
+            manager.create, provider="codex", model="offline", cwd=tmp_path
         )
+        account_context = await asyncio.to_thread(
+            SessionAccountContext.load, home, manager, opened.metadata
+        )
+        loop = AgentLoop(
+            FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()
+        )
+        loop.account_context = account_context
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
+        app._presenter.print_unit = lambda _renderable: None
+        try:
+            result = await app._slash_commands.dispatch_async(
+                app, "/accounts login anthropic work"
+            )
 
-        assert result == (
-            "login failed: a login for this provider is already in progress; "
-            "close the other login and retry"
-        )
+            assert result == (
+                "login failed: a login for this provider is already in progress; "
+                "close the other login and retry"
+            )
+        finally:
+            await app.close()
+            opened.store.close()
     finally:
         release.set()
         holder.join(timeout=10)
-        await app.close()
-        opened.store.close()
     assert holder.exitcode == 0
 
 
@@ -16663,12 +16680,13 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
         child_session_path="p" * 200,
         description="d" * 120,
         status="completed",
-        text="x" * 256,
+        # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+        text="界" * 256,
         report={
             "status": "done",
             "verdict": "pass",
             "head_sha": "a" * 40,
-            "summary": "x" * 256,
+            "summary": "界" * 256,
             "pr_number": 1_111_111_111,
         },
     )

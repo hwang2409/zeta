@@ -5,11 +5,12 @@ usage() {
     cat <<'USAGE'
 usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
 
-Run focused tests from this worktree with an import check and write a record
-under ${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH,
-select each test file the branch changed (since the origin/main merge base,
-uncommitted, or untracked), run each alone, then all together. Explicit
-TEST_PATHs replace that selection and must exist.
+Sync this worktree's .venv (uv sync --locked), run focused tests with its
+python after an import check, and write a record under
+${ZETA_TEST_RECORD_DIR:-~/.zeta/scratch/test-runs}. With no TEST_PATH, select
+each test file under tests/ or src/**/tests/ that the branch changed (since the
+origin/main merge base, uncommitted, or untracked), run each alone, then all
+together. Explicit TEST_PATHs replace that selection and must exist.
 
 Every run writes a JSON plan next to the record (RECORD minus .txt plus
 .plan.json): {"head", "dirty", "dirty_tree_digest", "status",
@@ -20,9 +21,10 @@ Every run writes a JSON plan next to the record (RECORD minus .txt plus
 
 exit codes:
   0  tests passed, or nothing changed
-  2  refused: wrong zeta import, bad option, or a missing explicit path
+  1  tests failed: pytest exited nonzero (the record keeps "pytest exit N")
+  2  refused: run from the main checkout, uv sync failed, wrong zeta import,
+     bad option, or a missing explicit path
   3  no behavioral target selected: non-test files changed, no test changed
-  *  pytest's exit code
 USAGE
 }
 
@@ -83,9 +85,11 @@ isolated() (
     trap 'exit 1' HUP INT TERM
     # TMPDIR here makes pytest's basetemp die with the trap; /tmp keeps AF_UNIX paths short.
     export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux" TMPDIR="$scratch/tmp"
+    # What `uv run` set: tests that spawn a bare `python` must get this venv.
+    export VIRTUAL_ENV="$root/.venv" PATH="$root/.venv/bin:$PATH"
     unset TMUX TMUX_PANE
     mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" "$TMPDIR" || exit $?
-    # Isolated stdlib only: validate before uv can import project or plugin code.
+    # Isolated stdlib only: validate before the venv can import project or plugin code.
     python3 -I -S - <<'PY' || exit $?
 import os
 import pwd
@@ -99,7 +103,15 @@ PY
     "$@"
 )
 
-imported=$(isolated uv run python -c 'import zeta; print(zeta.__file__)')
+# The main checkout's venv can be the editable install every live zeta session imports.
+[ "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" != "$(cd "$root" && pwd -P)/.git" ] ||
+    { echo "test-pr: refusing: $root is the main checkout; run from a worktree under .worktrees/ so uv sync cannot rewrite the shared venv" >&2; exit 2; }
+# Sync under the real HOME: isolation hides uv's cache and managed Pythons.
+env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT uv sync --locked --quiet ||
+    { echo "test-pr: refusing: uv sync --locked failed (is uv.lock out of date with pyproject.toml?)" >&2; exit 2; }
+python="$root/.venv/bin/python"
+imported=$(isolated "$python" -c 'import zeta; print(zeta.__file__)') ||
+    { echo "test-pr: refusing: cannot import zeta with $python" >&2; exit 2; }
 source=$(cd "$root/src" && pwd -P)
 case "$(realpath "$imported")" in
     "$source"/*) ;;
@@ -112,11 +124,11 @@ esac
 head=$(git rev-parse HEAD)
 dirty_files=$( {
     git diff HEAD --name-only
-    git ls-files --others --exclude-standard -- tests
+    git ls-files --others --exclude-standard -- tests src
 } )
 dirty_digest=$( {
     git diff HEAD
-    git ls-files --others --exclude-standard -- tests | while IFS= read -r file; do
+    git ls-files --others --exclude-standard -- tests src | while IFS= read -r file; do
         printf '\n--- %s ---\n' "$file"
         cat "$file"
     done
@@ -131,9 +143,9 @@ else
     planned=$( {
         git diff --diff-filter=ACMRTUXB --name-only "$base" | reason "changed since origin/main merge base"
         git diff --diff-filter=ACMRTUXB --name-only | reason "uncommitted change"
-        git ls-files --others --exclude-standard -- tests | reason "untracked test file"
-    } | awk -F "$tab" '$1 ~ "^tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
-    # Untracked files outside tests/ are scratch, not a branch change.
+        git ls-files --others --exclude-standard -- tests src | reason "untracked test file"
+    } | awk -F "$tab" '$1 ~ "^(src/.+/)?tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
+    # Untracked non-test files are scratch, not a branch change.
     non_test_changes=$(git diff --name-only "$base" | grep -v '^tests/' || true)
 fi
 targets=$(printf '%s\n' "$planned" | cut -f1 | sed '/^$/d')
@@ -198,18 +210,17 @@ run() (
     } 2>&1 | tee -a "$record" "$capture/output" || tee_status=$?
     if ! IFS= read -r status <"$capture/status" || [ "$tee_status" -ne 0 ]; then
         echo "test-pr: incomplete capture: $label" >&2
-        [ "${status:-0}" -eq 0 ] || exit "$status"
         exit 1
     fi
     {
         printf '\nrun: %s\ncounts: ' "$label"
         grep -Eo '[0-9]+ (passed|failed|skipped|xfailed|xpassed|error|errors)' "$capture/output" |
             awk '{printf "%s ", $0} END {if (!NR) printf "not reported"; print ""}'
-        printf 'exit code: %s\n' "$status"
+        printf 'pytest exit %s\n' "$status"
     } >>"$record"
     if [ "$status" -ne 0 ]; then
-        echo "test-pr: failed: $label (exit $status)" >&2
-        exit "$status"
+        echo "test-pr: failed: $label (pytest exit $status)" >&2
+        exit 1
     fi
 )
 
@@ -221,11 +232,11 @@ done <<EOF
 $targets
 EOF
 if [ "$#" -eq 1 ]; then
-    run "file $1 (all changed tests)" uv run pytest -q "$1"
+    run "file $1 (all changed tests)" "$python" -m pytest -q "$1"
 else
     for target do
-        run "file $target" uv run pytest -q "$target"
+        run "file $target" "$python" -m pytest -q "$target"
     done
-    run "all changed tests" uv run pytest -q "$@"
+    run "all changed tests" "$python" -m pytest -q "$@"
 fi
 echo "test-pr: passed"

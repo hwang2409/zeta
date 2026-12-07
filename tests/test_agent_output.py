@@ -18,7 +18,11 @@ from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
-from tests.support.processes import owned_child_process
+from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
+    owned_child_process,
+    wait_ready,
+)
 from zeta.agent.adoption import adopt_agent_children
 from zeta.agent.receipt import (
     build_agent_receipt,
@@ -1717,8 +1721,10 @@ def _create_nested_child_in_process(
             Message(MessageRole.ASSISTANT, [TextContent("cross-process answer")])
         )
         ready.send("ready")
-        if not ready.poll(10):
-            raise TimeoutError("parent did not close the child process within 10 seconds")
+        if not ready.poll(SPAWN_DEADLINE_SECONDS):
+            raise TimeoutError(
+                f"parent did not close the child process within {SPAWN_DEADLINE_SECONDS}s"
+            )
         ready.recv()
     finally:
         grandchild.close()
@@ -1758,9 +1764,7 @@ async def test_resident_root_discovers_descendant_created_by_second_process(
                 FakeBackend([]), root, max_turns=1, skill_catalog=SkillCatalog.empty()
             )).close
         )
-        ready = await asyncio.to_thread(parent_pipe.poll, 10)
-        if not ready:
-            pytest.fail("child process did not become ready within 10 seconds")
+        await asyncio.to_thread(wait_ready, parent_pipe, what="nested child process")
         assert parent_pipe.recv() == "ready"
         status = await loop.tool_registry.execute(
             ToolCall("process-status", "agent_status", {"handle": "root:1:1"})

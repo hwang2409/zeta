@@ -26,12 +26,14 @@ from .receipt_constructors import (
     _assistant_receipt,
     _collapsed_assistant_receipt,
     _generic_result_receipt,
+    _is_plain_assistant_text,
     _notification_receipt_from_fields,
     _one_line,
     _semantic_result_receipt,
     _structured_result_receipt,
     _tool_call_receipt,
     reasoning_marker,
+    receipt_metadata,
 )
 from .receipt_constructors import (
     RECEIPT_KIND_METADATA as RECEIPT_KIND_METADATA,
@@ -47,7 +49,7 @@ BASH_CALL_TAIL = 20
 NOTIFICATION_TAIL = 3
 RECALL_DEFAULT_MAX_CHARS = 8_000
 RECALL_HARD_MAX_CHARS = 20_000
-RECALL_NO_RANGE_MATCH = "No compacted messages in that range on the active branch."
+RECALL_NO_RANGE_MATCH = "No messages in that range on the active branch."
 RECALL_NO_QUERY_MATCH = "No matching compacted messages on the active branch."
 _REDERIVABLE_TOOLS = frozenset(
     {
@@ -82,15 +84,21 @@ class EvictionResult:
     source_seqs: tuple[int, ...] = field(default=(), compare=False)
 
 
-def normalize_evicted_tool_result(message: Message) -> Message:
-    """Drop legacy display-only copies from a persisted eviction receipt."""
-    result = message.tool_result
-    if (
-        result is None
-        or not message.metadata.get("context_evicted")
-        or "eviction_content_digest" not in message.metadata
-    ):
+def normalize_evicted_receipt(message: Message) -> Message:
+    """Drop provider replay data and legacy display-only copies from a persisted receipt."""
+    if not message.metadata.get("context_evicted"):
         return message
+    metadata = receipt_metadata(message.metadata)
+    result = message.tool_result
+    if result is None or "eviction_content_digest" not in metadata:
+        if len(metadata) == len(message.metadata):
+            return message
+        return Message(
+            message.role,
+            list(message.content),
+            tool_result=result,
+            metadata=metadata,
+        )
     return Message(
         message.role,
         tool_result=ToolResult(
@@ -100,7 +108,7 @@ def normalize_evicted_tool_result(message: Message) -> Message:
             content_blocks=result.content_blocks,
             is_canceled=result.is_canceled,
         ),
-        metadata=message.metadata,
+        metadata=metadata,
     )
 
 
@@ -286,13 +294,7 @@ def _evict_deterministic(
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
-        if (
-            not eligibility.allows(seq)
-            or message.role is not MessageRole.ASSISTANT
-            or message.tool_result is not None
-            or any(isinstance(block, ToolUseContent) for block in message.content)
-            or message.metadata.get("context_evicted")
-        ):
+        if not eligibility.allows(seq) or not _is_plain_assistant_text(message):
             continue
         replace(index, _assistant_receipt(seq, "assistant text"))
         if target_reached():
@@ -632,7 +634,7 @@ def recall_history(
     offset: int = 0,
     max_chars: int = RECALL_DEFAULT_MAX_CHARS,
 ) -> str:
-    """Read exact hidden messages from the active branch without mutation."""
+    """Read exact branch messages by seq range, or search hidden ones, without mutation."""
 
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("max_chars must be a positive integer")
@@ -657,7 +659,15 @@ def recall_history(
             raise ValueError("seq_start and seq_end must be provided together")
         if seq_start < 1 or seq_end < seq_start:
             raise ValueError("invalid sequence range")
-        selected = [entry for entry in hidden if seq_start <= entry.seq <= seq_end]
+        # An exact range is a read, not a search: truncation notes name seqs
+        # that are still visible, so every message row on the branch counts.
+        hidden_seqs = {entry.seq for entry in hidden}
+        selected = [
+            entry
+            for entry in branch
+            if seq_start <= entry.seq <= seq_end
+            and (entry.type == "message" or entry.seq in hidden_seqs)
+        ]
         if not selected:
             return RECALL_NO_RANGE_MATCH
         return _render_range(

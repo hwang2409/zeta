@@ -195,7 +195,7 @@ async def _unset_child_snapshot(
                 if entry.type in {"message", "notification"}
                 for row in _history_entry_rows(entry, {}, fidelity=True)
             ]
-            assert "0 tool calls · offline" in rendered
+            assert "2 tool calls · offline" in rendered
             assert "nested child" not in rendered
             completion, = (row["notification"] for row in serve_rows if "notification" in row)
             receipt, = (row["tool_result"] for row in serve_rows if row.get("tool_result"))
@@ -306,11 +306,11 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
             "current_step": "turn 6: thinking",
             "depth": 1,
             "description": "unset child",
-            "final_result": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
+            "final_result": "settled final · 6 turns · <ELAPSED> · 2 tool calls · error=false · canceled=false",
             "final_result_is_receipt": True,
             "model": "offline",
             "state": "completed",
-            "tool_calls": 0,
+            "tool_calls": 2,
             "turns_used": 6,
         },
         "marker": False,
@@ -331,7 +331,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
         "messages_sha256": "9eb3d26667b4ca6808272241a4a6b15acb8f7094b64e71af71b338b376b690fe",
         "notice_count": 0,
         "result": {
-            "content": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
+            "content": "settled final · 6 turns · <ELAPSED> · 2 tool calls · error=false · canceled=false",
             "is_error": False,
             "structured": {
                 "agent_type": "unset",
@@ -340,20 +340,21 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
                 "turns_used": 6,
             },
         },
-        "serve_sha256": "454db972e1cde533c387dc10cfc754a9f3f963ee12103ccc9d06e8536fd515dd",
+        "serve_sha256": "61ce7f17e74b9c6febb4a1e4d15f21fecf264405d33a3c93c62175290532554c",
         "status": {
             "agent_type": "unset",
             "current_step": "turn 6: thinking",
             "depth": 1,
             "description": "unset child",
-            "final_result": "settled final · 6 turns · <ELAPSED> · 0 tool calls · error=false · canceled=false",
+            "final_result": "settled final · 6 turns · <ELAPSED> · 2 tool calls · error=false · canceled=false",
             "handle": "root:1",
+            "model": "offline",
             "seconds_since_progress": None,
             "state": "completed",
-            "tool_calls": 0,
+            "tool_calls": 2,
             "turns_used": 6,
         },
         # The receipt retains model identity without the display-only nested mirror.
-        "tui_sha256": "5d7b3f8e225e6e87b6f1131a8770de91f537b8b0356296f867f5a8edfaab5bcc",
+        "tui_sha256": "c48b53ac503852515fccffc413d420d1d0a1763964fde578f1cf0ea10fb2d681",
     }
     assert snapshot == expected

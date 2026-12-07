@@ -790,7 +790,7 @@ async def test_pressure_eviction_keeps_a_held_reply_for_a_rejoin_before_its_row(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The evicted stream's rows still install, so its held reply must outlive the eviction."""
-    monkeypatch.setattr("zeta.server.session_replay.REPLAY_SCOPE_MAX_BYTES", 4096)
+    monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_BYTES", 4096)
     gates = Gates()
     big = StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="x" * 8192)
     # a truncated reply keeps the provider stream open; its failed row installs at the end

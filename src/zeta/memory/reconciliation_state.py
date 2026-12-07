@@ -111,7 +111,7 @@ class ReconciliationWork:
 
 @dataclass(frozen=True, slots=True)
 class TerminalReceipt:
-    """A content-free terminal failure receipt available for explicit retry."""
+    """A content-free terminal receipt available for explicit retry."""
 
     key: str
     seq_start: int
@@ -119,6 +119,8 @@ class TerminalReceipt:
     attempt_count: int
     validation_summary: str
     occurred_at: str
+    # estimated provider calls to extract a resume-window skip; None for a failure
+    skipped_calls: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +244,20 @@ class ReconciliationState:
     @property
     def transcript_tokens(self) -> int:
         return int(self._value["transcript_tokens"])
+
+    @property
+    def covered_tokens(self) -> int:
+        """Return the highest token position a completed or retry-scheduled range reaches."""
+        return max(
+            (
+                self.transcript_tokens,
+                *(
+                    int(item.get("end_tokens", 0))
+                    for name in ("pending_failures", "completed_ranges")
+                    for item in self._value[name]
+                ),
+            )
+        )
 
     @property
     def early_trigger_seq(self) -> int:
@@ -463,6 +479,68 @@ class ReconciliationState:
             },
         )
 
+    def record_stall(self, *, stall_code: str, detail: str, occurred_at: str) -> None:
+        """Publish one content-free health row for a stalled or held worker."""
+        write_stream_diagnostic(
+            self.diagnostics_path,
+            {
+                "timestamp": occurred_at,
+                "project_id": self.project_id,
+                "session_id": self.session_id,
+                "outcome": "stalled",
+                "stall_code": stall_code,
+                "detail": detail,
+            },
+        )
+
+    def record_skip(
+        self,
+        *,
+        seq_start: int,
+        seq_end: int,
+        end_offset: int,
+        end_tokens: int,
+        summary: str,
+        estimated_calls: int,
+        occurred_at: str,
+    ) -> None:
+        """Close a range without extraction and keep a terminal receipt that names it."""
+        self._value["pending_failures"] = [
+            item for item in self._value["pending_failures"] if int(item["seq_start"]) > seq_end
+        ]
+        self._value["completed_ranges"] = [
+            item for item in self._value["completed_ranges"] if int(item["seq_end"]) > seq_end
+        ]
+        record = {
+            "key": self.reconciliation_key(seq_start, seq_end),
+            "seq_start": seq_start,
+            "seq_end": seq_end,
+            "attempt_count": 0,
+            "validation_summary": self._sanitize_summary(summary),
+            "retry_after": None,
+            "reason": "resume-window",
+            "estimated_calls": estimated_calls,
+            "usage": {},
+            "end_offset": end_offset,
+            "end_tokens": end_tokens,
+            "occurred_at": occurred_at,
+        }
+        self._value["terminal_receipts"].append(record)
+        self._archive_old_receipts()
+        self._complete_unit(record)
+        self._publish("resume-window")
+        write_stream_diagnostic(
+            self.diagnostics_path,
+            {
+                "timestamp": occurred_at,
+                "project_id": self.project_id,
+                "session_id": self.session_id,
+                "seq_start": seq_start,
+                "seq_end": seq_end,
+                "outcome": "skipped",
+            },
+        )
+
     def record_retry_outcomes(
         self,
         key: str,
@@ -635,6 +713,32 @@ class ReconciliationState:
             result.append((cursor, end))
         return tuple(result)
 
+    def covered_ranges(self) -> list[tuple[int, int]]:
+        """Return sorted ranges above the cursor that a completed range or receipt closes."""
+        covered = [
+            (int(item["seq_start"]), int(item["seq_end"]))
+            for name in ("completed_ranges", "terminal_receipts")
+            for item in self._value[name]
+        ]
+        covered.extend(
+            (int(item["seq_start"]), int(item["seq_end"]))
+            for item in self._archived_receipts
+        )
+        return sorted(item for item in covered if item[1] > self.seq)
+
+    def unreconciled_rows(self, latest: int) -> int:
+        """Count rows up to `latest` that no completed range or receipt covers."""
+        rows = 0
+        cursor = self.seq + 1
+        for left, right in self.covered_ranges():
+            if right < cursor:
+                continue
+            if left > latest:
+                break
+            rows += max(0, left - cursor)
+            cursor = right + 1
+        return rows + max(0, latest - cursor + 1)
+
     def position_before(self, start: int) -> tuple[int, int, int]:
         """Return the recorded `(seq, end_offset, end_tokens)` nearest below `start`."""
         best = (self.seq, self.transcript_bytes, self.transcript_tokens)
@@ -649,14 +753,25 @@ class ReconciliationState:
 
     def _complete_unit(self, item: Mapping[str, Any]) -> None:
         start, end = int(item["seq_start"]), int(item["seq_end"])
-        completed = self._value["completed_ranges"]
-        # an explicit retry of a terminal receipt can complete a unit already held here.
-        if end <= self.seq or any(
-            int(value["seq_start"]) <= start and end <= int(value["seq_end"])
-            for value in completed
-        ):
+        if end <= self.seq:
             return
-        completed.append(dict(item))
+        # merge with every overlapping or adjacent range: one record per gap bounds the ledger.
+        touching: list[Mapping[str, Any]] = []
+        kept: list[Mapping[str, Any]] = []
+        for value in self._value["completed_ranges"]:
+            left, right = int(value["seq_start"]), int(value["seq_end"])
+            (kept if right + 1 < start or end + 1 < left else touching).append(value)
+        group = [*touching, item]
+        last = max(group, key=lambda value: int(value["seq_end"]))
+        kept.append(
+            {
+                "seq_start": min(int(value["seq_start"]) for value in group),
+                "seq_end": int(last["seq_end"]),
+                "end_offset": int(last.get("end_offset", 0)),
+                "end_tokens": int(last.get("end_tokens", 0)),
+            }
+        )
+        self._value["completed_ranges"] = kept
         self._collapse_ranges()
 
     def _collapse_ranges(self) -> None:
@@ -1296,4 +1411,7 @@ class ReconciliationState:
             attempt_count=int(value["attempt_count"]),
             validation_summary=str(value["validation_summary"]),
             occurred_at=str(value["occurred_at"]),
+            skipped_calls=(
+                int(value["estimated_calls"]) if value.get("reason") == "resume-window" else None
+            ),
         )

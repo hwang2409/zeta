@@ -545,7 +545,7 @@ class SlashStatus:
     compaction_history: tuple[CompactionSummary, ...] = ()
     model_window: int | None = None
     mcp_summary: str = "mcp: 0 mounted, 0 failed"
-    automatic_memory_failure: str | None = None
+    automatic_memory: str = "off"
     transcript_index_failure: str | None = None
     project_context_health: str | None = None
     relay_status: str | None = None
@@ -806,7 +806,7 @@ def _format_status(status: SlashStatus) -> str:
         [
             "context_files: " + (", ".join(status.context_files) or "none"),
             "hooks: " + (", ".join(status.hooks) or "none"),
-            "automatic_memory_failure: " + (status.automatic_memory_failure or "none"),
+            "automatic_memory: " + status.automatic_memory,
             "transcript_index_failure: " + (status.transcript_index_failure or "none"),
             f"project_context_health: {status.project_context_health or 'healthy'}",
         ]

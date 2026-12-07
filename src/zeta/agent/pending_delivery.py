@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import re
 import time
@@ -69,7 +70,8 @@ if TYPE_CHECKING:
     from ..core.store._client_delivery import ClientSteeringClaim
     from .background_owner import BackgroundAgentOwner
 
-AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 1.0
+# Off-loop wait for the child store lock; one child fsync took 1.1 s on a loaded host.
+AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 10.0
 SHUTDOWN_DELIVERY_TIMEOUT_SECONDS = 1.0
 _PREVIEW_WHITESPACE = re.compile(r"\s+")
 _LOGGER = logging.getLogger(__name__)
@@ -173,6 +175,7 @@ class StepDeliveryFlow:
         self._stalled_had_wake_source = False
         self._initialized = False
         self.question_settlement = False
+        self._tool_reserve: tuple[list[Mapping[str, Any]], int] | None = None
 
     async def initialize(self) -> None:
         """Warm the isolated writer before this flow accepts timed input."""
@@ -184,6 +187,22 @@ class StepDeliveryFlow:
             if not self._initialized:
                 await self.store.warm_step_delivery_writer()
                 self._initialized = True
+
+    async def reserved_tool_tokens(
+        self, tool_schemas: Sequence[Mapping[str, Any]]
+    ) -> int:
+        """Return the context budget the request's tool schemas take."""
+
+        assembler = self._context_assembler
+        if assembler is None:
+            return 0
+        cached = self._tool_reserve
+        if cached is not None and cached[0] == list(tool_schemas):
+            return cached[1]
+        tokens = await asyncio.to_thread(assembler.estimate_tool_schemas, tool_schemas)
+        # a copy: registry schemas are edited in place, which would hide a change
+        self._tool_reserve = (copy.deepcopy(list(tool_schemas)), tokens)
+        return tokens
 
     async def produce(self, item: DeliveryInput, /) -> ProducerResult:
         source = validate_delivery_input(item)
@@ -300,14 +319,12 @@ class StepDeliveryFlow:
             staged = await self._stage_new_request(cause, assembler, notification_context, prefer_question_answer)
         if assembler is None:
             return self._compose(staged, assembled, steering)
-        tool_tokens = await asyncio.to_thread(
-            assembler.estimate_tool_schemas, tool_schemas
-        )
+        tool_tokens = await self.reserved_tool_tokens(tool_schemas)
         prepared = await self._prepare_budgeted(
             staged,
             assembled,
             steering,
-            max(0, assembler.estimator_token_budget - tool_tokens),
+            tool_tokens,
             notification_context,
             prefer_question_answer,
         )
@@ -362,12 +379,13 @@ class StepDeliveryFlow:
         staged: StagedDelivery,
         assembled: Sequence[Message],
         steering: ClientSteeringClaim | None,
-        budget: int,
+        tool_tokens: int,
         notification_context: Message | None,
         prefer_question_answer: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
+        budget = max(0, assembler.estimator_token_budget - tool_tokens)
         context = self._without_staged(assembled, staged)
         context_tokens, prompt_tokens, steering_tokens = await asyncio.gather(
             asyncio.to_thread(assembler.estimate_messages, context),
@@ -390,7 +408,9 @@ class StepDeliveryFlow:
                 notification_context,
                 prefer_question_answer,
             )
-        context = await self._reserved_context(prompt_tokens + steering_tokens)
+        context = await self._reserved_context(
+            tool_tokens + prompt_tokens + steering_tokens
+        )
         context = self._without_staged(context, staged)
         context_tokens = await asyncio.to_thread(assembler.estimate_messages, context)
         if context_tokens + prompt_tokens + steering_tokens <= budget:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext, account_provider
-from ..accounts.home import AccountHomes
+from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -32,6 +33,7 @@ from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
 from ..protocol.types import CompletionBackend, StreamEvent
 from ..providers.completion import CompletionRetryBudget
+from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer
@@ -64,6 +66,17 @@ def _runtime_prompt(context: ProjectContext) -> RuntimePrompt:
             "digest": context.memory_digest,
         }
     return RuntimePrompt(context.system_prompt, components)
+
+
+def _memory_off_reason(*, attention_fork: bool, memory_auto: bool, has_project: bool) -> str | None:
+    """Return the /status automatic_memory text when no reconciler runs, or None when one does."""
+    if attention_fork:
+        return "unavailable: attention forks do not reconcile memory"
+    if not memory_auto:
+        return "off"
+    if not has_project:
+        return "unavailable: session has no project"
+    return None
 
 
 @dataclass(slots=True)
@@ -247,12 +260,12 @@ def compose_runtime(
             tool_policy = tool_policy.narrowed_by(ATTENTION_FORK_POLICY)
         hooks_restricted = tool_policy.restricted
         project_registry = manager.project_registry
-        memory_enabled = (
-            attention_fork is None
-            and config.memory_auto
-            and metadata.project_id is not None
-            and project_registry is not None
+        memory_off = _memory_off_reason(
+            attention_fork=attention_fork is not None,
+            memory_auto=config.memory_auto,
+            has_project=metadata.project_id is not None and project_registry is not None,
         )
+        memory_enabled = memory_off is None
         memory_account = None
         if memory_enabled:
             memory_provider = provider_for_model(config.memory_model)
@@ -396,6 +409,8 @@ def compose_runtime(
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
         memory_reconciler = None
+        if memory_off is not None:
+            loop.automatic_memory_off = memory_off
         if memory_enabled:
             memory_backend: CompletionBackend | None = None
             memory_backend_lock = asyncio.Lock()
@@ -441,6 +456,14 @@ def compose_runtime(
                 ),
                 notice=memory_notice,
                 storage_lease=memory_storage_lease,
+                credential_generation=(
+                    functools.partial(
+                        credential_fingerprint,
+                        AccountHome(account_context.store).credentials(memory_provider, memory_account),
+                    )
+                    if memory_account is not None
+                    else lambda: None
+                ),
             )
             loop.memory_reconciler = memory_reconciler
             loop.context_assembler.on_before_eviction = (

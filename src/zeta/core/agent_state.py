@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
-from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.child_lifecycle import resolve_recorded_child_model, valid_provider_switch
 from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall
 from ..storage_format import (
@@ -90,6 +90,13 @@ def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
             raise ValueError("invalid provider retry step")
 
 
+def _validate_provider_switch(lifecycle: dict[str, Any]) -> None:
+    if "provider_switch" not in lifecycle:
+        return
+    if not valid_provider_switch(lifecycle["provider_switch"]):
+        raise ValueError("invalid provider switch")
+
+
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
     if replacement_step is not None and lifecycle.get("suspension_reason") == "provider_unavailable":
         lifecycle["current_step"] = replacement_step
@@ -150,6 +157,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
             raise ValueError("invalid child suspension")
         datetime.fromisoformat(suspended_at)
     _validate_provider_retry(lifecycle)
+    _validate_provider_switch(lifecycle)
     blocked = lifecycle.get("recovery_blocked")
     if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
         raise ValueError("invalid child recovery reason")
@@ -505,7 +513,7 @@ class AgentStateMixin:
         """Reserve the next child-agent directory number; the next state write persists it."""
 
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             candidate = self._agent_counter + 1
             with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
                 # The directory is the reservation, so the counter need not be durable yet.
@@ -549,7 +557,7 @@ class AgentStateMixin:
             validate_child_resume(resume)
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             marker = {
                 "tool_call": tool_call.to_dict(),
                 "child_session_path": child_session_path,
@@ -588,7 +596,7 @@ class AgentStateMixin:
 
     def checkpoint_external_child(self, run_id: str, checkpoint: dict[str, Any]) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(run_id)
             if marker is None or "harness" not in marker.get("resume", {}):
                 raise ValueError("external child is no longer registered")
@@ -605,7 +613,7 @@ class AgentStateMixin:
 
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is None:
                 raise KeyError(marker_key)
@@ -615,6 +623,29 @@ class AgentStateMixin:
                     raise ValueError("child accounts are already pinned")
                 return
             candidate = {**descriptor, "account_pins": "selected", "selected_accounts": pins}
+            validate_child_resume(candidate)
+            self._child_markers.put(marker_key, {**marker, "resume": candidate})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
+    def switch_child_model(
+        self, marker_key: str, *, expected: tuple[str, str], provider: str, model: str, pins: dict[str, str],
+    ) -> None:
+        """Move a recoverable marker to its provider-switch target; the one post-spawn model change."""
+        with self._append_lock():
+            self._load_session_state_file()
+            marker = self._child_markers.get(marker_key)
+            if marker is None:
+                raise KeyError(marker_key)
+            descriptor = marker["resume"]
+            current = (descriptor["provider"], descriptor["model"])
+            if current == (provider, model) and descriptor["selected_accounts"] == pins:
+                return  # a replay of the committed switch
+            if current != expected:
+                raise ValueError("child model changed before the provider switch")
+            candidate = {
+                **descriptor, "provider": provider, "model": model,
+                "account_pins": "selected", "selected_accounts": pins,
+            }
             validate_child_resume(candidate)
             self._child_markers.put(marker_key, {**marker, "resume": candidate})
             self._write_session_state(self.bash_cwd, self._todo_items)
@@ -633,14 +664,14 @@ class AgentStateMixin:
 
     def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is not None and "resume" in marker and turns > marker["turns_used"]:
                 self._child_markers.put(marker_key, {**marker, "turns_used": turns})
                 self._write_session_state(self.bash_cwd, self._todo_items)
 
     def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
-        self._load_session_state()
+        self._load_session_state_file()
         if not self._child_markers.delete(marker_key):
             return False
         self._write_session_state(self.bash_cwd, self._todo_items)
@@ -665,7 +696,7 @@ class AgentStateMixin:
             raise ValueError("parent tool call id must be nonempty")
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             self._agent_parent = {"tool_call_id": parent_tool_call_id}
             self._agent_parent.update(_agent_type_metadata(agent_type))
             self._agent_canceled = None
@@ -676,7 +707,7 @@ class AgentStateMixin:
 
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             if self._agent_parent is None:
                 return
             if "agent_type" in self._agent_parent:
@@ -788,6 +819,7 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
+        provider_switch: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
 
@@ -826,6 +858,7 @@ class AgentStateMixin:
                     if selected_accounts
                     else {}
                 ),
+                **({"provider_switch": provider_switch} if provider_switch is not None else {}),
             }
             self._write_agent_lifecycle()
 
@@ -840,6 +873,28 @@ class AgentStateMixin:
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             if publish_start is not None:
                 publish_start(lifecycle)
+            post_child_progress(self, lifecycle)
+
+    def record_agent_provider_switch(
+        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None],
+        current_step: str | None = None,
+    ) -> None:
+        """Durably record this child's provider switch, then publish its row."""
+        resolve_recorded_child_model({"model": model})
+        _validate_provider_switch({"provider_switch": record})
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
+        with self._append_lock():
+            self._load_session_state()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or lifecycle.get("finished_at") is not None:
+                return
+            if live is not None and live.get("handle") == lifecycle.get("handle"):
+                lifecycle.update(live)  # keep live progress the writer has not saved yet
+            lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
+            if current_step is not None:
+                lifecycle["current_step"] = current_step
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
 
     def update_agent_lifecycle(

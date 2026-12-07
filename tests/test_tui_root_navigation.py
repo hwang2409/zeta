@@ -1367,10 +1367,9 @@ async def test_a_prompt_queued_before_a_picker_command_closes_the_picker_when_se
         # The turn needs the real account context back; the picker has its rows.
         app.loop.account_context = account_context
         startup.set()
+        # The send is the backend call, not the end of the failed turn after it.
         await driver.until(
-            lambda: bool(backend.calls)
-            and (app._active_task is None or app._active_task.done()),
-            what="the queued prompt was not sent after startup",
+            lambda: bool(backend.calls), what="the queued prompt was not sent after startup"
         )
         await driver.settle("settled screen after startup")
         sent = [str(messages[-1].content) for messages, _tools in backend.calls]
@@ -1562,11 +1561,12 @@ async def test_a_picker_opened_before_the_first_page_leaves_no_card_behind(
             # The fake account list cannot run a turn; the real context can.
             app.loop.account_context = account_context
             await driver.send(ENTER)
-            await driver.until(
-                lambda: bool(backend.calls)
-                and (app._active_task is None or app._active_task.done()),
-                what="Enter did not send j",
-            )
+            # The send is the backend call; the failed turn's bookkeeping after it
+            # is slow on a busy runner and is not what this test checks.
+            await driver.until(lambda: bool(backend.calls), what="Enter did not send j")
+            assert [str(messages[-1].content) for messages, _tools in backend.calls] == [
+                str([TextContent("j")])
+            ], f"Enter sent {backend.calls}"
             await driver.settle("settled screen after the send")
         assert not app._picker_active and cards() == (0, 0), (
             f"after {close}: cards on screen and in history {cards()}; screen:\n{rows()}"
@@ -1771,11 +1771,8 @@ async def test_a_letter_typed_at_a_picker_never_sends_a_prompt_under_it(
         # The fake account list cannot run a turn; the real context can.
         app.loop.account_context = account_context
         await driver.send(ENTER)
-        await driver.until(
-            lambda: bool(backend.calls)
-            and (app._active_task is None or app._active_task.done()),
-            what="Enter did not send the typed text",
-        )
+        # The send is the backend call, not the end of the failed turn after it.
+        await driver.until(lambda: bool(backend.calls), what="Enter did not send the typed text")
         await driver.settle("settled screen after the send")
         assert sent() == [str([TextContent("j")])] and not _picker_card_drawn(driver), (
             f"sent {sent()}; screen:\n{driver.screen()}"
@@ -2353,6 +2350,61 @@ async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
         assert screen.count("notice zz-once") == 1, f"the notice was lost:\n{screen}"
         lines = _lines(driver)
         assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
+
+
+class _AnswerHeldMidStream(FakeBackend):
+    """Streams the first half of an answer, then waits for ``release``."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.release = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent("answer zz-mid"))
+        await await_or_fail(self.release.wait(), what="the test released the answer")
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(role=MessageRole.ASSISTANT, content=[TextContent("answer zz-mid")]),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", ["prompt", "child completion wake"])
+async def test_a_notice_printed_mid_answer_stays_under_the_answer_after_a_reload(
+    root_home: RootHome, turn: str
+) -> None:
+    backend = _AnswerHeldMidStream()
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        if turn == "prompt":
+            await driver.send("prompt zz-mid" + ENTER)
+        else:
+            await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+            # A wake turn stores delivery rows between the stream and the answer row.
+            seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                            description="zzchild", status="completed", text="zz done")
+            app.loop.notify_background_persisted()
+        await driver.until(lambda: "answer zz-mid" in driver.screen(), what="the streamed answer")
+        # The answer is on screen but not stored yet.
+        app._print_system("notice zz-mid")
+        backend.release.set()
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+
+        def order() -> list[str]:
+            marks = ("prompt zz-mid", "zzchild", "answer zz-mid", "notice zz-mid")
+            return [mark for line in _lines(driver) for mark in marks if mark in line]
+
+        live = order()
+        assert live.index("answer zz-mid") < live.index("notice zz-mid"), driver.screen()
+        # The theme change path: a reset reload from the stored rows.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order() == live, f"the reload moved the notice:\n{driver.screen()}"
 
 
 @pytest.mark.asyncio

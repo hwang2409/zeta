@@ -1561,7 +1561,7 @@ async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> Non
     policy = ApprovalPolicy(always_allow={"write(notes/*)"})
     registry = ToolRegistry(tmp_path, approval_policy=policy, skill_catalog=SkillCatalog.empty())
     try:
-        registry.update_bash_cwd(str(alias))
+        await registry.update_bash_cwd(str(alias))
         capability = registry.resolve_call("write", {"path": str(target / "notes" / "new.txt")})
         assert policy.decide(capability) is ALLOW
         capability = registry.resolve_call("write", {"path": "./notes/new.txt"})

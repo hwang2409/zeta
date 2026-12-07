@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
+import logging
 import os
 import tempfile
 import time
@@ -35,6 +37,7 @@ from ..providers.completion import CompletionRetryBudget
 from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
 from .entry_reconciler import EntryReconciliationFailure, reconcile_entry_range
 from .profiles import early_update_debounce_seconds, early_update_max_wait_seconds
+from .provider import report_provider_holds
 from .reconciler import (
     ReconciliationError,
     ReconciliationResponse,
@@ -71,6 +74,11 @@ _ROW_SEEK_BLOCK_BYTES = 64 * 1024
 _MAX_REQUEST_BYTES = 64 * 1024
 _REPAIR_PROMPT_BYTES = 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
+_LOG = logging.getLogger(__name__)
+# resume catches up only this much recent transcript; older backlog gets a skip receipt
+_CATCH_UP_WINDOW_TOKENS = 200_000
+# shortcut: raw transcript bytes per extraction call, a rough figure for the skip receipt
+_SKIPPED_BYTES_PER_CALL = 28 * 1024
 
 
 def _failure_summary(error: Exception) -> str:
@@ -79,6 +87,11 @@ def _failure_summary(error: Exception) -> str:
     ):
         return str(error)
     return type(error).__name__
+
+
+def _log_diagnostic_failure(write: asyncio.Future[None]) -> None:
+    if not write.cancelled() and (error := write.exception()) is not None:
+        _LOG.warning("memory diagnostics row was not written: %s", type(error).__name__)
 
 
 class _ConcurrentMemoryUpdate(Exception):
@@ -170,6 +183,7 @@ class AutoMemoryReconciler:
         idle_wait: IdleWait = _wait_for_idle,
         retry_clock: Clock = time.time,
         storage_lease: WriterLease | None = None,
+        credential_generation: Callable[[], object] = lambda: None,
     ) -> None:
         self.registry = registry
         self.project_id = project_id
@@ -181,6 +195,7 @@ class AutoMemoryReconciler:
         self._clock = clock
         self._idle_wait = idle_wait
         self._retry_clock = retry_clock
+        self._credential_generation = credential_generation
         self.position_path = self.session_dir / "memory-reconcile.json"
         self.failure_log_path = self.session_dir / "memory-reconcile-errors.jsonl"
         self._storage_lease = storage_lease or open_writer(registry.root.parent)
@@ -198,8 +213,17 @@ class AutoMemoryReconciler:
         self._drained = asyncio.Event()
         self._drained.set()
         self._worker_task: asyncio.Task[None] | None = None
+        # (memory state generation, format-2 profile or None) from the last read
+        self._profile: tuple[object, str | None] | None = None
         self._closing = False
-        self._paused_for_login = False
+        # set while the memory provider needs a login; see _login_gate_closed
+        self._login_pause: str | None = None
+        self._login_pause_announced = False
+        self._login_retry_at = 0.0
+        self._login_credential: object = None
+        self._provider_calls = 0
+        # a resume skip moved the cursor, but nothing was extracted yet
+        self._skip_only = False
         self._busy = False
         self._in_flight: tuple[int, int] | None = None
         self._activity_generation = 0
@@ -219,6 +243,11 @@ class AutoMemoryReconciler:
         self._recovery_cutoff = self.state.recovery_cutoff
         self._paused_for_recovery = self.state.paused_for_recovery
         self._resume_catch_up = self._recovery_cutoff is not None and not self._paused_for_recovery
+        self._latest_seq = 0
+        self._last_progress = retry_clock()
+        self._stall: str | None = None
+        self._provider_hold: str | None = None
+        self._stall_events = 0
 
     @property
     def last_reconciled_seq(self) -> int:
@@ -233,7 +262,7 @@ class AutoMemoryReconciler:
         return self.state.scanner_failure
 
     @property
-    def automatic_memory_status(self) -> str | None:
+    def automatic_memory_status(self) -> str:
         broken = self.state.broken
         if broken is not None:
             return broken.status_line()
@@ -245,8 +274,29 @@ class AutoMemoryReconciler:
                 f"{cause} (seq {seq}); reconciliation will resume only after "
                 "the transcript is readable."
             )
+        parts = []
+        if self._login_pause is not None:
+            parts.append(
+                f"paused: {self._login_pause}; log in with "
+                f"`zeta accounts login {self.config.provider} <name>`"
+            )
+        stall = self._provider_hold or self._stall
+        if stall is not None:
+            parts.append(f"stalled: {stall}")
+        never = self.last_reconciled_seq == 0 or self._skip_only
+        rows = self.state.unreconciled_rows(self._latest_seq)
+        quiet = self._retry_clock() - self._last_progress
+        if rows and (parts or never or quiet >= self.config.idle_seconds):
+            since = datetime.fromtimestamp(self._last_progress, UTC)
+            parts.append(f"behind: {rows} rows since {since.isoformat(timespec='seconds')}")
+        elif rows:
+            parts.append(f"pending: {rows} rows")
         failure = self.last_failure
-        return failure.status_line() if failure is not None else None
+        if failure is not None:
+            parts.append(failure.status_line())
+        if never and not parts:
+            parts.append("behind: no reconcile yet")
+        return "; ".join(parts) or "healthy"
 
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
@@ -254,12 +304,9 @@ class AutoMemoryReconciler:
 
     def retry_terminal(self, key: str) -> bool:
         """Re-queue one terminal receipt for this session."""
-        if (
-            self._paused_for_login
-            or self.state.broken is not None
-            or self.scanner_failure is not None
-        ):
+        if self.state.broken is not None or self.scanner_failure is not None:
             return False
+        self._login_retry_at = 0.0
         queued = self.state.retry_terminal(key, now=self._retry_clock())
         if queued and not self._closing:
             self._begin_work_cycle()
@@ -339,13 +386,16 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self._paused_for_recovery
             or self.state.broken is not None
             or (seq is not None and self._recovery_cutoff is not None and seq <= self._recovery_cutoff)
         ):
             return
         # the worker reads the authoritative durable sequence itself.
+        if seq is not None:
+            self._latest_seq = max(self._latest_seq, seq)
+        if self._login_gate_closed():
+            return
         self._begin_work_cycle()
         self._activity_generation += 1
         self._idle_deadline = self._clock() + self.config.idle_seconds
@@ -358,9 +408,9 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self.state.broken is not None
             or seq_end < seq_start
+            or self._login_gate_closed()
         ):
             return
         self._begin_work_cycle()
@@ -371,18 +421,19 @@ class AutoMemoryReconciler:
 
     async def drain(self) -> None:
         """Wait until all work currently caused by activity has settled."""
-        if (
-            not self.config.enabled
-            or self._paused_for_login
-            or self.state.broken is not None
-        ):
+        if not self.config.enabled or self.state.broken is not None or self._login_gate_closed():
             return
         self._begin_work_cycle()
         self._ensure_worker()
         self._wake.set()
         worker = self._worker_task
-        # a stopped worker never sets _drained again.
-        while (worker is not None and not worker.done()) and (
+        stall_events = self._stall_events
+        # a stopped worker, or one that stalls or is held during this drain, settles nothing more.
+        while (
+            worker is not None
+            and not worker.done()
+            and self._stall_events == stall_events
+        ) and (
             self._busy
             or self._pending
             or self._resume_catch_up
@@ -415,8 +466,8 @@ class AutoMemoryReconciler:
         if (
             not self.config.enabled
             or self._closing
-            or self._paused_for_login
             or self.state.broken is not None
+            or self._login_gate_closed()
         ):
             return
         self._begin_work_cycle()
@@ -440,7 +491,7 @@ class AutoMemoryReconciler:
     def _ensure_worker(self) -> None:
         if self.state.broken is not None:
             return
-        if self._worker_task is None:
+        if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker())
             self._worker_task.add_done_callback(lambda _task: self._drained.set())
 
@@ -483,6 +534,7 @@ class AutoMemoryReconciler:
 
     async def _scan_state(self) -> tuple[int, int, int]:
         result = await asyncio.to_thread(self._transcript_state)
+        self._latest_seq = max(self._latest_seq, result[0])
         if self._transcript_scan_error is not None:
             failure = await asyncio.to_thread(
                 self.state.record_scanner_failure,
@@ -499,167 +551,250 @@ class AutoMemoryReconciler:
 
     async def _worker(self) -> None:
         while True:
-            if self._closing:
-                self._drained.set()
-                return
-            self._queue_ready_retries()
-            if (
-                self._early_pending_end is not None
-                and self._early_deadline is not None
-                and self._clock() >= self._early_deadline
-            ):
-                self._add_pending(
-                    self.last_reconciled_seq + 1,
-                    self._early_pending_end,
-                    "direct-user-turn",
-                )
-                self._early_pending_end = None
-                self._early_deadline = None
-                self._early_window_started_at = None
-            if self._resume_catch_up:
-                self._resume_catch_up = False
-                latest_seq, _, _ = await self._scan_state()
-                if latest_seq > self.last_reconciled_seq:
-                    self._add_pending(
-                        self.last_reconciled_seq + 1, latest_seq, "resume"
-                    )
-            generation = self._activity_generation
-            if generation != self._seen_activity_generation:
-                (
-                    latest_seq,
-                    _transcript_bytes,
-                    transcript_tokens,
-                ) = await self._scan_state()
-                self._seen_activity_generation = generation
-                growth = max(0, transcript_tokens - self.state.transcript_tokens)
-                if growth >= self.config.token_threshold:
-                    self._add_pending(
-                        self.last_reconciled_seq + 1, latest_seq, "tokens"
-                    )
-                early_turn = await asyncio.to_thread(
-                    self._completed_direct_user_turn, latest_seq
-                )
-                if early_turn is not None:
-                    completion_seq, debounce_seconds, max_wait_seconds = early_turn
-                    consumed = await asyncio.to_thread(
-                        self.state.consume_early_trigger, completion_seq
-                    )
-                    if consumed:
-                        self._early_pending_end = max(
-                            self._early_pending_end or 0, completion_seq
-                        )
-                        now = self._clock()
-                        if self._early_window_started_at is None:
-                            self._early_window_started_at = now
-                        self._early_deadline = min(
-                            now + debounce_seconds,
-                            self._early_window_started_at + max_wait_seconds,
-                        )
-            if self._pending:
-                item = self._pending.pop(0)
-                # before_eviction can fire during the interval sleep or mid-request;
-                # the item covers its range.
-                self._in_flight = (item.start, item.end)
-                if item.key is not None:
-                    self._retry_attempts_in_cycle[item.key] = (
-                        self._retry_attempts_in_cycle.get(item.key, 0) + 1
-                    )
-                delay = self.config.minimum_interval - (
-                    self._clock() - self._last_request_finished
-                )
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if self._closing:
-                    self._in_flight = None
-                    self._add_pending(item.start, item.end, *item.reasons)
-                    self._drained.set()
+            try:
+                stop = await self._worker_iteration()
+                self._stall = None
+                if stop:
                     return
-                self._busy = True
+            except Exception as exc:  # noqa: BLE001 - one failed step must not end memory for the session
+                await self._record_stall(type(exc).__name__)
+                if self._closing:
+                    return
+                self._wake.clear()
                 try:
-                    try:
+                    await self._idle_wait(self._wake, self.config.idle_seconds)
+                except TimeoutError:
+                    pass
+
+    async def _record_stall(self, error_type: str) -> None:
+        cause = f"{error_type} while scheduling"
+        self._stall_events += 1
+        if cause == self._stall:
+            # the same stall again: the status already shows it
+            self._drained.set()
+            return
+        self._stall = cause
+        await asyncio.to_thread(
+            self.state.record_stall,
+            stall_code="scheduling_error",
+            detail=error_type,
+            occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        if self.notice is not None and not self._closing:
+            self.notice(f"automatic project-memory reconciliation stalled: {self._stall}")
+        self._drained.set()
+
+    def _provider_held(self, text: str | None) -> None:
+        """Show a provider hold until it ends; the provider wakes it at the reset."""
+        self._provider_hold = None if text is None else f"provider held: {text}"
+        if self._provider_hold is None:
+            return
+        self._stall_events += 1
+        self._drained.set()
+        # one diagnostics row per hold notice, written off the event loop
+        write = asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                self.state.record_stall,
+                stall_code="provider_hold",
+                detail=self.config.provider,
+                occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
+        )
+        write.add_done_callback(_log_diagnostic_failure)
+        if self.notice is not None and not self._closing:
+            self.notice(f"automatic project-memory reconciliation stalled: {self._provider_hold}")
+
+    async def _worker_iteration(self) -> bool:
+        """Run one scheduling step; return True when the worker must stop."""
+        if self._closing:
+            self._drained.set()
+            return True
+        self._queue_ready_retries()
+        if (
+            self._early_pending_end is not None
+            and self._early_deadline is not None
+            and self._clock() >= self._early_deadline
+        ):
+            self._add_pending(
+                self.last_reconciled_seq + 1,
+                self._early_pending_end,
+                "direct-user-turn",
+            )
+            self._early_pending_end = None
+            self._early_deadline = None
+            self._early_window_started_at = None
+        if self._resume_catch_up:
+            latest_seq, _, transcript_tokens = await self._scan_state()
+            if latest_seq > self.last_reconciled_seq:
+                await asyncio.to_thread(self._skip_stale_backlog, transcript_tokens)
+                # queued retries and evictions must not extract rows the skip closed
+                cursor = self.last_reconciled_seq
+                self._pending = [
+                    _PendingRange(max(item.start, cursor + 1), item.end, item.reasons, item.key)
+                    for item in self._pending
+                    if item.end > cursor and (item.key is None or item.start > cursor)
+                ]
+                self._add_pending(cursor + 1, latest_seq, "resume")
+            self._resume_catch_up = False
+        generation = self._activity_generation
+        if generation != self._seen_activity_generation:
+            (
+                latest_seq,
+                _transcript_bytes,
+                transcript_tokens,
+            ) = await self._scan_state()
+            self._seen_activity_generation = generation
+            growth = max(0, transcript_tokens - self.state.covered_tokens)
+            if growth >= self.config.token_threshold:
+                self._add_pending(
+                    self.last_reconciled_seq + 1, latest_seq, "tokens"
+                )
+            early_turn = await asyncio.to_thread(
+                self._completed_direct_user_turn, latest_seq
+            )
+            if early_turn is not None:
+                completion_seq, debounce_seconds, max_wait_seconds = early_turn
+                consumed = await asyncio.to_thread(
+                    self.state.consume_early_trigger, completion_seq
+                )
+                if consumed:
+                    self._early_pending_end = max(
+                        self._early_pending_end or 0, completion_seq
+                    )
+                    now = self._clock()
+                    if self._early_window_started_at is None:
+                        self._early_window_started_at = now
+                    self._early_deadline = min(
+                        now + debounce_seconds,
+                        self._early_window_started_at + max_wait_seconds,
+                    )
+        if self._pending:
+            item = self._pending.pop(0)
+            # before_eviction can fire during the interval sleep or mid-request;
+            # the item covers its range.
+            self._in_flight = (item.start, item.end)
+            if item.key is not None:
+                self._retry_attempts_in_cycle[item.key] = (
+                    self._retry_attempts_in_cycle.get(item.key, 0) + 1
+                )
+            delay = self.config.minimum_interval - (
+                self._clock() - self._last_request_finished
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._closing:
+                self._in_flight = None
+                self._add_pending(item.start, item.end, *item.reasons)
+                self._drained.set()
+                return True
+            self._busy = True
+            provider_calls = self._provider_calls
+            try:
+                try:
+                    with report_provider_holds(self._provider_held):
                         await self._reconcile_range(item)
-                    finally:
-                        self._in_flight = None
-                    self._conflict_retries = 0
-                except ProviderLoginRequiredError:
+                finally:
+                    self._in_flight = None
+                self._conflict_retries = 0
+                self._stall = None
+                if self._provider_calls != provider_calls:
+                    self._login_pause = None
+                    self._login_pause_announced = False
+                    self._skip_only = False
+                self._last_progress = self._retry_clock()
+            except ProviderLoginRequiredError:
+                self._pause_for_login()
+                if not self._login_pause_announced:
+                    self._login_pause_announced = True
                     await asyncio.to_thread(
                         self.state.record_pause,
                         provider=self.config.provider,
                         occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
                     )
-                    self._pause_for_login()
-                    return
-                except _ConcurrentMemoryUpdate:
-                    self._conflict_retries += 1
-                    if not self._closing:
-                        if item.key is None:
-                            self._add_pending(item.start, item.end, *item.reasons)
-                        else:
-                            self._pending.append(item)
-                            self._pending.sort(key=lambda pending: pending.start)
-                        await asyncio.sleep(
-                            min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
+                    if self.notice is not None:
+                        self.notice(
+                            "automatic project-memory reconciliation paused: "
+                            f"{self._login_pause}. Run `zeta accounts login "
+                            f"{self.config.provider} <name>`, set `[memory] model` "
+                            "in settings.toml to a model on a logged-in provider, or set "
+                            "`[memory] auto = false`. Reconciliation resumes on its own after "
+                            "`zeta accounts login`; until then it retries at most once per "
+                            f"{self.config.retry_backoff_seconds:g} s."
                         )
-                except _TranscriptScanError:
-                    await self._scan_state()
-                except Exception as exc:  # noqa: BLE001 - isolate background work
-                    failure = await asyncio.to_thread(
-                        self.state.record_failure,
-                        seq_start=item.start,
-                        seq_end=item.end,
-                        validation_summary=_failure_summary(exc),
-                        reason="+".join(sorted(item.reasons)),
-                        usage={},
-                        retry_backoff_seconds=self.config.retry_backoff_seconds,
-                        now=self._retry_clock(),
-                        occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+                return True
+            except _ConcurrentMemoryUpdate:
+                self._conflict_retries += 1
+                if not self._closing:
+                    if item.key is None:
+                        self._add_pending(item.start, item.end, *item.reasons)
+                    else:
+                        self._pending.append(item)
+                        self._pending.sort(key=lambda pending: pending.start)
+                    await asyncio.sleep(
+                        min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
                     )
-                    await asyncio.to_thread(self._append_failure_log, failure)
-                    self._publish_failure_notice()
-                finally:
-                    self._busy = False
-                    self._last_request_finished = self._clock()
-                    self._idle_deadline = self._clock() + self.config.idle_seconds
-                    if self._paused_for_login:
-                        self._drained.set()
-                continue
-            self._drained.set()
-            if self._closing:
-                return
-            self._wake.clear()
-            if self._activity_generation != self._seen_activity_generation:
-                continue
-            timeout = None
-            if self._idle_deadline is not None:
-                timeout = max(0.0, self._idle_deadline - self._clock())
-            if self._early_deadline is not None:
-                early_timeout = max(0.0, self._early_deadline - self._clock())
-                timeout = (
-                    early_timeout if timeout is None else min(timeout, early_timeout)
+            except _TranscriptScanError:
+                await self._scan_state()
+            except Exception as exc:  # noqa: BLE001 - isolate background work
+                failure = await asyncio.to_thread(
+                    self.state.record_failure,
+                    seq_start=item.start,
+                    seq_end=item.end,
+                    validation_summary=_failure_summary(exc),
+                    reason="+".join(sorted(item.reasons)),
+                    usage={},
+                    retry_backoff_seconds=self.config.retry_backoff_seconds,
+                    now=self._retry_clock(),
+                    occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
                 )
-            exhausted_retry_keys = frozenset(
-                key
-                for key, attempts in self._retry_attempts_in_cycle.items()
-                if attempts >= MAX_SCHEDULED_ATTEMPTS
+                await asyncio.to_thread(self._append_failure_log, failure)
+                self._publish_failure_notice()
+            finally:
+                self._busy = False
+                self._last_request_finished = self._clock()
+                self._idle_deadline = self._clock() + self.config.idle_seconds
+                if self._login_pause is not None:
+                    self._drained.set()
+            return False
+        self._drained.set()
+        if self._closing:
+            return True
+        self._wake.clear()
+        if self._activity_generation != self._seen_activity_generation:
+            return False
+        timeout = None
+        if self._idle_deadline is not None:
+            timeout = max(0.0, self._idle_deadline - self._clock())
+        if self._early_deadline is not None:
+            early_timeout = max(0.0, self._early_deadline - self._clock())
+            timeout = (
+                early_timeout if timeout is None else min(timeout, early_timeout)
             )
-            retry_after = self.state.next_retry_after(exclude=exhausted_retry_keys)
-            if retry_after is not None:
-                retry_timeout = max(0.0, retry_after - self._retry_clock())
-                timeout = (
-                    retry_timeout if timeout is None else min(timeout, retry_timeout)
-                )
-            try:
-                await self._idle_wait(self._wake, timeout)
-            except TimeoutError:
-                now = self._clock()
-                if self._idle_deadline is not None and now >= self._idle_deadline:
-                    latest_seq, _, _ = await self._scan_state()
-                    if latest_seq > self.last_reconciled_seq:
-                        self._add_pending(
-                            self.last_reconciled_seq + 1, latest_seq, "idle"
-                        )
-                        self._drained.clear()
-                    self._idle_deadline = now + self.config.idle_seconds
+        exhausted_retry_keys = frozenset(
+            key
+            for key, attempts in self._retry_attempts_in_cycle.items()
+            if attempts >= MAX_SCHEDULED_ATTEMPTS
+        )
+        retry_after = self.state.next_retry_after(exclude=exhausted_retry_keys)
+        if retry_after is not None:
+            retry_timeout = max(0.0, retry_after - self._retry_clock())
+            timeout = (
+                retry_timeout if timeout is None else min(timeout, retry_timeout)
+            )
+        try:
+            await self._idle_wait(self._wake, timeout)
+        except TimeoutError:
+            now = self._clock()
+            if self._idle_deadline is not None and now >= self._idle_deadline:
+                latest_seq, _, _ = await self._scan_state()
+                if latest_seq > self.last_reconciled_seq:
+                    self._add_pending(
+                        self.last_reconciled_seq + 1, latest_seq, "idle"
+                    )
+                    self._drained.clear()
+                self._idle_deadline = now + self.config.idle_seconds
+        return False
 
     async def _reconcile_range(self, item: _PendingRange) -> None:
         cursor = item.start
@@ -723,7 +858,7 @@ class AutoMemoryReconciler:
                                 project_id=self.project_id,
                                 transcript=raw_transcript,
                                 reconciliation_key=self.state.reconciliation_key,
-                                invoke=self.invoke,
+                                invoke=self._call_provider,
                                 cas_retries=self.config.cas_retries,
                                 as_of=today,
                                 now=datetime.now(UTC)
@@ -910,17 +1045,23 @@ class AutoMemoryReconciler:
             if failures:
                 self._publish_failure_notice()
 
+    def _call_provider(
+        self, prompt: str, budget: CompletionRetryBudget
+    ) -> InvokeResult | Awaitable[InvokeResult]:
+        """Count every provider call; a login pause clears only after a counted success."""
+        self._provider_calls += 1
+        try:
+            inspect.signature(self.invoke).bind(prompt, budget)
+        except TypeError:
+            return self.invoke(prompt)  # type: ignore[call-arg]
+        return self.invoke(prompt, budget)
+
     async def _invoke_request(
         self, prompt: str, budget: CompletionRetryBudget
     ) -> tuple[str, dict[str, int]]:
         if self._closing:
             raise asyncio.CancelledError
-        try:
-            inspect.signature(self.invoke).bind(prompt, budget)
-        except TypeError:
-            raw = self.invoke(prompt)  # type: ignore[call-arg]
-        else:
-            raw = self.invoke(prompt, budget)
+        raw = self._call_provider(prompt, budget)
         if inspect.isawaitable(raw):
             # test-contract: seam provider completion owns its request deadlines
             raw = await raw
@@ -946,34 +1087,34 @@ class AutoMemoryReconciler:
         )
 
     def _pause_for_login(self) -> None:
-        self._paused_for_login = True
+        provider = self.config.provider
+        self._login_pause = (
+            f"model {self.config.model} uses provider {provider}, but {provider} is not logged in"
+        )
+        self._login_retry_at = self._retry_clock() + self.config.retry_backoff_seconds
+        self._login_credential = self._credential_generation()
         self._pending.clear()
         self._resume_catch_up = False
         self._early_pending_end = None
         self._early_deadline = None
         self._early_window_started_at = None
-        if self.notice is not None:
-            model = self.config.model
-            provider = self.config.provider
-            self.notice(
-                "automatic project-memory reconciliation paused: "
-                f"model {model} uses provider {provider}, but {provider} is not "
-                "logged in. Run "
-                f"`zeta accounts login {provider} <name>`, set `[memory] model` "
-                "in settings.toml to a model on a logged-in provider, or set "
-                "`[memory] auto = false`. Reconciliation will retry when this "
-                "session next starts."
-            )
+
+    def _login_gate_closed(self) -> bool:
+        """While paused for login, open for one attempt per backoff, or at once after a re-login."""
+        return (
+            self._login_pause is not None
+            and self._retry_clock() < self._login_retry_at
+            and self._credential_generation() == self._login_credential
+        )
 
     def _publish_failure_notice(self) -> None:
         if self.notice is not None and not self._closing:
             status = self.automatic_memory_status
-            if status is not None:
-                self.notice(
-                    status
-                    if self.scanner_failure is not None
-                    else f"memory update failed: {status}"
-                )
+            self.notice(
+                status
+                if self.scanner_failure is not None
+                else f"memory update failed: {status}"
+            )
 
     def _append_failure_log(self, failure: ReconciliationFailure) -> None:
         self._append_diagnostic_record(
@@ -1017,18 +1158,31 @@ class AutoMemoryReconciler:
             except FileNotFoundError:
                 pass
 
+    def _memory_profile(self) -> str | None:
+        """Return the format-2 memory profile, or None for any other format."""
+        transactions = self.registry.memory_transactions
+        generation = transactions.state_generation(self.project_id)
+        # the full snapshot read costs ~20 ms; re-read the profile only after memory changes.
+        if self._profile is None or self._profile[0] != generation:
+            try:
+                projection = transactions.read(self.project_id)
+                profile = (
+                    projection.snapshot.state.schema.profile
+                    if projection.format == 2
+                    else None
+                )
+            except UnsupportedMemoryFormatError:
+                profile = None
+            self._profile = (generation, profile)
+        return self._profile[1]
+
     def _completed_direct_user_turn(
         self, latest_seq: int
     ) -> tuple[int, float, float] | None:
         """Return the newest unseen completed turn and its profile delays."""
-        try:
-            projection = self.registry.memory_transactions.read(self.project_id)
-            if projection.format != 2:
-                return None
-            snapshot = projection.snapshot
-        except UnsupportedMemoryFormatError:
+        profile = self._memory_profile()
+        if profile is None:
             return None
-        profile = snapshot.state.schema.profile
         debounce = self.config.early_trigger_debounce_seconds
         if debounce is None:
             debounce = early_update_debounce_seconds(profile)
@@ -1190,6 +1344,48 @@ class AutoMemoryReconciler:
         except FileNotFoundError:
             self._transcript_cursor = None
             return 0, 0, 0
+
+    def _skip_stale_backlog(self, transcript_tokens: int) -> None:
+        """Close unreconciled rows older than the catch-up window with a skip receipt."""
+        window_start = transcript_tokens - _CATCH_UP_WINDOW_TOKENS
+        covered = self.state.covered_ranges()
+        skip_end: tuple[int, int, int] | None = None
+        skipped_rows = skipped_bytes = tokens = 0
+        try:
+            with (self.session_dir / "conversation.jsonl").open("rb") as handle:
+                for raw in handle:
+                    if not raw.endswith(b"\n") or tokens >= window_start:
+                        break
+                    seq = self._row_seq(raw)
+                    if seq is None:
+                        continue
+                    tokens += estimated_text_tokens(raw.decode("utf-8"))
+                    skip_end = (seq, handle.tell(), tokens)
+                    while covered and covered[0][1] < seq:
+                        covered.pop(0)
+                    if seq > self.state.seq and not (covered and covered[0][0] <= seq):
+                        skipped_rows += 1
+                        skipped_bytes += len(raw)
+        except FileNotFoundError:
+            return
+        if skip_end is None or skip_end[0] <= self.state.seq or not skipped_rows:
+            return
+        seq_end, end_offset, end_tokens = skip_end
+        seq_start = self.state.seq + 1
+        self._skip_only = self._skip_only or self.state.seq == 0
+        self.state.record_skip(
+            seq_start=seq_start,
+            seq_end=seq_end,
+            end_offset=end_offset,
+            end_tokens=end_tokens,
+            summary=(
+                f"skipped on resume: {skipped_rows} unextracted rows in seq "
+                f"{seq_start}-{seq_end} were older than the "
+                f"{_CATCH_UP_WINDOW_TOKENS}-token catch-up window"
+            ),
+            estimated_calls=-(-skipped_bytes // _SKIPPED_BYTES_PER_CALL),
+            occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
 
     @classmethod
     def _row_ends_at(

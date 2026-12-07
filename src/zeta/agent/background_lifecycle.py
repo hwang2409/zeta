@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -656,6 +656,7 @@ async def finish_background_child(
             final_text=notification_text,
             background_owner=background_owner,
         )
+        bound_killed: tuple[str, ...] = ()
         if (
             child_loop is not None
             and status != "canceled"
@@ -666,11 +667,11 @@ async def finish_background_child(
             )
         ):
             from .finish_gate import await_owned_work
-            await await_owned_work(child_loop, finish_gate_state)
+            bound_killed = await await_owned_work(child_loop, finish_gate_state)
         close_cause, close_event = child_cleanup_details(
             "background", status == "canceled"
         )
-        killed_tasks = list(await close_child(close_cause) or ())
+        killed_tasks = [*bound_killed, *(await close_child(close_cause) or ())]
         # Completion metadata is persisted in more than one store. Keep the
         # legacy field bounded even when a child owned an unbounded task list.
         killed_task_metadata = [task_id[:64] for task_id in killed_tasks[:64]]
@@ -827,7 +828,11 @@ async def finish_background_child(
             StreamEvent(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=tool_call,
-                tool_result=validate_result(terminal_payload, tool_call.id),
+                tool_result=replace(
+                    validate_result(terminal_payload, tool_call.id),
+                    # the live lifecycle is already unpublished; cards read the durable one
+                    lifecycle_projection=child_store.agent_lifecycle() or {},
+                ),
                 data=event_data,
                 row_seq=notification.seq,
             )

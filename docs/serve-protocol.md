@@ -1918,14 +1918,22 @@ server executes the pending tool through the existing loop seam.
 ```
 
 Approval decisions are acknowledged only after their durable row is confirmed.
-If the write fails and an authoritative read finds no terminal row, the server
-fails closed: it returns `-32000`, emits one `server_error`, and cancels the
-affected turn. Cancellation makes one final durable abort attempt. Whether that
-attempt succeeds or fails, the server emits one terminal `approval_end` and
-removes the live approval record. If terminal persistence still fails, the
-loaded session remains unhealthy and rejects later mutations with `-32000`. If
-an authoritative read finds that the requested decision was durable despite
-the write error, the server completes it once as a normal success.
+A decision whose request ends with another durable outcome has no effect and
+returns `-32006`; the server emits one terminal `approval_end` with
+`decision: "abort"` and its reason, and the tool does not run. This covers a
+competing abort that is durable first (turn cancel, controller disconnect,
+grace expiry, shutdown, delegated child cleanup) and a failed decision write
+after which the server's fail-closed abort of the request is durable; the
+session stays healthy. If the decision write and that abort write both fail
+and an authoritative read finds no terminal row, the server returns `-32000`,
+emits one `server_error`, and cancels the affected turn. Cancellation makes
+one final durable abort attempt. Whether that attempt succeeds or fails, the
+server emits one terminal `approval_end` and removes the live approval record.
+If terminal persistence still fails, the loaded session remains unhealthy and
+rejects later mutations with `-32000`. If an authoritative read finds that the
+requested decision was durable despite the write error, the server completes
+it once as a normal success. A result's `decision` is always the method's own
+`"approve"` or `"deny"`.
 
 A decision for a request that the server is already aborting (for example, a
 request recovered after a restart while the session closes) returns `-32006`.
@@ -2028,6 +2036,12 @@ may include a bounded `final_result` and a structured `terminal_error`. This ide
 metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
+A row includes `provider_switch` only when the child lifecycle records one. It
+is an object with a nonempty string `state` (`"pinned"` when the `agent` call
+passed `pin_provider: true`) and optional string-or-null fields such as
+`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+(at most 160 characters). Clients must accept a `state` or `reason` they do not
+know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
 with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
 A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
@@ -2522,6 +2536,15 @@ background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
 `subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running.
+A subscription hold of a native child also carries `provider_switch`, an object
+with `state` (`switched` or `not_switched`), `reason`, `from_model`,
+`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
+160 characters). `switched` (reason `subscription_limit`) means the child moved
+once to its profile model on the other provider and continues there; `status`
+stays `held` and `to_model` is its model from then on. `not_switched` reasons are
+`target_account_held`, `no_target_account`, `no_fallback_model`,
+`same_provider_headroom`, `already_switched`, `pinned`, and `switch_failed`;
+clients must accept a `state` or `reason` they do not know.
 `task_exit_notification.data.note` contains the task kill cause when
 the server stopped the task. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
@@ -3406,11 +3429,14 @@ registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 - `hello.params` and `hello.result`: the handshake.
 - `events.<name>.params`: each event's `params`, with its routing.
 - `errors.<name>.data`: each error's `data`, with its code and data code.
+- `methods.<name>.params` and `methods.<name>.result`: each method's request
+  params and successful result.
 - `methods` and `features`: the method and feature registry.
 
 `required` lists fields that always exist; other listed fields are optional.
-Schemas are open: a server can add fields, and clients must ignore fields they
-do not know.
+Results, events, and error data are open: a server can add fields, and clients
+must ignore fields they do not know. Method params are closed where the server
+rejects unknown params.
 
 `SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`
@@ -3807,9 +3833,13 @@ error code and message. Provider status and origin remain internal.
   closes the connection instead (no event); the client reconnects and joins.
   Connections without `session_replay_seq` never receive the event. In every
   case the client sends a new join.
-  The server retains at most 64 records/1 MiB per scope and 256 records/4 MiB
-  globally, evicting the largest scope first; a scope holds at most two waiting
-  events (one `assistant_message`, one echo). they count in these limits until pressure eviction, then remain bounded at two without being charged. Older pages continue to use
+  The server retains at most 64 records/1 MiB of unwritten frames per stream
+  and 256 records/4 MiB globally. A stream over its own limit ends alone with
+  `evicted`; global pressure ends the largest holder first, so one slow
+  connection does not end the other streams of its session. A scope holds at
+  most two waiting events (one `assistant_message`, one echo). They count in
+  these limits as one holder per scope until pressure eviction, then remain
+  bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
 - `child_run_history`: takes `session_id` for the active top-level session and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires

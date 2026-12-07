@@ -16,7 +16,8 @@ from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
 
-_AGENT_CANCEL_CONFIRM_TIMEOUT = 1.0
+# The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
+AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
 _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT = 5.0
 
 
@@ -182,7 +183,7 @@ class BackgroundAgentOwner:
             return CancellationOutcome("confirmed")
         done, pending = await asyncio.wait(
             [confirmation.task for confirmation in confirmations],
-            timeout=_AGENT_CANCEL_CONFIRM_TIMEOUT,
+            timeout=AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS,
         )
         by_task = {confirmation.task: confirmation for confirmation in confirmations}
         error: str | None = None
@@ -459,7 +460,12 @@ class BackgroundAgentOwner:
         return self.parent_edge(instance_id, default)[0]
 
     async def close_children(self) -> None:
-        """Stop admission and cancel and join the whole child tree."""
+        """Stop admission and cancel and join the whole child tree.
+
+        A failure does not stop the join: the caller closes the child-store
+        leases next, so every watcher must end first. The first failure is
+        raised after the join.
+        """
         self._setup_closed = True
         if not self._child_recovery_enabled:
             self.cancel_all()
@@ -479,6 +485,7 @@ class BackgroundAgentOwner:
         for setup in self._setup_tasks - owned_setups:
             setup.cancel()
         current = asyncio.current_task()
+        errors: list[Exception] = []
         remaining = {child for child, watcher in self._watchers.items() if watcher is not current}
         while remaining:
             leaves = remaining - {self._parent_ids.get(child) for child in remaining}
@@ -489,13 +496,20 @@ class BackgroundAgentOwner:
                 watcher = self._watchers.get(child)
                 owner = self._runs.get(child)
                 if owner is not None and owner.recoverable:
-                    await owner.suspend()
+                    try:
+                        await owner.suspend()
+                    except Exception as error:  # noqa: BLE001 - raised after the join
+                        errors.append(error)
                 else:
                     self._request_cancellation(child)
                 if watcher is not None and watcher is not current:
                     await asyncio.gather(asyncio.shield(watcher), return_exceptions=True)
             remaining -= leaves
         await self.wait()
+        if errors:
+            for later in errors[1:]:
+                errors[0].add_note(f"another child suspension also failed: {later!r}")
+            raise errors[0]
 
     def cancel_all(self) -> None:
         if self._canceling:

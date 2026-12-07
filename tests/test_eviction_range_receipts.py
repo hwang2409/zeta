@@ -1291,7 +1291,10 @@ def test_unmarked_assistant_ending_in_marker_is_not_canonicalized() -> None:
     result = evict_messages(
         [(1, message)], fixed_tokens=0, target_tokens=1, source_messages={1: message}
     )
-    assert result.messages[0].to_dict() == message.to_dict()
+    # Unmarked text is ordinary assistant text: it gets a plain text receipt.
+    assert [block.to_dict() for block in result.messages[0].content] == [
+        {"type": "text", "text": "[assistant text evicted · seq 1]"}
+    ]
 
 
 def test_hybrid_with_mismatched_source_seq_is_not_canonicalized() -> None:
@@ -1583,3 +1586,73 @@ def test_persisted_reasoning_tool_call_is_canonicalized_then_coarsely_folded() -
     assert result.reached_target is True
     assert len(result.messages) == 1
     assert result.messages[0].metadata.get("eviction_range") is True
+
+
+@pytest.mark.asyncio
+async def test_short_assistant_replies_stay_bounded_across_evictions(
+    tmp_path: Path,
+) -> None:
+    # ZETA-261: "done" is smaller than its own receipt, so only the coarse fold can retire it.
+    store = ConversationStore(tmp_path / "sessions")
+    registry = ToolRegistry(
+        tmp_path, session_store=store, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        source: dict[int, Message] = {}
+        view: list[tuple[int, Message]] = []
+        view_sizes: list[int] = []
+        for turn in range(12):
+            call = ToolCall(f"read-{turn}", "read", {"path": "a.txt"})
+            for message in (
+                with_message_origin(
+                    Message(MessageRole.USER, [TextContent(f"request {turn}")]),
+                    MessageOrigin.USER,
+                ),
+                Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    tool_result=ToolResult(call.id, "line\n" * 400),
+                ),
+                Message(MessageRole.ASSISTANT, [TextContent("done")]),
+            ):
+                seq = store.append_message(message).seq
+                source[seq] = message
+                view.append((seq, message))
+            result = evict_messages(
+                view, fixed_tokens=0, target_tokens=1, source_messages=source
+            )
+            view = list(zip(result.source_seqs, result.messages, strict=True))
+            view_sizes.append(len(view))
+
+        assert len(set(view_sizes[2:])) == 1, view_sizes
+        assert [seq for seq, _ in view] == sorted({seq for seq, _ in view})
+        calls = {
+            block.tool_call.id
+            for _, message in view
+            for block in message.content
+            if isinstance(block, ToolUseContent)
+        }
+        assert calls == {
+            message.tool_result.tool_call_id
+            for _, message in view
+            if message.tool_result is not None
+        }
+        first, last = min(source), max(source)
+        store.append_compaction_marker(
+            "evicted", first, last, kind="evict",
+            view=[{"seq": seq, "message": m.to_dict()} for seq, m in view],
+        )
+        done_seq = first + 3
+        assert any(
+            message.metadata.get("eviction_range")
+            and seq <= done_seq <= message.metadata["range_seq_end"]
+            for seq, message in view
+        )
+        recall = ToolCall(
+            "recall", "recall_history", {"seq_start": done_seq, "seq_end": done_seq}
+        )
+        recalled = validated_tool_result(await registry.execute(recall), recall.id)
+        assert '"text":"done"' in recalled.content
+    finally:
+        await registry.close()
+        store.close()

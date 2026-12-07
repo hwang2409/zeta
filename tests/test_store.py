@@ -24,6 +24,7 @@ from tests.support.notification_fixtures import (
     seed_child_question,
     seed_completion,
 )
+from tests.test_session_state_marker_writes import _resume
 from zeta import storage_format
 from zeta.core import agent_state, transcript_recovery
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
@@ -41,6 +42,7 @@ from zeta.core.store import (
 )
 from zeta.core.store._delivery_fold import DeliveryFold
 from zeta.core.store._history_index import (
+    HistoryIndex,
     HistoryIndexError,
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
@@ -645,6 +647,109 @@ async def test_off_loop_append_catches_up_on_loop_rows_like_a_full_rebuild(
         assert reopened._history_index.available
     finally:
         reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_close_catches_up_rows_an_on_loop_append_left_out_of_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = "history-index-close-catch-up"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "indexed")), 10
+        )
+        # A tool result is appended synchronously on the loop, so the index skips it.
+        store.append_message(message(MessageRole.ASSISTANT, "last row"))
+        assert not store._history_index.available
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = ConversationStore(
+        tmp_path, session_id=session_id, _must_exist=True, _read_only=True
+    )
+    try:
+        assert observer._history_index.warm_snapshot(
+            os.stat(tmp_path / session_id / "conversation.jsonl")
+        ) is not None, "close left the history index behind the transcript"
+    finally:
+        observer.close()
+
+    rebuilt: list[int] = []
+    original_rebuild = HistoryIndex._rebuild
+
+    def counting_rebuild(self, facts, refs, rows):
+        rebuilt.append(len(refs))
+        return original_rebuild(self, facts, refs, rows)
+
+    # test-contract: complexity a reopen after close must not rebuild the index
+    monkeypatch.setattr(HistoryIndex, "_rebuild", counting_rebuild)
+    reopened = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+        ),
+        10,
+    )
+    try:
+        assert rebuilt == []
+        assert reopened._history_index.available
+    finally:
+        reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_close_never_indexes_rows_another_writer_appended_after_the_last_load(
+    tmp_path: Path,
+) -> None:
+    session_id = "history-index-close-foreign"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "mine")), 10
+        )
+        other = await asyncio.wait_for(
+            asyncio.to_thread(
+                ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+            ),
+            10,
+        )
+        try:
+            # Both appends run on the loop, so neither writer updates the index.
+            store.append_message(message(MessageRole.ASSISTANT, "mine on loop"))
+            other.append_message(message(MessageRole.USER, "theirs"))
+            # This store closes while its resident rows lack "theirs".
+            await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+        finally:
+            # A writer that exits without its own catch-up, like a killed process.
+            other.close()
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore,
+            tmp_path,
+            session_id=session_id,
+            _must_exist=True,
+            _read_only=True,
+        ),
+        10,
+    )
+    try:
+        texts = [
+            entry.data["message"]["content"][0]["text"]
+            for entry in resident_entries(observer)
+            if entry.type == "message"
+        ]
+        assert texts == ["mine", "mine on loop", "theirs"]
+    finally:
+        observer.close()
     await _assert_matches_full_rebuild(tmp_path, session_id)
 
 
@@ -2980,6 +3085,173 @@ def test_bash_cwd_serializes_in_separate_state_file(tmp_path: Path) -> None:
     assert reopened.bash_cwd == "/var/tmp"
     state = json.loads(reopened.state_path.read_text(encoding="utf-8"))
     assert state == {"bash_cwd": "/var/tmp"}
+
+
+@pytest.mark.asyncio
+async def test_async_bash_cwd_keeps_todos_the_resident_wrote_after_the_writer_opened(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        store.set_todo_items([{"content": "newer", "status": "pending"}])
+        await store.set_bash_cwd_async("/var/tmp")
+
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.todo_items() == [{"content": "newer", "status": "pending"}]
+        assert fresh.bash_cwd == store.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_async_bash_cwd_installs_when_the_writer_log_is_ahead(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        writer = store._durable_writer
+        assert writer is not None
+        # the writer's log moves ahead of the resident (the prelude path)
+        writer.append_message(message(MessageRole.USER, "ahead"))
+        await store.set_bash_cwd_async("/var/tmp")
+
+        assert store.bash_cwd == "/var/tmp"
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+_TODO = [{"content": "kept", "status": "pending"}]
+_LIVE = {"turns_used": 2, "tool_calls": 3}
+
+
+def _child(store: ConversationStore, key: str, **kwargs: object) -> None:
+    store.register_agent_child(
+        ToolCall(key, "agent", {"prompt": key}), child_session_path=f"agents/{key}", description=key, **kwargs
+    )
+
+
+def _external(store: ConversationStore) -> None:
+    resume = {"harness": "agy", "process": None, "cwd": str(store.cwd), "description": "ext", "depth": 1,
+              "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None}
+    _child(store, "run-ext", background=True, child_instance_id="run-ext", resume=resume)
+
+
+def _branch_head(store: ConversationStore) -> str:
+    first = store.append_message(message(MessageRole.USER, "first"))
+    head = store.append_message(message(MessageRole.USER, "second"))
+    store.append_message_fork(first.id)
+    return head.id
+
+
+def _no_setup(store: ConversationStore) -> None:
+    return None
+
+
+def _on_writer(store: ConversationStore) -> ConversationStore:
+    writer = store._durable_writer
+    assert writer is not None
+    return writer
+
+
+# Every session_state writer. Each row: setup on the resident (its result goes to the write),
+# the write under test on the store instance production runs it on, and the other store
+# instance that first changes a field the write does not own.
+_TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
+_CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"})
+_TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "own", "other"),
+    [
+        (_no_setup, lambda store, _: store.set_bash_cwd("/var/tmp"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.set_todo_items(_TODO), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.dismiss_todo(), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.allocate_agent_index(), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: _child(store, "call-1"), _TODO_ON_WRITER),
+        (
+            _external,
+            lambda store, _: store.checkpoint_external_child("run-ext", {"session_id": "s-1"}),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.select_child_accounts("run-1", {"codex": "codex:me"}),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.switch_child_model(
+                "run-1", expected=("codex", "gpt-5.6-sol"), provider="codex", model="gpt-6.2-sol",
+                pins={"codex": "codex:me"},
+            ),
+            _TODO_ON_WRITER,
+        ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.persist_agent_child_turns("run-1", 5),
+            _TODO_ON_WRITER,
+        ),
+        (lambda store: _child(store, "call-1"), lambda store, _: store.finish_agent_child("call-1"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.mark_agent_parent("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.mark_agent_parent("call-parent", agent_type="worker"),
+            lambda store, _: store.finish_agent_parent(),
+            _TODO_ON_WRITER,
+        ),
+        (_no_setup, lambda store, _: store.mark_agent_canceled("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.append_checkpoint("cp"),
+            lambda store, _: _on_writer(store).append_fork("cp"),
+            _TODO_ON_RESIDENT,
+        ),
+        (_branch_head, lambda store, head: _on_writer(store).switch_to_branch(head), _TODO_ON_RESIDENT),
+    ],
+    ids=[
+        "set_bash_cwd", "set_todo_items", "dismiss_todo", "allocate_agent_index", "register_agent_child",
+        "checkpoint_external_child", "select_child_accounts", "switch_child_model", "persist_agent_child_turns",
+        "finish_agent_child", "mark_agent_parent", "finish_agent_parent", "mark_agent_canceled",
+        "append_fork", "switch_to_branch",
+    ],
+)
+async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
+    tmp_path: Path,
+    setup: Callable[[ConversationStore], object],
+    own: Callable[[ConversationStore, object], object],
+    other: tuple[str, Callable[[ConversationStore], None], dict[str, object]],
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        store.start_agent_lifecycle(
+            handle="child", started_at="2026-12-07T00:00:00Z", depth=1, agent_type="general",
+            description="child", model="gpt-5.6-sol",
+        )
+        store.update_agent_lifecycle(**_LIVE)  # a live marker ahead of agent_lifecycle.json
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        arg = setup(store)
+        other_instance, other_write, expected = other
+        other_write(store if other_instance == "resident" else _on_writer(store))
+        own(store, arg)
+
+        state = json.loads(store.state_path.read_text(encoding="utf-8"))
+        assert {key: state.get(key) for key in expected} == expected
+        lifecycle = store.agent_lifecycle()
+        assert lifecycle is not None
+        assert {key: lifecycle[key] for key in _LIVE} == _LIVE
+    finally:
+        store.close()
 
 
 def test_bash_cwd_state_write_failure_preserves_conversation(

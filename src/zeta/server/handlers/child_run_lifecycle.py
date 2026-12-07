@@ -9,6 +9,7 @@ from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import (
     child_run_path,
     project_child_run_row,
+    provider_switch_field,
     read_child_lifecycle,
     run_row_identity,
 )
@@ -22,6 +23,12 @@ def _direct_child_path(store: Any, run_id: str) -> Path | None:
     return path if path.parent.parent == store.session_dir.absolute() else None
 
 
+def _read_lifecycle(store: Any, path: Path) -> tuple[object, str | None]:
+    # history rows use only model identity and finished_at; the orphan recovery
+    # probe opens the whole child store just to relabel state as suspended
+    return read_child_lifecycle(store, path, recovery=lambda: False)
+
+
 def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
     run_id = entry.data["run_id"]
     runs.add(run_id)
@@ -30,7 +37,7 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
     try:
         path = _direct_child_path(store, run_id)
         if path is not None:
-            lifecycle, _ = read_child_lifecycle(store, path)
+            lifecycle, _ = _read_lifecycle(store, path)
             value = getattr(lifecycle, "value", {})
             if value.get("handle") == run_id:
                 record = value
@@ -53,6 +60,7 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
             "last_progress_at": entry.data.get("started_at"),
             "finished_at": None,
             "elapsed": 0.0,
+            **provider_switch_field(record),
         },
         session_id=session_id,
         parent_run_id=parent_run_id,
@@ -83,7 +91,7 @@ def _ended_row(store: Any, run_id: str) -> dict[str, Any] | None:
         path = _direct_child_path(store, run_id)
         if path is None:
             return None
-        lifecycle, _ = read_child_lifecycle(store, path)
+        lifecycle, _ = _read_lifecycle(store, path)
     except (OSError, ValueError):
         return None
     if not isinstance(lifecycle, dict):

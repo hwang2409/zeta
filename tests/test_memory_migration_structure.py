@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.memory.entry_store import (
     MAX_ENTRY_TEXT_BYTES,
     MemoryEntry,
@@ -139,7 +140,7 @@ split_memory_document({source!r}, {MAX_ENTRY_TEXT_BYTES})
     subprocess.run(
         [sys.executable, "-c", code],
         check=True,
-        timeout=2,
+        timeout=SPAWN_DEADLINE_SECONDS,
     )
     restored = state_from_bytes(
         canonical_state_bytes(_plan(_contents(**{"state.md": source})).state)

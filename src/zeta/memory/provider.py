@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -36,6 +36,21 @@ def use_response_byte_limit(limit: int) -> Iterator[None]:
         _RESPONSE_BYTE_LIMIT.reset(token)
 
 
+_HOLD_LISTENER: ContextVar[Callable[[str | None], None] | None] = ContextVar(
+    "memory_hold_listener", default=None
+)
+
+
+@contextmanager
+def report_provider_holds(listener: Callable[[str | None], None]) -> Iterator[None]:
+    """Report a provider rate-limit hold's text while it lasts, then None."""
+    token = _HOLD_LISTENER.set(listener)
+    try:
+        yield
+    finally:
+        _HOLD_LISTENER.reset(token)
+
+
 def _bounded_response(parts: list[str], limit: int) -> str:
     return "".join(parts).encode()[:limit].decode("utf-8", errors="ignore")
 
@@ -52,6 +67,8 @@ async def complete_reconciliation(
     response_parts: list[str] = []
     response_bytes = 0
     response_limit = _RESPONSE_BYTE_LIMIT.get()
+    hold_listener = _HOLD_LISTENER.get()
+    held = False
     completion = backend.complete(
         request,
         _NO_TOOLS,
@@ -64,6 +81,14 @@ async def complete_reconciliation(
     )
     try:
         async for event in completion:
+            if hold_listener is not None:
+                # the hold ends at the reset, on a re-login, or on an account switch
+                hold = event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold"
+                if hold:
+                    hold_listener(str(event.data["text"]))
+                elif held:
+                    hold_listener(None)
+                held = hold
             if event.type is StreamEventType.ASSISTANT_RESET:
                 response_parts.clear()
                 response_bytes = 0
@@ -93,6 +118,8 @@ async def complete_reconciliation(
                         and value >= 0
                     }
     finally:
+        if held and hold_listener is not None:
+            hold_listener(None)
         await completion.aclose()
     if final is None:
         raise RuntimeError("memory reconciler returned no final message")

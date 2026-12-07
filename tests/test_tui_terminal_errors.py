@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import os
 import pty
+import re
 import selectors
 import subprocess
 import sys
@@ -10,7 +11,12 @@ import threading
 import time
 from pathlib import Path
 
-from tests.support.processes import read_pty_until, reap_process
+from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
+    read_pty_until,
+    reap_process,
+    wait_readable,
+)
 
 NOISE = (
     "ZNOISE-warning",
@@ -39,7 +45,9 @@ def _drain_until_eof(master_fd: int, output: bytearray, timeout: float = 30) -> 
     raise AssertionError(f"PTY did not close; captured: {bytes(output[-2000:])!r}")
 
 
-def _run_pty_python(code: str, env: dict[str, str], timeout: float = 10) -> tuple[bytes, int]:
+def _run_pty_python(
+    code: str, env: dict[str, str], timeout: float = SPAWN_DEADLINE_SECONDS
+) -> tuple[bytes, int]:
     master_fd, slave_fd = pty.openpty()
     process = subprocess.Popen(
         [sys.executable, "-c", code],
@@ -62,7 +70,7 @@ def _run_pty_python(code: str, env: dict[str, str], timeout: float = 10) -> tupl
 
 
 def _run_pty_python_with_stderr_pipe(
-    code: str, env: dict[str, str], timeout: float = 10
+    code: str, env: dict[str, str], timeout: float = SPAWN_DEADLINE_SECONDS
 ) -> tuple[bytes, bytes, int]:
     master_fd, slave_fd = pty.openpty()
     process = subprocess.Popen(
@@ -118,6 +126,30 @@ with stderr_to_log():
     assert b"ZFALLBACK" in logs[0].read_bytes()
 
 
+def test_captured_tracebacks_carry_utc_headers(tmp_path: Path) -> None:
+    home = tmp_path / "zeta-home"
+    code = """
+import logging, threading
+from zeta.tui.stderr_capture import stderr_to_log
+with stderr_to_log():
+    try:
+        raise ValueError("ZLOGGED")
+    except ValueError:
+        logging.getLogger("probe").exception("probe failed")
+    thread = threading.Thread(target=lambda: 1 / 0)
+    thread.start()
+    thread.join()
+"""
+    _terminal, returncode = _run_pty_python(code, _capture_env(home))
+
+    assert returncode == 0
+    (log,) = (home / "logs" / "tui-stderr").glob("*.log")
+    text = log.read_text()
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+    assert re.search(rf"^{stamp} probe failed\nTraceback", text, re.MULTILINE), text
+    assert re.search(rf"^--- {stamp} ---\nException in thread", text, re.MULTILINE), text
+
+
 def test_pre_capture_atexit_stderr_stays_captured(tmp_path: Path) -> None:
     home = tmp_path / "zeta-home"
     code = """
@@ -163,17 +195,15 @@ with sc.stderr_to_log():
     )
     os.close(ready_write)
     os.close(release_read)
-    selector = selectors.DefaultSelector()
-    selector.register(ready_read, selectors.EVENT_READ)
     try:
-        events = selector.select(10)
-        ready = os.read(ready_read, 5) if events else b""
+        # EOF (no ready) means the child has no _open_log seam; it then just exits.
+        wait_readable(ready_read, what="stderr flood child before log open")
+        ready = os.read(ready_read, 5)
         if ready:
             assert ready == b"ready"
             os.write(release_write, b"x")
         assert process.wait(timeout=10) == 0
     finally:
-        selector.close()
         if process.poll() is None:
             try:
                 os.write(release_write, b"x")
@@ -515,7 +545,7 @@ with stderr_to_log():
         )
         for index in range(20)
     ]
-    assert [process.wait(timeout=20) for process in processes] == [0] * 20
+    assert [process.wait(timeout=SPAWN_DEADLINE_SECONDS) for process in processes] == [0] * 20
     logs = list((home / "logs" / "tui-stderr").glob("*.log"))
     assert len(logs) == 20
     contents = [path.read_text() for path in logs]
@@ -612,7 +642,9 @@ with stderr_to_log():
 def test_stderr_flood_does_not_block_event_loop(tmp_path: Path) -> None:
     code = "import os\nfrom zeta.tui.stderr_capture import stderr_to_log\nwith stderr_to_log():\n    os.write(2, b'x' * 1048576)"
     env = os.environ | {"ZETA_HOME": str(tmp_path / "zeta-home")}
-    child = subprocess.run([sys.executable, "-c", code], env=env, timeout=10, check=False)
+    child = subprocess.run(
+        [sys.executable, "-c", code], env=env, timeout=SPAWN_DEADLINE_SECONDS, check=False
+    )
     assert child.returncode == 0
     logs = list((tmp_path / "zeta-home" / "logs" / "tui-stderr").glob("*.log"))
     assert len(logs) == 1

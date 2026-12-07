@@ -236,7 +236,7 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "agent": (
             (
                 "agent_type=string background=boolean cwd=string description=string "
-                "max_turns=integer model=string preset=string prompt=string"
+                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string"
             ),
             "description prompt",
             {
@@ -314,9 +314,9 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"action.enum": ["search", "activate", "resources", "read_resource"]},
         ),
         "project": (
-            "action=string",
+            "action=string kind=string offset=integer",
             "",
-            {"action.enum": ["inspect", "sessions"]},
+            {"action.enum": ["inspect", "sessions"], "offset.minimum": 0},
         ),
         "read": (
             "limit=integer offset=integer path=string",

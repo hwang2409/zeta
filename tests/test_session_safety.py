@@ -15,6 +15,7 @@ from threading import Event
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, readline_ready
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp, request, tcp_token
 from zeta.cli.main import main
@@ -508,7 +509,7 @@ asyncio.run(main(ZetaServer(home=sys.argv[1], port=0, provider='codex')))
     )
     writer = None
     try:
-        port_line = await asyncio.wait_for(server.stdout.readline(), 10)
+        port_line = await readline_ready(server.stdout, what="serve port")
         assert port_line, (await server.stderr.read()).decode()
         port = int(port_line)
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -525,7 +526,7 @@ asyncio.run(main(ZetaServer(home=sys.argv[1], port=0, provider='codex')))
                 sys.executable, "-c", "from zeta.cli.main import main; raise SystemExit(main())", "session", "delete", sid, "--force",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
             )
-            stdout, stderr = await asyncio.wait_for(cli.communicate(), 10)
+            stdout, stderr = await asyncio.wait_for(cli.communicate(), SPAWN_DEADLINE_SECONDS)
             return cli.returncode, stdout + stderr
 
         code, output = await delete_cli()

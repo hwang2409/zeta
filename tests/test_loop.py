@@ -558,7 +558,6 @@ async def test_runtime_prepares_context_once_without_sync_preflight(
     backend = FakeBackend([ScriptedTurn([TextContent("hello")])])
     store = ConversationStore(tmp_path)
     calls = 0
-    preflight_calls = 0
     real_prepare = ContextAssembler._prepare_assembly
 
     def observed_prepare(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -566,20 +565,13 @@ async def test_runtime_prepares_context_once_without_sync_preflight(
         calls += 1
         return real_prepare(self, *args, **kwargs)
 
-    def unexpected_preflight(*args, **kwargs):  # type: ignore[no-untyped-def]
-        nonlocal preflight_calls
-        preflight_calls += 1
-        return False
-
     # test-contract: seam instrumentation verifies one runtime preparation.
     monkeypatch.setattr(ContextAssembler, "_prepare_assembly", observed_prepare)
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
-    monkeypatch.setattr(loop.context_assembler, "needs_compaction", unexpected_preflight)
 
     await collect(loop.run_turn("hi", origin=MessageOrigin.USER))
 
     assert calls == 1
-    assert preflight_calls == 0
     assert loop.context_assembler.last_context is not None
     assert backend.calls[0][0] == loop.context_assembler.last_context.messages
     await loop.close()

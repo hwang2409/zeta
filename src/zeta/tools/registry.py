@@ -38,12 +38,7 @@ from ..core.approval import (
 from ..core.approval import canceled_result as _canceled_result
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
-from ..protocol.types import (
-    StructuredToolResult,
-    ToolCall,
-    ToolResult,
-    ToolSchema,
-)
+from ..protocol.types import StructuredToolResult, ToolCall, ToolResult, ToolSchema
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.execution import (
     NestedToolExecutor,
@@ -106,6 +101,7 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
     from ..runtime.project_registry_state import ProjectRegistryState
@@ -534,10 +530,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         ]
         if len(supplied_schemas) > 1:
             raise ValueError("pass only one tool parameter schema")
-        normalized = _normalize_schema(
+        normalized = wire_parameters(_normalize_schema(
             supplied_schemas[0] if supplied_schemas else None,
             validate_definition=validate_arguments,
-        )
+        ))
         properties = normalized.get("properties")
         normalized_actions = normalize_actions(name, normalized, actions)
         if normalized_actions is not None and approval_subject is not None:
@@ -967,14 +963,19 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self.pre_execute_hook = hook
         self._approval_gate.hook = hook
 
-    def update_bash_cwd(self, cwd: str) -> None:
-        if self._session_store is not None:
-            self._session_store.set_bash_cwd(cwd)
-        self.bash_cwd = cwd
+    async def update_bash_cwd(self, cwd: str) -> None:
+        try:
+            if (store := self._session_store) is not None:
+                await store.set_bash_cwd_async(cwd)
+        finally:  # a cancel can land after the commit: mirror what the store holds
+            self.bash_cwd = cwd if self._session_store is None else self._session_store.bash_cwd
 
-    def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
-        self.update_bash_cwd(fallback)
-        self._cwd_recovery_notices.append((removed_cwd, fallback))
+    async def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
+        try:
+            await self.update_bash_cwd(fallback)
+        finally:  # keep the notice when a cancel lands after the commit
+            if self.bash_cwd == fallback:
+                self._cwd_recovery_notices.append((removed_cwd, fallback))
 
     def take_cwd_recovery_notices(self) -> tuple[tuple[str, str], ...]:
         notices = tuple(self._cwd_recovery_notices)

@@ -279,6 +279,8 @@ class ConversationStore(
                     lambda: self._reset_generation,
                 )
                 if _read_only:
+                    # The observer index exists before the load so a current sidecar serves the warm path.
+                    self._initialize_history_index(observer=True)
                     if _transcript_observation is not None:
                         directory = os.fstat(self.directory_fd)
                         if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
@@ -290,7 +292,6 @@ class ConversationStore(
                         self._load()
                     self._load_session_state()
                     self._refresh_repair_generation()
-                    self._initialize_history_index(observer=True)
                 else:
                     self._runtime_lease = self._open_execution_lease(
                         self.directory_fd,
@@ -350,9 +351,7 @@ class ConversationStore(
         resolved = str(cwd)
         if not resolved:
             raise ValueError("bash cwd must be a nonempty string")
-        with self._append_lock():
-            self._write_session_state(resolved, self._todo_items)
-            self.bash_cwd = resolved
+        self._update_session_state(bash_cwd=resolved)
 
     def refresh_todo_state(self) -> None:
         """Reload durable TODO state without reparsing the conversation log."""
@@ -397,9 +396,7 @@ class ConversationStore(
 
     def dismiss_todo(self) -> None:
         """Persist dismissal of the terminal todo receipt."""
-        with self._append_lock():
-            self._todo_dismissed = True
-            self._write_session_state(self.bash_cwd, self._todo_items)
+        self._update_session_state(_todo_dismissed=True)
 
     def _parse_session_state(
         self, value: object
@@ -431,6 +428,23 @@ class ConversationStore(
         return bash_cwd, todo_items, todo_dismissed, agent_state
 
     def _load_session_state(self) -> None:
+        self._load_session_state_file()
+        self._agent_lifecycle = None
+        try:
+            lifecycle = load_session_json(
+                read_session_file(self.directory_fd, "agent_lifecycle.json")
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            if type(lifecycle) is not dict:
+                raise ConversationIntegrityError(
+                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
+                )
+            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
+
+    def _load_session_state_file(self) -> None:
+        """Reload only session_state.json; the in-memory lifecycle can be ahead of its file."""
         try:
             raw = read_session_file(self.directory_fd, "session_state.json")
         except FileNotFoundError:
@@ -453,19 +467,6 @@ class ConversationStore(
         self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
         self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
         self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])
-        self._agent_lifecycle = None
-        try:
-            lifecycle = load_session_json(
-                read_session_file(self.directory_fd, "agent_lifecycle.json")
-            )
-        except FileNotFoundError:
-            pass
-        else:
-            if type(lifecycle) is not dict:
-                raise ConversationIntegrityError(
-                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
-                )
-            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
 
     def _validate_entries(
         self,

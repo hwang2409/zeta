@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     ContentBlock,
     Message,
     MessageRole,
@@ -125,6 +126,11 @@ def is_receipt_echo(message: Message) -> bool:
     return receipt_tokens("".join(texts)) is not None
 
 
+def receipt_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """Metadata a receipt may keep: Codex output items would resend the evicted output."""
+    return {key: value for key, value in metadata.items() if key != CODEX_OUTPUT_ITEMS_METADATA}
+
+
 def _valid_persisted_reasoning_receipt_metadata(value: Mapping[str, object]) -> bool:
     try:
         reject_unknown_keys(value, "eviction_reasoning_receipt_metadata")
@@ -199,11 +205,20 @@ def _tool_call_receipt(
         content,
         tool_result=message.tool_result,
         metadata={
-            **(metadata if metadata is not None else message.metadata),
+            **receipt_metadata(metadata if metadata is not None else message.metadata),
             "context_evicted": True,
             RECEIPT_KIND_METADATA: "tool_call",
             "source_seq": seq,
         },
+    )
+
+
+def _is_plain_assistant_text(message: Message) -> bool:
+    """An assistant row with no tool use that no eviction pass has replaced yet."""
+    return (
+        message.role is MessageRole.ASSISTANT
+        and not message.metadata.get("context_evicted")
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
     )
 
 

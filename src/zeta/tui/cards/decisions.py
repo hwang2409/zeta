@@ -178,7 +178,11 @@ class DecisionsPanel:
             lines.append(overlay.rule())
             lines.append(overlay.hint("esc close"))
             return lines
+        group = None
         for item in self._items:
+            if item.other_project and item.project_id != group:
+                group = item.project_id
+                lines.append([overlay.value(f"other project · {item.project_name}", theme.DIM)])
             lines.append(self._list_row(item))
         lines.append(overlay.rule())
         selection = self.selected

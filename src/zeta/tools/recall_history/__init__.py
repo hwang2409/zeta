@@ -1,4 +1,4 @@
-"""Read-only retrieval of exact messages hidden by compaction."""
+"""Read-only retrieval of exact active-branch messages by seq range, or search of hidden ones."""
 
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ def register(registry: ToolRegistry) -> None:
         _recall_history,
         binding="shared",
         description=(
-            "Retrieve exact structured messages hidden by compaction on the active "
-            "branch. Use a sequence range or search query. Range results paginate "
+            "Read exact messages on the active branch by sequence range, or search "
+            "messages hidden by compaction. Range results paginate "
             "the deterministic rendered text; continue with the exact offset shown."
         ),
         parameters={

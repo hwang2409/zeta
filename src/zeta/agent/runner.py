@@ -91,6 +91,7 @@ from .presets import (
     resolve_child_profile_tools,
     valid_max_turns,
 )
+from .provider_failover import ChildFailover
 from .receipt import (
     MAX_AGENT_RESULT_BYTES,
     TerminalState,
@@ -338,11 +339,6 @@ async def consume_child(
                 finish_gate_state,
                 delivering_prompt_id,
             )
-            if gate_result.outcome == "task_safety_expired":
-                child_loop.tool_registry.background_tasks.begin_shutdown(
-                    f"finish-gate task safety bound expired after {child_loop._background_owner.finish_gate_task_timeout:g} seconds",
-                    phase="task_kill",
-                )
             if finish_gate_state is not None:
                 finish_gate_state.terminal_admitted = True
             if gate_result.handoff is not None:
@@ -356,19 +352,6 @@ async def consume_child(
                         )
                     ],
                 )
-            elif gate_result.reason is not None and (owned_children() or owned_tasks()):
-                if owned_tasks():
-                    fallback_message = Message(
-                        MessageRole.ASSISTANT,
-                        [
-                            TextContent(
-                                assistant_text(fallback_message)
-                                + f"\n{gate_result.reason}; "
-                                "running background tasks were killed."
-                            )
-                        ],
-                    )
-                final_message = fallback_message
             elif final_message is None:
                 final_message = fallback_message
     except asyncio.CancelledError:
@@ -512,8 +495,9 @@ async def _build_child_loop(
         )
 
         def record_child_usage(usage: Mapping[str, Any]) -> None:
+            model = getattr(child_loop.backend, "model", None) if child_loop is not None else None  # after a switch, the new model
             loop.context_assembler.record_descendant_usage(
-                {**usage, "_zeta_model": usage.get("_zeta_model", child_model)}
+                {**usage, "_zeta_model": usage.get("_zeta_model", model or child_model)}
             )
 
         child_context = await await_joined_offload(
@@ -836,6 +820,7 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
+            provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
         )()
 
     async def release_setup_store() -> None:
@@ -1302,6 +1287,8 @@ async def _run_installed_child(
         hold_wake = HoldWake(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
+            None if child_account_pins is None
+            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store, description),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.

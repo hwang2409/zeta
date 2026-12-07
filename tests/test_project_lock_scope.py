@@ -213,14 +213,19 @@ def _run_while_lock_is_held(
     other_project: str,
     expected: str,
 ) -> None:
+    # The workers run this file as a script, where the tests package is not importable.
+    from tests.support.processes import wait_readable
+
     holder, holder_channel = _start_worker(holder_kind, home, holder_project)
     other: subprocess.Popen[bytes] | None = None
     other_channel: socket.socket | None = None
     try:
+        wait_readable(holder_channel, what="held mutation worker")
         assert _receive(holder_channel) == "acquired", (
             "held mutation did not acquire its lock"
         )
         other, other_channel = _start_worker(other_kind, home, other_project)
+        wait_readable(other_channel, what="unrelated mutation worker")
         assert _receive(other_channel) == expected, (
             "unrelated public mutation remained serialized"
         )

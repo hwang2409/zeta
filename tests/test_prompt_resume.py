@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -14,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.processes import wait_path
 from zeta.core.project_context import ProjectContext, load_project_context
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import SessionOwnedError
@@ -618,13 +618,6 @@ while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     return subprocess.Popen([sys.executable, "-c", script], cwd=cwd)
 
 
-def _wait_for(path: Path) -> None:
-    deadline = time.monotonic() + 10
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert path.exists()
-
-
 def test_serve_style_switch_releases_runtime_lease_while_process_lives(
     tmp_path: Path,
 ) -> None:
@@ -643,7 +636,7 @@ def test_serve_style_switch_releases_runtime_lease_while_process_lives(
         close_before_ready=True,
     )
     try:
-        _wait_for(ready)
+        wait_path(ready, what="resume child ready")
         loader, calls = _numbered_default_contexts(tmp_path)
         resumed = _resume(manager, session_id, home, tmp_path, loader)
         assert child.poll() is None
@@ -670,7 +663,7 @@ def test_process_exit_releases_runtime_lease(tmp_path: Path) -> None:
         close_before_ready=False,
     )
     try:
-        _wait_for(ready)
+        wait_path(ready, what="resume child ready")
         loader, calls = _numbered_default_contexts(tmp_path)
         with pytest.raises(SessionOwnedError, match="active in another zeta process"):
             _resume(manager, session_id, home, tmp_path, loader)
@@ -985,10 +978,10 @@ def test_p06_8_prompt_resume_process_progress(tmp_path: Path) -> None:
                 str(signals),
             ]
         )
-        _wait_for(signals / "held")
+        wait_path(signals / "held", what="memory holder ready")
         go.set()
         (signals / "metadata").write_text("go")
-        _wait_for(signals / "metadata-done")
+        wait_path(signals / "metadata-done", what="metadata operation")
         assert (signals / "metadata-done").read_text() == "read", (
             "public metadata operation did not finish while memory was held"
         )
