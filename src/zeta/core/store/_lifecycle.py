@@ -69,7 +69,7 @@ class StoreLifecycleMixin:
             self._load_session_state()
         else:
             with self._append_lock():
-                self._load_session_state()
+                self._load_session_state_with_live_lifecycle()
 
     def __enter__(self) -> Self:
         return self
