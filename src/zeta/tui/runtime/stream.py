@@ -108,7 +108,7 @@ class StreamEventMixin:
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:
-                self._print_event_row(event, rendered, in_turn=False, blank_before=False)
+                self._print_event_row(event, rendered, blank_before=False)
                 self._invalidate_background_prompt()
             return
         if event.type in {
@@ -172,7 +172,7 @@ class StreamEventMixin:
 
     def _invalidate_prompt(self) -> None:
         # Suspended behind a discussion fork: keep working but do not paint over
-        # the fork that owns the terminal (output rebuilds from the store later).
+        # the fork that owns the terminal.
         if self._fork_controller is not None and not self._fork_controller.is_visible(
             self
         ):

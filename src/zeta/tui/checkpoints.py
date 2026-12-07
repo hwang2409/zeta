@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Collection, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import RenderableType
 from rich.text import Text
@@ -55,6 +55,9 @@ from .render import (
     render_markdown,
     render_thought,
 )
+
+if TYPE_CHECKING:
+    from .transcript.paged_history import TUIHistoryPage
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
 _MAX_DEFERRED_TOOL_UPDATES = 64
@@ -617,17 +620,12 @@ class CheckpointTranscriptMixin:
     def _rebuild_transcript(self) -> None:
         """Reset root paging after a branch or repair change."""
 
-        branch_id = self.loop.store.active_branch_head_id()
-        self._agent_navigation.transcript_control.prompt_history.bind(
-            self._viewed_session_path(), self._history_source, branch_id
-        )
-        self._agent_navigation.transcript_control.history_pager.reset(endpoint_id=branch_id)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(self._load_transcript_page(reset=True))
+            asyncio.run(self._load_transcript_page(reset=True, root=True))
         else:
-            loop.create_task(self._load_transcript_page(reset=True))
+            loop.create_task(self._load_transcript_page(reset=True, root=True))
 
     async def _rebuild_transcript_async(self, *, batch_size: int = 1) -> bool:
         """Load only the newest bounded history page after first paint."""
@@ -637,16 +635,11 @@ class CheckpointTranscriptMixin:
         await asyncio.sleep(0)
         if self._exit_requested:
             return False
-        self._agent_navigation.transcript_control.prompt_history.bind(
-            self._viewed_session_path(),
-            self._history_source,
-            self.loop.store.active_branch_head_id(),
-        )
         # A finder search typed during startup may have revealed the place the
         # user moved to: the first page must not replace it. Lines printed
         # during startup are live rows, not a place.
         if not (self._startup_replay_active and self._history_pages_resident()):
-            await self._load_transcript_page(reset=True)
+            await self._load_transcript_page(reset=True, root=True)
         return not self._exit_requested
 
     def _history_pages_resident(self) -> bool:
@@ -654,52 +647,92 @@ class CheckpointTranscriptMixin:
 
         return any(
             not descriptor.key.startswith("live:")
-            for descriptor in self._agent_navigation.transcript_control.history_pager.descriptors
+            for descriptor in self._root_pager.descriptors
         )
 
     async def _load_transcript_page(
         self,
         *,
         reset: bool = False,
+        root: bool = False,
         direction: str = "older",
         then: Callable[[], None] | None = None,
     ) -> None:
         """Read one page off-loop, then repaint the bounded resident window."""
 
+        control = self._agent_navigation.transcript_control
+        pager = self._root_pager if root else control.history_pager
+        path = self._viewed_session_path()
+        transcript = self._transcript if root else self._viewed_transcript()
         if reset:
-            self._agent_navigation.transcript_control.history_pager.reset(
-                endpoint_id=self.loop.store.active_branch_head_id()
-            )
-        transcript = self._viewed_transcript()
-        anchor = None if reset else transcript.durable_scroll_anchor
-        page = await self._agent_navigation.transcript_control.history_pager.load_past(
-            direction, anchor and anchor[0]
-        )
-        if not page.units or self._exit_requested:
+            endpoint = self.loop.store.active_branch_head_id() if pager is self._root_pager else None
+            pager.reset(endpoint_id=endpoint)
+            if root and not self._agent_navigation.child_view_active:
+                control.prompt_history.bind(path, self._history_source, endpoint)
+        if root:
+            page = await self._read_root_rebuild()
+            if page is None:
+                return
+        else:
+            anchor = None if reset else transcript.durable_scroll_anchor
+            page = await pager.load_past(direction, anchor and anchor[0])
+        # An empty root rebuild still paints, so the old rows go away.
+        if self._exit_requested or not (page.units or root):
             return
-        # The place shown now, not at the read's start: a move during the read wins.
-        restore_anchor = transcript.durable_scroll_anchor
-        self._render_active_resident_history()
-        if restore_anchor is not None:
-            transcript.restore_durable_scroll_anchor(restore_anchor)
+        same_view = path == self._viewed_session_path() and pager is control.history_pager
+        if not root and not same_view:
+            return
+        self._paint_loaded_history(transcript, active=same_view)
         if then is not None:
             then()
         if self._history_marker_tasks:
             await asyncio.gather(*tuple(self._history_marker_tasks))
         self._invalidate_prompt()
 
+    async def _read_root_rebuild(self) -> TUIHistoryPage | None:
+        """Read the first page of an explicit root rebuild; None when it lost the root.
+
+        A view swap cancels the outgoing pager's reads, but a rebuild is not a view
+        read, so it reads again. Only a newer rebuild or close takes the root over.
+        """
+
+        pager = self._root_pager
+        self._root_rebuild = rebuild = object()
+        while True:
+            generation, source = pager.generation, pager.source
+            try:
+                page = await pager.load()
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                page = None
+            if (
+                self._exit_requested
+                or source is None
+                or source is not pager.source
+                or rebuild is not self._root_rebuild
+            ):
+                return None
+            if page is not None and generation == pager.generation:
+                return page
+
+    def _paint_loaded_history(self, transcript, *, active: bool) -> None:
+        # The place shown now, not at the read's start: a move during the read wins.
+        restore_anchor = transcript.durable_scroll_anchor
+        if active:
+            self._render_active_resident_history()
+        else:
+            self._render_root_resident_history()
+        if restore_anchor is not None:
+            transcript.restore_durable_scroll_anchor(restore_anchor)
+
     def _render_resident_history(self) -> None:
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
-        units = tuple(
-            unit
-            for page in self._agent_navigation.transcript_control.history_pager.pages
-            for unit in page.units
-        )
+        units = tuple(unit for page in self._root_pager.pages for unit in page.units)
         entries = tuple(unit.value for unit in units if hasattr(unit.value, "type"))
-        held_receipts = self._root_notices.pending_receipt_ids()
-        rendered = self._render_history_entries(entries, settled_notifications, held_receipts)
+        rendered = self._render_history_entries(entries, settled_notifications)
         self._rendering_history = True
         try:
             # Printed rows paint in page order: a notice right after its stored row.
@@ -719,15 +752,12 @@ class CheckpointTranscriptMixin:
                 pass
         finally:
             self._rendering_history = False
-        # The root pager is bound again; publish held rows in delivery order.
-        self._root_notices.replay()
         self._settle_tui_notifications(settled_notifications)
 
     def _render_history_entries(
         self,
         branch: tuple[Any, ...],
         settled_notifications: list[str],
-        held_receipts: Collection[str] = (),
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -798,11 +828,6 @@ class CheckpointTranscriptMixin:
                         and entry.id not in acknowledged_notifications
                         and entry.id not in presented_notifications
                     ):
-                        if entry.id in held_receipts:
-                            # The live delivery will paint this receipt in arrival order.
-                            settled_notifications.append(entry.id)
-                            yield
-                            continue
                         data = {
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
@@ -821,7 +846,7 @@ class CheckpointTranscriptMixin:
                     raise RuntimeError("TUI message projection is missing its message")
                 if is_passive_harness_message(message):
                     notice_text = _visible_harness_notice_text(message)
-                    if notice_text is not None and entry.id not in held_receipts:
+                    if notice_text is not None:
                         self._print_system(notice_text)
                     yield
                     continue
