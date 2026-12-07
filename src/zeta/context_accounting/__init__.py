@@ -72,7 +72,9 @@ def message_token_count(message: Message) -> int:
 
     Base64 is transport data, not text. Without image dimensions, use a fixed
     estimate that keeps images near the 4 MiB transport cap usable. Tool results
-    count the union of fields sent by Anthropic, Codex, and Ollama.
+    count the union of fields sent by Anthropic, Codex, and Ollama. Metadata is
+    never sent: Codex replays its output items instead of the content, and the
+    content already holds the same text, calls, and encrypted reasoning.
     """
 
     calls = getattr(_token_count_state, "calls", 0) + 1
@@ -81,6 +83,7 @@ def message_token_count(message: Message) -> int:
         cooperative_pause()
 
     value = message.to_dict()
+    value.pop("metadata", None)
     if message.role is MessageRole.TOOL_RESULT and message.tool_result is not None:
         result = message.tool_result
         value = {
@@ -105,6 +108,8 @@ def message_token_count(message: Message) -> int:
                     key: item for key, item in block.items() if key != "data"
                 }
                 image_count += 1
+            elif isinstance(block, dict) and block.get("type") == "thinking":
+                block.pop("body", None)  # storage alias of `text`, not sent
     tool_result = value.get("tool_result")
     if isinstance(tool_result, dict):
         blocks = tool_result.get("content_blocks")

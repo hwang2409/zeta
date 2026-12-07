@@ -885,6 +885,38 @@ def test_provider_payload_unchanged_by_accounting_fix() -> None:
     assert build_ollama_messages(messages) == ollama_before
 
 
+def test_message_estimate_matches_its_wire_size() -> None:
+    summary, encrypted, note = "s" * 2000, "e" * 4000, "n" * 3000
+    call = ToolCall("call-1", "bash", {"command": "ls", "note": note})
+    content = [ThinkingContent(summary, encrypted), ToolUseContent(call)]
+    codex_items = build_responses_payload(
+        [Message(MessageRole.ASSISTANT, content)], [], model="gpt-test"
+    )["input"]
+    message = Message(
+        MessageRole.ASSISTANT,
+        content,
+        metadata={
+            "codex_output_items": codex_items,
+            "provider_usage": {"input_tokens": 1, "note": note},
+            "notifications": [{"text": note}],
+        },
+    )
+    codex_wire = build_responses_payload([message], [], model="gpt-test")["input"]
+    anthropic_wire = build_messages_payload(
+        [Message(MessageRole.USER, [TextContent("go")]), message],
+        [],
+        model="claude-test",
+        max_tokens=2048,
+        thinking_budget=1024,
+    )["messages"][1]
+    for wire in (codex_wire, anthropic_wire):
+        wire_tokens = len(json.dumps(wire, separators=(",", ":"))) / 4
+        assert abs(message_token_count(message) / wire_tokens - 1) < 0.05, (
+            message_token_count(message),
+            wire_tokens,
+        )
+
+
 def rendered_text(messages: list[Message]) -> str:
     values: list[str] = []
     for message in messages:
