@@ -81,6 +81,8 @@ async def test_delegated_shell_executes_in_open_approved_directory_after_path_sw
             await registry.background_tasks.wait(task_id)
     finally:
         await registry.close()
+        child_store.close()
+        parent_store.close()
 
     assert (tmp_path / "approved-renamed" / "marker.txt").exists()
     assert not (approved_cwd / "marker.txt").exists()

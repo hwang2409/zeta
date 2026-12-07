@@ -351,11 +351,7 @@ class ConversationStore(
         resolved = str(cwd)
         if not resolved:
             raise ValueError("bash cwd must be a nonempty string")
-        with self._append_lock():
-            # Another store instance (the durable writer or the resident) may have newer todos.
-            self._load_session_state()
-            self._write_session_state(resolved, self._todo_items)
-            self.bash_cwd = resolved
+        self._update_session_state(bash_cwd=resolved)
 
     def refresh_todo_state(self) -> None:
         """Reload durable TODO state without reparsing the conversation log."""
@@ -400,9 +396,7 @@ class ConversationStore(
 
     def dismiss_todo(self) -> None:
         """Persist dismissal of the terminal todo receipt."""
-        with self._append_lock():
-            self._todo_dismissed = True
-            self._write_session_state(self.bash_cwd, self._todo_items)
+        self._update_session_state(_todo_dismissed=True)
 
     def _parse_session_state(
         self, value: object

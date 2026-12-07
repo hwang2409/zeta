@@ -200,16 +200,33 @@ class SessionStatePersistenceMixin:
     def set_todo_items(self, items: object) -> None:
         """Replace the session todo list in one atomic state-file update."""
         normalized = parse_todo_items(items)
-        with self._append_lock():
-            self._todo_items = [dict(item) for item in normalized]
-            self._todo_dismissed = False
-            self._write_session_state(self.bash_cwd, normalized)
+        self._update_session_state(
+            _todo_items=[dict(item) for item in normalized], _todo_dismissed=False
+        )
         sink = getattr(self, "_todo_change_sink", None)
         if sink is not None:
             try:
                 sink([dict(item) for item in normalized])
             except Exception:
                 logging.getLogger(__name__).exception("todo change callback failed")
+
+    def _update_session_state(self, **changes: Any) -> None:
+        """Change session_state fields over the newest stored state, then publish.
+
+        Another store instance (the durable writer or the resident) may have
+        written other fields since this one last read the file.
+        """
+        with self._append_lock():
+            self._load_session_state()
+            before = {name: getattr(self, name) for name in changes}
+            for name, value in changes.items():
+                setattr(self, name, value)
+            try:
+                self._write_session_state(self.bash_cwd, self._todo_items)
+            except BaseException:
+                for name, value in before.items():
+                    setattr(self, name, value)
+                raise
 
     def _write_session_state(
         self,

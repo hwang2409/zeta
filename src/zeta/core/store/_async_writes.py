@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 _PATCH_FIELDS = (
     "cwd",
+    "bash_cwd",
     "_delivery_fold",
     "_task_notification_ids",
     "_sent_message_receipts",
@@ -357,7 +358,6 @@ class _ResolveApprovalCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _SetBashCwdCommand(_StoreMutationCommand):
-    patch_fields: ClassVar[tuple[str, ...]] = (*_PATCH_FIELDS, "bash_cwd")
     cwd: str
 
     def apply(self, store: Any) -> None:
