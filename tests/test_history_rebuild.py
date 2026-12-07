@@ -1,5 +1,6 @@
 """Background history-index rebuild: resident reads, handoff, close, coalescing."""
 
+import asyncio
 import fcntl
 import os
 import sqlite3
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from zeta.core import history_status
-from zeta.core.store import ConversationStore
+from zeta.core.store import ConversationStore, _row_history
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
     Message,
@@ -431,6 +432,7 @@ def test_search_finds_rows_when_appends_race_the_reader_catch_up(
         store.append_message(_user("needle"))
         store.append_message(_user("hay"))
         catch_up = HistoryIndex._catch_up_unlocked
+        locked_catch_ups: list[bool] = []
 
         def racing(index: HistoryIndex, *args: object) -> bool:
             done = catch_up(index, *args)
@@ -439,6 +441,7 @@ def test_search_finds_rows_when_appends_race_the_reader_catch_up(
                 try:
                     fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    locked_catch_ups.append(done)
                     return done
                 fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
             index._mark_unavailable()
@@ -448,6 +451,45 @@ def test_search_finds_rows_when_appends_race_the_reader_catch_up(
         monkeypatch.setattr(HistoryIndex, "_catch_up_unlocked", racing)
         store._history_index._mark_unavailable()
         hits = store.tui_history_search("needle")
+        assert [hit[0] for hit in hits] == [store.branch_refs()[0].id], hits
+        assert locked_catch_ups, "no catch-up ran while .lock was held"
+    finally:
+        store.close()
+
+
+def test_search_result_stands_when_rows_append_during_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows appended on the loop while a search reads the sidecar do not void
+    its result: the sidecar is a prefix of the log, so the hits stand."""
+    store = ConversationStore(tmp_path, session_id="s")
+    try:
+        store.append_message(_user("needle"))
+        store.append_message(_user("hay"))
+        search = _row_history.search
+
+        async def run() -> tuple[tuple[str, int], ...]:
+            store.bind_owner_thread()
+            loop = asyncio.get_running_loop()
+
+            def appending_search(*args: object) -> object:
+                appended = threading.Event()
+
+                def append() -> None:
+                    store.append_message(_user("hay"))
+                    appended.set()
+
+                loop.call_soon_threadsafe(append)
+                assert appended.wait(10), "the on-loop append did not run"
+                return search(*args)
+
+            # test-contract: seam an on-loop append lands during every sidecar search
+            monkeypatch.setattr(_row_history, "search", appending_search)
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, store.tui_history_search, "needle"), 10
+            )
+
+        hits = asyncio.run(run())
         assert [hit[0] for hit in hits] == [store.branch_refs()[0].id], hits
     finally:
         store.close()
