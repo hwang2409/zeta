@@ -66,8 +66,11 @@ def _sent_history(
         )
 
         async def run() -> None:
-            async for _ in loop.run_turn("continue", origin=MessageOrigin.USER):
-                pass
+            try:
+                async for _ in loop.run_turn("continue", origin=MessageOrigin.USER):
+                    pass
+            finally:
+                await loop.close()
 
         asyncio.run(run())
         return backend.calls[0][0]
