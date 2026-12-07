@@ -290,10 +290,11 @@ def join_spawned(
     """Wait for a spawned child to finish; on timeout, reap it and fail with the phase."""
     process.join(timeout)
     if process.is_alive():
+        process.terminate()
         exitcode = reap_process(process, timeout=10)
         raise AssertionError(
             f"{what}: spawned child still running after {timeout}s; "
-            f"killed with exit code {exitcode} (its stderr is in the captured output)"
+            f"stopped with exit code {exitcode} (its stderr is in the captured output)"
         )
     return process.exitcode
 
