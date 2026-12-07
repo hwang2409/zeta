@@ -1126,6 +1126,77 @@ def test_background_agent_card_survives_parent_tool_completion() -> None:
     assert "completed" in Text.from_ansi(transcript.render(120)).plain
 
 
+@pytest.mark.parametrize(
+    ("call", "data", "expected"),
+    [
+        (
+            ToolCall("macro-1", "bash", {"command": "make"}),
+            {"macro": "build"},
+            "/build · running · log /tmp/build.log",
+        ),
+        (ToolCall("mcp-1", "mcp__jobs__submit", {}), {}, "job queued"),
+    ],
+)
+def test_non_agent_running_status_renders_result_and_closes_region(
+    call: ToolCall, data: dict[str, object], expected: str
+) -> None:
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call, data=data),
+        aborted=False,
+    )
+    presenter.handle_tool_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "job queued",
+                structured_content={"status": "running", "log_path": "/tmp/build.log"},
+            ),
+            data=data,
+        ),
+        aborted=False,
+    )
+
+    assert not presenter._background_tool_ids
+    assert presenter._tool_region is None
+    assert expected in "\n".join(renderable_plain(unit) for unit in output)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "label"),
+    [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
+)
+def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
+    lifecycle: dict[str, object], label: str
+) -> None:
+    call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.replay_tool_result(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "background agent started",
+                structured_content={"status": "running", "child_instance_id": "abc:3"},
+                lifecycle_projection=lifecycle,
+            ),
+        )
+    )
+
+    plain = "\n".join(renderable_plain(unit) for unit in output)
+    assert label in plain
+    assert "completed" not in plain
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "label"),
