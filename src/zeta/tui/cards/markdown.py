@@ -419,4 +419,4 @@ class MarkdownDocument:
 def render_markdown(value: str) -> MarkdownDocument:
     """Return a width-independent document that parses on its first paint."""
 
-    return MarkdownDocument(value)
+    return MarkdownDocument(_strip_terminal_controls(value))

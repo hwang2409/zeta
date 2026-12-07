@@ -50,10 +50,10 @@ def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCar
 def card_path(call: ToolCall, result: Any | None = None) -> str:
     arguments_path = call.arguments.get("path")
     if isinstance(arguments_path, str) and arguments_path:
-        return arguments_path
+        return strip_terminal_controls(arguments_path)
     structured = getattr(result, "structured_content", None)
     result_path = structured.get("path") if isinstance(structured, dict) else None
-    return result_path if isinstance(result_path, str) else "<unknown>"
+    return strip_terminal_controls(result_path) if isinstance(result_path, str) else "<unknown>"
 
 
 def read_content(event: StreamEvent) -> str:
@@ -398,7 +398,7 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     structured = result.structured_content
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
-    body = tool_body(event)
+    body = tool_body(event, exit_code_shown=True)
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (

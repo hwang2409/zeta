@@ -18,6 +18,8 @@ from .. import theme
 from .shared import BoundedToolOutput, scan_tool_output
 
 MAX_TOOL_LINES = 15
+SECTION_LABELS = frozenset({"stdout:", "stderr:", "result:"})
+SECTION_LABEL_RE = re.compile(r"^(stdout|stderr|result):\r?$", re.MULTILINE)
 OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 ESC_RE = re.compile(r"\x1b(?:[PX^_].*?\x1b\\|\][^\x07]*(?:\x07|\x1b\\))")
 C1_DCS_RE = re.compile(r"\x90.*?(?:\x9c|\x1b\\)", re.DOTALL)
@@ -48,7 +50,7 @@ def readable_argument(value: Any) -> str:
 
 def arguments(arguments: dict[str, Any]) -> str:
     parts = [f"{key}={readable_argument(arguments[key])}" for key in sorted(arguments)]
-    return truncate(" ".join(parts), 140)
+    return truncate(strip_terminal_controls(" ".join(parts)), 140)
 
 
 def command(arguments: dict[str, Any]) -> str | None:
@@ -60,7 +62,7 @@ def command(arguments: dict[str, Any]) -> str | None:
 
 def shell_syntax(value: str) -> Syntax:
     return Syntax(
-        value,
+        strip_terminal_controls(value),
         "bash",
         theme=theme.CODE_THEME,
         word_wrap=True,
@@ -149,79 +151,81 @@ def tool_header(call: ToolCall) -> RenderableType:
     return Text.assemble((call.name, theme.COMMAND), (f" {arguments(call.arguments)}", theme.DIM))
 
 
-def render_tool_output(
-    content: str,
-    extra_lines: list[str] | None = None,
-    *,
-    scan: BoundedToolOutput | None = None,
-) -> Text:
-    scan = scan_tool_output(content) if scan is None else scan
-    visible = list(scan.lines[:MAX_TOOL_LINES])
-    omitted = max(0, scan.total_lines - MAX_TOOL_LINES) if scan.total_lines is not None else None
-    if extra_lines:
-        visible.extend(extra_lines)
+def render_tool_output(scan: BoundedToolOutput) -> Text:
+    visible = scan.lines[:MAX_TOOL_LINES]
     rendered = Text(style=theme.BODY, overflow="ellipsis", no_wrap=True)
     for index, line in enumerate(visible):
         if index:
             rendered.append("\n")
         style = theme.DIM if line.startswith("[image block]") else theme.BODY
         rendered.append(safe_text(line, style=style))
-    if omitted:
-        rendered.append(f"\n… +{omitted} lines", style=theme.AFFORDANCE)
-    elif scan.truncated:
-        rendered.append("\n… more lines", style=theme.AFFORDANCE)
+    if _cut(scan):
+        omitted = max(0, scan.total_lines - MAX_TOOL_LINES) if scan.total_lines is not None else None
+        rendered.append(f"\n… +{omitted} lines" if omitted else "\n… more lines", style=theme.AFFORDANCE)
     return rendered
+
+
+def _cut(scan: BoundedToolOutput) -> bool:
+    return scan.truncated or (scan.total_lines or 0) > MAX_TOOL_LINES
 
 
 def split_tool_output(
     content: str,
     *,
     scan: BoundedToolOutput | None = None,
-) -> tuple[list[tuple[str, str]], str]:
-    """Split standard command receipts without hiding generic tool output."""
+) -> list[tuple[str | None, BoundedToolOutput]]:
+    """Split standard command receipts into separately scanned sections."""
 
     scan = scan_tool_output(content) if scan is None else scan
-    lines = scan.lines
-    section_labels = {"stdout:", "stderr:", "result:"}
-    if not any(line in section_labels for line in lines):
-        generic = "\n".join(line for line in lines if not line.startswith("exit_code:"))
-        return [], generic
+    # Labels past the bounded prefix still split: a long stdout must not hide stderr.
+    labels = (
+        list(SECTION_LABEL_RE.finditer(content))
+        if any(line in SECTION_LABELS for line in scan.lines)
+        else []
+    )
+    if not labels:
+        return [(None, scan)]
+    sections: list[tuple[str | None, BoundedToolOutput]] = [
+        (None, scan_tool_output(content[: labels[0].start()].removesuffix("\n")))
+    ]
+    for label, following in zip(labels, [*labels[1:], None], strict=True):
+        end = len(content) if following is None else following.start()
+        value = content[label.end() + 1 : end].removesuffix("\n")
+        sections.append((label.group(1), scan_tool_output(value)))
+    return sections
 
-    sections: list[tuple[str, str]] = []
-    generic_lines: list[str] = []
-    current_label: str | None = None
-    current_lines: list[str] = []
 
-    def flush() -> None:
-        if current_label is not None:
-            sections.append((current_label, "\n".join(current_lines)))
-
-    for line in lines:
-        if line in section_labels:
-            flush()
-            current_label = line[:-1]
-            current_lines = []
-        elif line.startswith("exit_code:"):
-            continue
-        elif current_label is not None:
-            current_lines.append(line)
-        else:
-            generic_lines.append(line)
-    flush()
-    return sections, "\n".join(generic_lines)
+def _without_exit_codes(scan: BoundedToolOutput) -> BoundedToolOutput:
+    lines = tuple(line for line in scan.lines if not line.startswith("exit_code:"))
+    total = None if scan.total_lines is None else scan.total_lines - (len(scan.lines) - len(lines))
+    return BoundedToolOutput(lines, total, scan.truncated)
 
 
 def tool_body(
     event: StreamEvent,
     *,
     scan: BoundedToolOutput | None = None,
+    exit_code_shown: bool = False,
 ) -> Text | None:
+    """Render tool output; ``exit_code_shown`` drops receipt lines the header already states."""
+
     content = tool_content(event)
-    scan = scan_tool_output(content) if scan is None else scan
-    sections, generic = split_tool_output(content, scan=scan)
+    rendered = Text(style=theme.BODY, overflow="ellipsis", no_wrap=True)
+    cut = False
+    for label, section in split_tool_output(content, scan=scan):
+        if exit_code_shown:
+            section = _without_exit_codes(section)
+        if not any(line.strip() for line in section.lines):
+            continue
+        if rendered:
+            rendered.append("\n\n")
+        if label is not None:
+            rendered.append(f"{label}:\n", style=theme.DIM)
+        rendered.append_text(render_tool_output(section))
+        cut = cut or _cut(section)
     result = event.tool_result
-    extra_lines: list[str] = []
-    if result is not None and result.content_blocks:
+    if cut and result is not None and result.content_blocks:
+        # The flattened content ends with its own truncation note; repeat it only when the cut hid it.
         char_sizes = [
             block["full_size_chars"]
             for block in result.content_blocks
@@ -233,21 +237,9 @@ def tool_body(
             if block.get("type") == "text" and block.get("truncated") and "full_size_chars" not in block
         ]
         if char_sizes:
-            extra_lines.append(f"[truncated; full_size_chars={max(char_sizes)} chars]")
+            rendered.append(f"\n[truncated; full_size_chars={max(char_sizes)} chars]")
         if byte_sizes:
-            extra_lines.append(f"[truncated; full_size={max(byte_sizes)} bytes]")
-    rendered = Text(style=theme.BODY, overflow="ellipsis", no_wrap=True)
-    visible_sections = [(label, value) for label, value in sections if value.strip()]
-    if generic.strip():
-        rendered.append_text(render_tool_output(generic, extra_lines))
-        extra_lines = []
-    if sections:
-        for label, value in visible_sections:
-            if rendered:
-                rendered.append("\n\n")
-            rendered.append(f"{label}:\n", style=theme.DIM)
-            rendered.append_text(render_tool_output(value, extra_lines))
-            extra_lines = []
+            rendered.append(f"\n[truncated; full_size={max(byte_sizes)} bytes]")
     return rendered if rendered else None
 
 

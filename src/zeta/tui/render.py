@@ -295,7 +295,7 @@ def _tool_receipt(
     prefix = "⏺ "
     if result.is_error:
         prefix += "failed · "
-    suffix = _receipt_arguments(call, _tool_content(event), scan=scan)
+    suffix = _strip_terminal_controls(_receipt_arguments(call, _tool_content(event), scan=scan))
     return Text(
         f"{prefix}{call.name}{f' {suffix}' if suffix else ''}",
         style=theme.RECEIPT,
@@ -321,11 +321,13 @@ def render_tool_progress(
     )
     if agent_render is not None:
         return agent_render
-    body = (
-        Text("running…", style=theme.DIM)
-        if not content
-        else _render_tool_output(content)
-    )
+    if not content:
+        return _tool_panel(call, Text("running…", style=theme.DIM))
+    # The transcript keeps a bounded tail, so the newest lines are the ones to show.
+    lines = content.splitlines()
+    body = _render_tool_output(_scan_tool_output("\n".join(lines[-MAX_TOOL_LINES:])))
+    if len(lines) > MAX_TOOL_LINES:
+        body = Text.assemble(("… earlier lines\n", theme.AFFORDANCE), body)
     return _tool_panel(call, body)
 
 
@@ -815,7 +817,7 @@ def render_event(
         if card_renderer is not None:
             return card_renderer(event, True)
         if event.tool_call.name.lower() in RECEIPT_TOOLS:
-            suffix = _receipt_arguments(event.tool_call, "")
+            suffix = _strip_terminal_controls(_receipt_arguments(event.tool_call, ""))
             return Text(
                 f"⏺ {event.tool_call.name}{f' {suffix}' if suffix else ''} · running",
                 style=theme.RECEIPT,
