@@ -48,7 +48,8 @@ from zeta.remote.wire import (
 from zeta.runtime.loop import AgentLoop
 from zeta.server import event_contract
 from zeta.server.handlers.history import replay_history
-from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.handlers.history_projection import HISTORY_GROUP_TRUNCATED
+from zeta.server.protocol import MAX_FRAME_BYTES, EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
 from zeta.tui.app import FullScreenPromptSession, TUIApp
 from zeta.tui.slash_handlers.remote import RemoteViewMixin, RemoteViewState
@@ -71,10 +72,12 @@ def test_remote_line_decoder_bounds_frames_split_across_chunks() -> None:
     decoder = BoundedLineDecoder()
     assert decoder.feed(b'{"a":') == []
     assert decoder.feed(b'1}\n\n{"b":2}\n') == [b'{"a":1}', b'{"b":2}']
+    # the bound is the serve frame limit: a full history page from the server fits.
+    assert BoundedLineDecoder().feed(b"x" * MAX_FRAME_BYTES + b"\n") == [b"x" * MAX_FRAME_BYTES]
     with pytest.raises(RemoteWireError):
-        BoundedLineDecoder().feed(b"x" * (256 * 1024 + 1))
+        BoundedLineDecoder().feed(b"x" * (MAX_FRAME_BYTES + 1))
     with pytest.raises(RemoteWireError):
-        BoundedLineDecoder().feed(b"x" * (256 * 1024 + 1) + b"\n")
+        BoundedLineDecoder().feed(b"x" * (MAX_FRAME_BYTES + 1) + b"\n")
     # a deeply nested frame fits the size bound but overflows the json parser's recursion.
     with pytest.raises(RemoteWireError):
         decode_line(b"[" * 100_000 + b"]" * 100_000)
@@ -254,6 +257,85 @@ def test_attach_history_replays_prompt_text_and_named_tool_card(tmp_path: Path) 
     rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
     for expected in ("hello remote", "running a command now.", "bash echo streamed-line-1", "streamed-line-1", "after the tool."):
         assert expected in rendered, f"attach history lost {expected!r}:\n{rendered}"
+
+
+def test_attach_history_renders_system_rows_and_notification_cards() -> None:
+    notification = {"kind": "task_exited", "task_id": "t1", "exit_code": 0, "headline": "build done"}
+    rows = [
+        {"id": "e1", "role": "system", "content": [{"type": "text", "text": HISTORY_GROUP_TRUNCATED}], "tool_result": None},
+        {"id": "e2", "role": "system", "content": [{"type": "text", "text": "background task t1 exited (0); build done"}],
+         "tool_result": None, "notification": notification},
+    ]
+    frame = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"messages": rows}}).encode()
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for event in decode_line(frame):
+        state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert f"system · {HISTORY_GROUP_TRUNCATED}" in rendered, rendered
+    assert "⏺ task t1 exited (0) · build done" in rendered, rendered
+
+
+def test_live_remote_text_finishes_as_markdown_and_skips_child_tool_events() -> None:
+    def frame(params: dict[str, object]) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"session_id": "abc123", **params}}).encode()
+
+    child_call = {"id": "child-call", "name": "bash", "arguments": {"command": "echo child-only"}}
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for raw in (
+        frame({"event": "tool_start", "tool_call": child_call, "data": {"agent_instance_id": "child-1"}}),
+        frame({"event": "message_start"}),
+        frame({"event": "assistant_delta", "delta": "a **bold** ", "kind": "assistant"}),
+        frame({"event": "assistant_delta", "delta": "word", "kind": "assistant"}),
+        frame({"event": "assistant_message", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "a **bold** word"}]}}),
+    ):
+        for event in decode_line(raw):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "echo child-only" not in rendered, rendered
+    assert "a bold word" in rendered and "**" not in rendered, rendered
+
+
+def test_live_remote_retry_drops_the_discarded_attempt() -> None:
+    def frame(params: dict[str, object]) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"session_id": "abc123", **params}}).encode()
+
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for raw in (
+        frame({"event": "message_start"}),
+        frame({"event": "assistant_delta", "delta": "dropped attempt", "kind": "assistant"}),
+        frame({"event": "assistant_reset"}),
+        frame({"event": "assistant_delta", "delta": "a **bold** word", "kind": "assistant"}),
+        frame({"event": "assistant_message", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "a **bold** word"}]}}),
+    ):
+        for event in decode_line(raw):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "dropped attempt" not in rendered, rendered
+    assert "a bold word" in rendered and "**" not in rendered, rendered
+
+
+def test_remote_view_shows_host_approval_rows() -> None:
+    def frame(event: str, **params: object) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+            "session_id": "abc123", "event": event, **params}}).encode()
+
+    call = {"id": "call-1", "name": "bash", "arguments": {"command": "git push"}}
+    other = {"id": "call-2", "name": "write", "arguments": {"path": "a.txt"}}
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for raw in (
+        frame("approval_request", request_id="call-1", delegated=False, tool_call=call),
+        frame("approval_end", request_id="call-1", tool_call=call, data={"decision": "deny"}),
+        frame("approval_end", request_id="call-2", tool_call=other,
+              data={"decision": "abort", "reason": "turn_canceled"}, reason="turn_canceled"),
+    ):
+        for event in decode_line(raw):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "approval pending on host · bash git push" in rendered, rendered
+    assert "approval denied on host · bash git push" in rendered, rendered
+    assert "approval aborted (turn_canceled) on host · write path=a.txt" in rendered, rendered
 
 
 def test_remote_view_shows_truncated_reply_note_from_the_serve_frame() -> None:
