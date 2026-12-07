@@ -22,8 +22,8 @@ Every run writes a JSON plan next to the record (RECORD minus .txt plus
 exit codes:
   0  tests passed, or nothing changed
   1  tests failed: pytest exited nonzero (the record keeps "pytest exit N")
-  2  refused: uv sync failed, wrong zeta import, bad option, or a missing
-     explicit path
+  2  refused: run from the main checkout, uv sync failed, wrong zeta import,
+     bad option, or a missing explicit path
   3  no behavioral target selected: non-test files changed, no test changed
 USAGE
 }
@@ -85,6 +85,8 @@ isolated() (
     trap 'exit 1' HUP INT TERM
     # TMPDIR here makes pytest's basetemp die with the trap; /tmp keeps AF_UNIX paths short.
     export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux" TMPDIR="$scratch/tmp"
+    # What `uv run` set: tests that spawn a bare `python` must get this venv.
+    export VIRTUAL_ENV="$root/.venv" PATH="$root/.venv/bin:$PATH"
     unset TMUX TMUX_PANE
     mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" "$TMPDIR" || exit $?
     # Isolated stdlib only: validate before the venv can import project or plugin code.
@@ -101,6 +103,9 @@ PY
     "$@"
 )
 
+# The main checkout's venv can be the editable install every live zeta session imports.
+[ "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" != "$(cd "$root" && pwd -P)/.git" ] ||
+    { echo "test-pr: refusing: $root is the main checkout; run from a worktree under .worktrees/ so uv sync cannot rewrite the shared venv" >&2; exit 2; }
 # Sync under the real HOME: isolation hides uv's cache and managed Pythons.
 env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT uv sync --locked --quiet ||
     { echo "test-pr: refusing: uv sync --locked failed (is uv.lock out of date with pyproject.toml?)" >&2; exit 2; }

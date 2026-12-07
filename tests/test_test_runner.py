@@ -74,29 +74,10 @@ def test_repository_pytest_rejects_external_import_with_external_rootdir(
     assert "wrong zeta import:" in output
 
 
-def test_runner_refuses_wrong_import(tmp_path: Path) -> None:
-    decoy = tmp_path / "decoy" / "zeta" / "__init__.py"
-    decoy.parent.mkdir(parents=True)
-    decoy.touch()
-    result = subprocess.run(
-        [str(RUNNER), "--record", str(tmp_path / "record.txt")],
-        cwd=ROOT,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(decoy.parents[1]),
-            "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
-        },
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 2
-    assert f"refusing: zeta imports from {decoy}" in result.stderr
-
-
 @pytest.fixture
 def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    repo = tmp_path / "repo"
+    """A linked worktree, like .worktrees/<name>; its main checkout is tmp_path/main."""
+    repo = tmp_path / "main"
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
@@ -112,7 +93,9 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     subprocess.run(
         ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True
     )
-    return repo
+    worktree = tmp_path / "repo"
+    subprocess.run(["git", "worktree", "add", "-q", str(worktree)], cwd=repo, check=True)
+    return worktree
 
 
 def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
@@ -129,6 +112,45 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     )
     python.chmod(0o755)
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
+    main = tmp_path / "main"
+    env = fake_venv(tmp_path, main, "echo 'unexpected pytest call'; exit 1\n")
+    (tmp_path / "uv").write_text("#!/bin/sh\necho 'unexpected uv call'; exit 1\n")
+    result = run_runner(main, env, tmp_path / "record.txt", "tests/test_deleted.py")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "is the main checkout" in result.stderr
+    assert "unexpected" not in result.stdout + result.stderr
+
+
+def test_runner_refuses_wrong_import(tmp_path: Path, runner_repo: Path) -> None:
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
+    (runner_repo / ".venv" / "bin" / "python").write_text(
+        "#!/bin/sh\nprintf '%s\\n' /outside/site-packages/zeta/__init__.py\n"
+    )
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "tests/test_deleted.py")
+    assert result.returncode == 2
+    assert (
+        "refusing: zeta imports from /outside/site-packages/zeta/__init__.py"
+        in result.stderr
+    )
+
+
+def test_runner_records_explicit_test(tmp_path: Path, runner_repo: Path) -> None:
+    test_file = tmp_path / "test probe.py"
+    test_file.touch()
+    record = tmp_path / "record.txt"
+    env = fake_venv(tmp_path, runner_repo, "printf '1 passed\\n'\n")
+    result = run_runner(runner_repo, env, record, str(test_file))
+    assert result.returncode == 0, result.stdout + result.stderr
+    contents = record.read_text()
+    assert "head sha:" in contents
+    assert "dirty-tree digest:" in contents
+    assert "zeta.__file__: " in contents
+    assert "/.venv/bin/python -m pytest -q" in contents
+    assert "pytest exit 0" in contents
+    assert "1 passed" in contents
 
 
 def test_runner_ignores_deleted_tests_during_discovery(
@@ -151,28 +173,6 @@ def test_runner_ignores_deleted_tests_during_discovery(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "no changed tests; no tests run" in result.stdout
-
-
-def test_runner_records_explicit_test(tmp_path: Path) -> None:
-    test_file = tmp_path / "test probe.py"
-    test_file.write_text("def test_probe():\n    assert True\n")
-    record = tmp_path / "record.txt"
-    result = subprocess.run(
-        [str(RUNNER), "--record", str(record), str(test_file)],
-        cwd=ROOT,
-        env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv-cache")},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    contents = record.read_text()
-    assert "head sha:" in contents
-    assert "dirty-tree digest:" in contents
-    assert "zeta.__file__: " in contents
-    assert "/.venv/bin/python -m pytest -q" in contents
-    assert "pytest exit 0" in contents
-    assert "1 passed" in contents
 
 
 @pytest.mark.parametrize("target_count", [1, 2])
