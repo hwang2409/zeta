@@ -444,11 +444,14 @@ def rerun_not_acquired(gate: Gate, head: str, check: dict, rerun: bool = True) -
         return False
     run_id = match.group(1)
     status, run = gate.api(f"actions/runs/{run_id}")
-    # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
-    if status != 200 or not isinstance(run, dict) or run.get("run_attempt") != 1:
+    if status != 200 or not isinstance(run, dict):
         return False
+    # before the attempt check: a rerun in progress still lists the old failed check
     if run.get("status") != "completed":
         return None
+    # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
+    if run.get("run_attempt") != 1:
+        return False
     status, body = gate.api(f"actions/runs/{run_id}/jobs?per_page=100")
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list) or not any(
@@ -503,7 +506,7 @@ def macos_suspects(gate: Gate, red: str) -> list[int]:
     suspects = []
     for index, line in enumerate(out.splitlines() if not code else []):
         sha, _, subject = line.partition(" ")
-        if index and outcome(gate.check_runs(sha).get(MACOS_CHECK)) in ("success", "failure"):
+        if index and macos_ran(gate, gate.check_runs(sha).get(MACOS_CHECK)):
             break
         if match := re.match(r"Merge pull request #(\d+)", subject):
             suspects.append(int(match.group(1)))
@@ -516,26 +519,41 @@ def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
     for sha in out.split() if not code else []:
         check = gate.check_runs(sha).get(MACOS_CHECK)
-        state = outcome(check)
-        if state == "success" or (state == "failure" and rerun_not_acquired(gate, sha, check, rerun=False) is None):
-            return None
-        if state == "failure":
-            return sha, check
+        if macos_ran(gate, check):
+            return None if outcome(check) == "success" else (sha, check)
     return None
+
+
+def failed_shards(gate: Gate, check: dict) -> list[dict] | None:
+    """The macOS shard jobs of check's run that failed; None when the jobs are unreadable."""
+    match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
+    status, body = gate.api(f"actions/runs/{match.group(1)}/jobs?per_page=100") if match else (0, None)
+    jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
+    if not isinstance(jobs, list):
+        return None
+    return [job for job in jobs if isinstance(job, dict) and job.get("conclusion") == "failure"
+            and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)]
+
+
+def macos_ran(gate: Gate, check: dict | None) -> bool:
+    """macOS tests ran for check: green, or red with a failed test shard. A red whose shards no runner took,
+    or whose rerun still runs, ran nothing and settles nothing; unreadable jobs count as ran (never hide a red)."""
+    state = outcome(check)
+    if state != "failure":
+        return state == "success"
+    shards = failed_shards(gate, check)
+    return shards is None or bool(shards)
 
 
 def failing_tests(gate: Gate, check: dict) -> set[str]:
     """Test files named by `FAILED tests/...` lines in the failed macOS shard logs; empty when unreadable."""
-    match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
-    status, body = gate.api(f"actions/runs/{match.group(1)}/jobs?per_page=100") if match else (0, None)
-    jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     files: set[str] = set()
-    for job in jobs if isinstance(jobs, list) else []:
-        if str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX) and job.get("conclusion") == "failure":
-            proc = gate.command(["gh", "api", f"{REPO}/actions/jobs/{job.get('id')}/logs"])
-            if proc.returncode:
-                return set()
-            files |= set(re.findall(r"FAILED (tests/[^\s:]+\.py)", proc.stdout))
+    for job in failed_shards(gate, check) or []:
+        # gh refuses to print a log with terminal escape sequences without this flag (gh 2.106)
+        proc = gate.command(["gh", "api", "--allow-escape-sequences", f"{REPO}/actions/jobs/{job.get('id')}/logs"])
+        if proc.returncode:
+            return set()
+        files |= set(re.findall(r"FAILED (tests/[^\s:]+\.py)", proc.stdout))
     return files
 
 
@@ -1039,8 +1057,11 @@ def verify_command(gate: Gate) -> int:
 
 def run(gate: Gate) -> int:
     pr = gate.read_pr()
-    # before claim: a refused run must not take over a hold and then leave its place
-    mac_head = None if merged_sha(pr) else macos_precondition(gate, pr)
+    # before claim: a refused run must not take over a hold and then leave its place, nor hold the merge lock
+    mac_head = None
+    if not merged_sha(pr):
+        mac_head = macos_precondition(gate, pr)
+        macos_hold(gate, pr["head"]["sha"], mac_head)
     pr_fd = claim(gate)
     gate.args.lane = gate.args.lane or "unknown"
     try:

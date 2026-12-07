@@ -29,8 +29,10 @@ scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
 args = sys.argv[1:]
 if args[:2] == ["api", "--include"]:
     key = args[3] + " " + args[4].removeprefix("repos/{owner}/{repo}/").split("?")[0]
-elif args[0] == "api":  # a raw read such as a job log
-    key = "LOG " + args[1].removeprefix("repos/{owner}/{repo}/")
+elif args[0] == "api":  # a raw read such as a job log; real gh refuses a log with escapes without the flag
+    if args[1] != "--allow-escape-sequences":
+        sys.exit("the response contains terminal escape sequences; pass --allow-escape-sequences")
+    key = "LOG " + args[2].removeprefix("repos/{owner}/{repo}/")
 elif args[:2] in (["pr", "merge"], ["run", "rerun"]):
     key = args[1] + " " + args[2]
 else:
@@ -1086,9 +1088,13 @@ def land(gate: Harness, pr: int) -> str:
 
 
 def ci(mac: str | None) -> dict:
-    """One main commit's checks: required and py3.12 green, macOS as given (None: no macOS run)."""
-    return runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, PY312]],
-                      *([(MAC, "completed", mac)] if mac else []))
+    """One main commit's checks: required and py3.12 green, macOS as given (None: no macOS run).
+    "not acquired": red in run 777, whose only unfinished shard no runner took."""
+    reply = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, PY312]],
+                       *([(MAC, "completed", "failure" if mac == "not acquired" else mac)] if mac else []))
+    if mac == "not acquired":
+        reply["body"]["check_runs"][-1]["details_url"] = "https://github.com/o/r/actions/runs/777/job/977"
+    return reply
 
 
 FAILED_LOG = "FAILED tests/test_x.py::test_a - AssertionError\nFAILED tests/test_x.py::test_b - KeyError\n"
@@ -1109,6 +1115,12 @@ RANGE = "#24, #23, #22"  # c2..c4 below: macOS on c1 (#21) is the last own resul
     ("hold admits a fix green on labeled macOS", ["success", None, None, "failure", None], "run test macos", 0, {}),
     ("hold clears after a later green", ["success", None, None, "failure", "success"], "run test", 0, {}),
     ("unreadable log holds nothing", ["success", None, None, "failure", None], "run test unreadable", 0, {}),
+    # a red no runner took ran no test: the hold stays on the older real red, the range walks past it
+    ("not-acquired red never hides an older red", ["not acquired", None, None, "failure", "not acquired"],
+     "run test", 1, {"range": "#24, #23, #22, #21"}),
+    # the covering commit's verifier reruns its not-acquired shard: GitHub lists the old red until it ends
+    ("covered waits for the covering rerun", ["success", None, None, "not acquired", None], "verify rerun", 0,
+     {"macos_covered_by": 3}),
 ])
 def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
     gate: Harness, case: str, macs: list, action: str, code: int, expect: dict
@@ -1121,10 +1133,25 @@ def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"},
     ]}})
     gate.set("LOG actions/jobs/902/logs", {"exit": 1, "text": ""} if "unreadable" in action else {"text": FAILED_LOG})
+    gate.set("GET actions/runs/777/jobs", {"body": {"jobs": [
+        {"id": 971, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
+        {"id": 972, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "cancelled"},
+    ]}})
+    gate.set("GET check-runs/*/annotations", {"body": [{"message": NO_RUNNER}]})
+    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": 2}})  # its one rerun is used
     red = commits[3][:12]
+    rng = expect.get("range", RANGE)
     if action.startswith("verify"):
         target = commits[1]
         put_receipt(gate, target, "verifying", 22)
+        if "rerun" in action:
+            go = gate.tmp / "rerun-done"
+            gate.set(f"GET commits/{commits[3]}/check-runs", {**ci("not acquired"), "until": str(go)}, ci("success"))
+            gate.set("GET actions/runs/777", {"body": {"status": "in_progress", "run_attempt": 2}, "until": str(go)},
+                     {"body": {"status": "completed", "run_attempt": 2}})
+            got, output = gate.run("verify", target, "--deadline-min", "0.02")
+            assert got == 5 and gate.receipt(target)["state"] == "verifying", output
+            go.touch()
         got, output = gate.run("verify", target, "--deadline-min", "0.02")
         receipt = gate.receipt(target)
         assert got == code, output
@@ -1133,20 +1160,21 @@ def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
             assert receipt[key] == (commits[value] if isinstance(value, int) else value), (key, receipt)
         assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
         if "suspects" in expect:
-            assert f"macOS red range: {RANGE}" in output, output
+            assert f"macOS red range: {rng}" in output, output
         return
     (gate.repo.work / "tests").mkdir(exist_ok=True)
     head = gate.repo.pull(30, {"tests/test_x.py" if " test" in action else "other.txt": "fix"})
     gate.set("GET pulls/30", pr_reply(head, ("macos",) if "macos" in action else ()))
     got, output = gate.run("run", "30", "--lane", "a")
     assert got == code, output
-    held = f"main macOS red on {red} (merged in range: {RANGE}) fails tests/test_x.py"
+    held = f"main macOS red on {red} (merged in range: {rng}) fails tests/test_x.py"
     if code:
         assert held in output and "add the `macos` label" in output and gate.merges() == [], output
+        assert "took the merge lock" not in output, output  # refused before the queue
     elif "macos" in action:
         assert f"{held}; admitted: macOS green on {head[:12]}" in output, output
     elif "unreadable" in action:
-        assert f"warning: main macOS red on {red} (merged in range: {RANGE}): no failing test file" in output, output
+        assert f"warning: main macOS red on {red} (merged in range: {rng}): no failing test file" in output, output
     else:
         assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
     if not code:
