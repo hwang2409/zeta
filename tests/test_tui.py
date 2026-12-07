@@ -1800,7 +1800,10 @@ def _notification_payloads() -> dict[str, dict[str, object]]:
 
 
 def test_task_safety_kill_renders_cause() -> None:
-    cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    cause = (
+        "task task-safety (watch ci) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
@@ -7646,7 +7649,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "output_tokens_this_session: 50\ncontext:\n  window: 120 / 1050000\n"
         "  fill: [--------------------] 0%\ncompaction_history:\n  none\n"
         "context_files: /repo/AGENTS.md\n"
-        "hooks: stop: true\nautomatic_memory: healthy\n"
+        "hooks: stop: true\nautomatic_memory: off\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
         "relay authority: information\n"
         "\0overlay-rule\0\n"
@@ -16672,12 +16675,13 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
         child_session_path="p" * 200,
         description="d" * 120,
         status="completed",
-        text="x" * 256,
+        # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+        text="界" * 256,
         report={
             "status": "done",
             "verdict": "pass",
             "head_sha": "a" * 40,
-            "summary": "x" * 256,
+            "summary": "界" * 256,
             "pr_number": 1_111_111_111,
         },
     )

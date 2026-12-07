@@ -1815,8 +1815,10 @@ async def test_session_replay_join_admits_response_before_held_events(
         session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"]["session"]
         join = asyncio.create_task(_request(reader, writer, 3, "session_history_and_subscribe", {"session_id": session["session_id"]}))
         await await_or_fail(entered.wait(), what="join response write")
+        control = server.controllers.attached().control
         for _ in range(3):
-            await await_or_fail(server.controllers.attached().control._notify(EventDescriptor.TURN_START, session["session_id"], data={}), what="publish replay event")
+            # admit without waiting for the owner's write: the response write is held
+            server.publish_session_event(control.event_source(session["session_id"]), EventDescriptor.TURN_START, data={})
         release.set()
         assert (await await_or_fail(join, what="join response"))[-1]["result"]["replay"]["history_seq"] == 0
         events = [await await_or_fail(_event(reader, "turn_start"), what="replay event") for _ in range(3)]
@@ -6404,7 +6406,10 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    task_cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    task_cause = (
+        "task task-1 (printf hi) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     store.append_task_notification(
         task_id="task-1",
         command="printf hi",
@@ -13112,12 +13117,13 @@ async def test_low_capacity_notice_wire_path(tmp_path: Path) -> None:
                     "child_session_path": "p" * 200,
                     "description": "d" * 120,
                     "status": "completed",
-                    "text": "x" * 256,
+                    # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
+                    "text": "界" * 256,
                     "report": {
                         "status": "done",
                         "verdict": "pass",
                         "head_sha": "a" * 40,
-                        "summary": "x" * 256,
+                        "summary": "界" * 256,
                         "pr_number": 1_111_111_111,
                     },
                 },

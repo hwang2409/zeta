@@ -85,9 +85,9 @@ def _request(opened, project_id, title, why, **kw):
 
 def test_status_bar_shows_decisions_only_when_present() -> None:
     with_count = format_status("codex", "fake", "idle", decisions_count=2).plain
-    assert "● 2 attention items" in with_count
+    assert "● 2 decisions" in with_count
     singular = format_status("codex", "fake", "idle", decisions_count=1).plain
-    assert "● 1 attention item" in singular
+    assert "● 1 decision" in singular
     none = format_status("codex", "fake", "idle", decisions_count=0).plain
     assert "decision" not in none
 
@@ -306,7 +306,7 @@ async def test_resolve_attention_event_refreshes_rendered_count_immediately(
     refreshed = asyncio.Event()
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         app._invalidate_prompt = lambda: (
             refreshed.set() if "● " not in _rendered_decisions_status(app) else None
         )
@@ -362,7 +362,7 @@ async def test_failed_decisions_poll_restarts_and_renders_later_resolution(
 
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         app._invalidate_prompt = lambda: (
             unavailable.set()
             if app.decisions_error is not None
@@ -567,7 +567,7 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
 
     try:
         await app._decisions_tick()
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
         session = app._make_session()
         app._active_session = session
         app._install_full_screen_layout(session)
@@ -588,7 +588,7 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
 
         rendered = _rendered_decisions_status(app)
         assert calls == 1
-        assert "decisions unavailable: TimeoutError" in rendered and "1 attention item" not in rendered
+        assert "decisions unavailable: TimeoutError" in rendered and "1 decision" not in rendered
 
         # The shortened seam was only needed to force the one hung scan over the
         # timeout; a poll tick or panel open that scans after the hung scan ends
@@ -601,7 +601,7 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
         # a panel open that arrives after the shared scan ends may start a new scan;
         # the invariant is that scans never overlap.
         assert max_active == 1
-        assert "1 attention item" in _rendered_decisions_status(app)
+        assert "1 decision" in _rendered_decisions_status(app)
     finally:
         release.set()
         await _stop_decisions(app)
