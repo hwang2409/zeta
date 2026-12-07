@@ -140,6 +140,7 @@ class HoldWake:
         self._status: AccountStatus | None = None
         self._failover = failover
         self._attempted_this_hold = False
+        self._switched_from: object = None
 
     async def start(self) -> None:
         await self._update_status(held=False)
@@ -169,6 +170,7 @@ class HoldWake:
         if event.type in _HOLD_ENDS:
             self._woken = False
             self._attempted_this_hold = False
+            self._switched_from = None
             if self._status is not None and self._status["held"]:
                 self._status = {**self._status, "held": False}
                 assert self._store is not None
@@ -181,6 +183,10 @@ class HoldWake:
         ):
             return False
         hold = event.data
+        if self._switched_from is not None and hold.get("provider") != self._switched_from:
+            # a hold on the switch target is a new hold, not a repeat of the one that switched
+            self._woken = self._attempted_this_hold = False
+            self._switched_from = None
         if self._status is None or not self._status["held"]:
             await self._update_status(held=True)
         switch = None
@@ -193,10 +199,11 @@ class HoldWake:
             self._attempted_this_hold = True
             switch = await self._failover.attempt(hold, self._status)
             if switch.switched:
-                self._accounts, self._status, self._woken = switch.accounts, None, True
+                self._accounts, self._status = switch.accounts, None
                 await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
                 await self._failover.close_retired(switch.retired)  # S6
                 await self._update_status(held=False)
+                self._woken, self._switched_from = True, hold.get("provider")
                 return False
         if self._channel is None or self._woken or not caller_outwaited(hold):
             return True

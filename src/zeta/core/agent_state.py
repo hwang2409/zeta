@@ -882,11 +882,14 @@ class AgentStateMixin:
         """Durably record this child's provider switch, then publish its row."""
         resolve_recorded_child_model({"model": model})
         _validate_provider_switch({"provider_switch": record})
+        live = live_agent_lifecycle(self.agent_lifecycle_path)
         with self._append_lock():
             self._load_session_state()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return
+            if live is not None and live.get("handle") == lifecycle.get("handle"):
+                lifecycle.update(live)  # keep live progress the writer has not saved yet
             lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
             if current_step is not None:
                 lifecycle["current_step"] = current_step

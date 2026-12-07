@@ -431,6 +431,20 @@ class _SwitchChildModelCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _RecordProviderSwitchCommand(_StoreMutationCommand):
+    model: str
+    selected_accounts: dict[str, str]
+    record: dict[str, str | None]
+    current_step: str | None = None
+
+    def apply(self, store: Any) -> None:
+        store.record_agent_provider_switch(
+            model=self.model, selected_accounts=self.selected_accounts,
+            record=self.record, current_step=self.current_step,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _ChildTurnsCommand(_StoreMutationCommand):
     run_id: str
     turns: int

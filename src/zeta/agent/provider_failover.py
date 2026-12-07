@@ -18,7 +18,10 @@ from ..accounts.session import SessionAccountContext, account_provider, api_key_
 from ..accounts.status import AccountStatus
 from ..accounts.store import AccountError
 from ..accounts.usage import read_usage
-from ..core.store._async_writes import _SwitchChildModelCommand
+from ..core.store._async_writes import (
+    _RecordProviderSwitchCommand,
+    _SwitchChildModelCommand,
+)
 from ..media.image_policy import image_policy_for_provider
 from ..models.catalog import provider_for_model
 from ..protocol.types import is_owned_completion_backend
@@ -180,15 +183,13 @@ class ChildFailover:
         }
 
         # S4: the durable lifecycle follows the marker; memory never stays behind disk.
-        def write() -> None:
-            self._store.record_agent_provider_switch(
-                model=target, selected_accounts=target_pins,
-                record={**record, "at": datetime.now(UTC).isoformat()},
-                current_step=f"switched to {target} after subscription limit",
-            )
-
+        write = _RecordProviderSwitchCommand(
+            model=target, selected_accounts=target_pins,
+            record={**record, "at": datetime.now(UTC).isoformat()},
+            current_step=f"switched to {target} after subscription limit",
+        )
         try:
-            await self._store._to_thread_store(write)
+            await self._store._commit_storage_command(write)
         except asyncio.CancelledError:
             self._swap(backend, context, target)
             raise
@@ -242,6 +243,6 @@ async def reconcile_after_restart(store: ConversationStore, saved: Mapping[str, 
         "state": "switched", "reason": "recovered", "from_model": str(lifecycle["model"]),
         "to_model": str(saved["model"]), "at": datetime.now(UTC).isoformat(),
     }
-    await store._to_thread_store(lambda: store.record_agent_provider_switch(
+    await store._commit_storage_command(_RecordProviderSwitchCommand(
         model=saved["model"], selected_accounts=dict(saved["selected_accounts"]), record=record,
     ))
