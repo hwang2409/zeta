@@ -57,6 +57,13 @@ def update(tag="agent_message_chunk", text="hello ", sid=SID, **fields):
     }})
 
 
+def wait_release(name):
+    until = time.monotonic() + 10
+    while not Path(name).exists() and time.monotonic() < until:
+        time.sleep(0.01)  # test-contract: latency poll the integration test release file
+    assert Path(name).exists()
+
+
 def permission(options, *, sid=SID, call=None, call_id="one"):
     send(id=19, method="session/request_permission", params={
         "sessionId": sid, "options": options, "toolCall": call or {"toolCallId": call_id, "title": SECRET},
@@ -218,6 +225,14 @@ def run():
             time.sleep(0.01)  # test-contract: latency poll the integration test release file
         assert Path("release-prompt").exists()
 
+    if SCENARIO == "tool-start":
+        update("tool_call", content=[], toolCallId="held-tool", title="Held\ninspection", status="in_progress")
+        wait_release("release-step")
+        update(text="tool finished")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
     if SCENARIO.startswith("controls-"):
         scenario = SCENARIO.removeprefix("controls-")
         options = [{"kind": kind, "optionId": oid, "name": name} for kind, oid, name in [
@@ -258,6 +273,8 @@ def run():
             while receive() is not None:
                 pass
             return
+        if Path("hold-step").exists():
+            wait_release("release-step")
         update(text="permission finished")
         send(id=prompt["id"], result={"stopReason": "end_turn"})
         while receive() is not None:

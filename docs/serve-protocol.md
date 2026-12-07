@@ -2024,7 +2024,10 @@ runs follow their profile like native runs. Every row of a live run, including
 the `child_run_events` `child` row, reports it, and every terminal row reports
 `false`.
 `tool_count` is the total for the whole
-child run, cumulative across its follow-up segments, and never decreases. The
+child run, cumulative across its follow-up segments, and never decreases. An
+external run counts each vendor operation once, when it starts or when an
+unannounced operation is allowed, and its `current_step` then reads
+`turn N: tool: external_operation <title>`, the same shape as a native tool step. The
 public `run_id` is the existing child
 instance id. Child-local store ids and the agent tool's `handle` name are not
 exposed. Every child row, including lifecycle event rows, has
@@ -2460,7 +2463,12 @@ offered `options`. `approve` and `deny` return only the unambiguous offered
 `allow_once` and `reject_once` option IDs, respectively. Canceled requests and
 missing or ambiguous matches (including always-only offers) return `cancelled`;
 unknown option kinds fail validation. Zeta never infers vendor-always scope
-or remembers these decisions as Zeta rules.
+or remembers these decisions as Zeta rules. When the session's effective
+approval mode is `allow` (never under `enforce_approvals`) and the request
+offers one unambiguous `allow_once`, zeta selects it at once, like its own
+tools under that mode: no `approval_request` or `approval_end` is sent and no
+approval is stored. The operation shows as a child tool step instead. Without
+one unambiguous `allow_once`, the request is asked as in `ask` mode.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
