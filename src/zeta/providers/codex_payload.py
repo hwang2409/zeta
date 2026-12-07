@@ -15,6 +15,7 @@ from ..media.images import (
 )
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     ContentBlock,
     ImageContent,
     Message,
@@ -192,8 +193,8 @@ def build_responses_payload(
                 input_items.append({"role": "user", "content": images})
         else:
             output = message.role is MessageRole.ASSISTANT
-            if output and "codex_output_items" in message.metadata:
-                replayed = message.metadata["codex_output_items"]
+            if output and CODEX_OUTPUT_ITEMS_METADATA in message.metadata:
+                replayed = message.metadata[CODEX_OUTPUT_ITEMS_METADATA]
                 if type(replayed) is not list or any(
                     not isinstance(item, Mapping) for item in replayed
                 ):

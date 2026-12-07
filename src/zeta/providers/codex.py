@@ -65,6 +65,7 @@ from .transport import (
 )
 from .usage import normalize_usage
 from ..protocol.types import (
+    CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,
     ContentBlock,
     Message,
@@ -1075,7 +1076,7 @@ def _decode_terminal_response(
         message=Message(
             MessageRole.ASSISTANT,
             content,
-            metadata={"codex_output_items": output_items},
+            metadata={CODEX_OUTPUT_ITEMS_METADATA: output_items},
         ),
         data={
             "usage": normalize_usage(usage),

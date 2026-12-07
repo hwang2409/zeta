@@ -11,7 +11,6 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self
 
-from .protocol_shapes import ERROR_DATA_FIELDS, EVENT_PARAMS
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -200,14 +199,6 @@ class ErrorDescriptor(Enum):
         self.code = code
         self.data_code = data_code
         self.meaning = meaning
-        # JSON Schema of ``error.data``; a declared data code is always ``data.code``
-        fields = ERROR_DATA_FIELDS.get(self._name_, {})
-        self.data_schema: dict[str, object] = {"type": "object"}
-        if data_code is not None:
-            self.data_schema["required"] = ["code"]
-            fields = {"code": {"const": data_code}, **fields}
-        if fields:
-            self.data_schema["properties"] = fields
 
     def data(self, fields: dict[str, object] | None = None) -> dict[str, object] | None:
         if self.data_code is None:
@@ -422,8 +413,6 @@ class EventDescriptor(StrEnum):
         member.field_features = MappingProxyType(
             {name: frozenset(names) for name, names in route.field_features.items()}
         )
-        # JSON Schema of the event's ``params``
-        member.schema = EVENT_PARAMS[wire]
         return member
 
 
@@ -432,10 +421,6 @@ if any(
     for item in EventDescriptor
 ):
     raise RuntimeError("event gates must name declared features")
-if EVENT_PARAMS.keys() != set(EventDescriptor):
-    raise RuntimeError("every event needs exactly one params schema")
-if not ERROR_DATA_FIELDS.keys() <= ErrorDescriptor.__members__.keys():
-    raise RuntimeError("error data fields must name declared errors")
 
 
 PROTOCOL_VERSION = "1.2"

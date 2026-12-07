@@ -10040,12 +10040,9 @@ async def test_agent_model_override_policy(
                 assert result.structured_content["model"] == expected_model
                 assert [name for _, name in requested] == ([] if expected_model == backend.model else [expected_model])
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
-            condition = next(
-                clause for clause in schema["parameters"]["allOf"]
-                if {"required": ["preset"], "properties": {"preset": {"const": preset.name}}}
-                in clause.get("if", {}).get("anyOf", [])
-            )
-            assert condition["then"]["properties"]["model"]["enum"] == sorted(allowed)
+            assert "allOf" not in schema["parameters"]
+            rule = f"{preset.name}: model optional (default gpt-5.4), one of: {', '.join(sorted(allowed))}"
+            assert rule in schema["description"]
         finally:
             await loop.close()
 
@@ -10076,15 +10073,31 @@ def test_agent_model_policy_rejects_invalid_selection(harness, models, arguments
     admission = policy.admit(arguments)
     assert admission.effective_model is None
     assert error in admission.error
-    condition = next(clause["then"] for clause in policy.provider_parameters["allOf"] if "if" in clause)
-    if harness is None:
-        model_schema = condition["properties"]["model"]
-        expected = {"not": {}} if "inherited_model" in models else {"enum": ["gpt-5.4"]}
-        assert model_schema == expected
-        assert ("model" in condition.get("required", [])) == ("preset" in models or "inherited_model" in models)
+    if harness is not None:
+        rule = "model required, one of: gemini-4-neon-low, gemini-4-neon-medium, gemini-4-neon-high, gemini-4-neon-xhigh"
+    elif "inherited_model" in models:
+        rule = "unavailable, no allowed model"
+    elif "preset" in models:
+        rule = "model required, one of: gpt-5.4"
     else:
-        assert "model" in condition["required"]
-        assert arguments.get("model") not in condition["properties"]["model"]["enum"]
+        rule = "model optional (default gpt-5.4), one of: gpt-5.4"
+    assert policy.provider_description.endswith(f"Model rules per preset: general: {rule}.")
+
+
+@pytest.mark.parametrize(
+    ("harness", "pin", "error"),
+    [
+        ("agy", True, "pin_provider applies only to native children"),
+        ("agy", False, None),
+        (None, True, None),
+        (None, "yes", "pin_provider must be a boolean"),
+    ],
+)
+def test_agent_pin_provider_is_refused_for_external_presets(harness, pin, error):
+    preset = replace(GENERAL_PRESET, harness=harness, source="user")
+    policy = agent_model_policy(AgentCatalog((preset,)), inherited_model="gpt-5.4")
+    arguments = {"pin_provider": pin, **({"model": "gemini-4-neon-high"} if harness else {})}
+    assert policy.admit(arguments).error == error
 
 
 @pytest.mark.asyncio

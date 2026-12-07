@@ -96,6 +96,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
             "prompt": "inspect",
             "description": "background",
             "background": True,
+            "pin_provider": True,
         },
     )
     backend = PerActorFakeBackend(
@@ -158,6 +159,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
         (Path(child_path) / "agent_lifecycle.json").read_text(encoding="utf-8")
     )
     assert durable_lifecycle["current_step"] == "starting"
+    assert durable_lifecycle["provider_switch"] == {"state": "pinned"}
 
     try:
         await await_or_fail(
@@ -709,6 +711,118 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
     assert rendered_again.plain == rendered.plain
     await status_loop.close()
     await render_loop.close()
+
+
+_SWITCHED = {
+    "state": "switched", "reason": "subscription_limit", "from_model": "gpt-5.6-sol",
+    "from_account": "codex:work1", "to_model": "claude-opus-5-5", "to_account": None, "detail": None,
+}
+
+
+def _seed_provider_switch(child: ConversationStore, record: object) -> dict[str, object]:
+    lifecycle = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))
+    lifecycle["provider_switch"] = record
+    child.agent_lifecycle_path.write_text(json.dumps(lifecycle), encoding="utf-8")
+    return lifecycle
+
+
+@pytest.mark.parametrize(
+    ("record", "loads"),
+    [
+        ({"state": "pinned"}, True),
+        (_SWITCHED, True),
+        ({"state": "a-later-state", "reason": "a-later-reason"}, True),
+        ({"state": "not_switched", "detail": "x" * 160}, True),
+        ({"state": "not_switched", "detail": "x" * 161}, False),
+        ({"state": "switched", "to_model": "m" * 257}, False),
+        ({"state": "switched", "to_model": 7}, False),
+        ({"reason": "pinned"}, False),
+        ({"state": ""}, False),
+        ("pinned", False),
+    ],
+)
+def test_lifecycle_provider_switch_validates_types_and_bounds(
+    tmp_path: Path, record: object, loads: bool
+) -> None:
+    store = ConversationStore(tmp_path)
+    child, _ = _new_live_child(store, 1)
+    try:
+        _seed_provider_switch(child, record)
+        read = read_agent_lifecycle_state(child.directory_fd, child.agent_lifecycle_path)
+        if loads:
+            assert isinstance(read, LoadedAgentLifecycle), read
+            assert read.value["provider_switch"] == record
+        else:
+            assert read == BrokenAgentLifecycle(child.agent_lifecycle_path, "invalid provider switch")
+    finally:
+        child.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_status_row_shows_current_model_and_provider_switch(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    switched, switched_handle = _new_live_child(store, 1)
+    plain, plain_handle = _new_live_child(store, 2)
+    _persist_finished_receipt(store, switched, "agent-1", switched_handle)
+    _persist_finished_receipt(store, plain, "agent-2", plain_handle)
+    _seed_provider_switch(switched, _SWITCHED)
+    loop = AgentLoop(FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        status = await _status(loop)
+        rows = {row["handle"]: row for row in status["structuredContent"]["children"]}
+        assert rows[switched_handle]["model"] == "offline"
+        assert rows[switched_handle]["provider_switch"] == _SWITCHED
+        assert rows[plain_handle]["model"] == "offline"
+        assert "provider_switch" not in rows[plain_handle]
+        lines = status["content"][0]["text"].splitlines()
+        [switched_line] = [line for line in lines if line.startswith(f"child {switched_handle}:")]
+        assert switched_line.endswith("; model: offline; provider_switch: switched from gpt-5.6-sol")
+        [plain_line] = [line for line in lines if line.startswith(f"child {plain_handle}:")]
+        assert plain_line.endswith("; model: offline")
+    finally:
+        await loop.close()
+        switched.close()
+        plain.close()
+        store.close()
+
+
+def test_child_card_shows_switched_from_model_for_live_and_receipt(tmp_path: Path) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    store = ConversationStore(tmp_path)
+    child, handle = _new_live_child(store, 1)
+    path = str(child.session_dir)
+    call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "child 1", "background": True})
+    card = AgentCard(call)
+    try:
+        # seeded: slice 3 writes this record when the switch lands
+        publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, _SWITCHED))
+        card.set_child_session_path(path)
+        live = StringIO()
+        Console(file=live, force_terminal=False, width=200).print(card.current())
+        assert "offline · switched from gpt-5.6-sol · running" in live.getvalue()
+        event = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "started", structured_content={
+                "turns_used": 0, "child_session_path": path, "child_instance_id": handle,
+            }),
+        )
+        receipt = AgentCard.render_receipt(event)
+        assert receipt is not None
+        assert "0 tool calls · switched from gpt-5.6-sol" in receipt.plain
+        publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, {"state": "pinned"}))
+        unswitched = AgentCard.render_receipt(event)
+        assert unswitched is not None
+        assert "switched from" not in unswitched.plain
+    finally:
+        card.release_transcript_source()
+        remove_live_agent_lifecycle(child.agent_lifecycle_path)
+        child.close()
+        store.close()
 
 
 def test_terminal_lifecycle_write_is_immutable_after_resume(tmp_path: Path) -> None:
