@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.processes import wait_ready
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
@@ -2981,9 +2982,10 @@ class _CredentialRaceProcess:
         self.headers: list[str | None] = []
 
     async def receive(self) -> tuple[Any, ...]:
-        message = await asyncio.wait_for(
-            asyncio.to_thread(self.connection.recv), timeout=10
+        await asyncio.to_thread(
+            wait_ready, self.connection, what="credential race child message"
         )
+        message = self.connection.recv()
         assert isinstance(message, tuple)
         return message
 

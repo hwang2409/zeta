@@ -82,7 +82,12 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
-from tests.support.processes import open_pty, read_pty_until, reap_process
+from tests.support.processes import (
+    open_pty,
+    read_pty_until,
+    reap_process,
+    wait_ready,
+)
 from tests.support.tui_render import render_full_screen as _render_full_screen
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from zeta.accounts import (
@@ -16341,7 +16346,7 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
+    wait_ready(ready, what="provider login lock holder")
     manager = SessionManager(home)
     opened = await asyncio.to_thread(
         manager.create, provider="codex", model="offline", cwd=tmp_path
