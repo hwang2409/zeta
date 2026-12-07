@@ -1121,6 +1121,7 @@ def _notification_kwargs(**fields: object) -> dict[str, object]:
     return values
 
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.owned import await_or_fail
 
 
@@ -4234,7 +4235,7 @@ async def test_approval_policy_ignores_legacy_resident_maps(tmp_path: Path) -> N
     resident = ConversationStore(root, session_id="snapshot-race")
     foreign = ConversationStore(root, session_id="snapshot-race")
     call = ToolCall("call-1", "read", {"path": "/tmp/input"})
-    foreign.append_approval_request(call.id, call)
+    seed_approval_request(foreign, call.id, call)
 
     resident._install_log_state(foreign._snapshot_log_state())
     policy = ApprovalPolicy(default="ask", store=resident)
@@ -4269,7 +4270,7 @@ async def test_approval_read_seam_table(
     # lives at the store seam; publication-step rows belong to the serve lane.
     store = ConversationStore(tmp_path, session_id="seam")
     call = ToolCall("req-seam", "bash", {"cmd": "ls"})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     index = store._history_index
     assert index is not None
 
@@ -4749,7 +4750,7 @@ async def test_approval_resolution_never_mutates_resident_store_off_owner(
 ) -> None:
     store = ConversationStore(tmp_path)
     call = ToolCall("call-1", "read", {"path": "/tmp/input"})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     store.bind_owner_thread()
 
     assert await store.approval_resolution(call.id) is None

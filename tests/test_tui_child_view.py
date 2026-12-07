@@ -20,6 +20,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.tui_child_view_home import (
@@ -580,7 +581,7 @@ async def _run_root_paint_case(
                             nested = ToolCall("nested", "bash", {"command": "true"})
                             data = {"code_parent_id": call.id}
                             tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
-                            store.append_approval_request(nested.id, nested)
+                            seed_approval_request(store, nested.id, nested)
                             inner = ToolResult(nested.id, "root-B5R-inner")
                             store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=inner))
                             tool_event(StreamEventType.TOOL_EXECUTION_END, nested, data=data, tool_result=inner)
@@ -589,7 +590,7 @@ async def _run_root_paint_case(
                         tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=result)
                     elif producer == "approval":
                         request = ToolCall("approval-call", "bash", {"command": f"printf {rows[1]}"})
-                        store.append_approval_request(request.id, request)
+                        seed_approval_request(store, request.id, request)
                         tool_event(StreamEventType.TOOL_APPROVAL_START, request, data={"inline_shell": True})
                         await _wait_until(lambda: not app._agent_navigation.child_view_active, what="approval returns to root")
                     elif producer == "sustained":

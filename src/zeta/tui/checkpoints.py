@@ -731,6 +731,8 @@ class CheckpointTranscriptMixin:
             transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
+        # A notice printed under an answer that landed since follows it in this paint.
+        self._anchor_notices_under_answer()
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
