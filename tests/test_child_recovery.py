@@ -92,6 +92,76 @@ async def test_shutdown_joins_marker_registration_before_suspending(tmp_path, mo
                 await await_or_fail(loop.close(), what="close runtime")
 
 
+# A stopped child settles well inside this; the child itself would wait 60 s.
+_CLOSE_BOUND_SECONDS = 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["first-read", "every-command"])
+async def test_failed_child_suspend_still_joins_the_child_before_its_store_closes(tmp_path, monkeypatch, failure):
+    from zeta.core.session_files import SessionError
+    from zeta.core.store._async_writes import _ExplicitFinishReportCommand
+
+    running = asyncio.Event()
+    release = asyncio.Event()
+
+    async def consume(child, prompt, **kwargs):
+        running.set()
+        # Only shutdown stops this child: it outlives the close bound.
+        await await_or_fail(release.wait(), timeout=60, what="child runs until shutdown")
+
+    monkeypatch.setattr(runner, "consume_child", consume)
+    monkeypatch.setattr(runner, "consume_run", consume)
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        store.bind_owner_thread()
+        loop = _loop(store)
+        preset = AgentPreset(name="explicit-test", preamble="", selection_guidance="test only", tool_names=None,
+                             accepts_follow_ups=True, explicit_finish=True)
+        loop.tool_registry.agent_catalog = AgentCatalog((preset,))
+        loop.explicit_finish = True
+        watcher = None
+        try:
+            run_id = await await_or_fail(runner.spawn_child(loop, agent_type=preset.name, task="work", cwd=None), what="spawn child")
+            await await_or_fail(running.wait(), what="child running")
+            owner = loop._background_owner
+            child_store = owner._runs[run_id]._store
+            watcher = owner._watchers[run_id]
+            commit = child_store._commit_storage_command
+            failed = []
+
+            async def fail_storage(command):
+                if failure == "every-command" or isinstance(command, _ExplicitFinishReportCommand) and not failed:
+                    failed.append(command)
+                    raise SessionError("session file must be a regular, unshared file: conversation.jsonl")
+                return await commit(command)
+
+            with monkeypatch.context() as broken:
+                # test-contract: seam the child store fails like the hard-linked incident session.
+                broken.setattr(child_store, "_commit_storage_command", fail_storage)
+                # Base closed the child store under the running child and timed out its delivery.
+                with pytest.raises((SessionError, RuntimeError)) as closing:
+                    await await_or_fail(loop.close(), timeout=_CLOSE_BOUND_SECONDS, what="close stops the child")
+                joined = watcher.done()
+                release.set()
+                outcome, = await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+            assert "session store is closed" not in str(outcome), "child outcome ran after its store closed"
+            assert joined, "close released the child store with the child still running"
+            assert isinstance(closing.value, SessionError), closing.value
+            assert failed, "suspension did not read the explicit finish state"
+            # A failed suspension read stops the child in memory; it stays resumable.
+            assert not store.agent_completion_notifications_by_child()
+            if failure == "first-read":
+                assert outcome is None
+                lifecycle, _ = read_child_lifecycle(store, Path(store.agent_children()[run_id]["child_session_path"]))
+                assert isinstance(lifecycle, LoadedAgentLifecycle)
+                assert lifecycle.value["state"] == "suspended"
+        finally:
+            release.set()
+            if watcher is not None:
+                await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+            await await_or_fail(loop.close(), what="retry close after the failed suspension")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["before-notice", "after-notice"])
 async def test_recovery_preserves_activated_episode_across_notice_interruption(tmp_path, monkeypatch, boundary):
