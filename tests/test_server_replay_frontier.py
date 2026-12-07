@@ -50,6 +50,8 @@ from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
 from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
+from zeta.server.server import _Client
+from zeta.server import session_replay
 from zeta.server.session_replay import DeferredFrame, rows
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -744,11 +746,27 @@ def test_every_serve_event_kind_has_a_route_or_is_never_published() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS)
-async def test_every_notification_kind_reaches_every_replay_stream(tmp_path: Path, transport: Transport) -> None:
+async def test_every_notification_kind_reaches_every_replay_stream(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
     serve = await _serve(tmp_path, transport, FakeBackend([]))
+    assert serve.server.connections is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+    run_read = serve.server.connections.run_read
+
+    async def held_read(*args: Any, **kwargs: Any) -> Any:
+        if not entered.is_set():
+            entered.set()
+            await await_or_fail(release.wait(), what="release the observer's join read")
+        return await run_read(*args, **kwargs)
+
     try:
-        clients = (serve.controller, serve.observer)
-        streams = [(await serve.join(client))["replay"]["stream_id"] for client in clients]
+        controller_stream = (await serve.join(serve.controller))["replay"]["stream_id"]
+        # test-contract: seam hold the observer's join mid-read, so its stream is still pending
+        monkeypatch.setattr(serve.server.connections, "run_read", held_read)
+        join_id = serve.request_id()
+        await serve.observer.send(join_id, "session_history_and_subscribe", {"session_id": serve.session_id})
+        await await_or_fail(entered.wait(), what="observer join pending")
         payloads = {
             **notification_payloads(),
             "project_inbox_health": {"kind": "project_inbox_health", "state": "degraded", "session_id": serve.session_id},
@@ -756,12 +774,93 @@ async def test_every_notification_kind_reaches_every_replay_stream(tmp_path: Pat
         control = serve.server.controllers.attached().control
         for kind in NOTIFICATION_WIRE_EVENTS:
             await control._event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payloads[kind]), session_id=serve.session_id)
-        for client, stream_id in zip(clients, streams, strict=True):
+        release.set()
+        joined = await serve.observer.response(join_id)
+        assert "error" not in joined, f"a notification kind ended the pending join: {joined}"
+        observer_stream = joined["result"]["replay"]["stream_id"]
+        for client, stream_id in ((serve.controller, controller_stream), (serve.observer, observer_stream)):
             frames = await serve.live(client)
             assert [(frame["event"], frame.get("stream_id")) for frame in frames] == [
                 (event.value, stream_id) for event in NOTIFICATION_WIRE_EVENTS.values()
             ], "a notification kind ended or skipped a replay stream"
     finally:
+        release.set()
+        await _close(serve)
+
+
+async def _delta_burst(serve: Serve, count: int) -> None:
+    control = serve.server.controllers.attached().control
+
+    async def publish() -> None:
+        await control._event(StreamEvent(StreamEventType.AGENT_START), session_id=serve.session_id)
+        await control._event(StreamEvent(StreamEventType.MESSAGE_START), session_id=serve.session_id)
+        for index in range(count):
+            text = f"delta-{index}"
+            await control._event(
+                StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent(text), delta=text),
+                session_id=serve.session_id,
+            )
+
+    await await_or_fail(publish(), what=f"publish {count} deltas")
+
+
+def _stream_frames(frames: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    return [
+        (frame["event"], frame.get("stream_id"))
+        for frame in frames
+        if frame["event"] in {"assistant_delta", "replay_stream_ended"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_delta_burst_keeps_every_observer_stream(tmp_path: Path, transport: Transport) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    try:
+        clients = [serve.controller, serve.observer, *[await serve.client() for _ in range(6)]]
+        streams = [(await serve.join(client))["replay"]["stream_id"] for client in clients]
+        await _delta_burst(serve, 8)
+        for client, stream_id in zip(clients, streams, strict=True):
+            assert _stream_frames(await serve.live(client)) == [("assistant_delta", stream_id)] * 8, (
+                "an 8-delta burst ended a stream of the controller or one of 7 observers"
+            )
+    finally:
+        await _close(serve)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_stalled_observer_is_evicted_alone(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_write = _Client._write_physical
+
+    async def stall_observer(owner: _Client, payload: bytes) -> bool:
+        if owner.role == "observer" and b"assistant_delta" in payload and not entered.is_set():
+            entered.set()
+            await await_or_fail(release.wait(), what="release stalled observer")
+        return await original_write(owner, payload)
+
+    try:
+        controller_stream = (await serve.join(serve.controller))["replay"]["stream_id"]
+        observer_stream = (await serve.join(serve.observer))["replay"]["stream_id"]
+        # test-contract: seam one observer's socket stops draining after its first delta
+        monkeypatch.setattr(_Client, "_write_physical", stall_observer)
+        count = 72  # past one stream's record cap, checked below
+        await _delta_burst(serve, count)
+        assert _stream_frames(await serve.live(serve.controller)) == [("assistant_delta", controller_stream)] * count, (
+            "a stalled observer ended the controller's stream"
+        )
+        assert entered.is_set()
+        release.set()
+        assert _stream_frames(await serve.live(serve.observer)) == [
+            ("assistant_delta", observer_stream), ("replay_stream_ended", observer_stream)
+        ], "the stalled observer was not evicted alone after its in-flight frame"
+        assert count > session_replay.REPLAY_STREAM_MAX_RECORDS
+    finally:
+        release.set()
         await _close(serve)
 
 

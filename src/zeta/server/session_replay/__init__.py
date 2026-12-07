@@ -12,8 +12,9 @@ from .rows import Covers, OldRow, RecentRowKey
 
 REPLAY_MAX_RECORDS = 256
 REPLAY_MAX_BYTES = 4 * 1024 * 1024
-REPLAY_SCOPE_MAX_RECORDS = 64
-REPLAY_SCOPE_MAX_BYTES = 1 * 1024 * 1024
+# one charge key's cap: a stream's queued frames, or a scope's publish-first records
+REPLAY_STREAM_MAX_RECORDS = 64
+REPLAY_STREAM_MAX_BYTES = 1 * 1024 * 1024
 _IMPLYING = tuple(item for item in FeatureDescriptor if item.implies)
 
 
@@ -140,6 +141,8 @@ class DeferredOutput:
     covers: Covers
     size: int
     receipt: tuple[str, str] | None
+    # the stream this copy is charged to
+    stream_id: str
 
 
 @dataclass(slots=True)
@@ -195,8 +198,12 @@ def decide(covers: Covers, frontier: Frontier) -> _Decision | None:
     return DROP if covers <= frontier.seq else None
 
 
+# a stream id charges one connection's frames; a scope charges its publish-first records
+ChargeKey = str | ReplayScopeId
+
+
 @dataclass(slots=True)
-class _Scope:
+class _Charges:
     ordinal: int
     records: int = 0
     bytes: int = 0
@@ -239,26 +246,40 @@ class SessionReplay:
         self._subscriptions: dict[Any, _Subscription] = {}
         self._pending: dict[Any, PendingReplayJoin] = {}
         self._next_sequences: dict[Any, int] = {}
-        self._scopes: dict[ReplayScopeId, _Scope] = {}
+        self._charges: dict[ChargeKey, _Charges] = {}
         # Unresolved row matches are bounded by event kind; followers are charged.
         self._deferred: dict[ReplayScopeId, dict[DeferredFrame | DeferredOutput, None]] = {}
         self._next_ordinal = 0
         self._records = 0
         self._bytes = 0
 
-    def _scope(self, scope: ReplayScopeId) -> _Scope:
-        current = self._scopes.get(scope)
+    def _ledger(self, key: ChargeKey) -> _Charges:
+        current = self._charges.get(key)
         if current is None:
-            current = _Scope(self._next_ordinal)
+            current = _Charges(self._next_ordinal)
             self._next_ordinal += 1
-            self._scopes[scope] = current
+            self._charges[key] = current
         return current
+
+    def _drop_charges(self, key: ChargeKey) -> None:
+        current = self._charges.pop(key, None)
+        if current is not None:
+            self._records -= current.records
+            self._bytes -= current.bytes
+
+    def connection_for(self, stream_id: str) -> Any:
+        """The connection whose active or pending stream has this id."""
+        for streams in (self._subscriptions, self._pending):
+            for connection, stream in streams.items():
+                if stream.stream_id == stream_id:
+                    return connection
+        return None
 
     def scopes(self) -> tuple[ReplayScopeId, ...]:
         return tuple(
             dict.fromkeys(
                 (
-                    *self._scopes,
+                    *(key for key in self._charges if isinstance(key, ReplayScopeId)),
                     *(pending.scope for pending in self._pending.values()),
                     *(subscription.scope for subscription in self._subscriptions.values()),
                 )
@@ -291,14 +312,12 @@ class SessionReplay:
                 record.charged = False
             else:
                 self.take_deferred(scope, record)
-        current = self._scopes.pop(scope, None)
-        if current is not None:
-            self._records -= current.records
-            self._bytes -= current.bytes
+        self._drop_charges(scope)
         ended: list[ReplayEnd] = []
         for connection, pending in tuple(self._pending.items()):
             if pending.scope == scope:
                 self._pending.pop(connection)
+                self._drop_charges(pending.stream_id)
                 for held in pending.frames:
                     self._receipts.settle(held.receipt)
                 self._next_sequences.pop(connection)
@@ -306,34 +325,42 @@ class SessionReplay:
         for connection, subscription in tuple(self._subscriptions.items()):
             if subscription.scope == scope:
                 self._subscriptions.pop(connection)
+                self._drop_charges(subscription.stream_id)
                 self._next_sequences.pop(connection)
                 ended.append(ReplayEnd(connection, subscription.interaction_generation, subscription))
         return ended
 
-    def _largest_scope(self) -> ReplayScopeId | None:
-        if not self._scopes:
+    def _largest(self) -> ChargeKey | None:
+        if not self._charges:
             return None
         return max(
-            self._scopes,
-            key=lambda scope: (
-                self._scopes[scope].bytes,
-                self._scopes[scope].records,
-                -self._scopes[scope].ordinal,
+            self._charges,
+            key=lambda key: (
+                self._charges[key].bytes,
+                self._charges[key].records,
+                -self._charges[key].ordinal,
             ),
         )
 
-    def reserve(self, scope: ReplayScopeId, size: int) -> ReplayScopeId | None:
-        owner = self._scope(scope)
+    def reserve(self, key: ChargeKey, size: int) -> ChargeKey | None:
+        """Charge one record to key, or return the key to evict first.
+
+        A key over its own cap, or a stream that already ended, is its own victim;
+        global pressure picks the largest key, so one slow stream evicts only itself.
+        """
+        if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
+            return key
+        owner = self._ledger(key)
         if (
-            owner.records + 1 > REPLAY_SCOPE_MAX_RECORDS
-            or owner.bytes + size > REPLAY_SCOPE_MAX_BYTES
+            owner.records + 1 > REPLAY_STREAM_MAX_RECORDS
+            or owner.bytes + size > REPLAY_STREAM_MAX_BYTES
         ):
-            return scope
+            return key
         if (
             self._records + 1 > REPLAY_MAX_RECORDS
             or self._bytes + size > REPLAY_MAX_BYTES
         ):
-            return self._largest_scope() or scope
+            return self._largest() or key
         owner.records += 1
         owner.bytes += size
         owner.charges.append(size)
@@ -359,7 +386,9 @@ class SessionReplay:
             del self._deferred[scope]
         if isinstance(frame, DeferredOutput):
             self._receipts.settle(frame.receipt)
-        if isinstance(frame, DeferredOutput) or frame.charged:
+        if isinstance(frame, DeferredOutput):
+            self.release(frame.stream_id, frame.size)
+        elif frame.charged:
             self.release(scope, frame.size)
 
     def begin_join(
@@ -413,7 +442,7 @@ class SessionReplay:
         for held, decision in zip(pending.frames, decisions, strict=True):
             if decision is DROP:
                 self._receipts.settle(held.receipt)
-                self.release(pending.scope, held.size)
+                self.release(pending.stream_id, held.size)
                 continue
             held.seq = self._next_sequences[connection]
             self._next_sequences[connection] = held.seq + 1
@@ -528,8 +557,8 @@ class SessionReplay:
             published.stream_id, published.seq, published.scope, frame_size
         )
 
-    def release(self, scope: ReplayScopeId, size: int) -> None:
-        owner = self._scopes.get(scope)
+    def release(self, key: ChargeKey, size: int) -> None:
+        owner = self._charges.get(key)
         if owner is None:
             return
         try:
@@ -541,7 +570,7 @@ class SessionReplay:
         self._records -= 1
         self._bytes -= size
         if owner.records <= 0:
-            self._scopes.pop(scope, None)
+            self._charges.pop(key, None)
 
     def connection_closed(self, connection: Any) -> ReplayEnd | None:
         """End a connection's one pending or active selection."""
@@ -551,10 +580,10 @@ class SessionReplay:
         if pending is not None:
             for held in pending.frames:
                 self._receipts.settle(held.receipt)
-                self.release(pending.scope, held.size)
         selection = pending or ended
         if selection is None:
             return None
+        self._drop_charges(selection.stream_id)
         for frame in self.deferred(selection.scope):
             if isinstance(frame, DeferredOutput) and frame.connection is connection:
                 self.take_deferred(selection.scope, frame)

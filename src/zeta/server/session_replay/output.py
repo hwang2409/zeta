@@ -24,6 +24,7 @@ from ..protocol import (
 from . import (
     DROP,
     EVICT,
+    ChargeKey,
     DeferredFrame,
     DeferredOutput,
     PendingReplayJoin,
@@ -135,14 +136,18 @@ class ReplayOutput:
                 # Its row will not install, but its live copy still has its original place.
                 old.key = None
         self.release_deferred_replay(scope.value)
-        frame.charged = self._reserve_deferred(scope, frame.size)
+        frame.charged = self._reserve_replay(scope, frame.size)
         self.replay.defer(scope, frame)
         return frame
 
-    def _reserve_deferred(self, scope: ReplayScopeId, size: int) -> bool:
-        while (victim := self.replay.reserve(scope, size)) is not None:
-            self.invalidate_replay_scope(victim, "evicted")
-            if victim == scope:
+    def _reserve_replay(self, key: ChargeKey, size: int) -> bool:
+        """Charge key, evicting the chosen victims; False once key itself was evicted."""
+        while (victim := self.replay.reserve(key, size)) is not None:
+            if isinstance(victim, ReplayScopeId):
+                self.invalidate_replay_scope(victim, "evicted")
+            elif (connection := self.replay.connection_for(victim)) is not None:
+                self.invalidate_replay_connection(connection, reason="evicted")
+            if victim == key:
                 return False
         return True
 
@@ -289,10 +294,8 @@ class ReplayOutput:
             if frame is None:
                 self.replay.mark_pending_stale(connection)
                 return
-            while (victim := self.replay.reserve(scope, len(frame))) is not None:
-                self.invalidate_replay_scope(victim, "evicted")
-                if not self.replay.is_pending(connection):
-                    return
+            if not self._reserve_replay(stream_id, len(frame)):
+                return
             self.replay.hold(
                 connection, event, scope.value, shaped, len(frame)
             )
@@ -397,6 +400,7 @@ class ReplayOutput:
             item = output.queue.popleft()
             if item.replay_scope is not None:
                 self._finish_frame_accounting(output, item)
+                self._finish_future(item.future, False)
             else:
                 kept.append(item)
         output.queue = kept
@@ -412,6 +416,7 @@ class ReplayOutput:
                 item = output.queue.popleft()
                 if item.replay_scope == scope:
                     self._finish_frame_accounting(output, item)
+                    self._finish_future(item.future, False)
                 else:
                     kept.append(item)
             output.queue = kept
@@ -448,8 +453,13 @@ class ReplayOutput:
         replay_row: rows.RowFacts | None = None,
         receipt: tuple[str, str] | None = None,
         released: bool = False,
-    ) -> bool:
-        """Admit one frame to a replay stream; False when the caller sends it plainly."""
+        wait_for_write: bool = False,
+    ) -> bool | _OutputFrame:
+        """Admit one frame to a replay stream; False when the caller sends it plainly.
+
+        Returns the queued frame when one was queued; with wait_for_write it carries
+        the write future the publisher awaits, like a plain frame.
+        """
         if "session_replay_seq" not in state.features or session_id is None:
             return False
         connection = state.connection
@@ -491,16 +501,14 @@ class ReplayOutput:
         if frame is None:
             return False
         if not released and self.replay.first_deferred(scope) is not None:
-            if self._reserve_deferred(scope, len(frame)):
+            if self._reserve_replay(prepared.stream_id, len(frame)):
                 self.replay.defer(scope, DeferredOutput(
                     connection, event, session_id, fields, covers, len(frame), receipt,
+                    prepared.stream_id,
                 ))
             return True
-        while (victim := self.replay.reserve(scope, len(frame))) is not None:
-            self.invalidate_replay_scope(victim, "evicted")
-            prepared = self.replay.prepare(connection, scope, covers)
-            if prepared is None:
-                return True
+        if not self._reserve_replay(prepared.stream_id, len(frame)):
+            return True
         published = self.replay.commit(
             connection,
             event,
@@ -512,25 +520,24 @@ class ReplayOutput:
             receipt=receipt,
         )
         if published is None:
-            self.replay.release(scope, len(frame))
+            self.replay.release(prepared.stream_id, len(frame))
             return True
         if self.replay.is_pending(connection):
             return True
         if not self._admit(state, frame):
-            self.replay.release(scope, published.size)
+            self.replay.release(published.stream_id, published.size)
             self.invalidate_replay_connection(connection)
             return True
-        self._enqueue(
-            state.output,
-            _OutputFrame(
-                frame,
-                replay_stream_id=published.stream_id,
-                replay_scope=published.scope,
-                replay_size=published.size,
-                receipt=receipt,
-            ),
+        item = _OutputFrame(
+            frame,
+            self.loop.create_future() if wait_for_write and state.output.phase == "ready" else None,
+            replay_stream_id=published.stream_id,
+            replay_scope=published.scope,
+            replay_size=published.size,
+            receipt=receipt,
         )
-        return True
+        self._enqueue(state.output, item)
+        return item
 
     async def admit_join_response(
         self,
