@@ -1,25 +1,29 @@
-"""Generate the serve protocol doc tables from the descriptor registry.
+"""Generate the serve protocol doc tables and JSON Schema bundle from the registry.
 
 ``uv run python -m zeta.server.protocol_schema --write`` rewrites every
-``<!-- generated:NAME -->`` block in docs/serve-protocol.md; without
-``--write`` it exits 1 when a block is stale.
+``<!-- generated:NAME -->`` block in docs/serve-protocol.md and the bundle
+docs/serve-protocol.schema.json; without ``--write`` it exits 1 when either is stale.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 from .protocol import (
+    SUPPORTED_PROTOCOL_VERSIONS,
     ErrorDescriptor,
     EventDescriptor,
     FeatureDescriptor,
     served_methods,
 )
+from .protocol_shapes import DEFS, HELLO_PARAMS, HELLO_RESULT
 
 DOC = Path(__file__).parents[3] / "docs" / "serve-protocol.md"
+BUNDLE = DOC.with_name("serve-protocol.schema.json")
 WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
@@ -275,15 +279,54 @@ def render(document: str) -> str:
     return document
 
 
+def bundle() -> str:
+    """The registry as one draft 2020-12 document; ``$ref`` targets are ``#/$defs/<name>``."""
+    value = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "zeta serve protocol",
+        "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+        "hello": {"params": HELLO_PARAMS, "result": HELLO_RESULT},
+        "methods": {
+            item.wire: {
+                "since": item.since or "1.0", "feature": item.feature, "access": item.access.value,
+                "control_lane": item.control_lane,
+            }
+            for item in served_methods()
+        },
+        "events": {
+            item.value: {
+                "features": sorted(item.features), "access": item.access.value, "destination": item.destination,
+                "legacy_observers": item.legacy_observers,
+                "field_features": {name: sorted(needs) for name, needs in item.field_features.items()},
+                "params": item.schema,
+            }
+            for item in EventDescriptor
+        },
+        "errors": {
+            item.name.lower(): {
+                "code": item.code, "data_code": item.data_code, "meaning": item.meaning, "data": item.data_schema,
+            }
+            for item in ErrorDescriptor
+        },
+        "features": {
+            item.value: {"requires": sorted(item.requires), "implies": sorted(item.implies)}
+            for item in FeatureDescriptor
+        },
+        "$defs": DEFS,
+    }
+    return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
 def main(argv: list[str]) -> int:
-    current = DOC.read_text(encoding="utf-8")
-    generated = render(current)
-    if generated == current:
+    outputs = ((DOC, render(DOC.read_text(encoding="utf-8"))), (BUNDLE, bundle()))
+    stale = [path for path, text in outputs if not path.is_file() or path.read_text(encoding="utf-8") != text]
+    if not stale:
         return 0
     if "--write" in argv:
-        DOC.write_text(generated, encoding="utf-8")
+        for path, text in outputs:
+            path.write_text(text, encoding="utf-8")
         return 0
-    print(f"{DOC} generated tables are stale; run `{WRITE_COMMAND}`", file=sys.stderr)
+    print(f"{', '.join(map(str, stale))} stale; run `{WRITE_COMMAND}`", file=sys.stderr)
     return 1
 
 

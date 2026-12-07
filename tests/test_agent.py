@@ -6168,12 +6168,12 @@ async def test_run_agent_tool_writes_child_run_started_before_child_work(
         [ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("child output")])]
     )
     milestones: list[str] = []
-    original_lifecycle = ConversationStore.start_agent_lifecycle
+    original_announce = ConversationStore.announce_agent_lifecycle_start
 
-    def start_lifecycle(self, *args, **kwargs):
+    def announce_lifecycle(self, *args, **kwargs):
         assert any(entry.type == "child_run_started" for entry in resident_entries(store))
         milestones.append("lifecycle")
-        return original_lifecycle(self, *args, **kwargs)
+        return original_announce(self, *args, **kwargs)
 
     original_build = agent_runner_module._build_child_loop
 
@@ -6182,7 +6182,7 @@ async def test_run_agent_tool_writes_child_run_started_before_child_work(
         milestones.append("build")
         return await original_build(*args, **kwargs)
 
-    monkeypatch.setattr(ConversationStore, "start_agent_lifecycle", start_lifecycle)
+    monkeypatch.setattr(ConversationStore, "announce_agent_lifecycle_start", announce_lifecycle)
     # test-contract: seam verify lifecycle publication precedes child construction
     monkeypatch.setattr(agent_runner_module, "_build_child_loop", build_child)
     original_complete = backend.complete
@@ -6202,6 +6202,41 @@ async def test_run_agent_tool_writes_child_run_started_before_child_work(
             entry for entry in resident_entries(store) if entry.type == "child_run_started"
         )
         assert len(row.data["task"].encode()) <= 1024
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_history_never_shows_a_child_start_without_its_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ZETA-167: the start row was appended before the child lifecycle held its model, so a
+    # serve history read right after the append projected (and cached) the row with model None.
+    from zeta.server.handlers.history import history
+
+    store = ConversationStore(tmp_path)
+    backend = FakeBackend(
+        [ScriptedTurn(tool_calls=[_agent_call()]), ScriptedTurn([TextContent("child output")])]
+    )
+    seen: list[dict] = []
+    original_append = ConversationStore.append_child_run_started_async
+
+    async def append_then_read(self, *args, **kwargs):
+        entry = await original_append(self, *args, **kwargs)
+        page = history(SimpleNamespace(opened=SimpleNamespace(store=self)), {}, child_runs=True)
+        seen.extend(row["child"] for row in page["messages"] if row.get("event") == "child_started")
+        return entry
+
+    # test-contract: seam read serve history at the first moment the start row is visible
+    monkeypatch.setattr(ConversationStore, "append_child_run_started_async", append_then_read)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        page = history(SimpleNamespace(opened=SimpleNamespace(store=store)), {}, child_runs=True)
+        final = [row["child"] for row in page["messages"] if row.get("event") == "child_started"]
+        assert final[0]["model"] is not None
+        assert [row["model"] for row in seen] == [final[0]["model"]], seen
     finally:
         await loop.close()
         store.close()
