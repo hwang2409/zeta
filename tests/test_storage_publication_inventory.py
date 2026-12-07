@@ -154,7 +154,7 @@ _RAW_DELETION = {
     ("remote_sync/project_publish.py", "_remove_incoming", "unlink"),
     ("remote_sync/project_publish.py", "atomic_publish_file", "unlink"),
     ("runtime/loop/persistence.py", "_unlink", "unlink"),
-    ("server/server.py", "_unlink_if_owned", "unlink"),
+    ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
     ("storage_format.py", "_publish_manifest", "unlink"),

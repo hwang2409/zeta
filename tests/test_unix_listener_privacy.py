@@ -58,7 +58,8 @@ def test_unix_socket_privacy(
         import sys
         from pathlib import Path
         from unittest.mock import AsyncMock, patch
-        from zeta.server.server import ZetaServer, _UnixSocketListener
+        from zeta.server.server import ZetaServer
+        from zeta.server.transport import _UnixSocketListener
 
         async def accept(reader, writer):
             writer.close()
