@@ -3076,7 +3076,7 @@ async def test_p03a_runtime_health_event_reaches_tui_and_serve(tmp_path, monkeyp
 
     # the serve wire goes through the real notification presentation: the
     # runtime event's own kind drives notification_wire_event, and a 1.2
-    # controller receives the frame only because EVENT_FEATURES names the
+    # controller receives the frame only because EventDescriptor routes the
     # descriptor. this is the runtime-event -> wire-event -> admission chain.
     class _HealthController:
         def __init__(self) -> None:

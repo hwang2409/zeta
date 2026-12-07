@@ -140,7 +140,7 @@ from zeta.server.approval_lifecycle import (
 )
 from zeta.server.approval_settlement.approval_grants import GrantPublication
 from zeta.server.approval_settlement.owner import queue_traceback
-from zeta.server.connections import EVENT_FEATURES, Admission
+from zeta.server.connections import Admission
 from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
@@ -827,7 +827,7 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
         expected = [
             ("sub_agent_receipt", kind)
             for kind in NOTIFICATION_KINDS
-            if not EVENT_FEATURES[notification_wire_event(kind, "1.1")].features
+            if not notification_wire_event(kind, "1.1").features
         ]
         assert [
             (frame["params"]["event"], frame["params"]["data"]["kind"])
