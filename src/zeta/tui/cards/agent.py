@@ -175,6 +175,27 @@ def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _receipt_status(
+    structured_status: object,
+    lifecycle: dict[str, Any] | None,
+    *,
+    error: bool,
+    canceled: bool,
+) -> str:
+    if structured_status == "running":
+        lifecycle_state = lifecycle.get("state") if lifecycle else None
+        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running"
+    return terminal_state(
+        error=error,
+        canceled=canceled,
+        status=(
+            structured_status
+            if structured_status in {"completed", "error", "canceled"}
+            else None
+        ),
+    )
+
+
 def _project_tool_result(
     name: str,
     arguments: dict[str, Any],
@@ -557,19 +578,11 @@ class AgentCard:
             ):
                 display_depth = value
         turns = turns or 0
-        lifecycle_state = lifecycle.get("state") if lifecycle else None
-        receipt_status = (
-            (lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running")
-            if structured_status == "running"
-            else terminal_state(
-                error=result.is_error,
-                canceled=result.is_canceled,
-                status=(
-                    structured_status
-                    if structured_status in {"completed", "error", "canceled"}
-                    else None
-                ),
-            )
+        receipt_status = _receipt_status(
+            structured_status,
+            lifecycle,
+            error=result.is_error,
+            canceled=result.is_canceled,
         )
         canonical_receipt = has_agent_receipt_suffix(result.content)
         receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
@@ -945,7 +958,7 @@ def is_background_agent_start(event: StreamEvent) -> bool:
     result = event.tool_result
     return (
         call is not None
-        and call.name.casefold() == "agent"
+        and call.name.casefold() == AGENT_TOOL_NAME
         and result is not None
         and (result.structured_content or {}).get("status") == "running"
     )

@@ -1171,7 +1171,7 @@ def test_non_agent_running_status_renders_result_and_closes_region(
     ("lifecycle", "label"),
     [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
 )
-def test_replayed_running_agent_receipt_shows_live_state(
+def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
     lifecycle: dict[str, object], label: str
 ) -> None:
     call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
