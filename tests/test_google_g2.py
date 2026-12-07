@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from tests import test_google_g1
+from tests.support.processes import readline_ready
 from tests.test_google_g1 import chat_wire, native
 from tests.test_google_wire import _NEON, _PROJECT
 from tests.test_subscription_proxy import connection, exchange, forbidden, reply, wire
@@ -362,7 +363,8 @@ raise SystemExit(main(['subscription-proxy', '--port', '0']))
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        path = Path(os.fsdecode((await asyncio.wait_for(proc.stdout.readline(), 10)).rstrip(b"\n")))
+        ready = await readline_ready(proc.stdout, what="subscription proxy")
+        path = Path(os.fsdecode(ready.rstrip(b"\n")))
         assert path == tmp_path / "run" / f"subscription-proxy.{proc.pid}.json"
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         desc = json.loads(path.read_text())
