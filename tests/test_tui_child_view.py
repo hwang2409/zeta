@@ -798,6 +798,8 @@ async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
         return page
 
     monkeypatch.setattr(source, "page", stale_then_delayed)
+    # A reload's first read: the resident page holds the whole child, so no edge is open.
+    pager.reset()
     task = asyncio.create_task(pager.load())
     try:
         await await_or_fail(started.wait(), what="stale recovery read in flight")
