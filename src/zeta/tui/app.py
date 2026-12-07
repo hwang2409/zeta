@@ -218,7 +218,6 @@ class TUIApp(
         key_remap: Any | None = None,
         project_dir: str | Path | None = None,
         project_eligible: bool | None = None,
-        resumed: bool = False,
         on_session_close: Callable[[], Awaitable[None]] | None = None,
         foreground_event_publisher: ForegroundEventPublisher | None = None,
         observer_host: Any | None = None,
@@ -261,7 +260,6 @@ class TUIApp(
         self._on_session_close = on_session_close
         self._init_runtime_close()
         self._init_fork_runtime()
-        self._resumed_session = resumed
         self._startup_replay_active = False
         self._startup_submissions: list[tuple[str, bool]] = []
         self._pending_attachments: list[Path] = []
