@@ -259,13 +259,19 @@ def bounded_unified_diff(old: str, new: str, path: str) -> tuple[list[str], int]
     lines = list(
         unified_diff(old_window, new_window, fromfile=path, tofile=path, lineterm="")
     )
+    if not lines:
+        return [
+            f"--- {path}",
+            f"+++ {path}",
+            f"  … change past column {MAX_CARD_COLUMNS}",
+        ], 0
     lines = [
         offset_hunk_header(line, old_start, new_start) if line.startswith("@@") else line
         for line in lines
     ]
     if old_start or new_start:
         lines.insert(3, "  … unchanged lines omitted")
-    if old_end < old_change_end or new_end < new_change_end or suffix:
+    if old_end < old_count or new_end < new_count:
         lines.append("  … unchanged lines omitted")
     return cap_diff_lines(lines)
 
@@ -324,15 +330,17 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
     if not content_lines:
         return [], "", 0
     total = len(content_lines) + content_omitted
-    lines = [
-        "--- /dev/null",
-        f"+++ {path}",
-        f"@@ -0,0 +1,{total} @@",
-        *(f"+{line}" for line in content_lines),
-    ]
+    structured = result.structured_content
+    if isinstance(structured, dict) and structured.get("was_overwritten") is True:
+        header = [f"+++ {path}"]
+        note = "overwritten · pre-image unavailable"
+    else:
+        header = ["--- /dev/null", f"+++ {path}", f"@@ -0,0 +1,{total} @@"]
+        note = "new file · pre-image unavailable"
+    lines = [*header, *(f"+{line}" for line in content_lines)]
     visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
-    omitted = total + 3 - len(visible)
-    return visible, "new file · pre-image unavailable", omitted
+    omitted = total + len(header) - len(visible)
+    return visible, note, omitted
 
 
 def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
