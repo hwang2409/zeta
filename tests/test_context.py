@@ -698,7 +698,7 @@ async def test_minimal_tool_tail_is_truncated_without_mutating_store(
     assert assembled_result.tool_call_id == call.id
     assert assembled_result.content.startswith("head")
     assert "tail\n[output truncated for context:" in assembled_result.content
-    assert "full output is in the session log at seq 3" in assembled_result.content
+    assert "full output: recall_history seq_start=3, seq_end=3" in assembled_result.content
     assert branch_messages(store)[2].tool_result == original_result
 
     anthropic = build_messages_payload(

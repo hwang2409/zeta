@@ -1291,7 +1291,10 @@ def test_unmarked_assistant_ending_in_marker_is_not_canonicalized() -> None:
     result = evict_messages(
         [(1, message)], fixed_tokens=0, target_tokens=1, source_messages={1: message}
     )
-    assert result.messages[0].to_dict() == message.to_dict()
+    # Unmarked text is ordinary assistant text: it gets a plain text receipt.
+    assert [block.to_dict() for block in result.messages[0].content] == [
+        {"type": "text", "text": "[assistant text evicted · seq 1]"}
+    ]
 
 
 def test_hybrid_with_mismatched_source_seq_is_not_canonicalized() -> None:

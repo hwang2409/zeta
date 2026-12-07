@@ -479,11 +479,15 @@ class ConnectionRegistry(ReplayOutput):
         if isinstance(coverage, DeferredFrame):
             if self.replay.scope_for(owner) == ReplayScopeId.top(coverage.session_id):
                 return outcome
-        elif self._publish_replay(
+        elif replayed := self._publish_replay(
             state, event, session_id,
             self._fields_for_connection(state, event, fields, feature_fields=feature_fields),
             coverage, scope=replay_scope, replay_row=replay_row, receipt=receipt,
+            wait_for_write=wait_for_write,
         ):
+            if isinstance(replayed, _OutputFrame) and replayed.future is not None:
+                # the frame holds a stream seq: a canceled publisher must not withdraw it
+                return Admission("admitted", owner, self._await_frame(output, replayed, keep_admitted=True))
             return outcome
         return self._publish_local(
             state, output, frame, wait_for_write=wait_for_write,
@@ -930,8 +934,8 @@ class ConnectionRegistry(ReplayOutput):
         output.retained_frames -= 1
         assert output.retained_bytes >= 0
         assert output.retained_frames >= 0
-        if item.replay_scope is not None and item.replay_size:
-            self.replay.release(item.replay_scope, item.replay_size)
+        if item.replay_stream_id is not None and item.replay_size:
+            self.replay.release(item.replay_stream_id, item.replay_size)
 
     @staticmethod
     def _assert_retained_accounting(output: _OutputState) -> None:

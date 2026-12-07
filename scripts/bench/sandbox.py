@@ -125,7 +125,9 @@ def _copy_file(parent: int, name: str, target: Path, *, optional: bool = False) 
     return True
 
 
-def _copy_session(parent: int, name: str, target: Path, locks: contextlib.ExitStack) -> None:
+def _copy_session(
+    parent: int, name: str, target: Path, locks: contextlib.ExitStack, skip: frozenset[str] = frozenset()
+) -> None:
     folder = locks.enter_context(_directory(name, parent))
     missing_locks = set()
     # Production holds a shared directory lock for store lifetimes and a
@@ -144,7 +146,7 @@ def _copy_session(parent: int, name: str, target: Path, locks: contextlib.ExitSt
     _check_space(target.parent)
     target.mkdir(mode=0o700)
     names = set(os.listdir(folder))
-    for child in sorted(names - {_RUNTIME_LEASE}):
+    for child in sorted(names - {_RUNTIME_LEASE} - skip):
         if child.lower() in _SESSION_EXCLUDED:
             continue
         info = os.stat(child, dir_fd=folder, follow_symlinks=False)
@@ -207,8 +209,13 @@ def _copy_project(root: int, project_id: str, target: Path) -> None:
         _copy_current_memory(project, target, paths)
 
 
-def copy_replay_home(source_home: Path, home: Path, session_ids: list[str]) -> None:
-    """Populate a new caller-owned home; the caller must already own cleanup."""
+def copy_replay_home(
+    source_home: Path, home: Path, session_ids: list[str], *, children: bool = True
+) -> None:
+    """Populate a new caller-owned home; the caller must already own cleanup.
+
+    With `children=False` each session's child-agent tree (`agents/`) is left out.
+    """
     if not session_ids or any(
         sid in {"", ".", ".."} or Path(sid).parts != (sid,) or "\x00" in sid
         for sid in session_ids
@@ -224,7 +231,7 @@ def copy_replay_home(source_home: Path, home: Path, session_ids: list[str]) -> N
         for sid in dict.fromkeys(session_ids):
             target = home / "sessions" / sid
             with contextlib.ExitStack() as locks:
-                _copy_session(sessions, sid, target, locks)
+                _copy_session(sessions, sid, target, locks, frozenset() if children else frozenset({"agents"}))
             project = json.loads((target / "meta.json").read_text()).get("project_id")
             if project is not None:
                 if not isinstance(project, str) or not re.fullmatch(r"p_[0-9a-f]{32}", project):

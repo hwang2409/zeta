@@ -82,7 +82,7 @@ def capture_slash_status(
             automatic_memory=(
                 loop.memory_reconciler.automatic_memory_status
                 if loop.memory_reconciler is not None
-                else None
+                else loop.automatic_memory_off
             ),
             transcript_index_failure=loop.transcript_index_failure(
                 transcript_session_id or session_id
