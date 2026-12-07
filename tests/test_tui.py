@@ -83,6 +83,7 @@ from tests.support.notification_fixtures import (
 )
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
 from tests.support.processes import (
+    SPAWN_DEADLINE_SECONDS,
     open_pty,
     read_pty_until,
     reap_process,
@@ -344,7 +345,7 @@ def _capture_until(
     marker: str,
     cleanup: Callable[[], None],
 ) -> str:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
     while True:
         capture = _capture_pane(socket, session)
         if marker in capture:

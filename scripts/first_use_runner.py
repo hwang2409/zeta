@@ -40,6 +40,8 @@ from typing import Any
 # Same bounds as tests/support/{processes,server_client}.py. Cancellation
 # confirmation itself is owned by zeta.agent.background_owner, not this runner.
 STARTUP_TIMEOUT = REQUEST_TIMEOUT = 30.0
+# The product imports zeta before its handshake; slow macOS runners need the full bound (ZETA-179).
+IMPORT_TIMEOUT = 30.0
 SHUTDOWN_TIMEOUT = 10.0
 TAIL = 64 * 1024
 CAPTURE = 256 * 1024
@@ -1262,7 +1264,7 @@ class _Attempt:
                                                           pass_fds=(write_fd,))
                 os.close(write_fd)
                 write_fd = -1
-                if not ready.poll(int(1000 * STARTUP_TIMEOUT)):
+                if not ready.poll(int(1000 * IMPORT_TIMEOUT)):
                     raise RunnerError("product exec/import handshake timed out")
                 value = os.read(read_fd, 4096)
                 if not value or not value.endswith(b"\n"):

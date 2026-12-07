@@ -22,7 +22,7 @@ import pytest
 import zeta.transcript_search.index as index_module
 import zeta.transcript_search.refresh as refresh_module
 from tests.support.branch_reads import branch_entries
-from tests.support.processes import reap_process
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, reap_process, wait_readable
 from zeta.cli.main import build_parser
 from zeta.cli.project import run as run_project
 from zeta.core.session import SessionManager
@@ -440,9 +440,7 @@ print('v4-found', flush=True)
     )
     try:
         assert process.stdout is not None
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            assert selector.select(10), "v4 process did not build its index"
+        wait_readable(process.stdout, what="v4 process index build")
         assert process.stdout.readline().strip() == "transcript-index.sqlite3"
 
         v5 = TranscriptIndex(tmp_path / "project", PROJECT_A)
@@ -1452,7 +1450,7 @@ else:
         capture_output=True,
         check=False,
         text=True,
-        timeout=15,
+        timeout=SPAWN_DEADLINE_SECONDS,
     )
     assert result.returncode == (23 if fault == "process-exit" else 0), result.stderr
     assert index.status() == before
