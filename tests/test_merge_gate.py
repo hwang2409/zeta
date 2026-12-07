@@ -1310,9 +1310,10 @@ MAC_ONLY = runs_reply((MAC, "completed", "success"))
      [*STARTUP, listed("CI", 601, "completed", "failure", event="workflow_dispatch")], [GREEN, GREEN], 6, None),
     ("re-queued attempt with no jobs under 20 min since its start waits", MAC_ONLY,
      [listed("CI", 601, "queued", None, 60, created_age=105 * 60), STARTUP[1]], [GREEN, GREEN], 5, None),
+    # the later green fills only the missing checks: ruff stays red
     ("own red with no own run left is never replaced by a later green", runs_reply(
-        ("ruff", "completed", "failure"), (MAC, "completed", "success"), (PY312, "completed", "success")),
-     [*STARTUP, listed("CI", 603, "queued", None, LONG)], [GREEN, GREEN], 6, None),
+        ("ruff", "completed", "failure"), (MAC, "completed", "success")),
+     [*STARTUP, listed("CI", 603, "queued", None, LONG)], [GREEN, GREEN], 6, 1),
 ])
 def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate: Harness, case: str, own_checks: dict, own_runs: list, later: list, code: int, covered_by: int | None,
