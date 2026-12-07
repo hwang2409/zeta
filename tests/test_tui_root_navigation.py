@@ -1367,10 +1367,9 @@ async def test_a_prompt_queued_before_a_picker_command_closes_the_picker_when_se
         # The turn needs the real account context back; the picker has its rows.
         app.loop.account_context = account_context
         startup.set()
+        # The send is the backend call, not the end of the failed turn after it.
         await driver.until(
-            lambda: bool(backend.calls)
-            and (app._active_task is None or app._active_task.done()),
-            what="the queued prompt was not sent after startup",
+            lambda: bool(backend.calls), what="the queued prompt was not sent after startup"
         )
         await driver.settle("settled screen after startup")
         sent = [str(messages[-1].content) for messages, _tools in backend.calls]
