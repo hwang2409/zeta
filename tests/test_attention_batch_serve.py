@@ -109,7 +109,7 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
             (dead, "answer", "Build finished", "fyi"),
             (dead, "decided", "Use the blue theme", "fyi"),
             (opened, "decision", "Already resolved", None),
-            (other, "decision", "Foreign project choice", None),
+            (other, "decision", "Foreign project choice", "elsewhere"),
         ):
             record = await asyncio.to_thread(_seed_attention, owner, owner.metadata.project_id, title, kind=kind)
             rows.append((record, expected))
@@ -132,7 +132,7 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
         app = await _make_app(home, opened, session_id)
         async with owned_app(app):
             rendered = _rendered_text(app)
-            assert "● 2 attention items" in rendered, rendered
+            assert "● 2 decisions · +1 in other projects · 2 FYI" in rendered, rendered
             for view in ("action", "fyi"):
                 if view == "fyi":
                     _press(app, "f")
@@ -145,9 +145,11 @@ async def test_project_attention_queue_matches_across_surfaces(tmp_path: Path) -
                 assert {row["id"] for row in result["items"]} == expected_ids
                 assert (result["action_required_total"], result["info_total"]) == (2, 2)
                 for record, expected in rows:
-                    assert (record.title in rendered) == (expected == view), rendered
-                    assert (record.title in slash) == (expected == view), slash
-            assert "● 2 attention items" in rendered
+                    # Project-scoped reads keep foreign decisions out; the TUI and /decisions show them.
+                    shown = expected == view or (expected, view) == ("elsewhere", "action")
+                    assert (record.title in rendered) == shown, rendered
+                    assert (record.title in slash) == shown, slash
+            assert "● 2 decisions" in rendered
             selected = app._decisions_panel.selected.record
             _press(app, "d")
             await await_or_fail(

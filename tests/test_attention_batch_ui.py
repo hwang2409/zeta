@@ -134,22 +134,29 @@ def _press(app: TUIApp, key: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_fyi_lifecycle_keeps_attention_badge_action_only(tmp_path: Path) -> None:
+async def test_attention_badge_counts_fyi_and_other_project_decisions(tmp_path: Path) -> None:
     manager = SessionManager(tmp_path)
     project = await asyncio.to_thread(manager.project_registry.create_project, "alpha", "git")
+    other = await asyncio.to_thread(manager.project_registry.create_project, "beta", "git")
     owner = await asyncio.to_thread(_session, tmp_path, project.project_id)
+    elsewhere = await asyncio.to_thread(_session, tmp_path, other.project_id)
     try:
         decision = await asyncio.to_thread(_request, owner, project.project_id, "Choose a database")
         note = await asyncio.to_thread(_request, owner, project.project_id, "Build completed", kind="answer")
+        blocked = await asyncio.to_thread(_request, elsewhere, other.project_id, "Install postgres")
+        other_note = await asyncio.to_thread(_request, elsewhere, other.project_id, "Beta shipped", kind="answer")
         app = await _make_app(tmp_path, owner, owner.store.session_id)
         async with owned_app(app):
             action = _rendered_text(app)
-            assert "● 1 attention item" in action, action
+            assert "● 1 decision · +1 in other projects · 1 FYI" in action, action
             assert decision.title in action and note.title not in action
+            assert "other project · beta" in action and blocked.title in action, action
+            assert other_note.title not in action
+            assert action.index(decision.title) < action.index("other project · beta")
             _press(app, "f")
             fyi = _rendered_text(app)
-            assert note.title in fyi and decision.title not in fyi
-            assert "d dismiss" in fyi and "● 1 attention item" in fyi
+            assert note.title in fyi and decision.title not in fyi and blocked.title not in fyi
+            assert "d dismiss" in fyi and "● 1 decision" in fyi
             store = AttentionStore(owner.store.session_dir, writer_epoch=5)
             assert (await asyncio.to_thread(store.get, note.id)).status == "open"
             _press(app, "d")
@@ -161,9 +168,11 @@ async def test_fyi_lifecycle_keeps_attention_badge_action_only(tmp_path: Path) -
             assert "No open FYI items." in _rendered_text(app)
             _press(app, "f")
             action = _rendered_text(app)
-            assert decision.title in action and "● 1 attention item" in action
+            assert decision.title in action and "● 1 decision · +1 in other projects" in action
+            assert "1 FYI" not in action
     finally:
         owner.store.close()
+        elsewhere.store.close()
 
 
 @pytest.mark.asyncio
@@ -660,7 +669,7 @@ async def test_tui_marks_staged_rows_and_counts_them_until_flush(
     try:
         async with owned_app(app):
             await app._decisions_tick()
-            assert "● 3 attention items" in _rendered_text(app)
+            assert "● 3 decisions" in _rendered_text(app)
             _press(app, "1")
             await await_or_fail(
                 asyncio.to_thread(_wait_for_staged, replies, 1), what="stage first"
@@ -703,7 +712,7 @@ async def test_tui_marks_staged_rows_and_counts_them_until_flush(
             await app._decisions_tick()
             text = _rendered_text(app)
             assert "staged:" not in text and "open," not in text, text
-            assert "● 1 attention item" in text, text
+            assert "● 1 decision" in text, text
     finally:
         owner.store.close()
 
