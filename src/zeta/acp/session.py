@@ -47,6 +47,7 @@ from ..tools._shared.tool_process_record import (
     ExternalProcessRecord,
     clear_external_record,
 )
+from ..tools.agent.approval import offered_option_id
 from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
@@ -396,14 +397,6 @@ class ACPSession:
             finally:
                 process.close_pipes()
             await await_joined_offload(clear_external_record, self.directory)
-
-
-def offered_option_id(options: list[dict[str, object]], kind: str | None) -> str | None:
-    """Return the one unambiguous offered option ID of ``kind``; never infer another scope."""
-    candidates = [option["optionId"] for option in options if option["kind"] == kind]
-    if len(candidates) != 1 or not candidates[0] or sum(o["optionId"] == candidates[0] for o in options) != 1:
-        return None
-    return cast(str, candidates[0])
 
 
 def _title(title: str | None) -> str:

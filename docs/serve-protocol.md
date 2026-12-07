@@ -2464,11 +2464,12 @@ offered `options`. `approve` and `deny` return only the unambiguous offered
 missing or ambiguous matches (including always-only offers) return `cancelled`;
 unknown option kinds fail validation. Zeta never infers vendor-always scope
 or remembers these decisions as Zeta rules. When the session's effective
-approval mode is `allow` (never under `enforce_approvals`) and the request
-offers one unambiguous `allow_once`, zeta selects it at once, like its own
+approval mode is `allow` (never under `enforce_approvals`), no deny or ask
+rule names `external_operation`, and the request offers one unambiguous
+`allow_once`, zeta selects it at once, like its own
 tools under that mode: no `approval_request` or `approval_end` is sent and no
-approval is stored. The operation shows as a child tool step instead. Without
-one unambiguous `allow_once`, the request is asked as in `ask` mode.
+approval is stored. The operation shows as a child tool step instead. Otherwise
+the request is asked as in `ask` mode.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any

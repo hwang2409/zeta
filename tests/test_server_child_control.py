@@ -560,6 +560,9 @@ _ENFORCED = "yolo = true\nenforce_approvals = true\n"
     ("reordered", None, "odd-allow", _YOLO),
     # enforcement forces ask; without a usable allow_once, allow mode prompts and cancels as before
     ("reordered", "approve", "odd-allow", _ENFORCED),
+    # an explicit deny or ask rule wins over allow mode, as it does for zeta's own tools
+    ("reordered", "approve", "odd-allow", _YOLO + '[approval]\ndeny = ["external_operation"]\n'),
+    ("reordered", "deny", "odd-deny", _YOLO + '[approval]\nask = ["external_operation"]\n'),
     ("absent", "approve", None, _YOLO),
     ("ambiguous", "approve", None, _YOLO),
     ("always", "approve", None, _YOLO),
