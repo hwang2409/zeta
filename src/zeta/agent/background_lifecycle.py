@@ -656,6 +656,7 @@ async def finish_background_child(
             final_text=notification_text,
             background_owner=background_owner,
         )
+        bound_killed: tuple[str, ...] = ()
         if (
             child_loop is not None
             and status != "canceled"
@@ -666,11 +667,11 @@ async def finish_background_child(
             )
         ):
             from .finish_gate import await_owned_work
-            await await_owned_work(child_loop, finish_gate_state)
+            bound_killed = await await_owned_work(child_loop, finish_gate_state)
         close_cause, close_event = child_cleanup_details(
             "background", status == "canceled"
         )
-        killed_tasks = list(await close_child(close_cause) or ())
+        killed_tasks = [*bound_killed, *(await close_child(close_cause) or ())]
         # Completion metadata is persisted in more than one store. Keep the
         # legacy field bounded even when a child owned an unbounded task list.
         killed_task_metadata = [task_id[:64] for task_id in killed_tasks[:64]]

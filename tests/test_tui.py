@@ -1794,7 +1794,10 @@ def _notification_payloads() -> dict[str, dict[str, object]]:
 
 
 def test_task_safety_kill_renders_cause() -> None:
-    cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    cause = (
+        "task task-safety (watch ci) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={

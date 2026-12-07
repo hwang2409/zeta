@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Literal
 
+from .finish_gate import kill_tasks_past_bound, next_task_bound
 from .presets import AgentPreset
 
 if TYPE_CHECKING:
@@ -174,15 +175,10 @@ def register_handoff(child_loop: object) -> None:
 
 async def kill_tasks_after_deadline(
     registry: BackgroundTaskRegistry, timeout: float
-) -> tuple[str, ...]:
-    """Kill tasks still running when the single idle safety deadline expires."""
+) -> None:
+    """Kill each task when it outlives its own safety bound; stop when none runs."""
 
-    await asyncio.sleep(timeout)
-    task_ids = tuple(task.task_id for task in registry.snapshot() if task.running)
-    cause = (
-        "explicit-finish child task safety deadline expired after "
-        f"{timeout:g} seconds"
-    )
-    for task_id in task_ids:
-        await registry.kill(task_id, cause=cause)
-    return task_ids
+    loop = asyncio.get_running_loop()
+    while (deadline := next_task_bound(registry, timeout)) != float("inf"):
+        await asyncio.sleep(max(0.0, deadline - loop.time()))
+        await kill_tasks_past_bound(registry, timeout, loop.time())
