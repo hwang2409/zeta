@@ -130,6 +130,33 @@ async def test_failed_start_preserves_error_when_abort_fails(
 
 
 @pytest.mark.asyncio
+async def test_failed_start_kills_process_when_abort_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned = _install_wrong_readiness_process(monkeypatch)
+    monkeypatch.setattr(
+        asyncio.subprocess.Process, "send_signal", lambda process, signal: None
+    )
+    try:
+        with pytest.raises(AssertionError, match="wrong readiness marker") as raised:
+            await ServeContract.start(tmp_path, "unix")
+
+        process, socket_path = spawned[0]
+        assert process.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
+        assert not socket_path.exists()
+        assert any(
+            note.startswith("process reap failed during cleanup:")
+            and "serve startup reap did not finish" in note
+            for note in raised.value.__notes__
+        )
+    finally:
+        if spawned:
+            await _remove_spawned_process(*spawned[0])
+
+
+@pytest.mark.asyncio
 async def test_failed_start_preserves_error_when_socket_removal_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

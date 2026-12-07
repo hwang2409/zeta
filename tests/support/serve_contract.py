@@ -200,8 +200,12 @@ class ServeContract:
         except BaseException as error:
             failure = error
 
+            aborted = False
+
             def abort() -> None:
+                nonlocal aborted
                 if process.returncode is None:
+                    aborted = True
                     process.send_signal(signal.SIGABRT)
 
             async def reap_start() -> None:
@@ -209,14 +213,26 @@ class ServeContract:
                     process.communicate(), what="serve startup reap"
                 )
                 if stderr:
+                    label = "serve stderr after abort" if aborted else "serve stderr"
                     dump = stderr.decode(errors="replace")
-                    print(f"serve stderr after abort:\n{dump}", file=sys.__stderr__, flush=True)
-                    failure.add_note(f"serve stderr after abort:\n{dump}")
+                    print(f"{label}:\n{dump}", file=sys.__stderr__, flush=True)
+                    failure.add_note(f"{label}:\n{dump}")
+
+            # an ignored abort (or a crash reporter holding the exit) must not leak serve
+            def kill() -> None:
+                if process.returncode is None:
+                    process.kill()
+
+            async def reap_killed() -> None:
+                if process.returncode is None:
+                    await await_or_fail(process.communicate(), what="serve kill reap")
 
             await _run_cleanup(
                 (
                     ("process abort", abort),
                     ("process reap", reap_start),
+                    ("process kill", kill),
+                    ("process kill reap", reap_killed),
                     ("socket removal", lambda: socket_path.unlink(missing_ok=True)),
                 ),
                 error,
