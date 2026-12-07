@@ -32,8 +32,8 @@ from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
 from zeta.server.session_replay import (
-    REPLAY_SCOPE_MAX_BYTES,
-    REPLAY_SCOPE_MAX_RECORDS,
+    REPLAY_STREAM_MAX_BYTES,
+    REPLAY_STREAM_MAX_RECORDS,
     ReplayScopeId,
 )
 
@@ -305,7 +305,7 @@ async def test_pending_progress_from_63_busy_children_converges_to_one_baseline(
 async def test_64_small_frames_join_and_65th_is_stale_while_child_scope_stays_gap_free(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert REPLAY_SCOPE_MAX_RECORDS == SCOPE_RECORDS
+    assert REPLAY_STREAM_MAX_RECORDS == SCOPE_RECORDS
     async with _serve(tmp_path, transport) as (server, client, session_id, stores):
         parent = await _start_child(server, stores, f"{session_id}:1")
         nested = await _start_child(server, stores, f"{session_id}:1:1", parent)
@@ -371,7 +371,6 @@ async def test_byte_pressure_invalidates_before_the_record_cap_at_exact_codec_by
     async with _serve(tmp_path, transport) as (server, client, session_id, _stores):
         assert server.connections is not None and next(iter(server.connections.clients()), None) is not None
         replay = server.connections.replay
-        scope = ReplayScopeId.top(session_id)
         codec = next(iter(server.connections.clients()), None).codec
         encoded: list[int] = []
         original = codec.notification
@@ -389,15 +388,16 @@ async def test_byte_pressure_invalidates_before_the_record_cap_at_exact_codec_by
         await await_or_fail(entered.wait(), what="join read held")
         large = "x" * 200_000
         charged: list[int] = []
-        while scope in replay._scopes or not charged:
+        key = replay.pending_stream_id(next(iter(server.connections.clients())))
+        while key in replay._charges or not charged:
             await await_or_fail(
                 server.controllers.attached().control._notify(
                     EventDescriptor.TURN_START, session_id, data={"turn_id": large}
                 ),
                 what="publish large frame",
             )
-            if scope in replay._scopes:
-                charged.append(replay._scopes[scope].bytes)
+            if key in replay._charges:
+                charged.append(replay._charges[key].bytes)
         admitted = len(charged)
         release.set()
         stale = await client.response(3)
@@ -407,10 +407,10 @@ async def test_byte_pressure_invalidates_before_the_record_cap_at_exact_codec_by
         assert [frame for frame in client.buffered if "seq" in frame.get("params", {})] == []
         # every admitted frame was charged its complete codec bytes, below the cap
         assert charged == [sum(encoded[: n + 1]) for n in range(admitted)]
-        assert charged[-1] <= REPLAY_SCOPE_MAX_BYTES < charged[-1] + encoded[admitted]
+        assert charged[-1] <= REPLAY_STREAM_MAX_BYTES < charged[-1] + encoded[admitted]
         # bytes bound first: far below the record cap, and nothing kept a charge or seq
         assert len(encoded) == admitted + 1 < SCOPE_RECORDS
-        assert scope not in replay._scopes
+        assert key not in replay._charges
         assert not replay.is_pending(next(iter(server.connections.clients()), None))
         assert replay.stream_id(next(iter(server.connections.clients()), None)) is None
 
@@ -441,19 +441,18 @@ def _wire_size(frame: dict[str, Any]) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS)
-async def test_64_maximal_lifecycle_frames_fit_the_scope_byte_cap(
+async def test_64_maximal_lifecycle_frames_fit_the_stream_byte_cap(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _serve(tmp_path, transport) as (server, client, session_id, stores):
         assert server.connections is not None
         replay = server.connections.replay
         await _start_child(server, stores, f"{session_id}:1")
-        scope = ReplayScopeId.child(f"{session_id}:1")
         joined = await client.request(
             3, "child_run_events", {"session_id": session_id, "run_id": f"{session_id}:1"}
         )
         stream_id = joined["result"]["replay"]["stream_id"]
-        control = replay._scopes[scope].bytes if scope in replay._scopes else 0
+        control = replay._charges[stream_id].bytes if stream_id in replay._charges else 0
         held, release = asyncio.Event(), asyncio.Event()
         original_write = _Client._write_physical
 
@@ -474,7 +473,7 @@ async def test_64_maximal_lifecycle_frames_fit_the_scope_byte_cap(
             )
         await _lifecycle_applied(server)
         await await_or_fail(held.wait(), what="first lifecycle frame write")
-        charged = replay._scopes[scope]
+        charged = replay._charges[stream_id]
         totals = (charged.records, charged.bytes)
         release.set()
         frames = [await client.read() for _ in range(SCOPE_RECORDS)]
@@ -485,7 +484,7 @@ async def test_64_maximal_lifecycle_frames_fit_the_scope_byte_cap(
         sizes = [_wire_size(frame) for frame in frames]
         assert totals == (SCOPE_RECORDS, sum(sizes)), "charges are not the complete frame bytes"
         assert max(sizes) <= MAX_LIFECYCLE_FRAME_BYTES
-        assert control + sum(sizes) <= REPLAY_SCOPE_MAX_BYTES
+        assert control + sum(sizes) <= REPLAY_STREAM_MAX_BYTES
         # the fixture reaches the row bound: every bounded text is at its limit
         row = events[0]["child"]
         assert len(json.dumps(row["description"], ensure_ascii=False).encode()) == 4_000
