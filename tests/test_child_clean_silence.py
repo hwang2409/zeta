@@ -180,7 +180,8 @@ class _GrandchildBackend(CompletionBackend):
         report = {"status": "done", "summary": "done"}
         if self.rich_report:
             report.update(
-                summary="x" * 256, verdict="pass", head_sha="a" * 40
+                # CJK escapes to 6 wire chars each: one digest exceeds 512 tokens.
+                summary="界" * 256, verdict="pass", head_sha="a" * 40
             )
         blocks = [
             ToolUseContent(

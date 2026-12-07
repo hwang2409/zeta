@@ -13112,12 +13112,13 @@ async def test_low_capacity_notice_wire_path(tmp_path: Path) -> None:
                     "child_session_path": "p" * 200,
                     "description": "d" * 120,
                     "status": "completed",
-                    "text": "x" * 256,
+                    # CJK escapes to 6 wire chars each: one digest exceeds 512 tokens.
+                    "text": "界" * 256,
                     "report": {
                         "status": "done",
                         "verdict": "pass",
                         "head_sha": "a" * 40,
-                        "summary": "x" * 256,
+                        "summary": "界" * 256,
                         "pr_number": 1_111_111_111,
                     },
                 },

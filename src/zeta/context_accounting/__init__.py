@@ -76,6 +76,7 @@ def message_token_count(message: Message) -> int:
     never sent: Codex replays its output items instead of the content, and the
     content already holds the same text, calls, and encrypted reasoning.
     """
+    # shortcut: uncounted: codex JSON-string args escape quotes twice (~1.2-1.5x on code-heavy args) and replayed reasoning_text (none in retained sessions); count replay items if replays undercount.
 
     calls = getattr(_token_count_state, "calls", 0) + 1
     _token_count_state.calls = calls
