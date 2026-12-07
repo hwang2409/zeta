@@ -18246,8 +18246,11 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         channel, "produce_to_live_parent", gated_produce_to_live_parent
     )
 
+    answered_idle_text = f"after {run_consumer_module._IMMEDIATE_FINISH_REMINDER}"
+
     async def gated_publish_idle(**kwargs):
-        if kwargs.get("text") == "after Re q-reset: approved":
+        # The answered turn gets its finish reminder first; the notice carries the reminder reply.
+        if answer_consumed and kwargs.get("text") == answered_idle_text:
             answer_notice_started.set()
             answer_progress.set()
             await await_or_fail(
@@ -18375,7 +18378,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         ]
         assert len(notices) == 2
         assert notices[0].id != notices[1].id
-        assert notices[1].data["text"] == "after Re q-reset: approved"
+        assert notices[1].data["text"] == answered_idle_text
     finally:
         release_answer_ack.set()
         release_answer_notice.set()
