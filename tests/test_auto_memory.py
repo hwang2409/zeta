@@ -958,9 +958,10 @@ async def test_token_growth_position_is_durable_and_ignores_provider_usage(
     assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
 
 
+@pytest.mark.parametrize("hole", ["completed_past_backoff", "backoff_only"])
 @pytest.mark.asyncio
 async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
-    tmp_path: Path,
+    tmp_path: Path, hole: str
 ) -> None:
     calls: list[str] = []
 
@@ -988,30 +989,36 @@ async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
     path = runner.session_dir / "conversation.jsonl"
     for line in lines:
         append(line)
-    # row 1 waits in retry backoff: a hole below the completed range 2-4
+    # the rows in retry backoff hold the cursor at 0: 1 below completed 2-4, or all of 1-4
+    failed_end = 1 if hole == "completed_past_backoff" else 4
     await asyncio.to_thread(
-        runner.state.record_failure, seq_start=1, seq_end=1, validation_summary="held", reason="test",
-        usage={}, retry_backoff_seconds=10**6, now=runner._retry_clock(),
-        occurred_at="2026-12-07T00:00:00+00:00", end_offset=len(lines[0].encode()), end_tokens=first_tokens,
+        runner.state.record_failure, seq_start=1, seq_end=failed_end, validation_summary="held",
+        reason="test", usage={}, retry_backoff_seconds=10**6, now=runner._retry_clock(),
+        occurred_at="2026-12-07T00:00:00+00:00",
+        end_offset=len("".join(lines[:failed_end]).encode()),
+        end_tokens=first_tokens if failed_end == 1 else tokens,
     )
-    await asyncio.to_thread(
-        runner.state.record_success, seq_start=2, seq_end=4, reason="test",
-        end_offset=path.stat().st_size, end_tokens=tokens,
-    )
+    if hole == "completed_past_backoff":
+        await asyncio.to_thread(
+            runner.state.record_success, seq_start=2, seq_end=4, reason="test",
+            end_offset=path.stat().st_size, end_tokens=tokens,
+        )
     try:
         for seq in (5, 6):
             append(row(seq, f"short {seq}"))
             runner.activity(seq)
-            await runner.drain()
-        assert calls == [], "rows past the closed range 2-4 stay below the token threshold"
+            await await_or_fail(runner.drain(), what=f"drain after row {seq}")
+        assert calls == [], "rows past the covered rows 1-4 stay below the token threshold"
 
         append(row(7, "long fact 7 " + "x" * (4 * tokens)))
         runner.activity(7)
-        await runner.drain()
+        await await_or_fail(runner.drain(), what="drain after threshold row")
         assert len(calls) == 1 and '"seq": 5' in calls[0] and '"seq": 7' in calls[0]
         ledger = json.loads(runner.position_path.read_text(encoding="utf-8"))
         assert ledger["seq"] == 0
-        assert [(r["seq_start"], r["seq_end"]) for r in ledger["completed_ranges"]] == [(2, 7)]
+        assert [(r["seq_start"], r["seq_end"]) for r in ledger["completed_ranges"]] == (
+            [(2, 7)] if hole == "completed_past_backoff" else [(5, 7)]
+        )
     finally:
         await runner.close()
 

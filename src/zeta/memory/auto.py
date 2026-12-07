@@ -1158,10 +1158,8 @@ class AutoMemoryReconciler:
             except FileNotFoundError:
                 pass
 
-    def _completed_direct_user_turn(
-        self, latest_seq: int
-    ) -> tuple[int, float, float] | None:
-        """Return the newest unseen completed turn and its profile delays."""
+    def _memory_profile(self) -> str | None:
+        """Return the format-2 memory profile, or None for any other format."""
         transactions = self.registry.memory_transactions
         generation = transactions.state_generation(self.project_id)
         # the full snapshot read costs ~20 ms; re-read the profile only after memory changes.
@@ -1176,7 +1174,13 @@ class AutoMemoryReconciler:
             except UnsupportedMemoryFormatError:
                 profile = None
             self._profile = (generation, profile)
-        profile = self._profile[1]
+        return self._profile[1]
+
+    def _completed_direct_user_turn(
+        self, latest_seq: int
+    ) -> tuple[int, float, float] | None:
+        """Return the newest unseen completed turn and its profile delays."""
+        profile = self._memory_profile()
         if profile is None:
             return None
         debounce = self.config.early_trigger_debounce_seconds
