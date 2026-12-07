@@ -47,21 +47,29 @@ class _SchemaServer:
         return None
 
 
+_BRANCHES = [
+    {"properties": {"id": {"type": "string"}, "verbose": {"type": "boolean"}}, "required": ["id", "verbose"]},
+    {"properties": {"slug": {"type": "string"}, "verbose": {"type": "boolean"}}, "required": ["slug", "verbose"]},
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("combinator", ["anyOf", "oneOf", "allOf"])
+@pytest.mark.parametrize(
+    ("lookup", "required"),
+    [
+        pytest.param({"type": "object", "anyOf": _BRANCHES}, ["verbose"], id="anyOf"),
+        pytest.param({"type": "object", "oneOf": _BRANCHES}, ["verbose"], id="oneOf"),
+        pytest.param({"type": "object", "allOf": _BRANCHES}, ["id", "slug", "verbose"], id="allOf"),
+        pytest.param({"type": "object", "anyOf": _BRANCHES, "required": [{}]}, None, id="malformed-required"),
+    ],
+)
 async def test_mcp_top_level_combinator_is_lifted_off_every_provider_wire(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, combinator: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: dict[str, object], required: list[str] | None
 ) -> None:
-    lookup = {
-        "type": "object",
-        combinator: [
-            {"properties": {"id": {"type": "string"}, "verbose": {"type": "boolean"}}, "required": ["id"]},
-            {"properties": {"slug": {"type": "string"}, "verbose": {"type": "boolean"}}, "required": ["slug"]},
-        ],
-    }
     server = _SchemaServer([
         {"name": "lookup", "description": "find a page", "inputSchema": lookup},
         {"name": "scalar", "inputSchema": {"type": "string"}},
+        {"name": "ping", "inputSchema": {"type": "object"}},
     ])
     # test-contract: seam the mount client factory is the fake MCP server boundary
     monkeypatch.setattr(mount_module, "_build_client", lambda _config: server)
@@ -80,14 +88,19 @@ async def test_mcp_top_level_combinator_is_lifted_off_every_provider_wire(
             for tool in json.loads(google_request(messages, registry.schemas))["tools"][0]["functionDeclarations"]
         }
         for provider, wire in {"anthropic": anthropic, "google": google}.items():
+            assert "wiki__ping" in wire, provider
+            assert "wiki__scalar" not in wire, provider
+            if required is None:
+                assert "wiki__lookup" not in wire, provider
+                continue
             schema = wire["wiki__lookup"]
             assert not _FORBIDDEN & set(schema), f"{provider}: {schema}"
             assert schema["type"] == "object", provider
             assert set(schema["properties"]) == {"id", "slug", "verbose"}, provider
-            assert "required" not in schema, provider
-            assert f'"{combinator}"' in schema["description"], provider
-            assert "wiki__scalar" not in wire, provider
+            assert schema["required"] == required, provider
+            assert next(iter(set(lookup) & _FORBIDDEN)) in schema["description"], provider
         assert any("mcp · wiki dropped tool scalar" in notice for notice in notices), notices
+        assert (required is None) == any("mcp · wiki dropped tool lookup" in notice for notice in notices), notices
     finally:
         await mount.close()
         await registry.close()
