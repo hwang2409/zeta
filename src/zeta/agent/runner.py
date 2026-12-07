@@ -106,7 +106,7 @@ from .turn_limit import (
     finalize_exhausted_child,
     forward_nested_agent_start,
     make_child_progress_callbacks,
-    make_publish_child_lifecycle,
+    make_record_child_lifecycle,
     turn_control_for,
 )
 
@@ -825,11 +825,8 @@ async def _run_child(
     )
     account_context = getattr(loop, "account_context", None)
 
-    def start_lifecycle(
-        selected_accounts: dict[str, object],
-        publish_start: Callable[[dict[str, Any]], None] | None = None,
-    ) -> None:
-        make_publish_child_lifecycle(
+    def record_lifecycle(selected_accounts: dict[str, object]) -> None:
+        make_record_child_lifecycle(
             account_context=account_context,
             selected_accounts=selected_accounts,
             child_store=child_store,
@@ -839,7 +836,6 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
-            publish_start=publish_start,
         )()
 
     async def release_setup_store() -> None:
@@ -853,7 +849,8 @@ async def _run_child(
 
     async def prepare_setup_cancel() -> None:
         if child_store.agent_lifecycle() is None:
-            await await_joined_offload(start_lifecycle, {})
+            await await_joined_offload(record_lifecycle, {})
+            await await_joined_offload(child_store.announce_agent_lifecycle_start)
         if not store_bound:
             child_store.bind_owner_thread()
 
@@ -939,24 +936,32 @@ async def _run_child(
                 await await_joined_offload(loop._child_lineage_publisher.publish, link)
             except (ProjectRegistryError, OSError, ValueError) as exc:
                 logger.warning("could not record child project lineage: %s", exc)
-        entry = await loop.store.append_child_run_started_async(
-            child_instance_id,
-            parent_identity if loop.agent_instance_id is not None else None,
-            stored_agent_type,
-            description,
-            _now(),
-        )
         child_turn_control = turn_control_for(requested_max_turns, child_path)
-        def publish_start(lifecycle: dict[str, Any]) -> None:
-            publish_child_started(
+
+        async def start_run() -> None:
+            # The child's identity is durable before its start row, so no history read can project
+            # the row without it; the start is published only after the row is durable.
+            await child_store._to_thread_store(lambda: record_lifecycle(selected_accounts))
+            entry = await loop.store.append_child_run_started_async(
                 child_instance_id,
-                entry.seq,
-                entry.data,
-                lifecycle=lifecycle,
-                accepts_follow_ups=child_store.accepts_follow_ups,
+                parent_identity if loop.agent_instance_id is not None else None,
+                stored_agent_type,
+                description,
+                _now(),
             )
 
-        await run_owner.start(lambda: start_lifecycle(selected_accounts, publish_start))
+            def publish_start(lifecycle: dict[str, Any]) -> None:
+                publish_child_started(
+                    child_instance_id,
+                    entry.seq,
+                    entry.data,
+                    lifecycle=lifecycle,
+                    accepts_follow_ups=child_store.accepts_follow_ups,
+                )
+
+            await child_store._to_thread_store(lambda: child_store.announce_agent_lifecycle_start(publish_start))
+
+        await run_owner.start(start_run)
         child_store.bind_owner_thread()
         store_bound = True
         loop._agent_child_stores[tool_call.id] = child_store
