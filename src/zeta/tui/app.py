@@ -1304,6 +1304,7 @@ class TUIApp(
         in_turn: bool,
         blank_before: bool | None,
         receipt_id: str | None = None,
+        stored: bool = False,
     ) -> None:
         """Print one rendered event row: ``render.event_row`` picks notice or echo.
 
@@ -1311,7 +1312,7 @@ class TUIApp(
         echo does not, because the reload on return paints its stored twin.
         """
 
-        notice = render.event_row(event, in_turn=in_turn) is render.EventRow.NOTICE
+        notice = render.event_row(event, stored=stored) is render.EventRow.NOTICE
         if notice or receipt_id is not None or not in_turn:
             self._root_notices.publish(
                 rendered, receipt_id=receipt_id, blank_before=blank_before, notice=notice

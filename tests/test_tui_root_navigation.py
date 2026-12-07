@@ -36,6 +36,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
@@ -2436,6 +2437,101 @@ async def test_a_background_config_change_shows_once_with_its_stored_row_after_a
         await driver.settle("idle after the reload")
         shown = [line for line in _lines(driver) if "zzadded" in line]
         assert len(shown) == 1, f"the config change shown {len(shown)} times:\n{driver.screen()}"
+
+
+async def _rows_before_and_after_a_reload(
+    driver: Driver, shown: Callable[[str], bool]
+) -> tuple[list[str], list[str]]:
+    await driver.settle("idle before the reload")
+    before = [line for line in _lines(driver) if shown(line)]
+    driver.app._rebuild_transcript()
+    await driver.settle("idle after the reload")
+    return before, [line for line in _lines(driver) if shown(line)]
+
+
+@pytest.mark.asyncio
+async def test_an_output_limit_recovery_shows_once_after_a_reload(root_home: RootHome) -> None:
+    backend = FakeBackend(
+        [ScriptedTurn(stop_reason="max_tokens"), ScriptedTurn(content=[TextContent("answer zzol")])]
+    )
+    async with running_tui(root_home, backend) as driver:
+        await driver.send("prompt zz-ol" + ENTER)
+        await driver.until(lambda: "answer zzol" in driver.screen(), what="the answer")
+        before, after = await _rows_before_and_after_a_reload(
+            driver, lambda line: "output token limit" in line or "output-limit" in line
+        )
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the recovery shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_error_with_no_stored_row_survives_a_reload(root_home: RootHome) -> None:
+    # max_turns stops the turn without a failed-turn row.
+    backend = FakeBackend([ScriptedTurn(tool_calls=[ToolCall("zzc1", "nosuchtool", {})])] * 3)
+    async with running_tui(root_home, backend) as driver:
+        driver.app.loop.max_turns = 1
+        await driver.send("prompt zz-maxturns" + ENTER)
+        await driver.until(lambda: "max_turns" in driver.screen(), what="the error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "max_turns" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+class _FailingBackend(CompletionBackend):
+    """A provider error: the loop stores its failed-turn row first."""
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo("backend_error", "zz provider down"))
+
+
+@pytest.mark.asyncio
+async def test_a_turn_error_with_a_stored_row_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _FailingBackend()) as driver:  # type: ignore[arg-type]
+        await driver.send("prompt zz-fail" + ENTER)
+        await driver.until(lambda: "zz provider down" in driver.screen(), what="the error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zz provider down" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_presented_completion_card_survives_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                        description="zzchild", status="completed", text="zz done")
+        flow = await app.loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = app.loop._delivery_publication_events(flow.active_publications)[0]
+        visible, marker = app._present_agent_notification(event, blank_before=True)
+        assert visible and marker is not None
+        await await_or_fail(app._await_notification_presentation(marker), what="the presented marker")
+        _store_and_print(app, range(2, 4))
+        await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zzchild" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_relay_notice_shows_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        _store_and_print(app, range(2))
+        app.loop._notice_relay("rejoined")
+        await await_or_fail(app.loop._relay_notice_task, what="the relay notice")
+        await driver.until(lambda: "joined again" in driver.screen(), what="the relay notice row")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "joined again" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the relay notice shown {len(after)} times after the reload:\n{driver.screen()}"
 
 
 class _EarlyCloseOnceBackend(CompletionBackend):

@@ -25,6 +25,8 @@ from rich.text import Text
 from ..core.abort import AbortSignal
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
+    FAILED_TURN_ERROR,
+    FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
     ErrorInfo,
     ImageContent,
@@ -410,7 +412,13 @@ class TurnConsumerMixin:
         retry_message: Message,
     ) -> bool:
         if not (suppress_errors and event.type is StreamEventType.ERROR):
-            self._print_event_row(event, rendered, in_turn=True, blank_before=False)
+            self._print_event_row(
+                event,
+                rendered,
+                in_turn=True,
+                blank_before=False,
+                stored=self._failed_turn_stored(event.error),
+            )
             if event.type is StreamEventType.ERROR:
                 self._turn_had_visible_output = True
         if event.type is not StreamEventType.ERROR or not is_retryable_error(
@@ -420,6 +428,15 @@ class TurnConsumerMixin:
         self._failed_turn = (user_text, retry_message)
         self._turn_had_visible_output = True
         return True
+
+    def _failed_turn_stored(self, error: ErrorInfo | None) -> bool:
+        """The loop stores a failed-turn row before it yields most, not all, turn errors."""
+        store = self.loop.store
+        ref = store.last_message_ref()
+        if error is None or ref is None:
+            return False
+        metadata = Message.from_dict(store.entry(ref).data["message"]).metadata
+        return bool(metadata.get(FAILED_TURN_MARKER)) and metadata.get(FAILED_TURN_ERROR) == error.to_dict()
 
     def _print_ui_error(self, exc: Exception, *, suppress: bool) -> None:
         if suppress:

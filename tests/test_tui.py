@@ -978,6 +978,28 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     store.close()
 
 
+def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        entry = seed_completion(store,
+            "macro:zz-exit",
+            child_session_path="/tmp/macro.log",
+            description="/zzdeploy",
+            status="canceled",
+            text="background macro /zzdeploy canceled",
+            background_metadata=("background_macro", "session_shutdown"),
+        )
+        app = _test_tui_app(store, output)
+        # zeta exits while a child view owns the transcript.
+        app._agent_navigation.current_path = tmp_path / "child"
+        assert app._agent_navigation.child_view_active
+
+        surface_shutdown_notifications(app, set())
+
+        assert "/zzdeploy" in Text.from_ansi(output.getvalue()).plain, output.getvalue()
+        assert store.is_agent_notification_presented_to_tui(entry.id)
+
+
 @pytest.mark.asyncio
 async def test_other_background_notices_remain_visible(tmp_path: Path) -> None:
     output = StringIO()
@@ -2111,20 +2133,24 @@ def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
     )
     assert set(EVENT_ROWS) == rendered
     for kind in rendered:
-        for in_turn in (True, False):
-            assert event_row(StreamEvent(kind), in_turn=in_turn) in set(EventRow), kind
+        for stored in (True, False):
+            assert event_row(StreamEvent(kind), stored=stored) in set(EventRow), kind
 
-    def row(kind: StreamEventType, *, in_turn: bool = True, **data: object) -> EventRow:
-        return event_row(StreamEvent(kind, data=data), in_turn=in_turn)
+    def row(event_type: StreamEventType, *, stored: bool = False, **data: object) -> EventRow:
+        return event_row(StreamEvent(event_type, data=data), stored=stored)
 
     assert row(StreamEventType.MESSAGE_END, truncated=True) is EventRow.NOTICE
     assert row(StreamEventType.MESSAGE_END) is EventRow.ECHO
     assert row(StreamEventType.TURN_END, completion="refusal") is EventRow.NOTICE
     assert row(StreamEventType.TURN_END, completion="content_filter") is EventRow.NOTICE
     assert row(StreamEventType.TURN_END) is EventRow.ECHO
-    assert row(StreamEventType.ERROR) is EventRow.ECHO
-    assert row(StreamEventType.ERROR, in_turn=False) is EventRow.NOTICE
-    assert row(StreamEventType.CONFIG_CHANGED, in_turn=False) is EventRow.ECHO
+    assert row(StreamEventType.ERROR, stored=True) is EventRow.ECHO
+    assert row(StreamEventType.ERROR) is EventRow.NOTICE
+    assert row(StreamEventType.RETRY, kind="output_limit_recovery") is EventRow.ECHO
+    assert row(StreamEventType.RETRY, kind="provider_rate_limit_hold") is EventRow.NOTICE
+    assert row(StreamEventType.AGENT_NOTIFICATION, kind="harness_notice") is EventRow.ECHO
+    assert row(StreamEventType.AGENT_NOTIFICATION, status="completed") is EventRow.NOTICE
+    assert row(StreamEventType.CONFIG_CHANGED) is EventRow.ECHO
 
 
 def test_rate_limit_hold_renders_as_waiting_text() -> None:
