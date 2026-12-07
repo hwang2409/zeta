@@ -31,6 +31,7 @@ otel = [
 
 [dependency-groups]
 dev = [
+    "jsonschema>=4.23",
     "pip",
     "pytest>=8",
     "pytest-asyncio>=0.24",

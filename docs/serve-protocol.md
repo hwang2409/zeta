@@ -3396,65 +3396,23 @@ its parse error and continues reading frames.
 
 ## normative wire schema
 
-The following schema uses JSON Schema-like notation. `required` lists fields
-that always exist. Other listed fields are optional.
+[`serve-protocol.schema.json`](serve-protocol.schema.json) is the normative
+wire schema, a JSON Schema (draft 2020-12) bundle generated from the protocol
+registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 
-```text
-SessionMetadata = {
-  required: {
-    version: integer, session_id: string, created_at: string,
-    updated_at: string, provider: string, model: string, cwd: string,
-    retained_tail: integer, compaction_budget: integer,
-    override_audit: array[object], system_prompt: string,
-    context_files: array[string], skill_catalog: array[object] or null,
-    agent_catalog: array[object] or null, vim_mode: boolean,
-    budget_pinned: boolean, plan_mode: boolean, name: string,
-    approval_mode: string or null, project_id: string or null,
-    project_role: string or null, parent_session_id: string or null,
-    project_memory_offset: integer or null,
-    project_memory_length: integer or null,
-    project_memory_digest: string or null,
-    prompt_recipe: string or null, prompt_components: object,
-    tool_allow: array[string] or null, tool_deny: array[string],
-    selected_accounts: object, account_switch_sequences: object,
-    native_context_boundaries: object,
-    relay_authority: "information" or "trusted_assignment" (default "information")
-  },
-  optional: {
-    relay_address: string (<slug>/<project_id>/<name>),
-    tool_allow_layers: array[array[string]],
-    first_message_preview: string, in_use: boolean, owner_pid: integer,
-    resident: boolean, in_scope: boolean or null
-  }
-}
-ToolCall = { required: { id: string, name: string, arguments: object } }
-ContentBlock = one of:
-  { required: { type: "text", text: string }, optional: { path: string, size: integer } }
-  { required: { type: "image", data: string, mimeType: string }, optional: { path: string, size: integer } }
-  { required: { type: "thinking", text: string }, optional: { signature: string } }
-  { required: { type: "redacted_thinking", data: string } }
-  { required: { type: "tool_use", tool_call: ToolCall } }
-Message = {
-  required: { role: string, content: array[ContentBlock] },
-  optional: { tool_result: ToolResult, metadata: object }
-}
-ToolResult = {
-  required: { tool_call_id: string, content: string, is_error: boolean },
-  optional: { is_canceled: boolean, content_blocks: array, structured_content: object }
-}
-Approval = {
-  required: { request_id: string, tool_call: ToolCall, delegated: boolean },
-  optional: { agent_instance_id: string (delegated only), label: string (display-only) }
-}
-StatusPendingApproval = {
-  required: { request_id: string, tool_call: ToolCall, delegated: boolean },
-  optional: { agent_instance_id: string (delegated only), label: string (display-only) }
-}
-Attachment = { required: { name: string, mime_type: string, size: integer } }
-Usage = object with provider-defined JSON values
-```
+- `$defs`: the shared types (`SessionMetadata`, `Message`, `ContentBlock`,
+  `ToolCall`, `ToolResult`, `Approval`, `StatusPendingApproval`, `Attachment`,
+  `Usage`, and `EventParams`, the fields every event can carry).
+- `hello.params` and `hello.result`: the handshake.
+- `events.<name>.params`: each event's `params`, with its routing.
+- `errors.<name>.data`: each error's `data`, with its code and data code.
+- `methods` and `features`: the method and feature registry.
 
-`SessionMetadata` is the session serializer output; a test keeps this block
+`required` lists fields that always exist; other listed fields are optional.
+Schemas are open: a server can add fields, and clients must ignore fields they
+do not know.
+
+`SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`
 and `system_prompt` are the snapshot persisted at session start or the last
 resume. A running session refreshes its live skill catalog in memory at turn
@@ -3484,14 +3442,8 @@ requires `data` and `mimeType`. A `resource` block requires `resource` with
 `audience`, `priority`, and `lastModified`. `structured_content` is a recursive
 JSON value.
 
-The event envelope is always:
-
-```text
-Event = {
-  required: { jsonrpc: "2.0", method: "event", params: { event: string } },
-  optional params: { session_id: string, ...event_fields }
-}
-```
+Every event frame is `{"jsonrpc": "2.0", "method": "event", "params": {...}}`;
+`params` has `event` and the fields of that event's schema.
 
 Event routing is:
 
@@ -3559,52 +3511,21 @@ gated field is removed unless the connection negotiated every feature it needs.
 Some events also exist only when a feature is negotiated where they are
 produced (for example `served_turn_end` history rows); their sections say so.
 
-Event fields are:
+Event field notes the schema cannot state:
 
-| event | required fields | optional fields |
-| --- | --- | --- |
-| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, `turn_aborted`, `compaction_start`, `compaction_end` | `event` | `session_id`, `data: object` |
-| `served_turn_end` | `event`, `data: {turn_id: string, reason: "completed"|"user_stop"|"error"|"disconnect"}` | `session_id`, `id` (history only), `role` (history only) |
-| `assistant_delta` | `event`, `delta: string`, `kind: string` | `session_id` |
-| `assistant_message` | `event`, `message: Message` | `session_id` |
-| `assistant_reset` | `event` | `session_id`, `data: object` |
-| `account_limit` | `event`, `data: object` | `session_id` |
-| `account_state_unknown` | `event`, `data: object` | `session_id` |
-| `memory_updated` | `event`, `session_id: string`, `message: string` | none |
-| `usage` | `event`, `usage: Usage` | `session_id` |
-| `tool_start` | `event`, `tool_call: ToolCall`, `data: object` | `session_id` |
-| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, `data: object` | `session_id` |
-| `tool_end` | `event`, `tool_call: ToolCall`, `tool_result: ToolResult or null`, `data: object` | `session_id` |
-| `approval_request` | `event`, `request_id: string`, `tool_call: ToolCall`, `delegated: boolean` | `session_id`, `agent_instance_id: string` (delegated only), `label: string` (display-only), `harness: string` (external child only) |
-| `approval_end` | `event`, `request_id: string`, `tool_call: ToolCall`, `data: object` | `session_id` |
-| `child_started` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `child_progress` | `event`, `run_id: string`, `sequence: integer`, `revision: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `child_ended` | `event`, `run_id: string`, `sequence: integer`, `child: ChildRun` | `session_id`, `stream_id`, `seq` |
-| `sub_agent_receipt` | `event`, `data: object` (optional `data.terminal_error: TerminalError` on failed agent completion) | `session_id` |
-| `task_exit_notification` | `event`, `data: object` | `session_id` |
-| `project_inbox_notification` | `event`, `data: object` | `session_id` |
-| `project_inbox_health` (protocol 1.2 only) | `event`, `data: object` | `session_id` |
-| `child_question` | `event`, `data: object` | `session_id`; `data.harness: string` (when stored; see lifecycle notifications above) |
-| `child_question_withdrawn` | `event`, `data: object` | `session_id` |
-| `child_suspended` | `event`, `data: object` | `session_id` |
-| `child_recovered` | `event`, `data: object` | `session_id` |
-| `child_idle` | `event`, `data: object` | `session_id` |
-| `child_hold` | `event`, `data: object` | `session_id` |
-| `child_message_delivered` | `event`, `data: object` | `session_id` |
-| `delivery_status` | `event`, `id: string`, `role: "system"`, `delivery_id: string`, `method: "steer"`, `status: "dropped"`, `content: array[ContentBlock]` | `session_id`, `reason: string` |
-| `retry` | `event`, `data: object` | `session_id` |
-| `error` | `event`, `error: {code: string, message: string}`, `data: object` | `session_id` |
-| `user_message` | `event`, `text: string`, `mode: string`, `attachments: array[Attachment]` | `session_id`, `delivery_id: string` |
-| `session_grants_changed` | `event`, `data: {change: "grant"|"revoke"|"clear"|"reset", changed: array[string], grants: object}` | `session_id` |
-| `replay_stream_ended` | `event`, `session_id: string`, `stream_id: string`, `reason: "session_replaced"|"evicted"|"rejoined"` | none; never carries `seq` |
-| `session_settings_changed` | `event`, `data: {model: string, approval_mode: string}` | `session_id` |
-| `config_changed` | `event`, `data: object` | `session_id` |
-| `background_task_updated` | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
-| `todo_updated` | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
-| `zeta_updated` | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: null` |
-| `server_closing` | `event`, `data: {reason: "shutdown", instance_id: string}`; sent once per connection at the start of a clean serve shutdown, best effort, never replayed | none |
-| `parked_session_changed` | `event`, `session_id: string` (the parked session), `data: {session_id: string, state: "running"|"tool"|"idle"|"closed", pending_approvals: integer, last_turn_outcome: {turn_id: string, reason: string}|null}`; a parked session reports `running` for its whole turn, so `tool` is not sent while a turn runs | none |
-| `session_retention` | `event`, `data: {timestamp, mode, days, armed_by_zeta_version, preview_id, cutoff, root_ids, count, descendant_count, bytes, skip_counts, progress_counts, errors, disable_pending}` | `session_id` |
+- `approval_request`: `agent_instance_id` exists only for a delegated request,
+  `label` is display-only, and `harness` names an external child.
+- `served_turn_end` exists only as a `session_history` row (with `id` and
+  `role`); it is never sent live.
+- `replay_stream_ended` never carries `seq`.
+- `project_inbox_health` is sent only on protocol 1.2.
+- `sub_agent_receipt` data can have `terminal_error: TerminalError` on a failed
+  agent completion; `child_question` data has `harness` when it was stored.
+- `server_closing` is sent once per connection at the start of a clean serve
+  shutdown, best effort, and is never replayed.
+- `parked_session_changed` names the parked session in `session_id`; a parked
+  session reports `running` for its whole turn, so `tool` is not sent while a
+  turn runs.
 
 In `session_retention` data, `skip_counts` maps a skip reason to the number of
 sessions kept for that reason. The keys are a closed set: `not old enough`,

@@ -1,0 +1,4299 @@
+{
+  "$defs": {
+    "Approval": {
+      "properties": {
+        "agent_instance_id": {
+          "type": "string"
+        },
+        "approval_action": {
+          "type": "string"
+        },
+        "approval_display": true,
+        "delegated": {
+          "type": "boolean"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "tool_call": {
+          "$ref": "#/$defs/ToolCall"
+        }
+      },
+      "required": [
+        "delegated",
+        "request_id",
+        "tool_call"
+      ],
+      "type": "object"
+    },
+    "Attachment": {
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "mime_type",
+        "name",
+        "size"
+      ],
+      "type": "object"
+    },
+    "ContentBlock": {
+      "oneOf": [
+        {
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "type": {
+              "const": "image"
+            }
+          },
+          "required": [
+            "data",
+            "mimeType",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "signature": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "thinking"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "type": {
+              "const": "redacted_thinking"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tool_call": {
+              "$ref": "#/$defs/ToolCall"
+            },
+            "type": {
+              "const": "tool_use"
+            }
+          },
+          "required": [
+            "tool_call",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventParams": {
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stream_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "Message": {
+      "properties": {
+        "content": {
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "role": {
+          "type": "string"
+        },
+        "tool_result": {
+          "$ref": "#/$defs/ToolResult"
+        }
+      },
+      "required": [
+        "content",
+        "role"
+      ],
+      "type": "object"
+    },
+    "SessionMetadata": {
+      "properties": {
+        "account_switch_sequences": {
+          "type": "object"
+        },
+        "agent_catalog": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approval_mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget_pinned": {
+          "type": "boolean"
+        },
+        "compaction_budget": {
+          "type": "integer"
+        },
+        "context_files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "first_message_preview": {
+          "type": "string"
+        },
+        "in_scope": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "in_use": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "native_context_boundaries": {
+          "type": "object"
+        },
+        "override_audit": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "owner_pid": {
+          "type": "integer"
+        },
+        "parent_session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan_mode": {
+          "type": "boolean"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_memory_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_memory_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_memory_offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt_components": {
+          "type": "object"
+        },
+        "prompt_recipe": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "relay_address": {
+          "type": "string"
+        },
+        "relay_authority": {
+          "enum": [
+            "information",
+            "trusted_assignment"
+          ]
+        },
+        "resident": {
+          "type": "boolean"
+        },
+        "retained_tail": {
+          "type": "integer"
+        },
+        "selected_accounts": {
+          "type": "object"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "skill_catalog": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "system_prompt": {
+          "type": "string"
+        },
+        "tool_allow": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_allow_layers": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "tool_deny": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "vim_mode": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "account_switch_sequences",
+        "agent_catalog",
+        "approval_mode",
+        "budget_pinned",
+        "compaction_budget",
+        "context_files",
+        "created_at",
+        "cwd",
+        "model",
+        "name",
+        "native_context_boundaries",
+        "override_audit",
+        "parent_session_id",
+        "plan_mode",
+        "project_id",
+        "project_memory_digest",
+        "project_memory_length",
+        "project_memory_offset",
+        "project_role",
+        "prompt_components",
+        "prompt_recipe",
+        "provider",
+        "relay_authority",
+        "retained_tail",
+        "selected_accounts",
+        "session_id",
+        "skill_catalog",
+        "system_prompt",
+        "tool_allow",
+        "tool_deny",
+        "updated_at",
+        "version",
+        "vim_mode"
+      ],
+      "type": "object"
+    },
+    "StatusPendingApproval": {
+      "$ref": "#/$defs/Approval"
+    },
+    "ToolCall": {
+      "properties": {
+        "approval_origin": {
+          "enum": [
+            "automatic",
+            "user"
+          ]
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "arguments_truncated": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "arguments",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ToolResult": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "content_blocks": {
+          "type": "array"
+        },
+        "is_canceled": {
+          "type": "boolean"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "structured_content": true,
+        "structured_content_truncated": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_call_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "is_error",
+        "tool_call_id"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "description": "provider-defined JSON values",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "errors": {
+    "account_lock_timeout": {
+      "code": -32008,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "account_lock_timeout"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "account_lock_timeout",
+      "meaning": "another process holds the selected account lock"
+    },
+    "active_session": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "active_session"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "active_session",
+      "meaning": "the active session cannot be deleted"
+    },
+    "approval_mode_enforced": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "approval_mode_enforced"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "approval_mode_enforced",
+      "meaning": "approval_mode is fixed by enforce_approvals"
+    },
+    "approval_persistence_failed": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "approval_persistence_failed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "approval_persistence_failed",
+      "meaning": "approval state could not be persisted"
+    },
+    "approval_unavailable": {
+      "code": -32006,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "approval request is missing, resolved, or reserved"
+    },
+    "authentication_required": {
+      "code": -32015,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "TCP serve token is missing or invalid"
+    },
+    "child_run_not_found": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "child_run_not_found"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "child_run_not_found",
+      "meaning": "child run was not found"
+    },
+    "connection_capacity": {
+      "code": -32001,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "the server connection limit or the requested controller or observer role is at capacity"
+    },
+    "content_not_found": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "content_not_found"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "content_not_found",
+      "meaning": "content handle was not found"
+    },
+    "controller_output_overflow": {
+      "code": -32011,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "controller output overflow"
+    },
+    "corrupt_state": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "corrupt_state"
+          },
+          "resource": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "corrupt_state",
+      "meaning": "stored state is invalid or unsupported"
+    },
+    "corrupt_transcript": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "actions": {
+            "type": "array"
+          },
+          "code": {
+            "const": "corrupt_transcript"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "repairable": {
+            "type": "boolean"
+          },
+          "row": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "corrupt_transcript",
+      "meaning": "transcript is corrupt or uses an unsupported format"
+    },
+    "custom_home_setting": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "custom_home_setting"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "custom_home_setting",
+      "meaning": "the setting has a custom value that serve does not change"
+    },
+    "delivery_id_evicted": {
+      "code": -32010,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "delivery ID details were evicted"
+    },
+    "frame_too_large": {
+      "code": -32007,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "outbound frame exceeds the size limit"
+    },
+    "history_snapshot_stale": {
+      "code": -32009,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_history_snapshot"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_history_snapshot",
+      "meaning": "session history snapshot is stale"
+    },
+    "host_binding_required": {
+      "code": -32003,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "host_binding_required"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "host_binding_required",
+      "meaning": "the session requires a host binding"
+    },
+    "internal_error": {
+      "code": -32000,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "unexpected server or storage failure"
+    },
+    "invalid_content_read": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_content_read"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_content_read",
+      "meaning": "content_read parameters are invalid"
+    },
+    "invalid_params": {
+      "code": -32602,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "params have the wrong shape, value, or negotiated capability"
+    },
+    "invalid_request": {
+      "code": -32600,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "invalid JSON-RPC request or duplicate handshake"
+    },
+    "invalid_session_grants_params": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_session_grants_params"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_session_grants_params",
+      "meaning": "session_grants parameters are invalid"
+    },
+    "invalid_session_grants_revoke": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_session_grants_revoke"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_session_grants_revoke",
+      "meaning": "revoke_session_grants parameters are invalid"
+    },
+    "invalid_state_params": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_params"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_params",
+      "meaning": "state read parameters or cursor are invalid"
+    },
+    "invalid_telemetry_params": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_params"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_params",
+      "meaning": "telemetry read parameters or cursor are invalid"
+    },
+    "login_in_progress": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "login_in_progress"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "login_in_progress",
+      "meaning": "a login is already pending"
+    },
+    "mcp_tool_refresh_failed": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "mcp_tool_refresh_failed"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "mcp_tool_refresh_failed",
+      "meaning": "an MCP tools/list refresh failed"
+    },
+    "method_not_found": {
+      "code": -32601,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "method or negotiated feature is not supported"
+    },
+    "no_active_session": {
+      "code": -32003,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "no active session, or the active session requires a host binding"
+    },
+    "observer_output_overflow": {
+      "code": -32011,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "observer output overflow"
+    },
+    "observer_read_only": {
+      "code": -32008,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "observer_read_only"
+          },
+          "method": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "observer_read_only",
+      "meaning": "a read-only observer requested a write method"
+    },
+    "operation_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "parked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "operation is blocked by active turn, tool, or background-agent work"
+    },
+    "parse_error": {
+      "code": -32700,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "invalid JSON or invalid UTF-8 frame"
+    },
+    "project_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "project_not_found"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "project_not_found",
+      "meaning": "the requested project does not exist"
+    },
+    "project_registry_busy": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "project_registry_busy"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "project_registry_busy",
+      "meaning": "another process holds the project registry lock"
+    },
+    "protocol_mismatch": {
+      "code": -32002,
+      "data": {
+        "properties": {
+          "requested": true,
+          "supported": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "handshake is missing or the protocol version does not match"
+    },
+    "resource_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "operation_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "operation_busy",
+      "meaning": "another process is writing this resource"
+    },
+    "result_too_large": {
+      "code": -32007,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "result_too_large"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "result_too_large",
+      "meaning": "not even one item fits one frame"
+    },
+    "session_controlled": {
+      "code": -32014,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_controlled"
+          },
+          "holder": {
+            "properties": {
+              "client_version": {
+                "type": "string"
+              },
+              "connected_for_ms": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_controlled",
+      "meaning": "the requested session is controlled by another client; the connection stays open"
+    },
+    "session_grant_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_grant_not_found"
+          },
+          "grant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_grant_not_found",
+      "meaning": "the requested session grant does not exist"
+    },
+    "session_id_ambiguous": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code": {
+            "const": "session_id_ambiguous"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_id_ambiguous",
+      "meaning": "the session id prefix matches more than one session"
+    },
+    "session_mismatch": {
+      "code": -32003,
+      "data": {
+        "properties": {
+          "attached_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "const": "session_mismatch"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_mismatch",
+      "meaning": "the requested session is not the attached session"
+    },
+    "session_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_not_found"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_not_found",
+      "meaning": "the requested session does not exist"
+    },
+    "session_out_of_scope": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_out_of_scope"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope_project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_out_of_scope",
+      "meaning": "the session belongs to a project outside this connection's read scope"
+    },
+    "settings_busy": {
+      "code": -32009,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "settings_busy"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "settings_busy",
+      "meaning": "another zeta process is writing settings.toml"
+    },
+    "settings_malformed": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "settings_malformed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "settings_malformed",
+      "meaning": "settings.toml does not parse or validate"
+    },
+    "settings_unsafe": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "settings_unsafe"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "settings_unsafe",
+      "meaning": "settings.toml is a link or not a regular, unshared file"
+    },
+    "stale_event_sequence": {
+      "code": -32009,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_event_sequence"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_event_sequence",
+      "meaning": "replay continuity was invalidated"
+    },
+    "stale_resource_revision": {
+      "code": -32009,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "resource revision is stale"
+    },
+    "stale_revision": {
+      "code": -32009,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_revision"
+          },
+          "current_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_revision",
+      "meaning": "settings.toml changed since the given revision"
+    },
+    "stale_state_snapshot": {
+      "code": -32009,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_state_snapshot"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_state_snapshot",
+      "meaning": "the stored state changed during the read"
+    },
+    "state_read_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "state_unavailable"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "state_unavailable",
+      "meaning": "stored state is not available to read"
+    },
+    "state_unavailable": {
+      "code": -32005,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "requested turn or account state is unavailable"
+    },
+    "telemetry_off": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_off"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_off",
+      "meaning": "no telemetry database exists"
+    },
+    "telemetry_schema_mismatch": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_schema_mismatch"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_schema_mismatch",
+      "meaning": "the telemetry database schema is not the one this zeta reads"
+    },
+    "telemetry_unavailable": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_unavailable"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_unavailable",
+      "meaning": "telemetry cannot start in this zeta install or environment"
+    },
+    "trace_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trace_not_found"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trace_not_found",
+      "meaning": "the requested trace does not exist"
+    },
+    "transcript_repair_requires_upgrade": {
+      "code": -32013,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "transcript_repair_requires_upgrade"
+          },
+          "home_epoch": {
+            "type": "integer"
+          },
+          "required_epoch": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "transcript_repair_requires_upgrade",
+      "meaning": "transcript repair requires the stored-format upgrade"
+    },
+    "unattached_idle_timeout": {
+      "code": -32001,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "unattached_idle_timeout"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "unattached_idle_timeout",
+      "meaning": "the connection never claimed a session, role, or subscription and was idle past the deadline"
+    }
+  },
+  "events": {
+    "account_limit": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "account_limit"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "account_state_unknown": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "account_state_unknown"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "agent_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "agent_end"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "agent_start": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "agent_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "approval_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "approval_end"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "tool_call": {
+            "$ref": "#/$defs/ToolCall"
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "request_id",
+          "tool_call"
+        ],
+        "type": "object"
+      }
+    },
+    "approval_request": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          },
+          {
+            "$ref": "#/$defs/Approval"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "approval_request"
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "assistant_delta": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "agent_instance_id": {
+            "type": "string"
+          },
+          "delta": {
+            "type": "string"
+          },
+          "event": {
+            "const": "assistant_delta"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delta",
+          "event",
+          "kind"
+        ],
+        "type": "object"
+      }
+    },
+    "assistant_message": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "agent_instance_id": {
+            "type": "string"
+          },
+          "event": {
+            "const": "assistant_message"
+          },
+          "message": {
+            "$ref": "#/$defs/Message"
+          }
+        },
+        "required": [
+          "event",
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "assistant_reset": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "agent_instance_id": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "assistant_reset"
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "background_task_updated": {
+      "access": "controller_read",
+      "destination": "session",
+      "features": [
+        "run_work"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "background_task_updated"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "task": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "event",
+          "session_id",
+          "task"
+        ],
+        "type": "object"
+      }
+    },
+    "child_ended": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "child_run_events"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "child": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_ended"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "child",
+          "event",
+          "run_id",
+          "sequence"
+        ],
+        "type": "object"
+      }
+    },
+    "child_hold": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_hold"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_idle": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_idle"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_message_delivered": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_message_delivered"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_progress": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "child_run_events"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "child": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_progress"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "child",
+          "event",
+          "revision",
+          "run_id",
+          "sequence"
+        ],
+        "type": "object"
+      }
+    },
+    "child_question": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_question"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_question_withdrawn": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_question_withdrawn"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_recovered": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "child_recovery"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_recovered"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "child_started": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "child_run_events"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "child": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_started"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "child",
+          "event",
+          "run_id",
+          "sequence"
+        ],
+        "type": "object"
+      }
+    },
+    "child_suspended": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "child_recovery"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "child_suspended"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "compaction_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "compaction_end"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "compaction_start": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "compaction_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "config_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "live_config_changed"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "config_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "delivery_status": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "session_history_fidelity"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "content": {
+            "items": {
+              "$ref": "#/$defs/ContentBlock"
+            },
+            "type": "array"
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "event": {
+            "const": "delivery_status"
+          },
+          "id": {
+            "type": "string"
+          },
+          "method": {
+            "const": "steer"
+          },
+          "reason": {
+            "enum": [
+              "restart",
+              "abort",
+              "clear",
+              "disconnect",
+              "turn_end",
+              "failed"
+            ]
+          },
+          "role": {
+            "const": "system"
+          },
+          "status": {
+            "const": "dropped"
+          }
+        },
+        "required": [
+          "content",
+          "delivery_id",
+          "event",
+          "id",
+          "method",
+          "role",
+          "status"
+        ],
+        "type": "object"
+      }
+    },
+    "error": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "error"
+          }
+        },
+        "required": [
+          "error",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "memory_updated": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "memory_updated"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "memory_updated"
+          },
+          "message": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "message",
+          "session_id"
+        ],
+        "type": "object"
+      }
+    },
+    "message_start": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "message_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "parked_session_changed": {
+      "access": "controller_read",
+      "destination": "connection",
+      "features": [
+        "session_park"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "last_turn_outcome": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "reason": {
+                        "type": "string"
+                      },
+                      "turn_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "reason",
+                      "turn_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pending_approvals": {
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "running",
+                  "tool",
+                  "idle",
+                  "closed"
+                ]
+              }
+            },
+            "required": [
+              "last_turn_outcome",
+              "pending_approvals",
+              "session_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "parked_session_changed"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "session_id"
+        ],
+        "type": "object"
+      }
+    },
+    "project_inbox_health": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "project_inbox_health"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "project_inbox_notification": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "project_inbox_notification"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "replay_stream_ended": {
+      "access": "read",
+      "destination": "connection",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "replay_stream_ended"
+          },
+          "reason": {
+            "enum": [
+              "session_replaced",
+              "evicted",
+              "rejoined"
+            ]
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "reason",
+          "session_id",
+          "stream_id"
+        ],
+        "type": "object"
+      }
+    },
+    "retry": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "retry"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "served_turn_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "completed",
+                  "user_stop",
+                  "error",
+                  "disconnect"
+                ]
+              },
+              "turn_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "turn_id"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "served_turn_end"
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "server_closing": {
+      "access": "read",
+      "destination": "global",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "instance_id": {
+                "type": "string"
+              },
+              "reason": {
+                "const": "shutdown"
+              }
+            },
+            "required": [
+              "instance_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "server_closing"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "session_grants_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "session_grants"
+      ],
+      "field_features": {},
+      "legacy_observers": true,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "change": {
+                "enum": [
+                  "grant",
+                  "revoke",
+                  "clear",
+                  "reset"
+                ]
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "grants": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "change",
+              "changed",
+              "grants"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_grants_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "session_retention": {
+      "access": "controller_read",
+      "destination": "session",
+      "features": [
+        "session_retention"
+      ],
+      "field_features": {},
+      "legacy_observers": true,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "armed_by_zeta_version": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "cutoff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "days": {
+                "type": "integer"
+              },
+              "descendant_count": {
+                "type": "integer"
+              },
+              "disable_pending": {
+                "type": "boolean"
+              },
+              "errors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "preview_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "progress_counts": {
+                "type": "object"
+              },
+              "root_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skip_counts": {
+                "type": "object"
+              },
+              "timestamp": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "armed_by_zeta_version",
+              "bytes",
+              "count",
+              "cutoff",
+              "days",
+              "descendant_count",
+              "disable_pending",
+              "errors",
+              "mode",
+              "preview_id",
+              "progress_counts",
+              "root_ids",
+              "skip_counts",
+              "timestamp"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_retention"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "session_settings_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": true,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "approval_mode": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "approval_mode",
+              "model"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_settings_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "sub_agent_receipt": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "sub_agent_receipt"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "task_exit_notification": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "task_exit_notification"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "todo_updated": {
+      "access": "controller_read",
+      "destination": "session",
+      "features": [
+        "run_work"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "todo_updated"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "todo": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "event",
+          "session_id",
+          "todo"
+        ],
+        "type": "object"
+      }
+    },
+    "tool_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "tool_end"
+          },
+          "tool_call": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ToolCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tool_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ToolResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "tool_call",
+          "tool_result"
+        ],
+        "type": "object"
+      }
+    },
+    "tool_output": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "tool_output"
+          },
+          "output": {
+            "type": "string"
+          },
+          "tool_call": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ToolCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "output",
+          "tool_call"
+        ],
+        "type": "object"
+      }
+    },
+    "tool_start": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "tool_start"
+          },
+          "tool_call": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ToolCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "tool_call"
+        ],
+        "type": "object"
+      }
+    },
+    "turn_aborted": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "turn_aborted"
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "turn_end": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "turn_end"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "turn_start": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "cause": {
+                "anyOf": [
+                  {
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "event": {
+            "const": "turn_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "usage": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "event": {
+            "const": "usage"
+          },
+          "usage": {
+            "$ref": "#/$defs/Usage"
+          }
+        },
+        "required": [
+          "event",
+          "usage"
+        ],
+        "type": "object"
+      }
+    },
+    "user_message": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "user_message_event"
+      ],
+      "field_features": {
+        "delivery_id": [
+          "delivery_id",
+          "user_message_delivery_id"
+        ]
+      },
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/$defs/Attachment"
+            },
+            "type": "array"
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "event": {
+            "const": "user_message"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attachments",
+          "event",
+          "mode",
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "zeta_updated": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "zeta_updated"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "new_revision": {
+                "type": "string"
+              },
+              "old_revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "new_revision",
+              "old_revision"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "zeta_updated"
+          },
+          "session_id": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "data",
+          "event",
+          "session_id"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "features": {
+    "abort_scope": {
+      "implies": [],
+      "requires": []
+    },
+    "account_list_idle_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "agent_run_catalog_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "approval_history": {
+      "implies": [],
+      "requires": []
+    },
+    "approval_reconnect": {
+      "implies": [],
+      "requires": []
+    },
+    "approval_restart_reason": {
+      "implies": [],
+      "requires": []
+    },
+    "assistant_reset": {
+      "implies": [],
+      "requires": []
+    },
+    "child_recovery": {
+      "implies": [],
+      "requires": [
+        "child_runs"
+      ]
+    },
+    "child_run_control_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "child_run_events": {
+      "implies": [],
+      "requires": [
+        "child_run_history",
+        "child_runs",
+        "session_replay_seq"
+      ]
+    },
+    "child_run_history": {
+      "implies": [],
+      "requires": []
+    },
+    "child_runs": {
+      "implies": [],
+      "requires": []
+    },
+    "content_read": {
+      "implies": [],
+      "requires": []
+    },
+    "delivery_id": {
+      "implies": [],
+      "requires": []
+    },
+    "delivery_session_guard": {
+      "implies": [],
+      "requires": []
+    },
+    "home_settings_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "in_flight_replay": {
+      "implies": [],
+      "requires": [
+        "session_replay_seq"
+      ]
+    },
+    "library_read_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "library_write_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "list_sessions_paging": {
+      "implies": [],
+      "requires": []
+    },
+    "live_config_changed": {
+      "implies": [],
+      "requires": []
+    },
+    "mcp_action_revision_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "mcp_management_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "mcp_refresh_tools": {
+      "implies": [],
+      "requires": []
+    },
+    "memory_updated": {
+      "implies": [],
+      "requires": []
+    },
+    "model_input_ids": {
+      "implies": [],
+      "requires": []
+    },
+    "multi_controller": {
+      "implies": [],
+      "requires": []
+    },
+    "new_session_settings": {
+      "implies": [],
+      "requires": []
+    },
+    "otel": {
+      "implies": [],
+      "requires": []
+    },
+    "path_completion": {
+      "implies": [],
+      "requires": []
+    },
+    "ping": {
+      "implies": [],
+      "requires": []
+    },
+    "process_status_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "project_init_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "project_writes_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "projects": {
+      "implies": [],
+      "requires": []
+    },
+    "projects-memory-v2": {
+      "implies": [],
+      "requires": [
+        "projects"
+      ]
+    },
+    "resume_attach": {
+      "implies": [],
+      "requires": []
+    },
+    "run_work": {
+      "implies": [],
+      "requires": []
+    },
+    "send_images_delivery_id": {
+      "implies": [],
+      "requires": []
+    },
+    "serve_observers": {
+      "implies": [],
+      "requires": []
+    },
+    "served_turn_end": {
+      "implies": [],
+      "requires": []
+    },
+    "session_cwd": {
+      "implies": [],
+      "requires": []
+    },
+    "session_grants": {
+      "implies": [],
+      "requires": []
+    },
+    "session_history_backward": {
+      "implies": [],
+      "requires": []
+    },
+    "session_history_fidelity": {
+      "implies": [],
+      "requires": []
+    },
+    "session_history_read_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "session_host_commands": {
+      "implies": [],
+      "requires": []
+    },
+    "session_in_scope": {
+      "implies": [],
+      "requires": []
+    },
+    "session_mcp_bindings": {
+      "implies": [],
+      "requires": []
+    },
+    "session_park": {
+      "implies": [],
+      "requires": [
+        "resume_attach"
+      ]
+    },
+    "session_replay_seq": {
+      "implies": [
+        "session_history_backward",
+        "session_history_fidelity",
+        "user_message_event"
+      ],
+      "requires": []
+    },
+    "session_retention": {
+      "implies": [],
+      "requires": []
+    },
+    "shared_session_interaction": {
+      "implies": [],
+      "requires": [
+        "multi_controller",
+        "session_replay_seq"
+      ]
+    },
+    "state_read_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "telemetry_read_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "tool_approval_origin": {
+      "implies": [],
+      "requires": []
+    },
+    "turn_context": {
+      "implies": [],
+      "requires": []
+    },
+    "turn_reconnect": {
+      "implies": [],
+      "requires": [
+        "approval_reconnect"
+      ]
+    },
+    "user_message_delivery_id": {
+      "implies": [],
+      "requires": []
+    },
+    "user_message_event": {
+      "implies": [],
+      "requires": []
+    },
+    "zeta_updated": {
+      "implies": [],
+      "requires": []
+    }
+  },
+  "hello": {
+    "params": {
+      "properties": {
+        "client_version": {
+          "type": "string"
+        },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mcp_bindings": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "protocol_version": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "controller",
+            "observer"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol_version"
+      ],
+      "type": "object"
+    },
+    "result": {
+      "properties": {
+        "capabilities": {
+          "properties": {
+            "features": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "notifications": {
+              "items": {
+                "const": "event"
+              },
+              "type": "array"
+            },
+            "requests": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "notifications",
+            "requests"
+          ],
+          "type": "object"
+        },
+        "default_approval_mode": {
+          "type": "string"
+        },
+        "enforce_approvals": {
+          "type": "boolean"
+        },
+        "instance_id": {
+          "type": "string"
+        },
+        "notices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "persistent_approval_grants_allowed": {
+          "type": "boolean"
+        },
+        "protocol_version": {
+          "type": "string"
+        },
+        "server": {
+          "const": "zeta"
+        }
+      },
+      "required": [
+        "capabilities",
+        "default_approval_mode",
+        "enforce_approvals",
+        "instance_id",
+        "persistent_approval_grants_allowed",
+        "protocol_version",
+        "server"
+      ],
+      "type": "object"
+    }
+  },
+  "methods": {
+    "abort": {
+      "access": "session_mutation",
+      "control_lane": true,
+      "feature": null,
+      "since": "1.0"
+    },
+    "account_list": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "account_logout": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "account_refresh": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "account_switch": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "agent_profile_catalog": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "library_read_v1",
+      "since": "1.0"
+    },
+    "agent_profile_delete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "library_write_v1",
+      "since": "1.0"
+    },
+    "agent_profile_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "library_read_v1",
+      "since": "1.0"
+    },
+    "agent_profile_write": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "library_write_v1",
+      "since": "1.0"
+    },
+    "agent_run_catalog": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "agent_run_catalog_v1",
+      "since": "1.0"
+    },
+    "approve": {
+      "access": "session_mutation",
+      "control_lane": true,
+      "feature": null,
+      "since": "1.0"
+    },
+    "background_task_cancel": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "run_work",
+      "since": "1.0"
+    },
+    "child_run_cancel": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "child_run_control_v1",
+      "since": "1.0"
+    },
+    "child_run_events": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "child_run_events",
+      "since": "1.1"
+    },
+    "child_run_history": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "child_run_history",
+      "since": "1.1"
+    },
+    "child_run_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "child_runs",
+      "since": "1.0"
+    },
+    "child_run_send": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "child_runs",
+      "since": "1.0"
+    },
+    "child_run_spawn": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "child_run_control_v1",
+      "since": "1.0"
+    },
+    "clear_steering": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "abort_scope",
+      "since": "1.0"
+    },
+    "content_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "content_read",
+      "since": "1.1"
+    },
+    "delete_session": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "delivery_status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "delivery_id",
+      "since": "1.0"
+    },
+    "deny": {
+      "access": "session_mutation",
+      "control_lane": true,
+      "feature": null,
+      "since": "1.0"
+    },
+    "fork_message": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "home_settings_get": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "home_settings_v1",
+      "since": "1.0"
+    },
+    "home_settings_update": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_settings_v1",
+      "since": "1.0"
+    },
+    "list_projects": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "projects",
+      "since": "1.1"
+    },
+    "list_sessions": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "login_cancel": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "login_providers": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "login_start": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "login_status": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "mcp_auth_cancel": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_auth_logout": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_auth_start": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_auth_status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_refresh_tools": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "mcp_refresh_tools",
+      "since": "1.0"
+    },
+    "mcp_server_add": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_server_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_server_remove": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_server_set_enabled": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_server_set_trusted": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "mcp_server_test": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_management_v1",
+      "since": "1.0"
+    },
+    "model_catalog": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "new_session": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "path_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "path_completion",
+      "since": "1.0"
+    },
+    "ping": {
+      "access": "read",
+      "control_lane": true,
+      "feature": "ping",
+      "since": "1.1"
+    },
+    "process_status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "process_status_v1",
+      "since": "1.0"
+    },
+    "project_inbox": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "projects",
+      "since": "1.1"
+    },
+    "project_inbox_send": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "project_writes_v1",
+      "since": "1.0"
+    },
+    "project_init": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "project_init_v1",
+      "since": "1.0"
+    },
+    "project_memory_log": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "projects",
+      "since": "1.1"
+    },
+    "project_memory_update": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "project_writes_v1",
+      "since": "1.0"
+    },
+    "project_show": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "projects",
+      "since": "1.1"
+    },
+    "rename_session": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "repair_transcript": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "resume": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "revoke_session_grants": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "session_grants",
+      "since": "1.1"
+    },
+    "run_work_list": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "run_work",
+      "since": "1.0"
+    },
+    "send": {
+      "access": "delivery",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "send_images": {
+      "access": "delivery",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "session_grants": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "session_grants",
+      "since": "1.1"
+    },
+    "session_history": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "session_history_and_subscribe": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "session_replay_seq",
+      "since": "1.1"
+    },
+    "session_history_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "session_history_read_v1",
+      "since": "1.0"
+    },
+    "session_interaction_join": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "shared_session_interaction",
+      "since": "1.1"
+    },
+    "session_settings": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "session_tree": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "set_compaction": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "set_settings": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "set_turn_context": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "turn_context",
+      "since": "1.1"
+    },
+    "skill_catalog": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "library_read_v1",
+      "since": "1.0"
+    },
+    "skill_delete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "library_write_v1",
+      "since": "1.0"
+    },
+    "skill_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "library_read_v1",
+      "since": "1.0"
+    },
+    "skill_write": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "library_write_v1",
+      "since": "1.0"
+    },
+    "slash_list": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "slash_run": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "state_accounts": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_agents": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_attention": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_background_tasks": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_catalog": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_inbox": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_inbox_detail": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_memory": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_memory_detail": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_projects": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_retention": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_session": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_sessions": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_settings": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "state_storage": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_read_v1",
+      "since": "1.0"
+    },
+    "status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "steer": {
+      "access": "delivery",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.0"
+    },
+    "switch_branch": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": null,
+      "since": "1.1"
+    },
+    "telemetry_agent_tree": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_errors": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_models": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_overview": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_series": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_sessions": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_tools": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    },
+    "telemetry_trace": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "since": "1.0"
+    }
+  },
+  "protocol_versions": [
+    "1.0",
+    "1.1",
+    "1.2"
+  ],
+  "title": "zeta serve protocol"
+}
