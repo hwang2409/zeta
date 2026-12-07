@@ -116,6 +116,10 @@ class DecisionsPanel:
     def items(self) -> tuple[DecisionItem, ...]:
         return self._items
 
+    def session_ids(self) -> tuple[str, ...]:
+        """Sessions of every item in the snapshot, across both tabs."""
+        return tuple({item.session_id for item in self._snapshot})
+
     @property
     def mode(self) -> str:
         return self._mode

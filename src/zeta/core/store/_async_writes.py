@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 _PATCH_FIELDS = (
     "cwd",
     "bash_cwd",
+    "_todo_items",
+    "_todo_dismissed",
     "_delivery_fold",
     "_task_notification_ids",
     "_sent_message_receipts",
@@ -989,6 +991,9 @@ class AsyncDurableWritesMixin:
         )
         if current == baseline.cursor:
             return None
+        # The resident may have written session state, or published live lifecycle progress, since the writer read them.
+        with writer._append_lock():
+            writer._load_session_state_with_live_lifecycle()
         return CommittedDelta(
             generation_before=baseline.generation,
             generation_after=writer.conversation_generation,

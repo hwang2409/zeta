@@ -457,7 +457,8 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         called = True
         raise AssertionError("sqlite ran on the event-loop thread")
 
-    monkeypatch.setattr(index, "apply_committed", reject_loop_sqlite)
+    # test-contract: seam the one sidecar write must never run on the loop thread
+    monkeypatch.setattr(index, "_apply_unlocked", reject_loop_sqlite)
     index._available = True
     try:
         store.append_many([("warning", {"message": "committed"})])
@@ -802,7 +803,8 @@ def test_history_index_failure_never_turns_a_committed_append_into_failure(
     def fail_after_transcript(*args: object, **kwargs: object) -> None:
         raise RuntimeError("forced derived index failure")
 
-    monkeypatch.setattr(index, "apply_committed", fail_after_transcript)
+    # test-contract: seam force the derived sidecar write to fail after the row is durable
+    monkeypatch.setattr(index, "_apply_unlocked", fail_after_transcript)
     try:
         committed = store.append_many([("warning", {"message": "committed"})])
         assert len(committed) == 1
@@ -3132,7 +3134,12 @@ async def test_async_bash_cwd_installs_when_the_writer_log_is_ahead(tmp_path: Pa
 
 
 _TODO = [{"content": "kept", "status": "pending"}]
-_LIVE = {"turns_used": 2, "tool_calls": 3}
+_LIVE = {
+    "turns_used": 2,
+    "tool_calls": 3,
+    "account_status": {"account": "codex:me", "held": True, "usable_alternatives": 0, "cached_used_percent": None},
+    "idle_since": "2026-12-07T00:01:00Z",
+}
 
 
 def _child(store: ConversationStore, key: str, **kwargs: object) -> None:
@@ -3164,12 +3171,27 @@ def _on_writer(store: ConversationStore) -> ConversationStore:
     return writer
 
 
+def _dismissed_checkpoint(store: ConversationStore) -> None:
+    store.dismiss_todo()
+    store.append_checkpoint("cp")  # records todo_dismissed=True; the "other" write clears it
+
+
+def _append_behind_the_writer(store: ConversationStore, _: object) -> object:
+    _on_writer(store).append_message(message(MessageRole.USER, "ahead"))  # the materialization prelude path
+    return store.append_message_async(message(MessageRole.USER, "behind"))
+
+
+def _checkpoint_records_dismissal(store: ConversationStore, _: object) -> None:
+    assert store.append_checkpoint("cp").data["todo_dismissed"] is True
+
+
 # Every session_state writer. Each row: setup on the resident (its result goes to the write),
 # the write under test on the store instance production runs it on, and the other store
 # instance that first changes a field the write does not own.
 _TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
 _CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"})
 _TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
+_DISMISS_ON_WRITER = ("writer", lambda s: s.dismiss_todo(), {"todo_dismissed": True})
 
 
 @pytest.mark.asyncio
@@ -3218,12 +3240,17 @@ _TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _
             _TODO_ON_RESIDENT,
         ),
         (_branch_head, lambda store, head: _on_writer(store).switch_to_branch(head), _TODO_ON_RESIDENT),
+        (_dismissed_checkpoint, lambda store, _: store.append_fork_async("cp"), _TODO_ON_RESIDENT),
+        (_no_setup, _checkpoint_records_dismissal, _DISMISS_ON_WRITER),
+        (_no_setup, _append_behind_the_writer, _TODO_ON_RESIDENT),
+        (_no_setup, lambda store, _: store.finish_agent_lifecycle("completed", final_result="done"), _TODO_ON_WRITER),
     ],
     ids=[
         "set_bash_cwd", "set_todo_items", "dismiss_todo", "allocate_agent_index", "register_agent_child",
         "checkpoint_external_child", "select_child_accounts", "switch_child_model", "persist_agent_child_turns",
         "finish_agent_child", "mark_agent_parent", "finish_agent_parent", "mark_agent_canceled",
-        "append_fork", "switch_to_branch",
+        "append_fork", "switch_to_branch", "append_fork_async", "append_checkpoint", "writer_prelude",
+        "finish_agent_lifecycle",
     ],
 )
 async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
@@ -3244,13 +3271,18 @@ async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
         arg = setup(store)
         other_instance, other_write, expected = other
         other_write(store if other_instance == "resident" else _on_writer(store))
-        own(store, arg)
+        written = own(store, arg)
+        if asyncio.iscoroutine(written):
+            await await_or_fail(written, what="writer-route state write")
 
         state = json.loads(store.state_path.read_text(encoding="utf-8"))
         assert {key: state.get(key) for key in expected} == expected
+        assert (store.todo_items(), store.todo_dismissed) == (
+            state.get("todo_items", []), state.get("todo_dismissed", False)
+        )
         lifecycle = store.agent_lifecycle()
         assert lifecycle is not None
-        assert {key: lifecycle[key] for key in _LIVE} == _LIVE
+        assert {key: lifecycle.get(key) for key in _LIVE} == _LIVE
     finally:
         store.close()
 

@@ -92,18 +92,22 @@ def update(
     from ..context_accounting import message_token_count
     from .slash import compaction_summary
 
+    appended = tuple(
+        entry if isinstance(entry, ConversationEntry) else ConversationEntry.from_dict(entry)
+        for entry in entries
+    )
     if current is None:
-        return write(connection)
-    marker_count, checkpoint_count, history = current
+        # The stored history predates these rows; its counts already include them.
+        loaded = load(connection)
+        if loaded is None:
+            return write(connection)
+        marker_count, checkpoint_count, history = loaded
+    else:
+        marker_count, checkpoint_count, history = current
+        marker_count += sum(entry.type == "compaction" for entry in appended)
+        checkpoint_count += sum(entry.type == "checkpoint" for entry in appended)
     summaries = list(history)
-    for raw_entry in entries:
-        entry = (
-            raw_entry
-            if isinstance(raw_entry, ConversationEntry)
-            else ConversationEntry.from_dict(raw_entry)
-        )
-        marker_count += int(entry.type == "compaction")
-        checkpoint_count += int(entry.type == "checkpoint")
+    for entry in appended:
         if entry.type != "compaction":
             continue
         replaces = tuple(entry.data.get("replaces", ()))

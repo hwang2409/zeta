@@ -6,7 +6,7 @@ import os
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ...core.approval import (
     ApprovalAbortPolicy,
@@ -19,6 +19,7 @@ from ...core.approval import (
 )
 from ...core.store import ConversationStore
 from ...protocol.types import ToolCall
+from .._action_metadata import ApprovalBinding, ResolvedCapability
 from .._shared.sandbox import resolve_shell_cwd
 from ..registry import AbortSignal
 
@@ -165,6 +166,17 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         publish: Callable[[str, ToolCall], None],
         owner: ChildRunTransitionOwner,
     ) -> ApprovalDecision | None:
+        capability = ResolvedCapability(
+            "external_operation", None, True, None, None, ApprovalBinding.NONE, None, operation,
+        )
+        # Allowed by the session mode exactly like zeta's own tools: no prompt, no approval record.
+        # An explicit deny or ask rule still wins over the mode, as it does for zeta's own tools.
+        if (
+            self.root.default is ApprovalDecision.ALLOW
+            and self.root.decide(capability) is ApprovalDecision.ALLOW
+            and offered_option_id(operation["options"], "allow_once")
+        ):
+            return ApprovalDecision.ALLOW
         identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
         request_id = uuid.uuid4().hex
         request = ApprovalRequest(
@@ -276,3 +288,11 @@ def _approval_decision(value: str | None) -> ApprovalDecision | None:
     if value == ApprovalDecision.DENY.value:
         return ApprovalDecision.DENY
     return None
+
+
+def offered_option_id(options: list[dict[str, object]], kind: str | None) -> str | None:
+    """Return the one unambiguous offered ACP option ID of ``kind``; never infer another scope."""
+    candidates = [option["optionId"] for option in options if option["kind"] == kind]
+    if len(candidates) != 1 or not candidates[0] or sum(o["optionId"] == candidates[0] for o in options) != 1:
+        return None
+    return cast(str, candidates[0])
