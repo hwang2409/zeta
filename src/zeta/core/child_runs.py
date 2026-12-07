@@ -330,6 +330,7 @@ def project_agent_status(
         "current_step": current_step,
         **progress_age(lifecycle),
         **_provider_retry_fields(lifecycle),
+        **provider_switch_field(lifecycle),
         "depth": depth,
         "agent_type": agent_type,
         "description": description,
@@ -439,6 +440,12 @@ def progress_age(lifecycle: dict) -> dict[str, str | float | None]:
     return {"last_progress_at": stamp, "seconds_since_progress": seconds}
 
 
+def provider_switch_field(lifecycle: dict) -> dict[str, dict]:
+    """Project the recorded provider switch or pin; an eligible child has none."""
+    record = lifecycle.get("provider_switch")
+    return {"provider_switch": dict(record)} if type(record) is dict else {}
+
+
 _PROVIDER_RETRY_FIELDS = ("suspension_reason", "retry_state", "retry_started_at", "retry_deadline_at", "next_retry_at")
 
 
@@ -490,6 +497,7 @@ def project_child_run_row(
         "current_step": _bounded_text(item["current_step"], 3_998),
         **progress_age(item),
         **_provider_retry_fields(item),
+        **provider_switch_field(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
         **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),

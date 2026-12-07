@@ -9,7 +9,7 @@ import os
 import socket
 import zlib
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from html.parser import HTMLParser
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
@@ -319,18 +319,33 @@ async def _request_and_decode(
             _validate_url(current_url)
             addresses = await _target_addresses(current_url)
             private_target = _classify_target(addresses)
-            address = addresses[0].dial
             parsed = urlsplit(current_url)
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             origin = f"{parsed.scheme}://{parsed.hostname}:{port}"
-            async with web_clients.anonymous(origin) as client, client.stream(
-                current_method,
-                _pinned_url(current_url, address),
-                params=params if redirects_followed == 0 else None,
-                data=current_data,
-                headers={**request_headers, "Host": _host_header(current_url)},
-                extensions={"sni_hostname": parsed.hostname},
-            ) as response:
+            async with AsyncExitStack() as stack:
+                client = await stack.enter_async_context(
+                    web_clients.anonymous(origin)
+                )
+                # Dial only the addresses classified above; never re-resolve.
+                for index, address in enumerate(addresses):
+                    try:
+                        response = await stack.enter_async_context(
+                            client.stream(
+                                current_method,
+                                _pinned_url(current_url, address.dial),
+                                params=params if redirects_followed == 0 else None,
+                                data=current_data,
+                                headers={
+                                    **request_headers,
+                                    "Host": _host_header(current_url),
+                                },
+                                extensions={"sni_hostname": parsed.hostname},
+                            )
+                        )
+                        break
+                    except httpx.ConnectError:
+                        if index == len(addresses) - 1:
+                            raise
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:

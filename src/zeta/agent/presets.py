@@ -26,6 +26,7 @@ class AgentPreset:
     selection_guidance: str
     model: str | None = None
     prompt_suffix: str = ""
+    fallback_model: str | None = None
     source: str = "packaged"
     path: Path | None = field(default=None, compare=False)
     agents_root: Path | None = field(default=None, compare=False)

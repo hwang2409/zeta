@@ -10,7 +10,7 @@ from ...context_accounting import cooperative_pause
 from ...context_eviction import (
     EVICTION_KIND,
     _fact_floor,
-    normalize_evicted_tool_result,
+    normalize_evicted_receipt,
     summary_marker_header,
     valid_eviction_view,
 )
@@ -69,7 +69,7 @@ class ContextMarkerMixin:
             )
         else:
             messages = [
-                normalize_evicted_tool_result(
+                normalize_evicted_receipt(
                     Message(
                         message.role,
                         list(message.content),
@@ -232,7 +232,7 @@ class ContextMarkerMixin:
     @staticmethod
     def _eviction_view_message(item: Mapping[str, Any]) -> Message:
         message = Message.from_dict(item["message"])
-        return normalize_evicted_tool_result(
+        return normalize_evicted_receipt(
             Message(
                 message.role,
                 list(message.content),

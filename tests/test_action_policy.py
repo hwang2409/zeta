@@ -236,7 +236,7 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "agent": (
             (
                 "agent_type=string background=boolean cwd=string description=string "
-                "max_turns=integer model=string preset=string prompt=string"
+                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string"
             ),
             "description prompt",
             {

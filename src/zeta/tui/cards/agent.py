@@ -168,6 +168,13 @@ def _read_lifecycle(path: str) -> dict[str, Any]:
     return resident if resident is not None else {}
 
 
+def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
+    record = lifecycle.get("provider_switch") if lifecycle else None
+    if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
+        return f"switched from {strip_terminal_controls(source)}"
+    return None
+
+
 def _project_tool_result(
     name: str,
     arguments: dict[str, Any],
@@ -285,6 +292,7 @@ class AgentCard:
         elapsed_seconds: float,
         turns_used: int,
         depth: int = 1,
+        switched_from: str | None = None,
     ) -> Text:
         agent_type = cls._agent_type(call)
         fields = [cls._description(call)]
@@ -296,6 +304,8 @@ class AgentCard:
         model = cls._model(call)
         if model:
             fields.append(model)
+        if switched_from:
+            fields.append(switched_from)
         fields.append("running")
         return Text(
             " · ".join(fields),
@@ -314,6 +324,7 @@ class AgentCard:
         turns_used: int | None = None,
         depth: int = 1,
         current_step: str | None = None,
+        switched_from: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
@@ -327,6 +338,7 @@ class AgentCard:
                     elapsed_seconds=elapsed_seconds,
                     turns_used=turns,
                     depth=depth,
+                    switched_from=switched_from,
                 ),
                 body,
             ),
@@ -589,6 +601,8 @@ class AgentCard:
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
             details.append(model)
+        if switched := _switched_from(lifecycle):
+            details.append(switched)
         header = Text.assemble(
             (" · ".join(lead), theme.ERROR if receipt_status == "failed" else theme.BODY),
             (" · " + " · ".join(details), theme.RECEIPT),
@@ -642,18 +656,18 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
-    def _live_presentation(self) -> tuple[ToolCall, str | None]:
+    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None]:
         if self._child_session_path:
             lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
             if lifecycle is not None:
                 identity = resolve_recorded_child_model(lifecycle)
                 model = identity.model or "default"
                 call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
-                return call, lifecycle["current_step"] if identity.harness is not None else None
-        return self.call, None
+                return call, lifecycle["current_step"] if identity.harness is not None else None, _switched_from(lifecycle)
+        return self.call, None, None
 
     def _progress(self) -> Panel | None:
-        call, step = self._live_presentation()
+        call, step, switched_from = self._live_presentation()
         content = ""
         if step is None:
             live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
@@ -665,6 +679,7 @@ class AgentCard:
             turns_used=self._turns,
             depth=self._depth,
             current_step=step,
+            switched_from=switched_from,
         )
 
     def current(self) -> RenderableType | None:
@@ -891,13 +906,14 @@ class AgentCard:
         live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        call, step = self._live_presentation()
+        call, step, switched_from = self._live_presentation()
         return self._expanded_panel(
             self._header(
                 call,
                 elapsed_seconds=self._elapsed(),
                 turns_used=self._turns,
                 depth=self._depth,
+                switched_from=switched_from,
             ),
             tail,
             current_step=step,

@@ -46,6 +46,8 @@ class MessageRole(StrEnum):
 
 
 MESSAGE_ORIGIN_METADATA = "zeta.origin"
+# Codex Responses output items, replayed instead of the message content.
+CODEX_OUTPUT_ITEMS_METADATA = "codex_output_items"
 
 
 class MessageOrigin(StrEnum):

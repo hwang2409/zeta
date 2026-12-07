@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...agent.receipt import valid_killed_task_fields
-from ...core.child_lifecycle import resolve_recorded_child_model
+from ...core.child_lifecycle import resolve_recorded_child_model, valid_provider_switch
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import (
     Message,
@@ -159,8 +159,10 @@ def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
         or len(data["text"]) > MAX_AGENT_NOTIFICATION_TEXT
         or type(data.get("account")) not in {str, type(None)}
         or type(data.get("retry_after")) not in {int, float}
+        or ("provider_switch" in data and not valid_provider_switch(data["provider_switch"]))
     ):
         raise ValueError("invalid child hold notification")
+
 
 
 def validate_project_inbox_notification_data(data: Mapping[str, Any]) -> None:

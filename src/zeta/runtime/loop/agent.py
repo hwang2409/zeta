@@ -381,9 +381,7 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                policy = self.child_model_policy()
-                schema["description"] = policy.provider_description
-                schema["parameters"] = policy.provider_parameters
+                schema["description"] = self.child_model_policy().provider_description
                 break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
@@ -1153,6 +1151,8 @@ class AgentLoop(
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
                     await completion.aclose()  # type: ignore[union-attr]
+                    if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
+                        redispatch = "account"
                     if reload_child_profile:
                         redispatch = redispatch or "account"
                     else:
