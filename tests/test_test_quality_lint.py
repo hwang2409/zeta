@@ -1551,22 +1551,38 @@ def test_ci_events_are_supported_by_quality_lint_base_selection(
     assert failures == [], results
 
 
-def test_macos_ci_queues_main_pushes_without_pr_supersession() -> None:
-    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
-    pr = yaml.safe_load(Path(".github/workflows/ci-macos-label.yml").read_text())
+def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> None:
+    workflows = {p.name: yaml.safe_load(p.read_text()) for p in Path(".github/workflows").glob("*.yml")}
+    main = workflows["ci-macos-main.yml"]
+    # A replaced pending run leaves no checks; a job-level group leaves cancelled red ones (ZETA-127).
+    assert main["concurrency"] == {"group": "ci-macos-main", "cancel-in-progress": False}
+    assert main[True] == {"push": {"branches": ["main"]}, "workflow_dispatch": None}
+    assert main["permissions"] == {"contents": "read"}
+    assert [job["name"] for job in main["jobs"].values()] == [
+        "pytest (macos-latest, shard ${{ matrix.shard }}/2)",
+        "pytest (macos-latest)",
+    ]
+    main_push_macos = [
+        (name, job_id)
+        for name, workflow in workflows.items()
+        if "push" in workflow[True]
+        for job_id, job in workflow["jobs"].items()
+        if "macos" in str(job.get("runs-on", "")) or "macos" in job_id
+    ]
+    assert main_push_macos == [("ci-macos-main.yml", "macos-shards"), ("ci-macos-main.yml", "macos")]
+    assert all("concurrency" not in workflows[name]["jobs"][job] for name, job in main_push_macos)
 
+    pr = workflows["ci-macos-label.yml"]
+    assert "push" not in pr[True]
     for job in ("macos-shards", "macos"):
-        assert "concurrency" not in main["jobs"][job]
         assert "concurrency" not in pr["jobs"][job]
-    # Main pushes group by commit SHA, so no main commit waits behind or replaces another.
-    assert "github.event_name == 'push' && github.sha" in main["concurrency"]["group"]
     concurrency = pr["concurrency"]
     assert "format('ci-macos-pr-{0}', github.event.pull_request.number)" in concurrency["group"]
     assert concurrency["cancel-in-progress"] is True
 
 
 def test_main_macos_shards_keep_runner_selected_python() -> None:
-    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    main = yaml.safe_load(Path(".github/workflows/ci-macos-main.yml").read_text())
     steps = main["jobs"]["macos-shards"]["steps"]
     pytest_step = next(s for s in steps if s.get("uses") == "./.github/workflows/pytest")
     # Main macOS is the only CI run on the runner's newest CPython; a pin hides it.

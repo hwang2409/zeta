@@ -356,7 +356,7 @@ class Gate:
         latest: dict[str, dict] = {}
         for run in runs:
             name = run.get("name")
-            # ci.yml and duplicate label events add skipped macOS runs; a skipped run is never a macOS result
+            # duplicate label events (and pre-ZETA-295 ci.yml PR runs) add skipped macOS runs; a skipped run is never a macOS result
             if name == MACOS_CHECK and run.get("conclusion") == "skipped":
                 continue
             if name not in latest or run.get("id", 0) > latest[name].get("id", 0):
