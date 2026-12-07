@@ -477,45 +477,49 @@ async def test_refresh_invalid_grant_pauses_session_without_retry_or_cursor_adva
         model="gpt-5.6-luna",
         provider=provider,
         minimum_interval=0,
-        retry_backoff_seconds=0,
     )
 
-    runner.before_eviction(1, 1)
-    await runner.drain()
+    try:
+        runner.before_eviction(1, 1)
+        await runner.drain()
 
-    assert calls == 1
-    assert runner.last_reconciled_seq == 0
-    assert runner.last_failure is None
-    assert not runner.failure_log_path.exists()
-    expected_notice = (
-        "automatic project-memory reconciliation paused: model gpt-5.6-luna "
-        f"uses provider {provider}, but {provider} is not logged in. Run "
-        f"`zeta accounts login {provider} <name>`, set `[memory] model` in settings.toml "
-        "to a model on a logged-in provider, or set `[memory] auto = false`. "
-        "Reconciliation will retry when this session next starts."
-    )
-    assert notices == [expected_notice]
-    diagnostics = runner.registry.root.parent / "logs" / "memory-reconciliation.jsonl"
-    records = diagnostics.read_text(encoding="utf-8").splitlines()
-    assert len(records) == 1
-    record = json.loads(records[0])
-    assert record == {
-        "timestamp": record["timestamp"],
-        "project_id": runner.project_id,
-        "session_id": SESSION,
-        "outcome": "paused",
-        "pause_code": "login_required",
-        "provider": provider,
-    }
+        assert calls == 1
+        assert runner.last_reconciled_seq == 0
+        assert runner.last_failure is None
+        assert not runner.failure_log_path.exists()
+        expected_notice = (
+            "automatic project-memory reconciliation paused: model gpt-5.6-luna "
+            f"uses provider {provider}, but {provider} is not logged in. Run "
+            f"`zeta accounts login {provider} <name>`, set `[memory] model` in settings.toml "
+            "to a model on a logged-in provider, or set `[memory] auto = false`. "
+            "Reconciliation resumes on its own after `zeta accounts login`; until then it "
+        "retries at most once per 60 s."
+        )
+        assert notices == [expected_notice]
+        diagnostics = runner.registry.root.parent / "logs" / "memory-reconciliation.jsonl"
+        records = diagnostics.read_text(encoding="utf-8").splitlines()
+        assert len(records) == 1
+        record = json.loads(records[0])
+        assert record == {
+            "timestamp": record["timestamp"],
+            "project_id": runner.project_id,
+            "session_id": SESSION,
+            "outcome": "paused",
+            "pause_code": "login_required",
+            "provider": provider,
+        }
 
-    runner.before_eviction(2, 2)
-    await runner.drain()
+        runner.before_eviction(2, 2)
+        await runner.drain()
 
-    assert calls == 1
-    assert runner.last_reconciled_seq == 0
-    assert len(notices) == 1
-    assert diagnostics.read_text(encoding="utf-8").splitlines() == records
-    assert not runner.position_path.exists()
+        # inside the login backoff the next trigger does not call the provider
+        assert calls == 1
+        assert runner.last_reconciled_seq == 0
+        assert len(notices) == 1
+        assert diagnostics.read_text(encoding="utf-8").splitlines() == records
+        assert not runner.position_path.exists()
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio

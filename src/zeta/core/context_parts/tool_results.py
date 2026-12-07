@@ -73,7 +73,7 @@ def _truncated_tool_message(
         excerpt += "\n…\n" + content[len(content) - tail_size :]
     marker = (
         f"[output truncated for context: showed {shown} of {len(content)} chars; "
-        f"full output is in the session log at seq {seq}]"
+        f"full output: recall_history seq_start={seq}, seq_end={seq}]"
     )
     excerpt = f"{excerpt}\n{marker}" if excerpt else marker
     original = message.tool_result

@@ -48,7 +48,7 @@ BASH_CALL_TAIL = 20
 NOTIFICATION_TAIL = 3
 RECALL_DEFAULT_MAX_CHARS = 8_000
 RECALL_HARD_MAX_CHARS = 20_000
-RECALL_NO_RANGE_MATCH = "No compacted messages in that range on the active branch."
+RECALL_NO_RANGE_MATCH = "No messages in that range on the active branch."
 RECALL_NO_QUERY_MATCH = "No matching compacted messages on the active branch."
 _REDERIVABLE_TOOLS = frozenset(
     {
@@ -639,7 +639,7 @@ def recall_history(
     offset: int = 0,
     max_chars: int = RECALL_DEFAULT_MAX_CHARS,
 ) -> str:
-    """Read exact hidden messages from the active branch without mutation."""
+    """Read exact branch messages by seq range, or search hidden ones, without mutation."""
 
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("max_chars must be a positive integer")
@@ -664,7 +664,15 @@ def recall_history(
             raise ValueError("seq_start and seq_end must be provided together")
         if seq_start < 1 or seq_end < seq_start:
             raise ValueError("invalid sequence range")
-        selected = [entry for entry in hidden if seq_start <= entry.seq <= seq_end]
+        # An exact range is a read, not a search: truncation notes name seqs
+        # that are still visible, so every message row on the branch counts.
+        hidden_seqs = {entry.seq for entry in hidden}
+        selected = [
+            entry
+            for entry in branch
+            if seq_start <= entry.seq <= seq_end
+            and (entry.type == "message" or entry.seq in hidden_seqs)
+        ]
         if not selected:
             return RECALL_NO_RANGE_MATCH
         return _render_range(
