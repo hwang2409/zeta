@@ -7643,7 +7643,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "output_tokens_this_session: 50\ncontext:\n  window: 120 / 1050000\n"
         "  fill: [--------------------] 0%\ncompaction_history:\n  none\n"
         "context_files: /repo/AGENTS.md\n"
-        "hooks: stop: true\nautomatic_memory_failure: none\n"
+        "hooks: stop: true\nautomatic_memory: healthy\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
         "relay authority: information\n"
         "\0overlay-rule\0\n"
