@@ -355,9 +355,9 @@ The limits are fixed, not settings:
   closes or leaves that session; attached idle controllers and observers are
   never closed for idleness. Before it attaches, the deadline counts only time
   with no request in progress and restarts after each request, so a client
-  that keeps reading state is not closed. When the deadline expires, serve sends one error with `id: null`,
-  `code: -32001`, and `data.code: "unattached_idle_timeout"`, then closes the
-  connection. Shutdown does not send this error. Controller and relay leases,
+  that keeps reading state is not closed. When the deadline expires, serve
+  sends one error with `id: null`, `code: -32001`, and
+  `data.code: "unattached_idle_timeout"`, then closes the connection. Shutdown does not send this error. Controller and relay leases,
   and session reconnect grace, are separate and unchanged. serve-only: no TUI
   surface.
 - 32 pending TCP connections that have not yet sent a valid token `hello`.

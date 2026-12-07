@@ -751,14 +751,14 @@ class _Client:
     async def _next_request(self) -> dict[str, Any] | None:
         """Read and parse the next request; None ends the connection."""
         while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
+            if self.handshaken and not self._attached:
+                self._attached = self._claims_attachment()
             if self._pending:
                 request = self._pending.popleft()[0]
                 if isinstance(request, dict):
                     return request
                 await self._write(self.codec.error_response(request.request_id, request.descriptor, request.message, request.data))
                 continue
-            if self.handshaken and not self._attached:
-                self._attached = self._claims_attachment()
             if not self.handshaken:
                 line = await self.read_frame_before(self.server.hello_timeout, "hello")
             elif self._attached:
