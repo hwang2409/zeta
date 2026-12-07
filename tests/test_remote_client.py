@@ -316,6 +316,28 @@ def test_live_remote_retry_drops_the_discarded_attempt() -> None:
     assert "a bold word" in rendered and "**" not in rendered, rendered
 
 
+def test_remote_view_shows_host_approval_rows() -> None:
+    def frame(event: str, **params: object) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+            "session_id": "abc123", "event": event, **params}}).encode()
+
+    call = {"id": "call-1", "name": "bash", "arguments": {"command": "git push"}}
+    other = {"id": "call-2", "name": "write", "arguments": {"path": "a.txt"}}
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for raw in (
+        frame("approval_request", request_id="call-1", delegated=False, tool_call=call),
+        frame("approval_end", request_id="call-1", tool_call=call, data={"decision": "deny"}),
+        frame("approval_end", request_id="call-2", tool_call=other,
+              data={"decision": "abort", "reason": "turn_canceled"}, reason="turn_canceled"),
+    ):
+        for event in decode_line(raw):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "approval pending on host · bash git push" in rendered, rendered
+    assert "approval denied on host · bash git push" in rendered, rendered
+    assert "approval aborted (turn_canceled) on host · write path=a.txt" in rendered, rendered
+
+
 def test_remote_view_shows_truncated_reply_note_from_the_serve_frame() -> None:
     from tests.support.serve_contract import validate_frame
 

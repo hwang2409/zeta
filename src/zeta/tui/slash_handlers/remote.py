@@ -29,6 +29,7 @@ from ...remote.discovery import (
 )
 from ...remote.wire import SERVER_CLOSED, RemoteWireError
 from .. import theme
+from ..cards.base import arguments, command, readable_argument, safe_text, truncate
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
 from ..render import render_markdown, system_row
@@ -113,6 +114,8 @@ class RemoteViewState:
             self.live_text = ""
         elif event.type is StreamEventType.MESSAGE_END:
             self._render_message_end(event)
+        elif event.type in {StreamEventType.TOOL_APPROVAL_START, StreamEventType.TOOL_APPROVAL_END}:
+            self.presenter.print_unit(_approval_row(event))
         elif event.type is StreamEventType.MESSAGE_UPDATE:
             if event.delta:
                 self.live_text += event.delta
@@ -153,6 +156,26 @@ class RemoteViewState:
                 ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
                 replay_tool_starts=True, replay_tool_results=True,
             )
+
+
+_APPROVAL_OUTCOMES = {"allow": "approved", "deny": "denied", "abort": "aborted"}
+
+
+def _approval_row(event: StreamEvent) -> Text:
+    # the host answers its own approvals; the viewer only sees that the turn waits.
+    call = event.tool_call
+    target = ""
+    if call is not None:
+        shell = command(call.arguments)
+        detail = arguments(call.arguments) if shell is None else truncate(readable_argument(shell), 140)
+        target = f" · {call.name} {detail}"
+    if event.type is StreamEventType.TOOL_APPROVAL_START:
+        return safe_text(f"approval pending on host{target}", style=theme.DIM)
+    outcome = _APPROVAL_OUTCOMES.get(str(event.data.get("decision")), "closed")
+    reason = event.data.get("reason")
+    if isinstance(reason, str):
+        outcome += f" ({reason})"
+    return safe_text(f"approval {outcome} on host{target}", style=theme.DIM)
 
 
 class RemoteViewMixin:
