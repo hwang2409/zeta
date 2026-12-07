@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import islice
 from typing import Any
 
 from rich import box
@@ -20,11 +21,15 @@ from .shared import BoundedToolOutput, scan_tool_output
 MAX_TOOL_LINES = 15
 SECTION_LABELS = frozenset({"stdout:", "stderr:", "result:"})
 SECTION_LABEL_RE = re.compile(r"^(stdout|stderr|result):\r?$", re.MULTILINE)
+# Receipts carry at most one label of each kind; later label lines stay in the last section.
+MAX_TOOL_SECTIONS = len(SECTION_LABELS)
 OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 ESC_RE = re.compile(r"\x1b(?:[PX^_].*?\x1b\\|\][^\x07]*(?:\x07|\x1b\\))")
 C1_DCS_RE = re.compile(r"\x90.*?(?:\x9c|\x1b\\)", re.DOTALL)
 CSI_UNSUPPORTED_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?!m)[@-~]")
 CSI_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
+# An escape sequence cut off at the end of the value, for example by truncation.
+PARTIAL_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*)?\Z")
 # Every character strip_terminal_controls can change: C0 except tab and newline
 # (includes ESC), and all of C1 (includes CSI, OSC, DCS, ST).
 UNSAFE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x80-\x9f]")
@@ -50,7 +55,11 @@ def readable_argument(value: Any) -> str:
 
 def arguments(arguments: dict[str, Any]) -> str:
     parts = [f"{key}={readable_argument(arguments[key])}" for key in sorted(arguments)]
-    return truncate(strip_terminal_controls(" ".join(parts)), 140)
+    value = " ".join(parts)
+    # Cut before stripping: the strip loop is slow on huge arguments.
+    if len(value) <= 140:
+        return strip_terminal_controls(value)
+    return strip_terminal_controls(value[:137]) + "..."
 
 
 def command(arguments: dict[str, Any]) -> str | None:
@@ -90,7 +99,7 @@ def strip_terminal_controls(value: str) -> str:
 
     if UNSAFE_CONTROL_RE.search(value) is None:
         return value
-    value = value.replace("\x9b", "\x1b[")
+    value = PARTIAL_ESC_RE.sub("", value.replace("\x9b", "\x1b["))
     value = OSC_RE.sub("", value)
     value = C1_DCS_RE.sub("", value)
     value = ESC_RE.sub("", value)
@@ -179,7 +188,7 @@ def split_tool_output(
     scan = scan_tool_output(content) if scan is None else scan
     # Labels past the bounded prefix still split: a long stdout must not hide stderr.
     labels = (
-        list(SECTION_LABEL_RE.finditer(content))
+        list(islice(SECTION_LABEL_RE.finditer(content), MAX_TOOL_SECTIONS))
         if any(line in SECTION_LABELS for line in scan.lines)
         else []
     )
@@ -195,26 +204,15 @@ def split_tool_output(
     return sections
 
 
-def _without_exit_codes(scan: BoundedToolOutput) -> BoundedToolOutput:
-    lines = tuple(line for line in scan.lines if not line.startswith("exit_code:"))
-    total = None if scan.total_lines is None else scan.total_lines - (len(scan.lines) - len(lines))
-    return BoundedToolOutput(lines, total, scan.truncated)
-
-
 def tool_body(
     event: StreamEvent,
     *,
     scan: BoundedToolOutput | None = None,
-    exit_code_shown: bool = False,
 ) -> Text | None:
-    """Render tool output; ``exit_code_shown`` drops receipt lines the header already states."""
-
     content = tool_content(event)
     rendered = Text(style=theme.BODY, overflow="ellipsis", no_wrap=True)
     cut = False
     for label, section in split_tool_output(content, scan=scan):
-        if exit_code_shown:
-            section = _without_exit_codes(section)
         if not any(line.strip() for line in section.lines):
             continue
         if rendered:
@@ -222,10 +220,10 @@ def tool_body(
         if label is not None:
             rendered.append(f"{label}:\n", style=theme.DIM)
         rendered.append_text(render_tool_output(section))
-        cut = cut or _cut(section)
+        cut = _cut(section)
     result = event.tool_result
     if cut and result is not None and result.content_blocks:
-        # The flattened content ends with its own truncation note; repeat it only when the cut hid it.
+        # The flattened content ends with its own truncation note; repeat it only when the last section's cut hid it.
         char_sizes = [
             block["full_size_chars"]
             for block in result.content_blocks

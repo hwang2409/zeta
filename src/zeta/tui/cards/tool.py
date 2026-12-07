@@ -398,7 +398,7 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     structured = result.structured_content
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
-    body = tool_body(event, exit_code_shown=True)
+    body = tool_body(event)
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (
