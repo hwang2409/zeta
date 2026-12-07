@@ -852,6 +852,7 @@ async def test_external_restart_reports_unproven_once_without_launch(tmp_path, m
     monkeypatch.setattr(_external_identity, "identity", forbidden)
     monkeypatch.setattr(tool_process_record.os, "killpg", forbidden)
     monkeypatch.setattr(tool_process_record.os, "kill", forbidden)
+    # test-contract: seam recovery must never start a replacement external launch
     monkeypatch.setattr(tool_process_record.ExternalLaunch, "__enter__", forbidden)
     session_id, run_id, record, raw = await asyncio.to_thread(seed)
     backend = FakeBackend([])
