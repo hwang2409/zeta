@@ -15,6 +15,7 @@ from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
 from .base import (
+    failure_status,
     header_with_status,
     safe_text,
     strip_terminal_controls,
@@ -56,20 +57,21 @@ def card_path(call: ToolCall, result: Any | None = None) -> str:
     return result_path if isinstance(result_path, str) else "<unknown>"
 
 
-def read_content(event: StreamEvent) -> str:
-    """Return text for a read card while preserving image read receipts."""
+def read_content(event: StreamEvent) -> tuple[str, list[str]]:
+    """Return the read text and its truncation notes, kept apart from the text."""
 
     result = event.tool_result
-    blocks = result.content_blocks if result is not None else None
-    structured = result.structured_content if result is not None else None
-    if (
-        blocks
-        and any(block.get("type") == "image" for block in blocks)
-        and isinstance(structured, dict)
-        and structured.get("format") in {"png", "jpeg", "gif", "webp"}
-    ):
-        return flatten_tool_content([block for block in blocks if block.get("type") == "text"])
-    return tool_content(event)
+    if result is None:
+        return "", []
+    blocks = [block for block in result.content_blocks or [] if block["type"] == "text"]
+    if not blocks:
+        return result.content, []
+    notes = [
+        flatten_tool_content([block])[len(block["text"]) :].strip()
+        for block in blocks
+        if block["truncated"]
+    ]
+    return "\n".join(block["text"] for block in blocks), notes
 
 
 def card_line_count(value: str) -> int:
@@ -94,16 +96,25 @@ def bounded_card_lines(value: str) -> tuple[list[str], int]:
     return visible, max(0, total - len(visible))
 
 
-def read_header(call: ToolCall, content: str, result: Any | None) -> Text:
+def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> Text:
     path = card_path(call, result)
-    offset = call.arguments.get("offset", 0)
-    line_start = offset + 1 if type(offset) is int and offset >= 0 else 1
-    line_count = max(1, card_line_count(content))
-    line_end = line_start + line_count - 1
+    if image_read:
+        original = result.structured_content.get("original")
+        span = (
+            f"image {original.get('width')}x{original.get('height')}"
+            if isinstance(original, dict)
+            else "image"
+        )
+    elif not content:
+        span = "empty"
+    else:
+        offset = call.arguments.get("offset", 0)
+        line_start = offset + 1 if type(offset) is int and offset >= 0 else 1
+        span = f"lines {line_start}-{line_start + card_line_count(content) - 1}"
     return Text.assemble(
         (call.name, theme.COMMAND),
         (f" {path}", theme.BODY),
-        (f" · lines {line_start}-{line_end}", theme.DIM),
+        (f" · {span}", theme.DIM),
     )
 
 
@@ -119,7 +130,7 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
             no_wrap=True,
         )
     result = event.tool_result
-    image_read = (
+    image_read = bool(
         result.content_blocks
         and any(block.get("type") == "image" for block in result.content_blocks)
         and isinstance(result.structured_content, dict)
@@ -130,7 +141,7 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         and not image_read
     ):
         return tool_card(event)
-    content = read_content(event)
+    content, notes = read_content(event)
     raw_visible, omitted = bounded_card_lines(content)
     visible = [strip_terminal_controls(line) for line in raw_visible]
     syntax = Syntax(
@@ -140,10 +151,12 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         word_wrap=True,
         background_color=theme.active_palette().read_bg or "default",
     )
+    footer = [f"… +{omitted} lines"] if omitted else []
+    footer.extend(notes)
     body: RenderableType = syntax
-    if omitted:
-        body = Group(syntax, Text(f"… +{omitted} lines", style=theme.AFFORDANCE))
-    return tool_panel(call, body, header=read_header(call, content, result))
+    if footer:
+        body = Group(syntax, safe_text("\n".join(footer), style=theme.AFFORDANCE))
+    return tool_panel(call, body, header=read_header(call, content, result, image_read))
 
 
 def cap_diff_lines(lines: list[str]) -> tuple[list[str], int]:
@@ -441,14 +454,27 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if isinstance(calls, list) and result is not None:
         omitted = projection.get("omitted_calls", 0)
         count = len(calls) + (omitted if type(omitted) is int else 0)
-        label = f"{count} calls · emitted {len(result.content)} chars"
-    if result is not None and result.is_error:
-        label += " · error"
+        output_bytes = projection.get("output_bytes")
+        label = f"{count} calls"
+        if type(output_bytes) is int:
+            label += f" · emitted {output_bytes} bytes"
     header = header_with_status(Text("code", style=theme.COMMAND), Text(f"· {label}", style=theme.DIM))
+    marker = failure_status(result) if result is not None else None
+    if marker is not None:
+        header = header_with_status(header, marker)
     if running:
         return tool_panel(call, Text("running…", style=theme.DIM), header=header)
+    raw_visible, omitted_lines = bounded_card_lines(script)
+    source: RenderableType = Syntax(
+        "\n".join(strip_terminal_controls(line) for line in raw_visible),
+        "javascript",
+        theme=theme.CODE_THEME,
+        word_wrap=True,
+        background_color="default",
+    )
+    if omitted_lines:
+        source = Group(source, Text(f"… +{omitted_lines} lines", style=theme.AFFORDANCE))
     output = tool_body(event)
-    source = Syntax(strip_terminal_controls(script), "javascript", word_wrap=True)
     return tool_panel(call, Group(source, output) if output is not None else source, header=header)
 
 
@@ -464,10 +490,11 @@ def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(counts, dict):
         return tool_card(event)
     active = counts.get("in_progress", 0)
+    pending = counts.get("pending", 0)
     complete = counts.get("completed", 0)
     header = Text.assemble(
         ("todo", theme.COMMAND),
-        (f" · {active} active · {complete} done", theme.DIM),
+        (f" · {active} active · {pending} pending · {complete} done", theme.DIM),
     )
     items = structured.get("items", [])
     current = (
@@ -540,7 +567,7 @@ def finish_tool_card(event: StreamEvent, running: bool) -> RenderableType:
 @register_tool_card("agent_handoff")
 def agent_handoff_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
-    if call is None or running or event.tool_result is None:
+    if call is None or running or event.tool_result is None or event.tool_result.is_error:
         return tool_card(event, running=running)
     detail = tool_content(event)
     if not detail:

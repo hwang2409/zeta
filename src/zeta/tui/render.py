@@ -127,6 +127,8 @@ def tool_render_mode(
         block.get("type") != "text" for block in result.content_blocks or []
     ):
         return "card"
+    if _websearch_summary(call, result.structured_content) is not None:
+        return "receipt"
     content = _tool_content(event)
     scan = _scan_tool_output(content) if scan is None else scan
     line_count = (
@@ -141,10 +143,25 @@ def tool_render_mode(
     return "card"
 
 
+def _websearch_summary(call: ToolCall, structured: object) -> str | None:
+    """Summarize a websearch result from its structured payload, not its text."""
+
+    if call.name.lower() != "websearch" or not isinstance(structured, dict):
+        return None
+    backend = structured.get("backend")
+    if not isinstance(backend, str) or not backend:
+        return None
+    items = structured.get("sources", structured.get("results"))
+    count = len(items) if isinstance(items, list) else 0
+    query = call.arguments.get("query", "")
+    return f'"{query}" · {backend} · {count} results'
+
+
 def _receipt_arguments(
     call: ToolCall,
     content: str,
     *,
+    structured: object = None,
     scan: _BoundedToolOutput | None = None,
 ) -> str:
     arguments = call.arguments
@@ -159,15 +176,9 @@ def _receipt_arguments(
         )
         if not content:
             return f'"{pattern}"'
-        if name == "websearch":
-            try:
-                payload = json.loads(content)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = None
-            if isinstance(payload, dict) and payload.get("backend"):
-                items = payload.get("sources", payload.get("results", []))
-                count = len(items) if isinstance(items, list) else 0
-                return f'"{pattern}" · {payload["backend"]} · {count} results'
+        summary = _websearch_summary(call, structured)
+        if summary is not None:
+            return summary
         matches = re.search(r"(\d+)\s+matches?", content, re.IGNORECASE)
         count = (
             matches.group(1)
@@ -295,7 +306,9 @@ def _tool_receipt(
     prefix = "⏺ "
     if result.is_error:
         prefix += "failed · "
-    suffix = _receipt_arguments(call, _tool_content(event), scan=scan)
+    suffix = _receipt_arguments(
+        call, _tool_content(event), structured=result.structured_content, scan=scan
+    )
     return Text(
         f"{prefix}{call.name}{f' {suffix}' if suffix else ''}",
         style=theme.RECEIPT,

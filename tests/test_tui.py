@@ -183,6 +183,7 @@ from zeta.protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
+    flatten_tool_content,
     harness_notice,
     with_message_origin,
 )
@@ -7359,6 +7360,123 @@ def test_receipt_mode_forces_errors_and_non_text_results_into_cards() -> None:
     assert tool_render_mode(mixed) == "card"
     assert "permission denied" in renderable_plain(render_event(error))
     assert "[image block]" in renderable_plain(render_event(mixed))
+
+
+def _completed_tool(
+    name: str,
+    arguments: dict[str, object],
+    content: str,
+    *,
+    blocks: list[dict[str, object]] | None = None,
+    structured: dict[str, object] | None = None,
+    is_error: bool = False,
+    is_canceled: bool = False,
+) -> StreamEvent:
+    call = ToolCall(f"{name}-1", name, arguments)
+    return StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id,
+            content,
+            is_error=is_error,
+            content_blocks=blocks,
+            structured_content=structured,
+            is_canceled=is_canceled,
+        ),
+    )
+
+
+def _screen_lines(renderable: object) -> list[str]:
+    console = Console(width=100, record=True, color_system=None, file=StringIO())
+    console.print(renderable)
+    return [line.strip(" │╭╮╰╯─") for line in console.export_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("payload", "blocks", "expected"),
+    [
+        # one long JSON answer line used to force the generic card
+        (
+            {"backend": "codex", "answer": "word " * 80, "sources": [{"url": "https://x"}]},
+            None,
+            '⏺ websearch "q" · codex · 1 results',
+        ),
+        # a truncated payload is not valid JSON and used to fall into the grep receipt
+        (
+            {"backend": "duckduckgo", "results": [{"title": "t", "url": "u"}] * 30},
+            "truncated",
+            '⏺ websearch "q" · duckduckgo · 30 results',
+        ),
+    ],
+)
+def test_websearch_receipt_uses_structured_content(payload, blocks, expected) -> None:
+    text = json.dumps(payload, indent=2)
+    if blocks == "truncated":
+        blocks = [{"type": "text", "text": text[:400], "truncated": True, "full_size": len(text)}]
+        text = flatten_tool_content(blocks)
+    event = _completed_tool("websearch", {"query": "q"}, text, blocks=blocks, structured=payload)
+
+    rendered = render_event(event)
+
+    assert isinstance(rendered, Text)
+    assert rendered.plain == expected
+
+
+def test_read_card_header_and_truncation_footer() -> None:
+    empty = _completed_tool("read", {"path": "e.txt"}, "", structured={"path": "e.txt", "line_count": 0})
+    image_blocks = [
+        {"type": "text", "text": "filename=p.png original=10x20", "truncated": False, "full_size": 29},
+        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+    ]
+    image = _completed_tool(
+        "read",
+        {"path": "p.png"},
+        "filename=p.png original=10x20\n[image]",
+        blocks=image_blocks,
+        structured={"path": "p.png", "format": "png", "original": {"width": 10, "height": 20}},
+    )
+    truncated_blocks = [{"type": "text", "text": "l1\nl2\nl3", "truncated": True, "full_size": 99999}]
+    truncated = _completed_tool(
+        "read",
+        {"path": "t.py"},
+        flatten_tool_content(truncated_blocks),
+        blocks=truncated_blocks,
+        structured={"path": "t.py", "line_count": 3},
+    )
+
+    assert _screen_lines(render_event(empty))[1] == "read e.txt · empty"
+    assert _screen_lines(render_event(image))[1] == "read p.png · image 10x20"
+    rendered = render_event(truncated)
+    assert _screen_lines(rendered)[1:6] == [
+        "read t.py · lines 1-3", "l1", "l2", "l3", "[truncated: 8 of 99999 bytes]",
+    ]
+    _header, body = rendered.renderable.renderables
+    assert isinstance(body.renderables[0], Syntax) and body.renderables[0].code == "l1\nl2\nl3"
+
+
+def test_handoff_code_and_todo_cards_show_status() -> None:
+    handoff = _completed_tool(
+        "agent_handoff", {"reason": "r", "outputs": "o"}, "handoff refused", is_error=True
+    )
+    code = _completed_tool(
+        "code", {"script": "a\n" * 200}, "tool execution canceled", is_error=True, is_canceled=True
+    )
+    todo = _completed_tool(
+        "todo",
+        {"items": []},
+        "todo list: 5 pending",
+        structured={
+            "counts": {"pending": 5, "in_progress": 0, "completed": 0},
+            "items": [{"content": "x", "status": "pending"}] * 5,
+        },
+    )
+
+    assert _screen_lines(render_event(handoff))[1].endswith("· error")
+    code_lines = _screen_lines(render_event(code))
+    assert code_lines[1] == "code · 200 lines · canceled"
+    assert len(code_lines) < 25 and "… +185 lines" in code_lines
+    assert _screen_lines(render_event(todo))[1] == "todo · 0 active · 5 pending · 0 done"
 
 
 def test_tool_card_truncates_at_fifteen_lines() -> None:
