@@ -479,6 +479,8 @@ SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-
         ("normal cancel", 1, "cancelled", SUPERSEDED),
     ]],
     ("main", "duplicate verify", 1, "cancelled", NO_RUNNER),
+    ("main", "ruff red", 1, "cancelled", NO_RUNNER),
+    ("main", "run in progress", 1, "cancelled", NO_RUNNER),
 ])
 def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
     gate: Harness, route: str, case: str, attempt: int, shard: str, note: str
@@ -486,7 +488,8 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     main = merge_sha(12)
     gate.set("GET pulls/12", pr_reply(h12, ("macos",) if route == "pr" else ()))
-    red_mac = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
+    red_mac = runs_reply(*[(name, "completed", "failure" if case == "ruff red" and name == "ruff" else "success")
+                           for name in REQUIRED],
                          ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"),
                          (PY312, "completed", "success"))
     go = gate.tmp / "go-main"
@@ -494,6 +497,8 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
         gate.set(f"GET commits/{h12}/check-runs", red_mac)
     elif case == "duplicate verify":  # GitHub lists the rerun's new check runs late: the cancelled one stays latest
         gate.set(f"GET commits/{main}/check-runs", {**red_mac, "until": str(go)}, GREEN)
+    elif case == "run in progress":  # the macOS aggregate check completes before its run does
+        gate.set(f"GET commits/{main}/check-runs", red_mac, red_mac, GREEN)
     else:
         gate.set(f"GET commits/{main}/check-runs", red_mac, GREEN)
     gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
@@ -501,7 +506,11 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": shard},
         {"id": 903, "name": MAC, "conclusion": "failure"},
     ]}})
-    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": attempt}})
+    run = {"body": {"status": "completed", "run_attempt": attempt}}
+    if case == "run in progress":
+        gate.set("GET actions/runs/*", {"body": {"status": "in_progress", "run_attempt": attempt}}, run)
+    else:
+        gate.set("GET actions/runs/*", run)
     gate.set("GET check-runs/*/annotations", {"body": [{"message": note}]})
     gate.set("rerun *", {})
 
@@ -529,12 +538,14 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
         assert code == 0 and f"main {main[:12]} (#12) green" in output, output
     else:
         code, output = gate.run("run", "12", "--lane", "a")
-        if case == "not acquired":
+        if case in ("not acquired", "run in progress"):
             assert code == 0 and f"main {main[:12]} (#12) green" in output, output
+        elif case == "ruff red":
+            assert code == 6 and f"main {main[:12]} (#12) red: ruff, {MAC}" in output, output
         else:
             assert code == 6 and f"main {main[:12]} (#12) red: {MAC}" in output, output
             assert gate.receipt(main)["failing"] == [MAC]
-    if case in ("not acquired", "duplicate verify"):
+    if case in ("not acquired", "duplicate verify", "run in progress"):
         assert reruns() == [["run", "rerun", "504", "--failed"]], reruns()
         assert reran in output or case == "duplicate verify", output
     else:

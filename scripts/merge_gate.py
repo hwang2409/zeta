@@ -428,16 +428,19 @@ def macos_precondition(gate: Gate, pr: dict) -> str | None:
     raise GateExit(REQUEUE, "macOS not green on a head with all PR changes")
 
 
-def rerun_not_acquired(gate: Gate, head: str, check: dict) -> bool:
-    """Rerun the failed jobs of a macOS run once when GitHub found no runner for a shard; True when it reran."""
+def rerun_not_acquired(gate: Gate, head: str, check: dict) -> bool | None:
+    """Rerun the failed jobs of a macOS run once when GitHub found no runner for a shard; True when it reran,
+    None while the run is not completed yet (its aggregate check finishes about 1 s before the run)."""
     match = re.search(r"/actions/runs/(\d+)", str(check.get("details_url", "")))
     if not match:
         return False
     run_id = match.group(1)
     status, run = gate.api(f"actions/runs/{run_id}")
     # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
-    if status != 200 or not isinstance(run, dict) or run.get("status") != "completed" or run.get("run_attempt") != 1:
+    if status != 200 or not isinstance(run, dict) or run.get("run_attempt") != 1:
         return False
+    if run.get("status") != "completed":
+        return None
     status, body = gate.api(f"actions/runs/{run_id}/jobs?per_page=100")
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list) or not any(
@@ -793,11 +796,14 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     if "macos_rerun" in receipt and mac.get("id") == receipt["macos_rerun"]:
         states[MACOS_CHECK] = "rerun"  # GitHub still lists the rerun run's old check: wait for the new one
         failing = [name for name in failing if name != MACOS_CHECK]
-    elif failing == [MACOS_CHECK] and "macos_rerun" not in receipt and rerun_not_acquired(gate, sha, mac):
-        # the caller holds the verifier lock of sha, so this write is the only rerun of this merge
-        receipt["macos_rerun"] = mac.get("id")
-        gate.state.write_receipt(sha, receipt)
-        states[MACOS_CHECK], failing = "rerun", []
+    elif failing == [MACOS_CHECK] and "macos_rerun" not in receipt and (
+        reran := rerun_not_acquired(gate, sha, mac)
+    ) is not False:
+        if reran:
+            # the caller holds the verifier lock of sha, so this write is the only rerun of this merge
+            receipt["macos_rerun"] = mac.get("id")
+            gate.state.write_receipt(sha, receipt)
+        states[MACOS_CHECK], failing = "rerun" if reran else "pending", []
     if not failing and set(states.values()) != {"success"}:
         say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
         return None
