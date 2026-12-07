@@ -1265,6 +1265,34 @@ class HistoryPageStoreMixin:
         else:
             self._history_index._mark_unavailable()
 
+    def _catch_up_history_index_at_close(self: ConversationStore) -> None:
+        """Index the rows an on-loop append left out, so the next open stays warm.
+
+        Runs after durable writes drained and before the index and directory
+        close. It never runs SQLite on the loop and never rebuilds: it appends
+        only the missed suffix, and only when the resident rows are exactly the
+        transcript the facts describe.
+        """
+        if self._read_only:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return
+        try:
+            facts = self._history_index_facts()
+            if (
+                (facts["st_dev"], facts["st_ino"], facts["ctime_ns"]) != self._log_identity
+                or facts["byte_boundary"] != self._log_offset
+                or facts["mtime_ns"] != self._log_mtime_ns
+            ):
+                return
+            self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch())
+        except Exception:  # noqa: BLE001 -- derived state cannot fail close
+            self._history_index._mark_unavailable()
+
     def _apply_history_index_entries(
         self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
         leave_stale_on_loop: bool = False, rebuild_unavailable: bool = True,

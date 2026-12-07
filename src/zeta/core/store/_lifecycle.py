@@ -20,6 +20,7 @@ class StoreLifecycleMixin:
             settle_history_rebuild(self)
         if self._drain_durable_writes_for_close():
             if getattr(self, "_history_index_owner", False):
+                self._catch_up_history_index_at_close()
                 self._history_index.close()
             unregister_conversation_target(self)
             if self._runtime_lease is not None:
