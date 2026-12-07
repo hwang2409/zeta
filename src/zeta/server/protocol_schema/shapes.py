@@ -90,7 +90,7 @@ DEFS: dict[str, dict[str, object]] = {
             "system_prompt": STRING, "context_files": STRINGS,
             "skill_catalog": _nullable({"type": "array", "items": OBJECT}),
             "agent_catalog": _nullable({"type": "array", "items": OBJECT}),
-            "vim_mode": BOOLEAN, "budget_pinned": BOOLEAN, "plan_mode": BOOLEAN,
+            "vim_mode": BOOLEAN, "budget_pinned": BOOLEAN, "plan_mode": BOOLEAN, "name": STRING,
             "approval_mode": _nullable(STRING), "project_id": _nullable(STRING),
             "project_role": _nullable(STRING), "parent_session_id": _nullable(STRING),
             "relay_authority": RELAY_AUTHORITY,
@@ -102,7 +102,6 @@ DEFS: dict[str, dict[str, object]] = {
         },
         {
             "relay_address": {**STRING, "description": "relay address `<slug>/<project_id>/<name>`"},
-            "name": {**STRING, "description": "absent from protocol 1.0 session lists"},
             "tool_allow_layers": {"type": "array", "items": STRINGS},
             # list_sessions rows only; in_scope only with session_in_scope
             "first_message_preview": STRING, "in_use": BOOLEAN, "owner_pid": INTEGER,
@@ -131,9 +130,11 @@ _TEXT = {"type": "string", "minLength": 1}
 _CHILD_NOTICE = {"child_instance_id": _TEXT, "child_session_path": _TEXT, "description": _TEXT, "text": _TEXT}
 # agent_completion may omit origin and kind; serve adds the resolved model
 _AGENT_COMPLETION = {"data": _object(
-    {**_CHILD_NOTICE, "status": _enum("completed", "error", "canceled")},
+    {**_CHILD_NOTICE, "status": _enum("completed", "error", "canceled", "turn_limit")},
     {
         "origin": {"const": "notification"}, "kind": {"const": "agent_completion"}, "harness": STRING,
+        # a live turn_limit completion names the child's handoff file; it is never stored
+        "handoff_path": STRING,
         "model": _nullable(STRING), "stats": OBJECT, "display_only": {"const": True},
         "killed_task_ids": STRINGS, "killed_task_count": INTEGER, "killed_task_ids_truncated": BOOLEAN,
         "report_status": _enum("done", "blocked", "failed"), "summary": STRING,

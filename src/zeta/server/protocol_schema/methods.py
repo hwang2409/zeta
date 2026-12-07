@@ -27,6 +27,7 @@ from .shapes import (
     _object,
     _ref,
 )
+from .shapes import DEFS as SHARED_DEFS
 
 _TEXT = {"type": "string", "minLength": 1}
 _REVISION = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
@@ -96,16 +97,19 @@ DEFS: dict[str, dict[str, object]] = {
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
     }),
-    # a stored message, or a durable event row with ``event`` (approval, turn, delivery, served_turn_end)
-    "HistoryRow": {**_object({"id": STRING, "role": STRING}), "anyOf": [
+    "HistoryRow": {"anyOf": [
         _object({
-        # history shows a stored image as an attachment block
-        "content": _array({"anyOf": [_ref("ContentBlock"), _object(
-            {"type": {"const": "attachment"}, "name": STRING, "size": _nullable(INTEGER)},
-        )]}),
-        "tool_result": _nullable(_ref("ToolResult")),
-    }),
-        _object({"role": {"const": "system"}, "event": STRING}),
+            "id": STRING, "role": STRING,
+            # history shows a stored image as an attachment block
+            "content": _array({"anyOf": [_ref("ContentBlock"), _object(
+                {"type": {"const": "attachment"}, "name": STRING, "size": _nullable(INTEGER)},
+            )]}),
+            "tool_result": _nullable(_ref("ToolResult")),
+        }),
+        # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
+        _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
+        # a child lifecycle row interleaved by the child-run feeds; it has no message id
+        _object({"event": STRING, "session_id": STRING, "run_id": STRING, "sequence": INTEGER, "child": _ref("ChildRun")}),
     ]},
     # the atomic history page and live subscription of a replay join
     "HistoryJoin": _object(
@@ -263,7 +267,7 @@ _TELEMETRY = {
     "telemetry_tools": _FAMILY,
     "telemetry_errors": (
         _params(optional={**_RANGE, "limit": _PAGE, "operation": _nullable(_enum(*telemetry._OPERATIONS))}),
-        _page(as_of_ns=INTEGER, classes=_array(_object({"error_type": STRING, "count": INTEGER}))),
+        _page(as_of_ns=INTEGER, classes=_array(_object({"error_type": _nullable(STRING), "count": INTEGER}))),
     ),
     "telemetry_series": (
         _params(
@@ -290,6 +294,11 @@ _TELEMETRY = {
 
 
 _SESSION_ID = {"session_id": _TEXT}
+_UNNAMED_SESSION = {
+    **SHARED_DEFS["SessionMetadata"],
+    "required": [name for name in SHARED_DEFS["SessionMetadata"]["required"] if name != "name"],
+    "not": {"required": ["name"]},
+}
 _NONNEGATIVE = {"type": "integer", "minimum": 0}
 _BEFORE = {"before": _nullable(_NONNEGATIVE), "history_validator": OBJECT}
 _HISTORY_PAGE = _object(
@@ -327,7 +336,8 @@ _GRANTS = _object({
 _SESSION = {
     "list_sessions": (
         _object(optional={"offset": _NONNEGATIVE, "limit": {"type": "integer", "minimum": 1}, "project_id": STRING}),
-        _object({"sessions": _array(_ref("SessionMetadata"))}, {"next_offset": _nullable(INTEGER)}),
+        # a protocol 1.0 row has no name
+        _object({"sessions": _array({"anyOf": [_ref("SessionMetadata"), _UNNAMED_SESSION]})}, {"next_offset": _nullable(INTEGER)}),
     ),
     "new_session": (
         {**_SESSION_START, "properties": {

@@ -405,6 +405,12 @@
               },
               "type": "array"
             },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "type": "string"
+            },
             "tool_result": {
               "anyOf": [
                 {
@@ -418,6 +424,8 @@
           },
           "required": [
             "content",
+            "id",
+            "role",
             "tool_result"
           ],
           "type": "object"
@@ -427,30 +435,48 @@
             "event": {
               "type": "string"
             },
+            "id": {
+              "type": "string"
+            },
             "role": {
               "const": "system"
             }
           },
           "required": [
             "event",
+            "id",
             "role"
           ],
           "type": "object"
-        }
-      ],
-      "properties": {
-        "id": {
-          "type": "string"
         },
-        "role": {
-          "type": "string"
+        {
+          "properties": {
+            "child": {
+              "$ref": "#/$defs/ChildRun"
+            },
+            "event": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "sequence": {
+              "type": "integer"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "child",
+            "event",
+            "run_id",
+            "sequence",
+            "session_id"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "id",
-        "role"
-      ],
-      "type": "object"
+      ]
     },
     "HomeSettings": {
       "properties": {
@@ -770,7 +796,6 @@
           "type": "string"
         },
         "name": {
-          "description": "absent from protocol 1.0 session lists",
           "type": "string"
         },
         "native_context_boundaries": {
@@ -951,6 +976,7 @@
         "created_at",
         "cwd",
         "model",
+        "name",
         "native_context_boundaries",
         "override_audit",
         "parent_session_id",
@@ -3949,6 +3975,9 @@
                   "display_only": {
                     "const": true
                   },
+                  "handoff_path": {
+                    "type": "string"
+                  },
                   "harness": {
                     "type": "string"
                   },
@@ -4004,7 +4033,8 @@
                     "enum": [
                       "completed",
                       "error",
-                      "canceled"
+                      "canceled",
+                      "turn_limit"
                     ]
                   },
                   "summary": {
@@ -6832,7 +6862,288 @@
           },
           "sessions": {
             "items": {
-              "$ref": "#/$defs/SessionMetadata"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionMetadata"
+                },
+                {
+                  "not": {
+                    "required": [
+                      "name"
+                    ]
+                  },
+                  "properties": {
+                    "account_switch_sequences": {
+                      "type": "object"
+                    },
+                    "agent_catalog": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "approval_mode": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "budget_pinned": {
+                      "type": "boolean"
+                    },
+                    "compaction_budget": {
+                      "type": "integer"
+                    },
+                    "context_files": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "created_at": {
+                      "type": "string"
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "first_message_preview": {
+                      "type": "string"
+                    },
+                    "in_scope": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "in_use": {
+                      "type": "boolean"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "native_context_boundaries": {
+                      "type": "object"
+                    },
+                    "override_audit": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "owner_pid": {
+                      "type": "integer"
+                    },
+                    "parent_session_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "plan_mode": {
+                      "type": "boolean"
+                    },
+                    "project_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "project_memory_digest": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "project_memory_length": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "project_memory_offset": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "project_role": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "prompt_components": {
+                      "type": "object"
+                    },
+                    "prompt_recipe": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "relay_address": {
+                      "description": "relay address `<slug>/<project_id>/<name>`",
+                      "type": "string"
+                    },
+                    "relay_authority": {
+                      "description": "authority of relay messages delivered to this session; \"information\" by default",
+                      "enum": [
+                        "information",
+                        "trusted_assignment"
+                      ]
+                    },
+                    "resident": {
+                      "type": "boolean"
+                    },
+                    "retained_tail": {
+                      "type": "integer"
+                    },
+                    "selected_accounts": {
+                      "type": "object"
+                    },
+                    "session_id": {
+                      "type": "string"
+                    },
+                    "skill_catalog": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "system_prompt": {
+                      "type": "string"
+                    },
+                    "tool_allow": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "tool_allow_layers": {
+                      "items": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "type": "array"
+                    },
+                    "tool_deny": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "updated_at": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "integer"
+                    },
+                    "vim_mode": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "account_switch_sequences",
+                    "agent_catalog",
+                    "approval_mode",
+                    "budget_pinned",
+                    "compaction_budget",
+                    "context_files",
+                    "created_at",
+                    "cwd",
+                    "model",
+                    "native_context_boundaries",
+                    "override_audit",
+                    "parent_session_id",
+                    "plan_mode",
+                    "project_id",
+                    "project_memory_digest",
+                    "project_memory_length",
+                    "project_memory_offset",
+                    "project_role",
+                    "prompt_components",
+                    "prompt_recipe",
+                    "provider",
+                    "relay_authority",
+                    "retained_tail",
+                    "selected_accounts",
+                    "session_id",
+                    "skill_catalog",
+                    "system_prompt",
+                    "tool_allow",
+                    "tool_deny",
+                    "updated_at",
+                    "version",
+                    "vim_mode"
+                  ],
+                  "type": "object"
+                }
+              ]
             },
             "type": "array"
           }
@@ -10897,7 +11208,14 @@
                   "type": "integer"
                 },
                 "error_type": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
