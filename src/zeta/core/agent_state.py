@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
-from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.child_lifecycle import resolve_recorded_child_model, valid_provider_switch
 from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall
 from ..storage_format import (
@@ -93,13 +93,8 @@ def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
 def _validate_provider_switch(lifecycle: dict[str, Any]) -> None:
     if "provider_switch" not in lifecycle:
         return
-    record = lifecycle["provider_switch"]
-    # Types and bounds only: closed state and reason sets live in the writer, so a newer reason stays readable.
-    if type(record) is not dict or len(record) > 16 or type(record.get("state")) is not str or not 0 < len(record["state"]) <= 40:
+    if not valid_provider_switch(lifecycle["provider_switch"]):
         raise ValueError("invalid provider switch")
-    for key, value in record.items():
-        if type(key) is not str or (value is not None and (type(value) is not str or len(value) > (160 if key == "detail" else 256))):
-            raise ValueError("invalid provider switch")
 
 
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
@@ -632,6 +627,29 @@ class AgentStateMixin:
             self._child_markers.put(marker_key, {**marker, "resume": candidate})
             self._write_session_state(self.bash_cwd, self._todo_items)
 
+    def switch_child_model(
+        self, marker_key: str, *, expected: tuple[str, str], provider: str, model: str, pins: dict[str, str],
+    ) -> None:
+        """Move a recoverable marker to its provider-switch target; the one post-spawn model change."""
+        with self._append_lock():
+            self._load_session_state()
+            marker = self._child_markers.get(marker_key)
+            if marker is None:
+                raise KeyError(marker_key)
+            descriptor = marker["resume"]
+            current = (descriptor["provider"], descriptor["model"])
+            if current == (provider, model) and descriptor["selected_accounts"] == pins:
+                return  # a replay of the committed switch
+            if current != expected:
+                raise ValueError("child model changed before the provider switch")
+            candidate = {
+                **descriptor, "provider": provider, "model": model,
+                "account_pins": "selected", "selected_accounts": pins,
+            }
+            validate_child_resume(candidate)
+            self._child_markers.put(marker_key, {**marker, "resume": candidate})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
     def agent_children(self) -> dict[str, dict[str, Any]]:
         """Return a detached copy of the markers for children that did not finish."""
 
@@ -855,6 +873,25 @@ class AgentStateMixin:
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             if publish_start is not None:
                 publish_start(lifecycle)
+            post_child_progress(self, lifecycle)
+
+    def record_agent_provider_switch(
+        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None],
+        current_step: str | None = None,
+    ) -> None:
+        """Durably record this child's provider switch, then publish its row."""
+        resolve_recorded_child_model({"model": model})
+        _validate_provider_switch({"provider_switch": record})
+        with self._append_lock():
+            self._load_session_state()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or lifecycle.get("finished_at") is not None:
+                return
+            lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
+            if current_step is not None:
+                lifecycle["current_step"] = current_step
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
 
     def update_agent_lifecycle(

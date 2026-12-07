@@ -12,6 +12,7 @@ from rich.text import Text
 
 from ...accounts.status import account_status_text, project_account_status
 from ...agent.conversation_channel import child_note_prefix
+from ...agent.provider_failover import SWITCH_REASONS
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -569,6 +570,12 @@ def _render_child_hold(
     event: StreamEvent,
     identities: AgentIdentityIndex,
 ) -> Panel | Text:
+    switch = event.data.get("provider_switch")
+    switch = switch if isinstance(switch, Mapping) else {}
+    to_model = switch.get("to_model")
+    if switch.get("state") == "switched" and isinstance(to_model, str):
+        # later cards for this child show the model it switched to
+        identities.observe_item({**event.data, "model": to_model})
     identity = _notification_identity(event, identities)
     reason = event.data.get("reason")
     until = event.data.get("until")
@@ -577,10 +584,22 @@ def _render_child_hold(
         isinstance(value, str) for value in (reason, until, report)
     ):
         return _unavailable_notification()
+    if switch.get("state") == "switched":
+        return render_agent_message(
+            _notice_header(event, "switch", identity, "switched"),
+            body=report,
+            result=f"{switch.get('from_model')} → {to_model}",
+            state="switched",
+        )
+    result = f"{reason.replace('_', ' ')} until {until}"
+    if switch:
+        not_switched = switch.get("reason")
+        known = isinstance(not_switched, str) and not_switched in SWITCH_REASONS
+        result += f"; no switch: {not_switched.replace('_', ' ') if known else 'unknown'}"
     return render_agent_message(
         _notice_header(event, "hold", identity, "held"),
         body=report,
-        result=f"{reason.replace('_', ' ')} until {until}",
+        result=result,
         state="held",
     )
 

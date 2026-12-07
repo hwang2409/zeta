@@ -417,6 +417,20 @@ class _SelectChildAccountsCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _SwitchChildModelCommand(_StoreMutationCommand):
+    run_id: str
+    expected: tuple[str, str]
+    provider: str
+    model: str
+    pins: dict[str, str]
+
+    def apply(self, store: Any) -> None:
+        store.switch_child_model(
+            self.run_id, expected=self.expected, provider=self.provider, model=self.model, pins=self.pins,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _ChildTurnsCommand(_StoreMutationCommand):
     run_id: str
     turns: int

@@ -29,6 +29,21 @@ def valid_child_model(value: object) -> bool:
     return type(value) is str and 0 < len(value) <= 256 and value == value.strip() and value.isprintable()
 
 
+def valid_provider_switch(record: object) -> bool:
+    """Types and bounds only: the writer owns the closed sets, so a newer reason stays readable."""
+    return (
+        type(record) is dict
+        and len(record) <= 16
+        and type(record.get("state")) is str
+        and 0 < len(record["state"]) <= 40
+        and all(
+            type(key) is str
+            and (value is None or type(value) is str and len(value) <= (160 if key == "detail" else 256))
+            for key, value in record.items()
+        )
+    )
+
+
 def resolve_recorded_child_model(record: Mapping[str, object]) -> RecordedChildModel:
     harness = bounded_child_harness(record.get("harness"))
     if harness is None and "harness" in record:
