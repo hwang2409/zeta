@@ -768,3 +768,30 @@ async def test_config_changed_projection_is_byte_exact(tmp_path: Path) -> None:
     assert encoded == expected
     loop.store.close()
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp_path):
+    loop, home, _ = _loop(tmp_path)
+    profile = home / 'agents' / 'neon-review.md'
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text('---\nname: neon-review\ndescription: offline review\nharness: agy\n---\nReview.\n')
+    try:
+        await _refresh(loop)
+        registered = loop.tool_registry.definitions_by_name['agent'].schema()['parameters']
+        assert 'neon-review' in registered['properties']['preset']['enum']
+        assert 'allOf' not in registered
+        schema = next(tool for tool in loop._active_tool_schemas() if tool['name'] == 'agent')['parameters']
+        cases = [clause for clause in schema['allOf'] if 'neon-review' in repr(clause)]
+        assert len(cases) == 1
+        assert cases[0]['then']['required'] == ['model']
+        models = cases[0]['then']['properties']['model']['enum']
+        assert models == ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+        policy = loop.child_model_policy()
+        for model in models:
+            assert policy.admit({'agent_type': 'neon-review', 'model': model}).effective_model == model
+            assert policy.admit({'model': model}).error
+        assert policy.admit({'preset': 'neon-review'}).error
+    finally:
+        await loop.close()
+        loop.store.close()

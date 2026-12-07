@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import bind_notice_owner
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.store import ConversationStore
@@ -18,6 +19,7 @@ async def _publish_completion(
     owner: BackgroundAgentOwner,
     child_instance_id: str,
 ) -> None:
+    bind_notice_owner(owner, owner.notification_store, child_instance_id)
     await owner.conversation_channel.publish_completion(
         child_instance_id=child_instance_id,
         marker_key="child-call",

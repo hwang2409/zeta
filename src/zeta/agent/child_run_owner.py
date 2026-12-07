@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
@@ -149,6 +151,20 @@ class ChildRunTransitionOwner:
     def recoverable(self) -> bool:
         return self._background and self._store.child_recovery_enabled
 
+    def lifecycle_notice(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Snapshot execution identity before publishing a notice for this run."""
+        if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind", "model"} & data.keys():
+            raise ValueError("invalid child lifecycle notice identity")
+        identity = resolve_recorded_child_model(self._store.agent_lifecycle() or {})
+        return {
+            **data,
+            **({"harness": identity.harness} if identity.harness is not None else {}),
+            **({"model": identity.model} if data.get("kind") == "agent_completion" and identity.model is not None else {}),
+        }
+
+    def lifecycle(self) -> dict[str, Any] | None:
+        return self._store.agent_lifecycle()
+
     @property
     def durable_questions(self) -> bool:
         return self._background and self._store.child_question_hold_enabled
@@ -226,10 +242,15 @@ class ChildRunTransitionOwner:
     async def publish_suspension_notice(self, parent: AgentLoop, description: str, episode: int, suspension=None) -> None:
         from ..core.store._async_writes import _AppendChildRecoveredCommand
 
-        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(
-            run_id=self.run_id, episode=episode, path=str(self._store.session_dir),
-            description=description, suspension=suspension,
-        ))
+        kind = "child_suspended" if suspension is not None else "child_recovered"
+        data = self.lifecycle_notice({
+            "kind": kind, "origin": "notification",
+            "logical_id": f"{kind.replace('_', '-')}:{self.run_id}:{episode}",
+            "child_instance_id": self.run_id, "episode": episode,
+            "child_session_path": str(self._store.session_dir), "description": description[:4096],
+            "text": "child recovered", "display_only": True, **(suspension or {}),
+        })
+        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
             parent._publish_background_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
@@ -377,6 +398,19 @@ class ChildRunTransitionOwner:
                 return False
             self.question_settlement = True
             return True
+
+    async def _ask_external_parent(self, question: str) -> None:
+        assert self._tree is not None and self.durable_questions
+        await self._tree.conversation_channel.publish_question(
+            child_instance_id=self.run_id, question_id=uuid.uuid4().hex,
+            question=question, options=None,
+        )
+        self.finish_waits_for_answer = True
+
+    async def _withdraw_external_questions(self) -> None:
+        async with self._lock:
+            if self.pending_questions():
+                await self.withdraw_questions()
 
     async def withdraw_questions(self) -> None:
         await self.write_questions(*({**q, "state": "withdrawn"} for q in self.pending_questions()))

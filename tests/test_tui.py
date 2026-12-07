@@ -75,7 +75,12 @@ from tests.support.credentials import (
 )
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import reject_provider_token_exchange
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    bind_notice_owner,
+    notification_payloads,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
 from tests.support.processes import open_pty, read_pty_until, reap_process
 from tests.support.tui_render import render_full_screen as _render_full_screen
@@ -715,7 +720,7 @@ async def test_live_notification_presentation_survives_tui_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-presentation",
         child_session_path="/tmp/child-presentation",
         description="child",
@@ -777,7 +782,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-canceled-presentation",
         child_session_path="/tmp/child-canceled-presentation",
         description="child",
@@ -947,7 +952,7 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "macro:late-kill",
         child_session_path="/tmp/macro.log",
         description="/deploy",
@@ -1856,6 +1861,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
         name,
         {
             "path": "sample.txt",
+            "agent": "sample",
             "command": "printf sample",
             "script": "output(\"sample\")",
             "content": "sample",
@@ -1904,13 +1910,18 @@ async def test_default_registered_tools_render_start_and_end(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> None:
+async def test_every_session_mode_tool_renders_start_and_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
 
+    # Exercise config-gated tools in the same render contract as unconditional built-ins.
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
         for index in range(5)
@@ -5624,7 +5635,7 @@ def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_p
             for index, child in enumerate(children, 1):
                 child.start_agent_lifecycle(
                     handle=f"{parent.session_id}:{index}", started_at=started,
-                    depth=1, agent_type="worker", description="stalled",
+                    depth=1, agent_type="worker", description="stalled", model="offline",
                 )
             old = children[1]
             record = json.loads(old.agent_lifecycle_path.read_text(encoding="utf-8"))
@@ -5960,13 +5971,13 @@ async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path:
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
     child_store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
         description="stopped worker",
     )
-    child_store.append_agent_notification(
+    seed_completion(child_store,
         "root:notice",
         child_session_path=str(child_store.session_dir),
         description="held input",
@@ -5982,6 +5993,7 @@ async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path:
         agent_instance_id="root:1",
         agent_depth=1,
     )
+    bind_notice_owner(app.loop._background_owner, child_store, "root:1")
     child_loop.set_background_event_sink(app.loop._publish_background_event)
     try:
         flow = await await_or_fail(
@@ -6022,7 +6034,7 @@ async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path:
 def test_agent_card_reads_process_local_progress(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:child",
+        model="offline", handle="parent:child",
         started_at="2026-10-12T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -9786,7 +9798,7 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         )
         child.mark_agent_parent(call.id, agent_type="worker")
         child.start_agent_lifecycle(
-            handle=f"{root.session_id}:{number}",
+            model="offline", handle=f"{root.session_id}:{number}",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
@@ -11836,7 +11848,9 @@ def test_full_screen_transcript_reflows_logical_text_at_narrow_widths(
     assert "abcdefghijk" in plain
 
 
-def test_app_status_prefers_latest_provider_usage(tmp_path: Path) -> None:
+def test_app_status_prefers_latest_provider_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
+    monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
     app = TUIApp(
         AgentLoop(
             GateBackend(),
@@ -14994,7 +15008,7 @@ async def test_background_wake_and_submission_share_one_provider_consumer(
 
     backend = SerialBackend()
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -15086,7 +15100,7 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         )
     )
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("working")]))
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -15248,7 +15262,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
         expected_allowance = 512 if expected_budget == 8_192 else 8_192
         assert loop.context_assembler.delivery_notification_budget == expected_allowance
         assert payloads[0]["options"]["num_ctx"] == expected_budget
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15861,7 +15875,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
         assert loop.context_assembler.trigger_token_budget == 900_000
         assert loop.context_assembler.delivery_notification_budget == 8_192
         assert loop.backend.token_budget == 1_000_000
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -16625,7 +16639,7 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
     )
     assert loop.step_delivery is not None
     await loop.step_delivery.initialize()
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,

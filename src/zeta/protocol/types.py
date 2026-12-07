@@ -277,6 +277,24 @@ ToolResourceBlock = ToolTextResourceBlock | ToolBlobResourceBlock
 ToolContentBlock = ToolTextBlock | ToolImageBlock | ToolResourceBlock
 
 
+def _validate_json_value(value: object) -> None:
+    if value is None or type(value) in {str, int, bool, float}:
+        if type(value) is float and not math.isfinite(value):
+            raise ValueError("floating point values must be finite")
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_json_value(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("object keys must be strings")
+            _validate_json_value(item)
+        return
+    raise ValueError("must contain JSON values")
+
+
 def validate_tool_content_block(
     index: int, block: object, *, complete_image: bool = False
 ) -> ToolContentBlock:
@@ -715,6 +733,10 @@ class Message:
             ),
             metadata=dict(metadata_value),
         )
+
+
+def bounded_child_harness(value: object) -> str | None:
+    return "agy" if type(value) is str and value == "agy" else None
 
 
 def harness_notice(

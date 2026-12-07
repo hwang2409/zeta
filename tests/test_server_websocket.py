@@ -900,7 +900,7 @@ async def test_websocket_child_history_reads_child(tmp_path: Path) -> None:
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import Message, MessageRole
     child = ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
-    child.start_agent_lifecycle(handle=f"{metadata.session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="child")
+    child.start_agent_lifecycle(model="offline", handle=f"{metadata.session_id}:1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="child")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("websocket-child")]))
     child.close()
     await server.start()
@@ -932,7 +932,7 @@ async def test_websocket_child_history_ignores_production_partial_append(
         _storage_lease=root._storage_lease,
     )
     child.start_agent_lifecycle(
-        handle=f"{metadata.session_id}:1",
+        model="offline", handle=f"{metadata.session_id}:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",

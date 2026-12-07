@@ -941,7 +941,7 @@ def test_agent_list_refresh_shows_live_state(tmp_path: Path, monkeypatch: pytest
     ):
         try:
             child.start_agent_lifecycle(
-                handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                 depth=1, agent_type="worker", description="test child",
             )
             navigation = AgentNavigation(root)
@@ -966,7 +966,7 @@ def test_agent_list_refresh_does_not_wait_for_progress_publication(
     ):
         try:
             child.start_agent_lifecycle(
-                handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                 depth=1, agent_type="worker", description="test child",
             )
             navigation = AgentNavigation(root)
@@ -1635,7 +1635,7 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
 
     navigation.selected_index = 1
     navigation.open_selected()
-    assert navigation._breadcrumb_labels == ["main", "Explore"]
+    assert "".join(text for _, text in navigation._breadcrumb_fragments()) == "main > Explore · model: default"
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
         ("main", "running"),
         ("Inspect", "running"),
@@ -1643,7 +1643,9 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
 
     navigation.selected_index = 1
     navigation.open_selected()
-    assert navigation._breadcrumb_labels == ["main", "Explore", "Inspect"]
+    assert "".join(text for _, text in navigation._breadcrumb_fragments()) == (
+        "main > Explore · model: default > Inspect · model: default"
+    )
     assert navigation.current_path == grandchild
 
 

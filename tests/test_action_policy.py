@@ -243,6 +243,8 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
                 "agent_type.enum": ["general", "explore", "plan", "run"],
                 "preset.enum": ["general", "explore", "plan", "run"],
                 "max_turns.minimum": 1,
+                "model.minLength": 1,
+                "model.maxLength": 256,
             },
         ),
         "agent_cancel": ("handle=string", "handle", {"handle.minLength": 1}),

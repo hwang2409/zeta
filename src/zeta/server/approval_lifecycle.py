@@ -415,6 +415,7 @@ class ApprovalLifecycle:
                 if request.child_instance_id is not None
                 else {}
             ),
+            **({"harness": request.harness} if request.harness else {}),
             **({"label": request.label} if request.label is not None else {}),
             **(fields or {}),
         }
@@ -632,15 +633,7 @@ class ApprovalLifecycle:
         child_instance_id: str,
     ) -> None:
         key: ApprovalKey = (child_instance_id, request.request_id)
-        exact = ApprovalRequest(
-            request.request_id,
-            request.tool_call,
-            label=request.label,
-            child_instance_id=child_instance_id,
-            effective_cwd=request.effective_cwd,
-            resolved_path=request.resolved_path,
-            action=request.action,
-        )
+        exact = replace(request, child_instance_id=child_instance_id)
         history_store = self._parent_store()
         target = _ApprovalTarget(key, store, request.request_id, exact, history_store)
         record = self._state.records.get(key)

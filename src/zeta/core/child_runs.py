@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts.status import project_account_status
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..protocol.terminal_error import read_terminal_error
-from ..protocol.types import StructuredContentValue, ToolCall
+from ..protocol.types import StructuredContentValue, ToolCall, bounded_child_harness
 from .agent_progress import live_agent_lifecycle
 from .agent_state import (
     BrokenAgentLifecycle,
@@ -218,11 +219,30 @@ def read_child_lifecycle(
         return LoadedAgentLifecycle(projected), owner
 
 
+def child_run_marker(store: ConversationStore, run_id: str) -> dict[str, Any]:
+    """Read one run's marker from its immediate parent: the open store for a
+    direct child, else the parent's durable session state."""
+    parent_dir = child_run_path(store.session_dir, run_id).parent.parent
+    components = parent_dir.relative_to(store.session_dir.absolute()).parts
+    if not components:
+        return store.agent_children().get(run_id, {})
+    with ExitStack() as cleanup:
+        parent_fd = store.directory_fd
+        for component in components:
+            parent_fd = cleanup.enter_context(child_directory(parent_fd, component))
+        try:
+            state = load_session_json(read_session_file(parent_fd, "session_state.json"))
+        except FileNotFoundError:
+            return {}
+    return _parse_agent_state(state, parent_dir / "session_state.json")["agent_children"].get(run_id, {})
+
+
 def unreadable_agent_status(
     handle: str, *, reason: str, started_at: object = None
 ) -> dict[str, StructuredContentValue]:
     return {
         "handle": handle,
+        "model": None,
         "state": "failed",
         "started_at": (started_at if type(started_at) is str else "unknown"),
         "finished_at": "unknown",
@@ -296,8 +316,11 @@ def project_agent_status(
     )
     description = _status_text(lifecycle.get("description", _MISSING), "description")
     cwd = _status_text(lifecycle.get("cwd", _MISSING), "cwd", "")
+    identity = resolve_recorded_child_model(lifecycle)
     item: dict[str, StructuredContentValue] = {
         "handle": handle,
+        "harness": identity.harness,
+        "model": identity.model,
         "state": state,
         "started_at": started_at,
         "finished_at": finished_at,
@@ -443,25 +466,32 @@ def project_child_run_row(
     parent_run_id: str | None,
     accepts_follow_ups: bool,
 ) -> dict[str, StructuredContentValue]:
+    """Project the one public child row. `accepts_follow_ups` is the run's
+    marker capability; the row reports it only while the run is live."""
     account = (
         project_account_status(item.get("account_status"))
         if item["state"] in NONTERMINAL_AGENT_STATES else None
     )
+    harness = bounded_child_harness(item.get("harness"))
     return {
         "run_id": str(item["handle"]),
+        "execution_kind": "external" if harness else "native",
+        "harness": harness,
+        "model": item["model"],
         **({"account_status": dict(account)} if account is not None else {}),
         "session_id": session_id,
         "parent_run_id": parent_run_id,
         "description": _bounded_text(item["description"], 3_998),
         "agent_type": _bounded_text(item["agent_type"], 3_998),
         "status": _bounded_text(item["state"], 3_998),
-        "accepts_follow_ups": accepts_follow_ups,
+        "accepts_follow_ups": accepts_follow_ups and item["state"] in NONTERMINAL_AGENT_STATES,
         "turns_used": item["turns_used"],
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),
         **progress_age(item),
         **_provider_retry_fields(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
+        **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (
             _bounded_text(item["finished_at"], 3_998)

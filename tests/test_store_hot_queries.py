@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.branch_reads import branch_entries
+from tests.support.notification_fixtures import seed_completion
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -274,7 +275,7 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("history")]), MessageOrigin.USER))
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -429,7 +430,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
     )
     notification = apply(
         "notification append",
-        lambda: store.append_agent_notification(
+        lambda: seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",

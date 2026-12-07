@@ -77,17 +77,14 @@ async def consume_run(
 
 
 def resolve_child_backend(
-    loop: AgentLoop, model: object, *, pinned_context: Any = None
+    loop: AgentLoop, model: str, *, pinned_context: Any = None
 ) -> tuple[CompletionBackend | None, str | ChildControlError | None]:
     """Resolve a distinct backend owner, or refuse before construction."""
     provider = None
-    if model is None:
+    if model == getattr(loop.backend, "model", None):
         if not is_owned_completion_backend(loop.backend):
             return loop.backend, None
-        model = loop.backend.model
         provider = loop.backend.provider
-    if type(model) is not str or not model.strip():
-        return None, "agent error: model must be a nonempty string"
     if provider is None:
         try:
             provider = provider_for_model(model)

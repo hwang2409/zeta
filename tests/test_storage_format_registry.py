@@ -18,6 +18,7 @@ import pytest
 
 from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
+from zeta.acp.config import load_acp_config
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
 from zeta.attention_records import AttentionRecord
@@ -224,7 +225,9 @@ def test_every_registry_name_has_one_production_owner() -> None:
     }
 
 
-def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> None:
+def test_strict_production_validators_are_bound_to_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ConversationStore(tmp_path / "session")
 
     def store_entry(entry_type: str) -> Validator:
@@ -234,6 +237,15 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             return True
 
         return validate
+
+    def acp_root(payload: dict[str, object]) -> object:
+        (tmp_path / "acp.json").write_text(json.dumps(payload), encoding="utf-8")
+        with monkeypatch.context() as env:
+            env.setenv("ZETA_HOME", str(tmp_path))
+            return load_acp_config()
+
+    def acp_agent(payload: dict[str, object]) -> object:
+        return acp_root({"agents": {"test-agent": payload}})
 
     def hook_root(payload: dict[str, object]) -> object:
         return _parse_hooks(payload, tmp_path / "hooks.toml")
@@ -567,6 +579,10 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "description": "work", "background": True, "follow_up": True, "explicit_finish": False,
         "account_pins": "selected", "selected_accounts": {},
     }
+    external = {
+        "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None,
+        "harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work",
+    }
     recovered = {
         "kind": "child_recovered", "origin": "notification", "logical_id": "child-recovered:root:1:1",
         "child_instance_id": "root:1", "episode": 1, "child_session_path": "/tmp/agents/1",
@@ -579,6 +595,13 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
     cases = [
+        ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
+        ShapeCase(
+            "acp_agent_config",
+            acp_agent,
+            {"command": "agent", "args": [], "enabled": True},
+            frozenset({"command", "args"}),
+        ),
         ShapeCase(
             "oauth.google",
             GoogleAccountState.from_mapping,
@@ -596,6 +619,7 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
+        ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),

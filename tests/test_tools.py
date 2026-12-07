@@ -27,7 +27,10 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import build_agent_receipt, receipt_message_size
-from zeta.core.process_env import CREDENTIAL_ENV_NAMES, subprocess_env
+from zeta.core.process_env import (
+    CREDENTIAL_ENV_NAMES,
+    subprocess_env,
+)
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MessageOrigin,
@@ -3078,6 +3081,24 @@ async def test_session_host_commands_reach_approved_cwd_bash_spawn(
         assert result["structuredContent"]["stdout"] == "approved-pass"
     finally:
         await registry.close()
+
+
+def test_external_environment_does_not_read_denied_names(monkeypatch):
+    from zeta.core import process_env
+
+    denied = {"LC_SECRET", "LC_API_TOKEN", "LC_SIGNING_KEY", "SSH_AUTH_SOCK", "ZETA_HOME"}
+
+    class Sentinel(dict):
+        def __getitem__(self, name):
+            assert name not in denied, f"read denied value: {name}"
+            return super().__getitem__(name)
+
+    keep = {"PATH": "/usr/bin:/bin", "LC_CTYPE": "C", "HOME": "/users/fake"}
+    environ = Sentinel(keep | dict.fromkeys(denied | {"LC_NONSTANDARD", "UNRELATED"}, "sentinel"))
+    monkeypatch.setattr(process_env, "os", type("Env", (), {"environ": environ}))
+    # test-contract: seam simulate an accidentally widened allowlist
+    monkeypatch.setattr(process_env, "_EXTERNAL_ENV_NAMES", process_env._EXTERNAL_ENV_NAMES | denied)
+    assert process_env.external_subprocess_env() == keep
 
 
 def test_subprocess_env_passthrough_matches_exact_names(

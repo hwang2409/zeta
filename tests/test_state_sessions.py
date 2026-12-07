@@ -56,7 +56,7 @@ async def seed(home, cwd, case):
                 ToolCall(f"call-{run_id}", "agent", {}), child_session_path=str(child.session_dir),
                 child_instance_id=run_id, description=MARKER, background=background,
             )
-            child.start_agent_lifecycle(handle=run_id, started_at=START, depth=2 if i else 1,
+            child.start_agent_lifecycle(model="offline", handle=run_id, started_at=START, depth=2 if i else 1,
                                         agent_type="general", description=MARKER)
             if i == 0 and case == "finished_background_agent":
                 child.finish_agent_lifecycle("completed", final_result=MARKER, finished_at=START)

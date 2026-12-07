@@ -3003,7 +3003,7 @@ def test_logout_refuses_account_pinned_by_live_child(tmp_path: Path) -> None:
     child = ConversationStore(opened.store.session_dir / "agents", session_id="1")
     child.activate_runtime_lease()
     child.start_agent_lifecycle(
-        handle=f"{opened.metadata.session_id}:1",
+        model="offline", handle=f"{opened.metadata.session_id}:1",
         started_at="2026-01-01T00:00:00Z",
         depth=1,
         agent_type="worker",
@@ -3048,7 +3048,7 @@ def test_logout_cannot_race_live_child_pin_publication(
         try:
             with store.pin_guard({"codex": account}):
                 child.start_agent_lifecycle(
-                    handle=f"{opened.metadata.session_id}:1",
+                    model="offline", handle=f"{opened.metadata.session_id}:1",
                     started_at="2026-01-01T00:00:00Z",
                     depth=1,
                     agent_type="worker",

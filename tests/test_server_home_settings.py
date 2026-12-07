@@ -106,13 +106,16 @@ async def test_observers_read_but_never_update_home_settings(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_controller_update_checks_revision_and_lists_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_controller_update_checks_revision_and_lists_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _otel(tmp_path, monkeypatch, _SDK_STUBS)
     settings = tmp_path / "home" / "settings.toml"
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
         controller, hello = await _client(contract)
         created = await controller.request("new", "new_session", {"provider": "codex"})
+        assert "result" in created, created
         session_id = created["result"]["session"]["session_id"]
         got = await controller.request("get", "home_settings_get")
         invalid = [

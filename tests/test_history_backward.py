@@ -311,7 +311,7 @@ async def test_real_socket_validatorless_history_retries_concurrent_append(
                 _storage_lease=store._storage_lease,
             )
             child.start_agent_lifecycle(
-                handle=f"{session_id}:1",
+                model="offline", handle=f"{session_id}:1",
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=1,
                 agent_type="worker",

@@ -54,11 +54,12 @@ async def child_run_spawn(client, request_id, params, controller):
     from ....agent.runner import spawn_child
     from ...protocol import ErrorDescriptor, invalid_resource_params, resource_error
 
-    require_params(params, "session_id", "agent_type", "task", optional=("cwd", "background"))
+    require_params(params, "session_id", "agent_type", "task", optional=("cwd", "background", "model"))
     loop = _active(controller.runtime, params)
     agent_type = _string(params, "agent_type", 256)
     task = _string(params, "task", 64 * 1024)
     cwd = _string(params, "cwd", 4096) if "cwd" in params else None
+    model = _string(params, "model", 256) if "model" in params else None
     if params.get("background", True) is not True:
         raise invalid_resource_params()
     control = controller.control
@@ -68,7 +69,7 @@ async def child_run_spawn(client, request_id, params, controller):
     if control.state_change_busy():
         raise resource_error(ErrorDescriptor.OPERATION_BUSY)
     try:
-        run_id = await spawn_child(loop, agent_type=agent_type, task=task, cwd=cwd)
+        run_id = await spawn_child(loop, agent_type=agent_type, task=task, cwd=cwd, model=model)
     except ChildControlError as exc:
         raise _owner_error(exc.code, detail=exc.detail) from None
     return {"data": {"accepted": True, "run_id": run_id}}

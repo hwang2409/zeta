@@ -15,6 +15,7 @@ from rich.console import Console
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.test_agent import (
@@ -784,7 +785,7 @@ def test_empty_turn_nudge_is_not_labeled_user() -> None:
 
 
 def test_agent_completion_notification_is_not_labeled_user(tmp_path: Path) -> None:
-    entry = ConversationStore(tmp_path).append_agent_notification(
+    entry = seed_completion(ConversationStore(tmp_path),
         "child",
         child_session_path="/tmp/child",
         description="review",

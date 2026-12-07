@@ -19,6 +19,12 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_child_question,
+    seed_completion,
+)
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -449,10 +455,10 @@ async def _background(
 
 
 NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
-    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: store.append_agent_notification(
+    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: seed_completion(store,
         "child-done", child_session_path="/tmp/child", description="child", status="completed", text="done"
     ),
-    EventDescriptor.CHILD_IDLE: lambda store: store.append_child_idle_notification(
+    EventDescriptor.CHILD_IDLE: lambda store: seed_child_idle(store,
         "child-idle", child_session_path="/tmp/child", description="child", text="idle"
     ),
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
@@ -461,11 +467,11 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.PROJECT_INBOX_NOTIFICATION: lambda store: store.append_inbox_notification_if_absent(
         "project-1", ["message-1"]
     ),
-    EventDescriptor.CHILD_QUESTION: lambda store: store.append_child_question(
+    EventDescriptor.CHILD_QUESTION: lambda store: seed_child_question(store,
         child_instance_id="child-q", question_id="question-1", question="which?"
     ),
     EventDescriptor.CHILD_QUESTION_WITHDRAWN: lambda store: (
-        store.append_child_question(
+        seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
         ),
         store.close_child_questions("child-w", reason="finished"),
@@ -478,11 +484,10 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
         if event in {EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED}:
             # Recovery publishes immediately, not as part of the next model turn.
             store = serve.store
-            notice, _ = store.append_child_recovered(
-                f"{store.session_id}:1", 1, path="/tmp/child", description="child",
-                suspension={"code": "server_error", "text": "suspended: provider unavailable"}
-                if event is EventDescriptor.CHILD_SUSPENDED else None
-            )
+            kind = "child_suspended" if event is EventDescriptor.CHILD_SUSPENDED else "child_recovered"
+            data = {**notification_payloads()[kind], "child_instance_id": f"{store.session_id}:1",
+                    "logical_id": f"{kind.replace('_', '-')}:{store.session_id}:1:1"}
+            notice, _ = store.append_child_recovered(data)
             await serve.server.controllers.attached().control._event(
                 StreamEvent(StreamEventType.AGENT_NOTIFICATION,
                             data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq),

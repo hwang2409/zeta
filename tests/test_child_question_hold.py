@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -16,10 +18,11 @@ from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import TextContent, ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.server.event_contract import notification_payload, notification_wire_event
 from zeta.skills import SkillCatalog
+from zeta.tui.render import render_event
 
 
 def _loop(store, monkeypatch, turns, *, limit=None):
@@ -123,6 +126,12 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
             if not restart:
                 assert notification_wire_event(card.data["kind"], "1.2").value == "child_question"
                 assert f'"Re {card.data["question_id"]}: "' in notification_payload(card.data)["text"]
+                output = StringIO()
+                Console(file=output, width=120, color_system=None).print(render_event(StreamEvent(
+                    StreamEventType.AGENT_NOTIFICATION, data=card.data,
+                )))
+                assert f":{run_id.rsplit(':', 1)[-1]} · pending" in output.getvalue()
+                assert "harness" not in card.data
                 assert len(loop.backend.calls) == 1, "refused finish must not dispatch again before the answer"
                 assert await _answer(loop, run_id, card) is None
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")

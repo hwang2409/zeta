@@ -19,7 +19,7 @@ from websockets.asyncio.client import connect
 import zeta.agent.pending_delivery as pending_delivery_module
 from tests.support import server_client
 from tests.support.branch_reads import branch_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import _buffer, approve_and_collect_grant, read
@@ -51,7 +51,7 @@ FEATURES = ["session_grants"]
 PRECEDENCE = ["deny", "ask", "allow", "default"]
 
 
-class _DelegatedBackend:
+class _DelegatedBackend(OfflineBackend):
     def __init__(self) -> None:
         self.child_one_ready = asyncio.Event()
         self.release_child_one = asyncio.Event()
