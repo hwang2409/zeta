@@ -138,7 +138,8 @@ def select_choice(request_id, result, enabled, *, grouped=False):
 
 def run():
     signal.alarm(25)
-    if SCENARIO in {"utf8", "json", "batch", "envelope", "id", "permission_schema"}:
+    # zeta sends SIGTERM right after its error reply; outlive it long enough to journal that reply.
+    if SCENARIO in {"utf8", "json", "batch", "envelope", "id", "permission_schema", "controls-unknown"}:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     record(pid=os.getpid(), cwd=os.getcwd(), sid=SID, scrubbed="ZETA_HOME" not in os.environ)
     init = request("initialize")
