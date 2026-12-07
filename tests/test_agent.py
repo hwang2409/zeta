@@ -20697,7 +20697,7 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
         pending = asyncio.create_task(registry.execute(call))
         # wait_for: await_or_fail uses the patched asyncio.wait.
         await asyncio.wait_for(wait_started.wait(), 10)
-        assert confirm_timeouts == [background_owner._AGENT_CANCEL_CONFIRM_TIMEOUT]
+        assert confirm_timeouts == [background_owner.AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS]
         wait_gate.set()
         unconfirmed = await asyncio.wait_for(pending, 10)
         assert unconfirmed["isError"] is True
@@ -20720,7 +20720,7 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
         Console(file=output, width=120, color_system=None).print(rendered)
         assert (
             "agent cancellation not confirmed within "
-            f"{background_owner._AGENT_CANCEL_CONFIRM_TIMEOUT:g} seconds; "
+            f"{background_owner.AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS:g} seconds; "
             "it may still complete: root:1"
             in output.getvalue()
         )
@@ -21308,7 +21308,7 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
     if confirm_deadline is not None:
         # test-contract: seam a short confirm wait keeps the held-lock row fast
         monkeypatch.setattr(
-            background_owner, "_AGENT_CANCEL_CONFIRM_TIMEOUT", confirm_deadline
+            background_owner, "AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS", confirm_deadline
         )
     transition_idle = run_consumer_module._transition_idle
 
@@ -21341,18 +21341,22 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
         await asyncio.wait_for(
             asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
         )
-        if reported == "cancellation_confirmed":
-            # test-contract: latency the child's store lock stays held past the old 1.0 s confirm wait
-            release = asyncio.get_running_loop().call_later(
-                1.25, fcntl.flock, lock_fd, fcntl.LOCK_UN
-            )
+        # The deadline row releases at 2 s, past its 0.2 s confirm wait, so a lost
+        # confirm timeout fails an assertion instead of hanging.
+        release_after = 1.25 if reported == "cancellation_confirmed" else 2.0
+        # test-contract: latency the child's store lock stays held past the confirm wait
+        release = asyncio.get_running_loop().call_later(
+            release_after,
+            fcntl.flock,
+            lock_fd,
+            fcntl.LOCK_UN,
+        )
         canceled = await loop.tool_registry.execute(
             ToolCall("cancel-while-locked", "agent_cancel", {"handle": child_handle})
         )
         assert canceled["structuredContent"]["status"] == reported, canceled["content"]
         if reported == "cancellation_unconfirmed":
             assert "may still complete" in canceled["content"][0]["text"]
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
         await asyncio.wait_for(loop._background_owner.wait(), 10)
         status = await loop.tool_registry.execute(
             ToolCall("canceled-status", "agent_status", {"handle": child_handle})

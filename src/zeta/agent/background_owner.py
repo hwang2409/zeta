@@ -17,7 +17,7 @@ from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
 
 # The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
-_AGENT_CANCEL_CONFIRM_TIMEOUT = 10.0
+AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
 _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT = 5.0
 
 
@@ -183,7 +183,7 @@ class BackgroundAgentOwner:
             return CancellationOutcome("confirmed")
         done, pending = await asyncio.wait(
             [confirmation.task for confirmation in confirmations],
-            timeout=_AGENT_CANCEL_CONFIRM_TIMEOUT,
+            timeout=AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS,
         )
         by_task = {confirmation.task: confirmation for confirmation in confirmations}
         error: str | None = None

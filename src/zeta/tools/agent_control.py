@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from ..agent import background_owner
 from .registry import AbortSignal, ToolExecutionContext, ToolRegistry, text_block
 
 
@@ -36,13 +37,16 @@ def _not_own_child(registry: ToolRegistry, handle: str) -> str:
     return "unknown child handle"
 
 
+def _seconds(value: float) -> str:
+    return f"{value:g} second{'' if value == 1 else 's'}"
+
+
 async def agent_cancel(
     registry: ToolRegistry, arguments: dict[str, Any], abort_signal: AbortSignal,
     stream_publisher: object = None,
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
     del stream_publisher, execution_context
-    from ..agent import background_owner
     from .agent import _agent_error, _bounded_agent_result
 
     max_bytes = registry.max_output_chars
@@ -73,7 +77,7 @@ async def agent_cancel(
             "confirmed": "agent cancellation confirmed: ",
             "unconfirmed": (
                 "agent cancellation not confirmed within "
-                f"{background_owner._AGENT_CANCEL_CONFIRM_TIMEOUT:g} seconds; "
+                f"{_seconds(background_owner.AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS)}; "
                 "it may still complete: "
             ),
             "failed": "agent cancellation failed: ",
