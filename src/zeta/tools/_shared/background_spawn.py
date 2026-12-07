@@ -26,14 +26,11 @@ async def _terminate_processes(
     term_grace: float,
     *,
     finish: Callable[[Awaitable[Any]], Awaitable[Any]] | None = None,
-    after_signal: Callable[[], None] | None = None,
 ) -> None:
     """Stop owned shells; process-table entries are never signal targets."""
     if not processes:
         return
     stops = asyncio.gather(*(process.stop(term_grace) for process in processes))
-    if after_signal is not None:
-        after_signal()
     await (finish(stops) if finish is not None else stops)
 
 
