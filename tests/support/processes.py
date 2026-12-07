@@ -279,6 +279,26 @@ def reap_process(
     return process.exitcode
 
 
+# A spawned child imports zeta before it runs; on slow macOS runners that alone
+# has taken more than 10 s (ZETA-172). 30 s matches ChildHandshake and #2061.
+SPAWN_DEADLINE_SECONDS = 30.0
+
+
+def join_spawned(
+    process: Process, *, what: str, timeout: float = SPAWN_DEADLINE_SECONDS
+) -> int | None:
+    """Wait for a spawned child to finish; on timeout, reap it and fail with the phase."""
+    process.join(timeout)
+    if process.is_alive():
+        process.terminate()
+        exitcode = reap_process(process, timeout=10)
+        raise AssertionError(
+            f"{what}: spawned child still running after {timeout}s; "
+            f"stopped with exit code {exitcode} (its stderr is in the captured output)"
+        )
+    return process.exitcode
+
+
 def _close_owned_process(process: Process) -> None:
     try:
         process.close()

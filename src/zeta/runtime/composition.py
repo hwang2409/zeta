@@ -226,6 +226,7 @@ def compose_runtime(
             )
         policy = ApprovalPolicy(
             store=opened.store,
+            sessions_dir=manager.sessions_dir,
             default=default,
             persistent_grants_allowed=not config.enforce_approvals,
             always_allow=config.approval_allow,
