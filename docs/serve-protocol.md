@@ -1918,14 +1918,22 @@ server executes the pending tool through the existing loop seam.
 ```
 
 Approval decisions are acknowledged only after their durable row is confirmed.
-If the write fails and an authoritative read finds no terminal row, the server
-fails closed: it returns `-32000`, emits one `server_error`, and cancels the
-affected turn. Cancellation makes one final durable abort attempt. Whether that
-attempt succeeds or fails, the server emits one terminal `approval_end` and
-removes the live approval record. If terminal persistence still fails, the
-loaded session remains unhealthy and rejects later mutations with `-32000`. If
-an authoritative read finds that the requested decision was durable despite
-the write error, the server completes it once as a normal success.
+A decision whose request ends with another durable outcome has no effect and
+returns `-32006`; the server emits one terminal `approval_end` with
+`decision: "abort"` and its reason, and the tool does not run. This covers a
+competing abort that is durable first (turn cancel, controller disconnect,
+grace expiry, shutdown, delegated child cleanup) and a failed decision write
+after which the server's fail-closed abort of the request is durable; the
+session stays healthy. If the decision write and that abort write both fail
+and an authoritative read finds no terminal row, the server returns `-32000`,
+emits one `server_error`, and cancels the affected turn. Cancellation makes
+one final durable abort attempt. Whether that attempt succeeds or fails, the
+server emits one terminal `approval_end` and removes the live approval record.
+If terminal persistence still fails, the loaded session remains unhealthy and
+rejects later mutations with `-32000`. If an authoritative read finds that the
+requested decision was durable despite the write error, the server completes
+it once as a normal success. A result's `decision` is always the method's own
+`"approve"` or `"deny"`.
 
 A decision for a request that the server is already aborting (for example, a
 request recovered after a restart while the session closes) returns `-32006`.
