@@ -836,6 +836,7 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
+            provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
         )()
 
     async def release_setup_store() -> None:

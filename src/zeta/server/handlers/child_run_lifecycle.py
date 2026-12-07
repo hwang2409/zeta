@@ -9,6 +9,7 @@ from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import (
     child_run_path,
     project_child_run_row,
+    provider_switch_field,
     read_child_lifecycle,
     run_row_identity,
 )
@@ -53,6 +54,7 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
             "last_progress_at": entry.data.get("started_at"),
             "finished_at": None,
             "elapsed": 0.0,
+            **provider_switch_field(record),
         },
         session_id=session_id,
         parent_run_id=parent_run_id,
