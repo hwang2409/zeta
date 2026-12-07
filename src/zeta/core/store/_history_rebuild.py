@@ -7,6 +7,7 @@ import asyncio
 import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
@@ -84,13 +85,16 @@ def history_index_ready(store: ConversationStore) -> bool:
             writer = store._new_persistent_durable_writer()
             try:
                 with writer._append_lock():
-                    if index.catch_up_validated(
-                        store._history_index_facts(),
-                        store._resident_rows.lazy_branch(),
-                    ):
-                        return True
+                    facts = store._history_index_facts()
+                    generation = index.generation
+                    branch = store._resident_rows.lazy_branch()
             finally:
                 writer.close()
+            # The catch-up runs after the lock, like a commit's derived update.
+            # A raced append (None) is retried by the next read, not rebuilt.
+            caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
+            if caught_up is not False:
+                return bool(caught_up)
         if store._history_rebuild_open:
             store._history_rebuild = threading.Thread(
                 target=_run,
@@ -254,7 +258,7 @@ class HistoryPageStoreMixin:
 
     def _apply_history_index_entries(
         self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
-        leave_stale_on_loop: bool = False, rebuild_unavailable: bool = True,
+        rebuild_unavailable: bool = True,
     ) -> None:
         if self._history_index is None or not entries:
             return
@@ -263,15 +267,14 @@ class HistoryPageStoreMixin:
         except RuntimeError:
             pass
         else:
-            if not leave_stale_on_loop:
-                self._history_index._mark_unavailable()
+            self._history_index._mark_unavailable()
             return
         digest = self._entry_prefix_digest
         for entry in entries:
             digest = self._next_entry_prefix_digest(
                 digest, encode_json(entry.to_dict()) + b"\n"
             )
-        # Facts and the branch are taken now, while the caller holds the append
+        # Facts, generation and the pinned branch are taken under the append
         # lock; the sidecar and status writes run after it is released.
         index = self._history_index
         before = self._history_index_facts()
@@ -285,39 +288,22 @@ class HistoryPageStoreMixin:
         }
         resident = self._resident_rows
         rows, count = resident.rows, len(resident.rows)
-        branch = resident.lazy_branch(entries)
-
-        def update() -> None:
-            # Every in-process writer of this session shares ``index`` and only
-            # the execution owner's process appends, so holding its lock while
-            # the log still ends at this commit orders updates: once a later
-            # append exists, this stale update never writes after it.
-            try:
-                with index._lock:
-                    log = os.stat(
-                        "conversation.jsonl", dir_fd=self.directory_fd, follow_symlinks=False
-                    )
-                    if (log.st_dev, log.st_ino, log.st_size) != (
-                        facts["st_dev"], facts["st_ino"], facts["byte_boundary"]
-                    ):
-                        # The later append's update catches up these rows too.
-                        index._mark_unavailable()
-                        return
-                    if not index.available and rebuild_unavailable:
-                        # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
-                        if index.catch_up_validated(facts, branch):
-                            return
-                        refs = tuple(rows[:count])
-                        index.sync_validated(before, refs, lambda: resident.stream_validated_rows(refs))
-                    index.apply_committed(facts, entries)
-            except Exception:  # noqa: BLE001 -- derived state cannot fail authority
-                index._mark_unavailable()
-
-        local = self._installed_callback_local
-        if getattr(local, "flock_held", False):
-            local.derived_after_unlock = [*getattr(local, "derived_after_unlock", ()), update]
-        else:
-            update()
+        update = partial(
+            index.update_after_unlock,
+            self.directory_fd,
+            facts,
+            index.generation,
+            resident.lazy_branch(entries),
+            entries,
+            catch_up=rebuild_unavailable,
+            # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
+            rebuild=(
+                (before, lambda: tuple(rows[:count]), resident.stream_validated_rows)
+                if rebuild_unavailable
+                else None
+            ),
+        )
+        self._after_append_unlock(update)
 
     @property
     def repair_generation(self: ConversationStore) -> str | None:

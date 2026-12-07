@@ -321,3 +321,102 @@ def test_slow_derived_history_update_does_not_hold_the_append_lock(
         stored = history_status.stored_facts(connection)
         assert stored is not None and stored["prefix_digest"] == outcome["digest"]
         assert history_status.load(connection) == outcome["projection"]
+
+
+def _gated_update_after_unlock(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the deferred update of the commit that carries ``text`` before it runs."""
+    entered, release = threading.Event(), threading.Event()
+    original = HistoryIndex.update_after_unlock
+
+    def gated(index: HistoryIndex, *args: object, **kwargs: object) -> object:
+        if text in repr(args):
+            entered.set()
+            assert release.wait(10), "update gate was never released"
+        return original(index, *args, **kwargs)
+
+    # test-contract: seam gate one commit's deferred derived update
+    monkeypatch.setattr(HistoryIndex, "update_after_unlock", gated)
+    return entered, release
+
+
+def test_stale_deferred_update_never_rewinds_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit that lands between an update's commit and its run wins."""
+    first = ConversationStore(tmp_path, session_id="s")
+    first.append_message(_user("one"))
+    entered, release = _gated_update_after_unlock(monkeypatch, "slow index")
+    failure: list[BaseException] = []
+
+    def slow() -> None:
+        try:
+            first.append_message(_user("slow index"))
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failure.append(exc)
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    second = None
+    try:
+        assert entered.wait(10), "the deferred update never started"
+        second = ConversationStore(tmp_path, session_id="s", _must_exist=True)
+        second.append_message(_user("later"))
+        assert second._history_index.available
+        digest = second._entry_prefix_digest.hex()
+    finally:
+        release.set()
+        thread.join(10)
+        if second is not None:
+            second.close()
+        first.close()
+    assert not thread.is_alive() and not failure, failure
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == 3
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == digest, (
+            "a stale deferred update rewound the sidecar"
+        )
+
+
+def test_mark_during_deferred_update_keeps_the_index_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop append's lock-free mark during an update is never overwritten."""
+    store = ConversationStore(tmp_path, session_id="s")
+    store.append_message(_user("one"))
+    entered, release = threading.Event(), threading.Event()
+    update = history_status.update
+
+    def gated(connection: sqlite3.Connection, current: object, entries: object) -> object:
+        entries = tuple(entries)  # type: ignore[arg-type]
+        if "slow index" in repr(entries):
+            entered.set()
+            assert release.wait(10), "derived update gate was never released"
+        return update(connection, current, entries)
+
+    # test-contract: seam gate the derived status update of one commit
+    monkeypatch.setattr(history_status, "update", gated)
+    failure: list[BaseException] = []
+
+    def slow() -> None:
+        try:
+            store.append_message(_user("slow index"))
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failure.append(exc)
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    try:
+        assert entered.wait(10), "the derived update never started"
+        # What an on-loop append does: mark without the index lock.
+        store._history_index._mark_unavailable()
+    finally:
+        release.set()
+        thread.join(10)
+    try:
+        assert not thread.is_alive() and not failure, failure
+        assert not store._history_index.available, "a raced update left stale facts available"
+    finally:
+        store.close()

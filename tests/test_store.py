@@ -456,7 +456,8 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         called = True
         raise AssertionError("sqlite ran on the event-loop thread")
 
-    monkeypatch.setattr(index, "apply_committed", reject_loop_sqlite)
+    # test-contract: seam the one sidecar write must never run on the loop thread
+    monkeypatch.setattr(index, "_apply_unlocked", reject_loop_sqlite)
     index._available = True
     try:
         store.append_many([("warning", {"message": "committed"})])
@@ -801,7 +802,8 @@ def test_history_index_failure_never_turns_a_committed_append_into_failure(
     def fail_after_transcript(*args: object, **kwargs: object) -> None:
         raise RuntimeError("forced derived index failure")
 
-    monkeypatch.setattr(index, "apply_committed", fail_after_transcript)
+    # test-contract: seam force the derived sidecar write to fail after the row is durable
+    monkeypatch.setattr(index, "_apply_unlocked", fail_after_transcript)
     try:
         committed = store.append_many([("warning", {"message": "committed"})])
         assert len(committed) == 1
