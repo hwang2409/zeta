@@ -86,6 +86,10 @@ def _event(params: Mapping[str, object]) -> StreamEvent | None:
         value["delta"] = params["output"]
     if not isinstance(value.get("data", {}), dict):
         return None
+    if kind is StreamEventType.TOOL_APPROVAL_START:
+        # approval_request names its owning child beside data, not inside it
+        owner = {key: params[key] for key in ("agent_instance_id", "harness") if isinstance(params.get(key), str)}
+        value["data"] = {**value.get("data", {}), **owner}
     try:
         return StreamEvent.from_dict({**value, "type": kind.value})
     except (KeyError, TypeError, ValueError):

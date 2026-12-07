@@ -1684,20 +1684,20 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     if obs.source is not Source.TUI or not isinstance(obs.value, str):
         return False
     running = state == "running"
-    user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines()]
+    user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines() if line.strip()]
     title = re.escape(f"{_AGY_PRESET} · {child.description}")
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
-        header = rf"{title} \(agy\) · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
+        header = rf"{title} \(agy\) · {seconds} · [0-9]+ turns? · depth 1 · {_AGY_MODEL} · running"
         body = [_AGY_STEP, _AGY_PROGRESS, *user]
     else:
         _, separator, leaf = run_id.partition(":")
         if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
             return False
         short = f":{leaf}"
-        header = rf"{title} {short} \(agy\) · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
+        header = rf"{title} {short} \(agy\) · {state} · [0-9]+ turns? · {seconds} · [0-9]+ tool calls? · {_AGY_MODEL}"
         # The completed card shows the text production persisted, split as the card renderer splits it.
-        body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() or [""])]
+        body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() if line.strip())]
                 if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
     for title_line, *tail in _cards(obs.value):
         tail = [_AGY_PROGRESS if re.fullmatch(r"last progress .+ ago", line) else line for line in tail]

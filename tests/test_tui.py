@@ -6032,7 +6032,7 @@ def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_p
     assert "last progress unknown" in rendered[1]
 
 
-def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
+def test_agent_running_card_counts_turns_used_like_its_receipt() -> None:
     call = ToolCall(
         "agent-running",
         "agent",
@@ -6044,9 +6044,19 @@ def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
         'task research: turn 3: tool: read {"path":"README.md"}',
         elapsed_seconds=4.2,
     )
+    # The same child canceled during turn 3 has used two turns.
+    receipt = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, "canceled", is_canceled=True,
+            structured_content={"turns_used": 2, "status": "canceled", "child_session_path": ""},
+        ),
+    ))
 
     plain = renderable_plain(rendered)
-    assert "task research · 4.2s · 3 turns" in plain
+    assert "task research · 4.2s · 2 turns" in plain
+    assert "canceled · 2 turns" in renderable_plain(receipt)
     assert "tool: read" in plain
     assert "README.md" in plain
 
@@ -6878,7 +6888,7 @@ def test_running_agent_card_can_expand_and_read_live_tail(tmp_path: Path) -> Non
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "live tail" in rendered
-    assert "1 turns" in rendered
+    assert "0 turns" in rendered
 
 
 def test_background_agent_card_stores_path_at_start_and_expands(
@@ -7041,7 +7051,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     )
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "completed · 1 turns · 0.1s" in Text.from_ansi(transcript.render(120)).plain
+    assert "completed · 1 turn · 0.1s" in Text.from_ansi(transcript.render(120)).plain
     assert transcript.toggle_latest_agent()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered

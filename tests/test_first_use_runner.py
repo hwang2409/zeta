@@ -1015,12 +1015,12 @@ def agy_history(child, *, completed=False):
 
 def agy_card(child, state):
     description = f"{runner._AGY_PRESET} · {child.description}"
-    user = ["user: Run the one-shot offline task.", "user:", f"user: {child.task}"]
+    user = ["user: Run the one-shot offline task.", f"user: {child.task}"]
     if state == "running":
         lines = [f"{description} (agy) · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",
                  "turn 1: thinking", "last progress 0s ago", *user]
     elif state == "completed":
-        lines = [f"{description} :1 (agy) · completed · 1 turns · 0.2s · 1 tool calls · gemini-4-neon-high",
+        lines = [f"{description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high",
                  *user, "assistant: offline agy result"]
     else:
         lines = [f"{description} :2 (agy) · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",

@@ -29,6 +29,7 @@ from ...remote.discovery import (
 )
 from ...remote.wire import SERVER_CLOSED, RemoteWireError
 from .. import theme
+from ..cards.approval_card import approval_child_identity
 from ..cards.base import arguments, command, readable_argument, safe_text, truncate
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
@@ -169,6 +170,11 @@ def _approval_row(event: StreamEvent) -> Text:
         shell = command(call.arguments)
         detail = arguments(call.arguments) if shell is None else truncate(readable_argument(shell), 140)
         target = f" · {call.name} {detail}"
+    child = event.data.get("agent_instance_id")
+    if isinstance(child, str):
+        harness = event.data.get("harness")
+        identity = approval_child_identity(child, harness if isinstance(harness, str) else None)
+        target = f" · {truncate(identity, 120)}{target}"
     if event.type is StreamEventType.TOOL_APPROVAL_START:
         return safe_text(f"approval pending on host{target}", style=theme.DIM)
     outcome = _APPROVAL_OUTCOMES.get(str(event.data.get("decision")), "closed")
