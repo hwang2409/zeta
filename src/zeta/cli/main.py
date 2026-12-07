@@ -1041,7 +1041,7 @@ def _run_tui_lifecycle_captured(
                 if _has_console_message(exc):
                     raise
                 from ..tui.loop_errors import log_tui_crash
-                _tui_print(f"zeta: crashed; details in {log_tui_crash(exc)}")
+                _tui_print(f"zeta: crashed; details in {log_tui_crash(exc, run_app.loop.store.session_id)}")
                 _print_exit_hint(app)
                 exit_status = 1
                 break
