@@ -76,7 +76,8 @@ REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
 RECEIPT_STATES = ("merging", "verifying", "green", "red")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
-# Python 3.12 runs on main pushes only (ZETA-70), so it is not required, but a red one is the merging lane's.
+# Main-push-only aggregate (ci-py312.yml): the Python 3.12 shards (ZETA-70) and the main-only quarantine job.
+# Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600

@@ -50,12 +50,24 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
+      # pytest exits 0 when every selected test skips, so the step also fails
+      # on any skip or on fewer than EXPECTED_TESTS run (ZETA-247).
       - name: Run the quarantined tests
         env:
           RUN_MAIN_ONLY_TESTS: "1"
-        run: >-
-          uv run --python 3.14 --frozen --extra otel --extra code pytest -q
-          "tests/test_tui_root_navigation.py" -k "overlay_opener and startup"
+          EXPECTED_TESTS: "47"
+        run: |
+          uv run --python 3.14 --frozen --extra otel --extra code pytest -q -rs \
+            "tests/test_tui_root_navigation.py" -k "overlay_opener and startup" \
+            --junitxml=quarantine.xml
+          python3 -c '
+          import os, sys, xml.etree.ElementTree as ET
+          s = ET.parse("quarantine.xml").getroot().find("testsuite").attrib
+          ran, skipped = int(s["tests"]), int(s["skipped"])
+          expected = int(os.environ["EXPECTED_TESTS"])
+          print(f"quarantine: {ran} collected, {skipped} skipped, {expected} expected")
+          sys.exit(skipped > 0 or ran < expected)
+          '
 
   ubuntu-py312:
     name: pytest (ubuntu-latest)
