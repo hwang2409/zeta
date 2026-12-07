@@ -1117,8 +1117,11 @@ OPENER_CASES = [
         phase,
         burst,
         id=f"{opener.id}-{phase}-{burst}",
-        marks=pytest.mark.skip(
-            reason="ZETA-133: reader not registered while startup is held; quarantined until root fix"
+        # Main pushes run these in ci-py312.yml (job zeta133-startup); PRs skip them.
+        # Not ZETA_-prefixed: the test home guard strips ZETA_* before collection.
+        marks=pytest.mark.skipif(
+            os.environ.get("RUN_MAIN_ONLY_TESTS") != "1",
+            reason="ZETA-133: reader not registered while startup is held; quarantined until root fix",
         )
         if phase == "startup"
         else (),

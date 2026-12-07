@@ -17,8 +17,9 @@ open file: a killed process frees it, and nothing takes over a live holder.
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
-main's required checks, `pytest (macos-latest)`, and the main-only Python 3.12
-check `pytest (ubuntu-latest)` finish on that commit.
+main's required checks, `pytest (macos-latest)`, and the main-only check
+`pytest (ubuntu-latest)` (Python 3.12 shards plus the ZETA-133 startup params)
+finish on that commit.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
