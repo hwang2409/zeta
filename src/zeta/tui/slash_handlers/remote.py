@@ -13,7 +13,7 @@ from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 
-from ...protocol.types import StreamEvent, StreamEventType, ToolCall
+from ...protocol.types import MessageRole, StreamEvent, StreamEventType, ToolCall, assistant_text
 from ...remote.client import RemoteSessionClient
 from ...remote.discovery import (
     RemoteSession,
@@ -25,6 +25,7 @@ from ...remote.wire import SERVER_CLOSED, RemoteWireError
 from .. import theme
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
+from ..render import render_markdown, system_row
 from ..transcript import TranscriptPresenter, TranscriptWidget
 from ..user import displayed_user_text, user_message
 
@@ -69,6 +70,8 @@ class RemoteViewState:
     disconnected: bool = False
     # history tool results name their call by id; keep the calls so the card shows the tool name.
     tool_calls: dict[str, ToolCall] = field(default_factory=dict)
+    # the deltas of the live assistant message being shown
+    live_text: str = ""
 
     @classmethod
     def create(cls, app: Any, host: str, session_id: str, name: str) -> RemoteViewState:
@@ -97,10 +100,19 @@ class RemoteViewState:
     def render(self, event: StreamEvent) -> None:
         if event.type is StreamEventType.MESSAGE_START:
             self.presenter.reset_assistant_message()
+            self.live_text = ""
         elif event.type is StreamEventType.MESSAGE_END:
-            # live text arrives as deltas; the server can send a live assistant_message after the
-            # next message's deltas, so only history rows are rendered from the message itself.
-            if event.data.get("remote_history") and event.message is not None:
+            if event.message is None:
+                return
+            if not event.data.get("remote_history"):
+                # live text arrives as deltas; a late assistant_message can follow the next
+                # message's deltas, so only the message that matches the shown text is finished.
+                text = assistant_text(event.message)
+                if text and text == self.live_text:
+                    self.presenter.finish_assistant_message(render_markdown(text))
+            elif event.message.role is MessageRole.SYSTEM:
+                self.presenter.print_unit(system_row(assistant_text(event.message)))
+            else:
                 render_replayed_message(
                     event.message, presenter=self.presenter,
                     print_user=lambda message: self.presenter.print_user(
@@ -110,13 +122,16 @@ class RemoteViewState:
                 )
         elif event.type is StreamEventType.MESSAGE_UPDATE:
             if event.delta:
+                self.live_text += event.delta
                 self.presenter.append_assistant(event.delta)
         elif event.type in {
             StreamEventType.TOOL_EXECUTION_START,
             StreamEventType.TOOL_EXECUTION_UPDATE,
             StreamEventType.TOOL_EXECUTION_END,
         }:
-            self.presenter.handle_tool_event(event, aborted=False)
+            # child tool events belong to the child's view, as in the local stream.
+            if event.data.get("agent_instance_id") is None:
+                self.presenter.handle_tool_event(event, aborted=False)
         else:
             rendered = self.presenter.render_event(event)
             if rendered is not None:
@@ -149,7 +164,7 @@ class RemoteViewMixin:
         if self._remote_view is None:
             self._print_system(text)
         else:
-            self._remote_view.presenter.print_unit(self._system_row(text))
+            self._remote_view.presenter.print_unit(system_row(text))
 
     @property
     def remote_picker_active(self) -> bool:

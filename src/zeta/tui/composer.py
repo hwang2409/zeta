@@ -66,7 +66,7 @@ from .key_bindings import (
     build_key_bindings,
 )
 from .paste_runtime import StagedImage
-from .render import NotificationDisposition, is_retryable_error, render_event
+from .render import NotificationDisposition, is_retryable_error, render_event, system_row
 from .user import displayed_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
@@ -914,7 +914,7 @@ class SubmissionMixin:
             self._insert_paste_token(output)
         elif isinstance(output, StoredRowEcho):
             # The command stored this row: print an echo, so a reload shows it once.
-            self._print_unit(self._system_row(output))
+            self._print_unit(system_row(output))
         elif output:
             self._print_system(output)
 

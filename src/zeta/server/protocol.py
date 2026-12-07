@@ -11,6 +11,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self
 
+from ..protocol import MAX_FRAME_BYTES
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -632,7 +633,6 @@ if not {item.feature for item in RESOURCE_METHODS} <= set(FEATURES):
     raise RuntimeError("serve resource families must use a declared FeatureDescriptor")
 
 
-MAX_FRAME_BYTES = 1_048_576
 MAX_REQUEST_ID_BYTES = 128
 MAX_NUMERIC_ID_DIGITS = 128
 TOOL_OUTPUT_MAX_BYTES = 8_000

@@ -636,6 +636,10 @@ def project_agent_notification(
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "project_registry_busy":
+        # the same startup notice a local session prints
+        text = event.data.get("text")
+        return Text(text, style=theme.DIM) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -717,6 +721,13 @@ def project_agent_notification(
         style=theme.ERROR if state == "failed" else theme.RECEIPT,
         overflow="ellipsis",
         no_wrap=True,
+    )
+
+
+def system_row(output: str) -> Text:
+    return Text(
+        f"system · {output}",
+        style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
     )
 
 
