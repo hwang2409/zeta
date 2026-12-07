@@ -279,6 +279,8 @@ class ConversationStore(
                     lambda: self._reset_generation,
                 )
                 if _read_only:
+                    # The observer index exists before the load so a current sidecar serves the warm path.
+                    self._initialize_history_index(observer=True)
                     if _transcript_observation is not None:
                         directory = os.fstat(self.directory_fd)
                         if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
@@ -290,7 +292,6 @@ class ConversationStore(
                         self._load()
                     self._load_session_state()
                     self._refresh_repair_generation()
-                    self._initialize_history_index(observer=True)
                 else:
                     self._runtime_lease = self._open_execution_lease(
                         self.directory_fd,
