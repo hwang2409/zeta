@@ -24,12 +24,14 @@ SECTION_LABEL_RE = re.compile(r"^(stdout|stderr|result):\r?$", re.MULTILINE)
 # Receipts carry at most one label of each kind; later label lines stay in the last section.
 MAX_TOOL_SECTIONS = len(SECTION_LABELS)
 OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
-ESC_RE = re.compile(r"\x1b(?:[PX^_].*?\x1b\\|\][^\x07]*(?:\x07|\x1b\\))")
+ESC_RE = re.compile(r"\x1b[PX^_].*?\x1b\\")
 C1_DCS_RE = re.compile(r"\x90.*?(?:\x9c|\x1b\\)", re.DOTALL)
 CSI_UNSUPPORTED_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?!m)[@-~]")
 CSI_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
-# An escape sequence cut off at the end of the value, for example by truncation.
-PARTIAL_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*)?\Z")
+# An escape sequence that a cut left at the end of one line.
+PARTIAL_ESC_RE = re.compile(
+    r"(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*|\x1b)\Z"
+)
 # Every character strip_terminal_controls can change: C0 except tab and newline
 # (includes ESC), and all of C1 (includes CSI, OSC, DCS, ST).
 UNSAFE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x80-\x9f]")
@@ -56,10 +58,11 @@ def readable_argument(value: Any) -> str:
 def arguments(arguments: dict[str, Any]) -> str:
     parts = [f"{key}={readable_argument(arguments[key])}" for key in sorted(arguments)]
     value = " ".join(parts)
-    # Cut before stripping: the strip loop is slow on huge arguments.
-    if len(value) <= 140:
-        return strip_terminal_controls(value)
-    return strip_terminal_controls(value[:137]) + "..."
+    # Cut before stripping (the strip loop is slow on huge arguments), and drop
+    # an escape sequence the cut split before the "..." hides its end.
+    if len(value) > 140:
+        value = PARTIAL_ESC_RE.sub("", value[:137]) + "..."
+    return strip_terminal_controls(value)
 
 
 def command(arguments: dict[str, Any]) -> str | None:
@@ -99,7 +102,7 @@ def strip_terminal_controls(value: str) -> str:
 
     if UNSAFE_CONTROL_RE.search(value) is None:
         return value
-    value = PARTIAL_ESC_RE.sub("", value.replace("\x9b", "\x1b["))
+    value = value.replace("\x9b", "\x1b[")
     value = OSC_RE.sub("", value)
     value = C1_DCS_RE.sub("", value)
     value = ESC_RE.sub("", value)

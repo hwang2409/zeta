@@ -4880,6 +4880,16 @@ def test_markdown_and_tool_headers_drop_non_sgr_terminal_controls() -> None:
     assert "[" not in renderable_plain(cut)
 
 
+def test_markdown_keeps_text_after_unterminated_escape_sequences() -> None:
+    # An unterminated OSC must not hide the paragraphs after it.
+    plain = renderable_plain(render_markdown("see\x1b]0;x\n\nimportant paragraph\n\nmore"))
+    assert "important paragraph" in plain and "more" in plain
+
+    # Many unterminated OSC starts strip in linear time and keep their text.
+    plain = renderable_plain(render_markdown("\x1b]x" * 5_000 + "\n\nthe end"))
+    assert "]x]x]x" in plain and "the end" in plain
+
+
 def test_render_event_error_is_visible() -> None:
     rendered = render_event(
         StreamEvent(
