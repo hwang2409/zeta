@@ -2528,6 +2528,15 @@ background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
 `subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running.
+A subscription hold of a native child also carries `provider_switch`, an object
+with `state` (`switched` or `not_switched`), `reason`, `from_model`,
+`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
+160 characters). `switched` (reason `subscription_limit`) means the child moved
+once to its profile model on the other provider and continues there; `status`
+stays `held` and `to_model` is its model from then on. `not_switched` reasons are
+`target_account_held`, `no_target_account`, `no_fallback_model`,
+`same_provider_headroom`, `already_switched`, `pinned`, and `switch_failed`;
+clients must accept a `state` or `reason` they do not know.
 `task_exit_notification.data.note` contains the task kill cause when
 the server stopped the task. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
