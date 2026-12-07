@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
 from typing import Any
 
 from rich.console import RenderableType
@@ -25,7 +24,6 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.gc_policy import freeze_long_lived_heap
 from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
@@ -59,18 +57,7 @@ from .render import (
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
 _MAX_DEFERRED_TOOL_UPDATES = 64
-_PROCESS_HEAP_FROZEN = False
-_PROCESS_HEAP_FREEZE_LOCK = Lock()
 _LOGGER = logging.getLogger(__name__)
-
-
-def _freeze_process_heap_once() -> None:
-    global _PROCESS_HEAP_FROZEN
-    with _PROCESS_HEAP_FREEZE_LOCK:
-        if _PROCESS_HEAP_FROZEN:
-            return
-        freeze_long_lived_heap()
-        _PROCESS_HEAP_FROZEN = True
 
 
 def _age(created_at: str) -> str:
@@ -160,6 +147,13 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
+class StoredRowEcho(str):
+    """A slash result that repeats the row its command just stored.
+
+    It prints as an echo, not a notice: a reload shows the stored row instead.
+    """
+
+
 class CheckpointTranscriptMixin:
     """Add checkpoint commands and active-branch transcript rebuilding."""
 
@@ -206,11 +200,11 @@ class CheckpointTranscriptMixin:
                 checkpoint_entry_id=entry.id,
             )
         except (WorkspaceSnapshotError, OSError) as exc:
-            return (
+            return StoredRowEcho(
                 f"checkpoint '{label}' at seq {entry.seq} "
                 f"(workspace snapshot skipped: {exc})"
             )
-        return _format_checkpoint_result(entry.seq, label, snapshot)
+        return StoredRowEcho(_format_checkpoint_result(entry.seq, label, snapshot))
 
     async def slash_compact(self) -> str:
         """Force one compaction through the context assembler."""
@@ -232,7 +226,7 @@ class CheckpointTranscriptMixin:
         if after == before:
             return "compact: nothing to compact"
         marker = self.loop.store.latest_compaction_marker()
-        return (
+        return StoredRowEcho(
             "compacted entries "
             f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
             f"tokens after: {context.token_count}"
@@ -652,10 +646,6 @@ class CheckpointTranscriptMixin:
         # during startup are live rows, not a place.
         if not (self._startup_replay_active and self._history_pages_resident()):
             await self._load_transcript_page(reset=True)
-        if self._exit_requested:
-            return False
-        if self._resumed_session and not _PROCESS_HEAP_FROZEN:
-            await asyncio.to_thread(_freeze_process_heap_once)
         return not self._exit_requested
 
     def _history_pages_resident(self) -> bool:
@@ -680,23 +670,10 @@ class CheckpointTranscriptMixin:
                 endpoint_id=self.loop.store.active_branch_head_id()
             )
         transcript = self._viewed_transcript()
-        pager = self._agent_navigation.transcript_control.history_pager
-        anchor = transcript.durable_scroll_anchor
-        page = None
-        if (
-            not reset
-            and direction == "older"
-            and anchor is not None
-            and not anchor[0].startswith("live:")
-            and anchor[0] not in {
-                unit.entry_id for resident in pager.pages for unit in resident.units
-            }
-        ):
-            # The view shows rows the pager evicted: read the rows around them,
-            # not the page before the pager's oldest row, or the repaint loses the view.
-            page = await pager.reveal(anchor[0])
-        if page is None or not page.segments:
-            page = await pager.load(direction)
+        anchor = None if reset else transcript.durable_scroll_anchor
+        page = await self._agent_navigation.transcript_control.history_pager.load_past(
+            direction, anchor and anchor[0]
+        )
         if not page.units or self._exit_requested:
             return
         # The place shown now, not at the read's start: a move during the read wins.
@@ -714,35 +691,33 @@ class CheckpointTranscriptMixin:
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
-        pages = self._agent_navigation.transcript_control.history_pager.pages
-        entries = tuple(
-            unit.value
-            for page in pages
-            for unit in page.units
-            if hasattr(unit.value, "type")
-        )
-        live_units = tuple(
+        units = tuple(
             unit
-            for page in pages
+            for page in self._agent_navigation.transcript_control.history_pager.pages
             for unit in page.units
-            if not hasattr(unit.value, "type")
         )
+        entries = tuple(unit.value for unit in units if hasattr(unit.value, "type"))
         held_receipts = self._root_notices.pending_receipt_ids()
+        rendered = self._render_history_entries(entries, settled_notifications, held_receipts)
         self._rendering_history = True
         try:
-            for _ in self._render_history_entries(
-                entries, settled_notifications, held_receipts
-            ):
+            # Printed rows paint in page order: a notice right after its stored row.
+            for unit in units:
+                if hasattr(unit.value, "type"):
+                    next(rendered)
+                    continue
+                # A printed row keeps its identity, so the view can be restored to
+                # it after the next repaint; a provisional echo has none, not even
+                # the stored row painted before it.
+                self._transcript.end_history_entry()
+                if not unit.entry_id.startswith("live:"):
+                    self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+                self._transcript.adopt_units((unit.value,))
+                self._transcript.end_history_entry()
+            for _ in rendered:
                 pass
         finally:
             self._rendering_history = False
-        for unit in live_units:
-            # A printed row of a stored entry keeps its identity, so the view can
-            # be restored to it after the next repaint; notices have none.
-            if not unit.entry_id.startswith("live:"):
-                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
-            self._transcript.adopt_units((unit.value,))
-            self._transcript.end_history_entry()
         # The root pager is bound again; publish held rows in delivery order.
         self._root_notices.replay()
         self._settle_tui_notifications(settled_notifications)
