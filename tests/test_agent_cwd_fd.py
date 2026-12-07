@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -78,9 +79,11 @@ async def test_delegated_shell_executes_in_open_approved_directory_after_path_sw
         assert result["isError"] is False
         if tool_name == "run_background":
             task_id = result["structuredContent"]["task_id"]
-            await registry.background_tasks.wait(task_id)
+            await asyncio.wait_for(registry.background_tasks.wait(task_id), 10)
     finally:
         await registry.close()
+        child_store.close()
+        parent_store.close()
 
     assert (tmp_path / "approved-renamed" / "marker.txt").exists()
     assert not (approved_cwd / "marker.txt").exists()

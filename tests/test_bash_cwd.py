@@ -1,12 +1,16 @@
 import asyncio
+import fcntl
 import json
+import os
 import shlex
+import threading
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
+from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
@@ -70,6 +74,66 @@ async def test_relative_file_tools_follow_bash_cd(
 
 
 @pytest.mark.asyncio
+async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    store.bind_owner_thread()  # production stores are bound to the loop thread
+    registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+    # another holder of the session lock (a writer thread or another process)
+    lock_fd = os.open(store.session_dir / ".lock", os.O_RDWR)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    released_by: list[str] = []
+    release_lock = threading.Lock()
+
+    def release(by: str) -> None:
+        with release_lock:
+            if not released_by:
+                released_by.append(by)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+    writing = threading.Event()
+    # The write starts either inline (set_bash_cwd) or on the durable writer (the mutation boundary).
+    for name in ("set_bash_cwd", "_run_committed_mutation"):
+        original = getattr(ConversationStore, name)
+
+        def tracked(self: ConversationStore, *args: object, _original=original) -> object:
+            writing.set()
+            return _original(self, *args)
+
+        # test-contract: seam signals that the cwd write is about to take the session lock
+        monkeypatch.setattr(ConversationStore, name, tracked)
+    # hang guard: a write blocked on the loop can only be freed from another thread
+    guard = threading.Timer(10, release, ("hang guard",))
+    guard.start()
+    call = asyncio.ensure_future(
+        registry.execute(ToolCall("cd", "bash", {"command": "cd sub"}))
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 10)
+        release("loop")
+        result = await await_or_fail(call, what="bash cd")
+        assert released_by == ["loop"], "bash cd blocked the event loop on the session lock"
+        assert result["structuredContent"]["cwd_after"] == str(sub)
+        assert registry.bash_cwd == str(sub)
+        fresh = ConversationStore(tmp_path / "sessions", session_id=store.session_id)
+        try:
+            assert fresh.bash_cwd == str(sub)
+        finally:
+            fresh.close()
+    finally:
+        guard.cancel()
+        release("cleanup")
+        call.cancel()
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 10)
+        os.close(lock_fd)
+        await registry.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace_with_file", [False, True])
 async def test_file_tools_do_not_recover_invalid_bash_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_with_file: bool
@@ -122,6 +186,7 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
     monkeypatch.chdir(process_cwd)
 
     parent_store = ConversationStore(tmp_path / "sessions", cwd=process_cwd)
+    parent_store.bind_owner_thread()
     parent = ToolRegistry(
         process_cwd,
         session_store=parent_store,
@@ -134,6 +199,7 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
             session_id="1",
             cwd=process_cwd,
         )
+        child_store.bind_owner_thread()
         registry = parent.clone_for_session(child_store)
 
     try:
@@ -155,7 +221,9 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
     finally:
         if registry is not parent:
             await registry.close()
+            child_store.close()
         await parent.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -209,6 +277,8 @@ async def test_delegated_shell_approval_uses_persisted_bash_cwd(
     (persisted_cwd / "child").mkdir(parents=True)
     parent_store = ConversationStore(tmp_path / "parent", cwd=initial_cwd)
     child_store = ConversationStore(tmp_path / "child", cwd=initial_cwd)
+    parent_store.bind_owner_thread()
+    child_store.bind_owner_thread()
     parent_policy = ApprovalPolicy(store=parent_store)
     child_policy = ChildApprovalPolicy(
         parent_policy,
@@ -265,6 +335,8 @@ async def test_delegated_shell_approval_uses_persisted_bash_cwd(
         )
     finally:
         await registry.close()
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])

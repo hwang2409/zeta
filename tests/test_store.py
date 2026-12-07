@@ -3086,6 +3086,95 @@ def test_bash_cwd_serializes_in_separate_state_file(tmp_path: Path) -> None:
     assert state == {"bash_cwd": "/var/tmp"}
 
 
+@pytest.mark.asyncio
+async def test_async_bash_cwd_keeps_todos_the_resident_wrote_after_the_writer_opened(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        store.set_todo_items([{"content": "newer", "status": "pending"}])
+        await store.set_bash_cwd_async("/var/tmp")
+
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.todo_items() == [{"content": "newer", "status": "pending"}]
+        assert fresh.bash_cwd == store.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_async_bash_cwd_installs_when_the_writer_log_is_ahead(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    fresh: ConversationStore | None = None
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        writer = store._durable_writer
+        assert writer is not None
+        # the writer's log moves ahead of the resident (the prelude path)
+        writer.append_message(message(MessageRole.USER, "ahead"))
+        await store.set_bash_cwd_async("/var/tmp")
+
+        assert store.bash_cwd == "/var/tmp"
+        fresh = ConversationStore(tmp_path, session_id=store.session_id)
+        assert fresh.bash_cwd == "/var/tmp"
+    finally:
+        if fresh is not None:
+            fresh.close()
+        store.close()
+
+
+_TODO = [{"content": "kept", "status": "pending"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_write", "own_write", "expected"),
+    [
+        (
+            lambda writer: writer.set_todo_items(_TODO),
+            lambda store: store.set_bash_cwd("/var/tmp"),
+            {"bash_cwd": "/var/tmp", "todo_items": _TODO},
+        ),
+        (
+            lambda writer: writer.set_bash_cwd("/var/tmp"),
+            lambda store: store.set_todo_items(_TODO),
+            {"bash_cwd": "/var/tmp", "todo_items": _TODO},
+        ),
+        (
+            lambda writer: writer.set_bash_cwd("/var/tmp"),
+            lambda store: store.dismiss_todo(),
+            {"bash_cwd": "/var/tmp", "todo_dismissed": True},
+        ),
+    ],
+    ids=["set_bash_cwd", "set_todo_items", "dismiss_todo"],
+)
+async def test_session_state_writer_keeps_another_instances_newer_field(
+    tmp_path: Path,
+    other_write: Callable[[ConversationStore], None],
+    own_write: Callable[[ConversationStore], None],
+    expected: dict[str, object],
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        await store.set_bash_cwd_async("/tmp")  # opens the durable writer
+        writer = store._durable_writer
+        assert writer is not None
+        other_write(writer)  # another store instance writes a field the resident has not seen
+        own_write(store)
+
+        state = json.loads(store.state_path.read_text(encoding="utf-8"))
+        assert {key: state.get(key) for key in expected} == expected
+    finally:
+        store.close()
+
+
 def test_bash_cwd_state_write_failure_preserves_conversation(
     tmp_path: Path,
 ) -> None:
