@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import os
 import pty
+import re
 import selectors
 import subprocess
 import sys
@@ -116,6 +117,30 @@ with stderr_to_log():
     logs = list((fallback / "zeta-tui-stderr").glob("*.log"))
     assert len(logs) == 1
     assert b"ZFALLBACK" in logs[0].read_bytes()
+
+
+def test_captured_tracebacks_carry_utc_headers(tmp_path: Path) -> None:
+    home = tmp_path / "zeta-home"
+    code = """
+import logging, threading
+from zeta.tui.stderr_capture import stderr_to_log
+with stderr_to_log():
+    try:
+        raise ValueError("ZLOGGED")
+    except ValueError:
+        logging.getLogger("probe").exception("probe failed")
+    thread = threading.Thread(target=lambda: 1 / 0)
+    thread.start()
+    thread.join()
+"""
+    _terminal, returncode = _run_pty_python(code, _capture_env(home))
+
+    assert returncode == 0
+    (log,) = (home / "logs" / "tui-stderr").glob("*.log")
+    text = log.read_text()
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+    assert re.search(rf"^{stamp} probe failed\nTraceback", text, re.MULTILINE), text
+    assert re.search(rf"^--- {stamp} ---\nException in thread", text, re.MULTILINE), text
 
 
 def test_pre_capture_atexit_stderr_stays_captured(tmp_path: Path) -> None:

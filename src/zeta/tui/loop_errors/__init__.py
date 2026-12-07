@@ -6,6 +6,7 @@ import asyncio
 import queue
 import threading
 import traceback
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -53,12 +54,17 @@ def tui_error_log() -> Path:
     return env_home() / "logs" / _TUI_ERROR_LOG
 
 
-def log_tui_crash(error: BaseException) -> Path:
+def _error_record(kind: str, stack: str, session_id: str | None) -> dict[str, Any]:
+    time = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {"type": kind, "time": time, "session_id": session_id, "traceback": stack}
+
+
+def log_tui_crash(error: BaseException, session_id: str | None) -> Path:
     """Log a fatal TUI error and return the log path for one short exit line."""
 
     path = tui_error_log()
     stack = "".join(traceback.format_exception(error))
-    write_tui_diagnostic(path, {"type": "crash", "traceback": stack})
+    write_tui_diagnostic(path, _error_record("crash", stack, session_id))
     return path
 
 
@@ -127,7 +133,7 @@ async def run_prompt_toolkit(
         event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("ui_error", message))
         app._print_event_row(event, render_event(event), in_turn=False, blank_before=False)
         app._invalidate_prompt()
-        _schedule_diagnostic(log_path, {"type": "ui_error", "traceback": stack})
+        _schedule_diagnostic(log_path, _error_record("ui_error", stack, app.loop.store.session_id))
 
     loop.set_exception_handler(handle_exception)
     try:

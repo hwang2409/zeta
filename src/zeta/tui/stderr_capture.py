@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,6 +26,36 @@ _TUI_STDERR_TEMP_MAX_AGE_NS = 60 * 60 * 1_000_000_000
 _SETUP = False
 _LOCK_FD: int | None = None
 _TERMINAL_FD: int | None = None
+_HOOKS: tuple[Any, Any] | None = None
+# Log lines reach stderr through logging.lastResort; a UTC stamp orders them in the capture.
+_STAMPED = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%dT%H:%M:%SZ")
+_STAMPED.converter = time.gmtime
+
+
+def _stamped(hook: Any) -> Any:
+    def write_header_then(*args: Any) -> None:
+        if sys.stderr is not None:  # None late in interpreter shutdown
+            sys.stderr.write(time.strftime("--- %Y-%m-%dT%H:%M:%SZ ---\n", time.gmtime()))
+        hook(*args)
+
+    return write_header_then
+
+
+def _stamp_tracebacks() -> None:
+    global _HOOKS
+    if _HOOKS is None:
+        _HOOKS = (threading.excepthook, sys.unraisablehook)
+        threading.excepthook = _stamped(_HOOKS[0])
+        sys.unraisablehook = _stamped(_HOOKS[1])
+        logging.lastResort.setFormatter(_STAMPED)
+
+
+def _unstamp_tracebacks() -> None:
+    global _HOOKS
+    if _HOOKS is not None:
+        threading.excepthook, sys.unraisablehook = _HOOKS
+        _HOOKS = None
+        logging.lastResort.setFormatter(None)
 
 
 class CaptureInstallError(RuntimeError):
@@ -127,6 +159,7 @@ def _open_capture(path: Path) -> int:
 
 def _restore() -> None:
     global _SETUP, _LOCK_FD
+    _unstamp_tracebacks()
     if _TERMINAL_FD is not None:
         try:
             os.dup2(_TERMINAL_FD, 2)
@@ -223,6 +256,7 @@ def _setup() -> None:
         _LOCK_FD = log_fd
         _SETUP = True
         storage_format.NOTICE_SINK = write_terminal
+        _stamp_tracebacks()
     except BaseException as exc:
         if log_fd is not None:
             os.close(log_fd)

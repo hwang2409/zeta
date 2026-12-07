@@ -32,5 +32,6 @@ def create_tui_app(
             raise
         from ..tui.loop_errors import log_tui_crash
 
-        tui_print(f"zeta: crashed; details in {log_tui_crash(exc)}")
+        # The app and its session were not created.
+        tui_print(f"zeta: crashed; details in {log_tui_crash(exc, None)}")
         return None
