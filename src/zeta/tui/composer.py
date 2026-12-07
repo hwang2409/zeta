@@ -66,7 +66,12 @@ from .key_bindings import (
     build_key_bindings,
 )
 from .paste_runtime import StagedImage
-from .render import NotificationDisposition, is_retryable_error, render_event, system_row
+from .render import (
+    NotificationDisposition,
+    is_retryable_error,
+    render_event,
+    system_row,
+)
 from .user import displayed_user_text, user_message
 
 SPINNER_INTERVAL = 0.2

@@ -13,7 +13,13 @@ from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 
-from ...protocol.types import MessageRole, StreamEvent, StreamEventType, ToolCall, assistant_text
+from ...protocol.types import (
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    assistant_text,
+)
 from ...remote.client import RemoteSessionClient
 from ...remote.discovery import (
     RemoteSession,
