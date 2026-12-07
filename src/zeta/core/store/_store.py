@@ -428,6 +428,23 @@ class ConversationStore(
         return bash_cwd, todo_items, todo_dismissed, agent_state
 
     def _load_session_state(self) -> None:
+        self._load_session_state_file()
+        self._agent_lifecycle = None
+        try:
+            lifecycle = load_session_json(
+                read_session_file(self.directory_fd, "agent_lifecycle.json")
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            if type(lifecycle) is not dict:
+                raise ConversationIntegrityError(
+                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
+                )
+            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
+
+    def _load_session_state_file(self) -> None:
+        """Reload only session_state.json; the in-memory lifecycle can be ahead of its file."""
         try:
             raw = read_session_file(self.directory_fd, "session_state.json")
         except FileNotFoundError:
@@ -450,19 +467,6 @@ class ConversationStore(
         self._agent_counter = max(self._agent_counter, agent_state["agent_counter"])
         self._agent_parent = copy.deepcopy(agent_state["agent_parent"])
         self._agent_canceled = copy.deepcopy(agent_state["agent_canceled"])
-        self._agent_lifecycle = None
-        try:
-            lifecycle = load_session_json(
-                read_session_file(self.directory_fd, "agent_lifecycle.json")
-            )
-        except FileNotFoundError:
-            pass
-        else:
-            if type(lifecycle) is not dict:
-                raise ConversationIntegrityError(
-                    f"agent lifecycle is invalid: {self.agent_lifecycle_path}"
-                )
-            self._agent_lifecycle = self._sanitize_lifecycle(lifecycle)
 
     def _validate_entries(
         self,

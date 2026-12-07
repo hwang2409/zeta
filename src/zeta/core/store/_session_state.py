@@ -217,7 +217,7 @@ class SessionStatePersistenceMixin:
         written other fields since this one last read the file.
         """
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             before = {name: getattr(self, name) for name in changes}
             for name, value in changes.items():
                 setattr(self, name, value)
