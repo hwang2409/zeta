@@ -16,6 +16,7 @@ from collections.abc import Callable
 from ..core.abort import AbortSignal
 from ..protocol.types import StructuredToolResult
 from ..tools.registry import ToolRegistry
+from ..tools.wire_schema import wire_parameters
 from .client import MCPTool, make_error_result, notice
 from .config import MCPServerConfig, tool_prefix
 
@@ -171,4 +172,17 @@ class MCPDefinitionPublisher:
             warning = f"mcp · {self.name} {detail}"
             logger.warning(warning)
             notice(notice_sink, warning)
-        return [tool for tool in tools if server_config.allows_tool(tool.name)]
+        allowed: list[MCPTool] = []
+        for tool in tools:
+            if not server_config.allows_tool(tool.name):
+                continue
+            try:
+                wire_parameters(tool.input_schema)
+            except ValueError as exc:
+                # One unsendable schema would fail every provider request, so drop only this tool.
+                warning = f"mcp · {self.name} dropped tool {tool.name}: {exc}"
+                logger.warning(warning)
+                notice(notice_sink, warning)
+                continue
+            allowed.append(tool)
+        return allowed

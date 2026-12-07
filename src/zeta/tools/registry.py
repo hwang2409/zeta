@@ -106,6 +106,7 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
     from ..runtime.project_registry_state import ProjectRegistryState
@@ -534,10 +535,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         ]
         if len(supplied_schemas) > 1:
             raise ValueError("pass only one tool parameter schema")
-        normalized = _normalize_schema(
+        normalized = wire_parameters(_normalize_schema(
             supplied_schemas[0] if supplied_schemas else None,
             validate_definition=validate_arguments,
-        )
+        ))
         properties = normalized.get("properties")
         normalized_actions = normalize_actions(name, normalized, actions)
         if normalized_actions is not None and approval_subject is not None:

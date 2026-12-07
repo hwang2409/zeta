@@ -14408,7 +14408,10 @@ async def test_unhandled_loop_exception_shows_ui_error_without_leaking_secret(
                 break
         await asyncio.sleep(0.01)
     assert len(records) == 1
-    assert "sk-test-SECRET123" in json.loads(records[0])["traceback"]
+    record = json.loads(records[0])
+    assert "sk-test-SECRET123" in record["traceback"]
+    assert record["session_id"] == app.loop.store.session_id
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", record["time"]), record
     assert os.stat(log_path).st_mode & 0o777 == 0o600
     assert os.stat(log_path.parent).st_mode & 0o777 == 0o700
     await app.close()
