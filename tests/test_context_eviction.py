@@ -249,6 +249,27 @@ async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        output = "head" + "x" * 4000 + "tail"
+        for message in tool_pair("bash", "call-large", output):
+            store.append_message(message)
+        context = await ContextAssembler(
+            store, token_budget=240, retained_tail=8
+        ).assemble_context()
+        note = context.messages[-1].tool_result.content
+        match = re.search(r"full output: recall_history seq_start=(\d+), seq_end=\1\]$", note)
+        assert match, note
+        seq = int(match.group(1))
+        recalled = recall_history(store, seq_start=seq, seq_end=seq, max_chars=10_000)
+        assert "head" + "x" * 4000 + "tail" in recalled, recalled
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
@@ -1830,7 +1851,7 @@ def _full_recount_truncation_reference(
                 excerpt += "\n…\n" + content[len(content) - tail_size :]
             marker = (
                 f"[output truncated for context: showed {shown} of {len(content)} "
-                f"chars; full output is in the session log at seq {seq}]"
+                f"chars; full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             excerpt = f"{excerpt}\n{marker}" if excerpt else marker
             original = result[index].tool_result
@@ -1856,7 +1877,7 @@ def _full_recount_truncation_reference(
         if best is None:
             marker = (
                 f"[output truncated for context: showed 0 of {len(content)} chars; "
-                f"full output is in the session log at seq {seq}]"
+                f"full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             original = result[index].tool_result
             assert original is not None
