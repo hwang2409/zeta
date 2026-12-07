@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 import tomllib
 from importlib import metadata
@@ -15,11 +16,12 @@ def _declared_requirements() -> list[str]:
     # An editable install keeps the metadata of its install time, so the source pyproject is the truth there.
     try:
         project = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))["project"]
-        if project["name"] == "zeta":
-            return list(project["dependencies"])
+        requirements = project["dependencies"] if project["name"] == "zeta" else None
     except (OSError, KeyError, tomllib.TOMLDecodeError):
-        pass
-    return [req for req in metadata.requires("zeta") or [] if ";" not in req]
+        requirements = None
+    if requirements is None:
+        requirements = metadata.requires("zeta") or []
+    return [req for req in requirements if ";" not in req]
 
 
 def _missing_requirements() -> list[str]:
@@ -41,6 +43,6 @@ def missing_dependency_error(exc: ModuleNotFoundError) -> ModuleNotFoundError:
     quoted = " ".join(f"'{requirement}'" for requirement in missing)
     return ModuleNotFoundError(
         f"zeta's environment is missing {', '.join(missing)} ({exc}); "
-        f"fix: uv pip install --python {sys.executable} {quoted}",
+        f"fix: uv pip install --python {shlex.quote(sys.executable)} {quoted}",
         name=exc.name,
     )

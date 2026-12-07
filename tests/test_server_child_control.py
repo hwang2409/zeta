@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
@@ -422,6 +423,8 @@ async def test_external_spawn_names_missing_dependency_and_fix(tmp_path, monkeyp
         return version(name)
 
     monkeypatch.setattr(metadata, "version", installed)
+    # the stale dist-info of a tool env installed before the dependency existed
+    monkeypatch.setattr(metadata, "requires", lambda name: ["anyio>=4.16"])
     async with _session(tmp_path, FakeBackend([])) as (server, client, session_id):
         loop = server.controllers.attached().runtime.loop
         scope = {"session_id": session_id}
@@ -432,7 +435,7 @@ async def test_external_spawn_names_missing_dependency_and_fix(tmp_path, monkeyp
         })
         assert "result" in spawned, spawned
         ended = await client.event("child_ended", {"run_id": spawned["result"]["data"]["run_id"]})
-        fix = f"uv pip install --python {sys.executable} 'agent-client-protocol==1.1.0'"
+        fix = f"uv pip install --python {shlex.quote(sys.executable)} 'agent-client-protocol==1.1.0'"
         assert fix in ended["child"]["final_result"], ended
         [notice] = loop.store.agent_notifications(pending_only=False)
         card = StringIO()
