@@ -374,6 +374,9 @@ class ConnectionRegistry(ReplayOutput):
         required_feature: str | None,
         fields: dict[str, object],
     ) -> bool:
+        if not isinstance(event, EventDescriptor):
+            # fail closed: a name that is not a registered event is never admitted.
+            return True
         required = event.features
         if required_feature is not None:
             required |= frozenset({required_feature})
@@ -453,7 +456,7 @@ class ConnectionRegistry(ReplayOutput):
         """Admit once per target. Only the owner may receive a plain frame."""
         if self._closed and not finalizer:
             return Admission("not_writable")
-        if event.destination != "session":
+        if not isinstance(event, EventDescriptor) or event.destination != "session":
             return Admission("feature_rejected")
         receipt = self._receipt_key(event, session_id, fields)
         if receipt is not None and receipt in self._receipts:
