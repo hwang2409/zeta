@@ -248,16 +248,14 @@ async def test_registry_close_persists_specific_kill_cause(
     terminate_processes = process_module._terminate_processes
 
     async def assert_cause_before_signal(
-        processes, term_grace, *, finish, after_signal=None
+        processes, term_grace, *, finish
     ):
         rows = json.loads((store.session_dir / "background_tasks.json").read_text())
         row = next(row for row in rows if row["task_id"] == task_id)
         assert row["running"] is True
         assert row["terminal_phase"] == "session_shutdown"
         assert row["note"] == "tool registry closed"
-        return await terminate_processes(
-            processes, term_grace, finish=finish, after_signal=after_signal
-        )
+        return await terminate_processes(processes, term_grace, finish=finish)
 
     # test-contract: seam inspect the durable record immediately before signaling
     monkeypatch.setattr(
@@ -1457,7 +1455,7 @@ async def test_kill_cause_leads_archive_note_published_first(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("writer", ["archive", "kill", "shutdown", "cutoff"])
+@pytest.mark.parametrize("writer", ["archive", "kill", "shutdown", "late_eof", "cutoff"])
 async def test_terminal_note_writer_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ) -> None:
@@ -1465,6 +1463,7 @@ async def test_terminal_note_writer_table(
     tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
     tasks = tools.background_tasks
     cause = f"table {writer} cause"
+    holder_pid: int | None = None
     try:
         if writer == "archive":
             _fail_archive_append(tasks, monkeypatch)
@@ -1477,23 +1476,38 @@ async def test_terminal_note_writer_table(
             await await_or_fail(tasks.kill(task_id, cause=cause), what="kill")
             expected = cause
         else:
-            if writer == "cutoff":
-                held = asyncio.Event()
+            command = "sleep 30"
+            if writer == "late_eof":
+                read_output = tasks._read_output
 
-                async def held_output(*args: object, **kwargs: object) -> None:
-                    await asyncio.wait_for(held.wait(), 10)
+                async def late_eof_output(record, stream, log_writer):
+                    await asyncio.wait_for(tasks._owners[record.task_id].process.wait(), 10)
+                    await read_output(record, stream, log_writer)
 
-                # test-contract: seam keep task output open so close must cut it off
-                monkeypatch.setattr(tasks, "_read_output", held_output)
+                # test-contract: seam a slow host delivers EOF of a cleanly killed task after the drain deadline
+                monkeypatch.setattr(tasks, "_read_output", late_eof_output)
                 monkeypatch.setattr(process_module, "BACKGROUND_OUTPUT_DRAIN_TIMEOUT", 0.0)
-            task_id, _ = await tasks.start("sleep 30", tmp_path)
+            elif writer == "cutoff":
+                pid_file = tmp_path / "holder.pid"
+                command = _direct_python_worker(
+                    "import subprocess, sys, time; "
+                    "holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                    "start_new_session=True); "
+                    f"open({str(pid_file)!r}, 'w').write(str(holder.pid)); time.sleep(30)"
+                )
+            task_id, _ = await tasks.start(command, tmp_path)
+            if writer == "cutoff":
+                # an escaped grandchild keeps the task output open after the task group dies
+                holder_pid = await read_pid_file(pid_file)
             tasks.begin_shutdown(cause)
             await await_or_fail(tasks.close(), what="shutdown")
-            expected = cause if writer == "shutdown" else f"{cause}; {owner_module.OUTPUT_CUTOFF_NOTE}"
+            expected = f"{cause}; {owner_module.OUTPUT_CUTOFF_NOTE}" if writer == "cutoff" else cause
         rows = json.loads((store.session_dir / "background_tasks.json").read_text())
         assert tasks.snapshot()[0].note == expected
         assert rows[0]["note"] == expected
     finally:
+        if holder_pid is not None:
+            kill_group_if_present(holder_pid)
         await asyncio.wait_for(tools.close(), 10)
         store.close()
 
@@ -3373,11 +3387,9 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     # test-contract: complexity no public process-termination batch seam exists
     terminate_processes = process_module._terminate_processes
 
-    async def record_batch(processes, term_grace, *, finish, after_signal=None):
+    async def record_batch(processes, term_grace, *, finish):
         termination_batches.append(len(processes))
-        return await terminate_processes(
-            processes, term_grace, finish=finish, after_signal=after_signal
-        )
+        return await terminate_processes(processes, term_grace, finish=finish)
 
     # test-contract: complexity shutdown must expose one bounded termination batch
     monkeypatch.setattr(process_module, "_terminate_processes", record_batch)
