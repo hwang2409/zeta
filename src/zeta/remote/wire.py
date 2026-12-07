@@ -16,7 +16,7 @@ MAX_FRAME_BYTES = 256 * 1024
 MAX_HISTORY_ROWS = 4096
 HISTORY_REQUEST_ID = 2
 # the link-ended reason a server_closing frame sets; EOF follows it
-SERVER_CLOSED = "the remote zeta shut down"
+SERVER_CLOSED = "the remote zeta closed the connection"
 _EVENT_KEYS = ("message", "delta", "tool_call", "tool_result", "error", "data")
 
 
