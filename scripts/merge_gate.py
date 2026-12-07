@@ -802,7 +802,11 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
         say(f"main {sha[:12]}: " + " ".join(f"{name}={state}" for name, state in states.items()))
         return None
     state = "red" if failing else "green"
-    gate.state.write_receipt(sha, {**receipt, "state": state, "failing": failing, "finished_at": time.time()})
+    # the check-run ids that made sha red: a rerun makes new ones, so `verify <sha>` can tell a newer attempt
+    failed_runs = {name: runs[name].get("id") for name in failing}
+    gate.state.write_receipt(
+        sha, {**receipt, "state": state, "failing": failing, "failed_runs": failed_runs, "finished_at": time.time()}
+    )
     say(f"main {sha[:12]} (#{receipt['pr']}) {state}" + (f": {', '.join(failing)}" if failing else ""))
     return state
 
@@ -820,13 +824,25 @@ def wait_main(gate: Gate, receipts: dict[str, dict], states: dict[str, str | Non
             gate.sleep(gate.args.github_poll_seconds)
 
 
+def newer_attempt(gate: Gate, sha: str, receipt: dict) -> bool:
+    """True when a check that made sha red has a newer check run on main; a receipt with no record may have one."""
+    recorded = receipt.get("failed_runs")
+    if recorded is None:
+        return True
+    runs = gate.check_runs(sha)
+    return any((runs.get(name) or {}).get("id") != run_id for name, run_id in recorded.items())
+
+
 def verify(gate: Gate, shas: list[str]) -> int:
     """Verify main on each merge commit (the caller holds their verifier locks) until green or red.
     Red wins: once any receipt is red, a stop before the rest finish still exits MAIN_RED."""
     receipts = {sha: gate.state.receipt(sha) or {} for sha in shas}
     states = {sha: receipt.get("state") for sha, receipt in receipts.items()}
     for sha, state in states.items():
-        if state in TERMINAL:
+        if state == "red" and newer_attempt(gate, sha, receipts[sha]):
+            states[sha] = "verifying"
+            say(f"main {sha[:12]} (#{receipts[sha]['pr']}) red on an older CI attempt; checking the newer one")
+        elif state in TERMINAL:
             say(f"main {sha[:12]} (#{receipts[sha]['pr']}) already {state} {', '.join(receipts[sha].get('failing', []))}")
     try:
         wait_main(gate, receipts, states)

@@ -942,7 +942,47 @@ def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, 
     calls = len(gate.calls())
     code, output = gate.run("verify", main)
     assert code == 6 and "already red" in output, output
-    assert len(gate.calls()) == calls  # a terminal receipt needs no GitHub call
+    # one read to see that no newer attempt exists, and no polling loop
+    assert gate.call_keys()[calls:] == [f"GET commits/{main}/check-runs"]
+
+
+RED_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
+                     (MAC, "completed", "failure"), (PY312, "completed", "success"))  # macOS check-run id 3
+
+
+@pytest.mark.parametrize("case, recorded, current, code, failing", [
+    ("newer attempt green", {MAC: 1}, GREEN, 0, []),
+    ("old receipt with no record", None, GREEN, 0, []),
+    ("same attempt", {MAC: 3}, RED_MAC, 6, [MAC]),
+    ("newer attempt still red", {MAC: 1}, runs_reply(
+        (REQUIRED[0], "completed", "success"), ("ruff", "completed", "failure"),
+        (MAC, "completed", "success"), (PY312, "completed", "success")), 6, ["ruff"]),
+    ("concurrent owner", {MAC: 1}, GREEN, 2, [MAC]),
+])
+def test_verify_sha_rechecks_a_red_receipt_only_on_a_newer_attempt(
+    gate: Harness, case: str, recorded: dict | None, current: dict, code: int, failing: list[str]
+) -> None:
+    # a macOS shard GitHub never gave a runner made main red; a manual rerun of the run may have passed since
+    main = merge_sha(12)
+    put_receipt(gate, main, "red", 12)
+    receipt = gate.receipt(main) | {"failing": [MAC]} | ({"failed_runs": recorded} if recorded else {})
+    (gate.state / "receipts" / f"{main}.json").write_text(json.dumps(receipt))
+    gate.set(f"GET commits/{main}/check-runs", current)
+    with open(gate.state / "receipts" / f"{main}.lock", "a") as lock:
+        if case == "concurrent owner":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        got, output = gate.run("verify", main)
+    assert got == code, output
+    state = "green" if code == 0 else "red"
+    assert gate.receipt(main)["state"] == state and gate.receipt(main)["failing"] == failing, gate.receipt(main)
+    polls = gate.call_keys().count(f"GET commits/{main}/check-runs")
+    if case == "concurrent owner":
+        assert "duplicate" in output and polls == 0, output
+    elif case == "same attempt":
+        assert "already red" in output and polls == 1, output
+    else:
+        assert f"main {main[:12]} (#12) {state}" in output, output
+        assert gate.receipt(main)["failed_runs"] == ({"ruff": 2} if failing else {})
 
 
 def test_github_errors_while_verifying_keep_the_receipt_pending(gate: Harness) -> None:
