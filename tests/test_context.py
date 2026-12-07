@@ -1405,12 +1405,16 @@ async def test_emergency_eviction_targets_half_provider_limit(
     assert compacted.token_count * assembler.calibration_ratio < 90
 
 
-def _lone_tool_result_assembler(root: Path, result_floor: int) -> ContextAssembler:
+def _lone_tool_result_assembler(
+    root: Path, result_floor: int, *after: Message
+) -> ContextAssembler:
     store = ConversationStore(root)
     store.bind_owner_thread()
     store.append_message(
         Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("c1", "line\n" * 4_000))
     )
+    for message in after:
+        store.append_message(message)
 
     def count(message: Message) -> int:
         result = message.tool_result
@@ -1440,7 +1444,25 @@ async def test_emergency_assembly_raises_when_truncation_cannot_fit(
 ) -> None:
     assembler = _lone_tool_result_assembler(context_root, 500)
     try:
-        with pytest.raises(BudgetExceeded, match="exceed"):
+        with pytest.raises(
+            BudgetExceeded, match=r"retained tail \(2500 tokens\) exceed the token budget \(400\)"
+        ):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_older_result_cannot_fit(
+    context_root: Path,
+) -> None:
+    latest = with_message_origin(text(MessageRole.USER, "next"), MessageOrigin.USER)
+    assembler = _lone_tool_result_assembler(context_root, 500, latest)
+    try:
+        with pytest.raises(
+            BudgetExceeded,
+            match=r"context \(2510 tokens\) exceeds the token budget \(400\) after tool-result truncation",
+        ):
             await assembler.assemble_context(force=True, emergency=True)
     finally:
         assembler.store.close()
