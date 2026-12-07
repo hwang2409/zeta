@@ -85,7 +85,7 @@ class _ExternalChild:
             from .client import ACPError
             from .session import ACPSession
         except ModuleNotFoundError as exc:
-            from ..missing_dependency import missing_dependency_error
+            from .missing_dependency import missing_dependency_error
 
             raise missing_dependency_error(exc) from exc
 
