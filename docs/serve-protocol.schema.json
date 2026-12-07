@@ -9651,7 +9651,10 @@
           },
           "items": {
             "items": {
-              "type": "object"
+              "type": [
+                "object",
+                "string"
+              ]
             },
             "type": "array"
           },
@@ -10500,7 +10503,10 @@
           },
           "items": {
             "items": {
-              "type": "object"
+              "type": [
+                "object",
+                "string"
+              ]
             },
             "type": "array"
           },
@@ -10556,7 +10562,7 @@
           },
           "warnings": {
             "items": {
-              "type": "object"
+              "type": "string"
             },
             "type": "array"
           }

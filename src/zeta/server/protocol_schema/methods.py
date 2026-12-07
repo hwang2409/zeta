@@ -190,10 +190,11 @@ def _project_detail(field: str, row: str) -> tuple[dict[str, object], dict[str, 
 
 def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]:
     if not collections:
-        return _params(optional={"limit": _PAGE, "cursor": STRING}), _object({"warnings": _ROWS, "next_cursor": _CURSOR})
+        return _params(optional={"limit": _PAGE, "cursor": STRING}), _object({"warnings": STRINGS, "next_cursor": _CURSOR})
+    # warning and redacted-key collections are text rows
     return (
         _params({"collection": _enum(*collections)}, {"limit": _PAGE, "cursor": STRING}),
-        _page(collection=_enum(*collections)),
+        _page(_array({"type": ["object", "string"]}), collection=_enum(*collections)),
     )
 
 
