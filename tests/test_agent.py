@@ -1,5 +1,6 @@
 
 import asyncio
+import fcntl
 import gc
 import json
 import os
@@ -20532,6 +20533,8 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zeta.agent import background_owner
+
     parent_store = ConversationStore(tmp_path / "parent")
     child_store = ConversationStore(tmp_path / "child")
     registry = ToolRegistry(
@@ -20589,7 +20592,7 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
         pending = asyncio.create_task(registry.execute(call))
         # wait_for: await_or_fail uses the patched asyncio.wait.
         await asyncio.wait_for(wait_started.wait(), 10)
-        assert confirm_timeouts == [1.0]
+        assert confirm_timeouts == [background_owner.AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS]
         wait_gate.set()
         unconfirmed = await asyncio.wait_for(pending, 10)
         assert unconfirmed["isError"] is True
@@ -20611,7 +20614,9 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
         output = StringIO()
         Console(file=output, width=120, color_system=None).print(rendered)
         assert (
-            "agent cancellation not confirmed within 1 second: root:1"
+            "agent cancellation not confirmed within "
+            f"{background_owner.AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS:g} seconds; "
+            "it may still complete: root:1"
             in output.getvalue()
         )
 
@@ -21018,7 +21023,7 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
                     {"child_instance_id": child_handle, "message": "wake child"},
                 )
             )
-            assert sent["isError"] is False
+            assert sent["isError"] is False, sent["content"]
             await asyncio.wait_for(backend.follow_up_seen.wait(), 10)
             await asyncio.wait_for(backend.child_idle.wait(), 10)
 
@@ -21054,6 +21059,220 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
         await loop.close()
         if child_store is not None:
             child_store.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commit_deadline", "outcome"),
+    [(None, "delivered"), (0.2, "timed_out")],
+    ids=["lock-held-past-old-1s-deadline", "lock-held-past-deadline"],
+)
+async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commit_deadline: float | None,
+    outcome: str,
+) -> None:
+    """A child append holds its store lock across fsync, which took 1.1 s on a loaded host.
+
+    Either the send waits the lock out and delivers, or it reports a timeout and
+    writes nothing, so a retry cannot deliver the prompt twice.
+    """
+    backend = CancelIdleTreeBackend(with_grandchild=False)
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    real_deadline = pending_delivery_module.AGENT_SEND_COMMIT_TIMEOUT_SECONDS
+    if commit_deadline is not None:
+        monkeypatch.setattr(
+            pending_delivery_module, "AGENT_SEND_COMMIT_TIMEOUT_SECONDS", commit_deadline
+        )
+    transition_idle = run_consumer_module._transition_idle
+
+    def observe_idle(child_store: ConversationStore) -> None:
+        transition_idle(child_store)
+        lifecycle = child_store.agent_lifecycle() or {}
+        handle = lifecycle.get("handle")
+        # The first idle comes before the immediate finish reminder turn, whose store
+        # writes would land inside the lock hold; wait until that turn has run.
+        if isinstance(handle, str) and handle.count(":") == 1 and backend.calls["child"] >= 2:
+            backend.child_idle.set()
+
+    # test-contract: seam observes the exact idle transition without a sleep
+    monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        skill_catalog=SkillCatalog.empty(),
+        max_agent_depth=3,
+    )
+    loop.explicit_finish = True
+    lock_fd: int | None = None
+    release: threading.Timer | None = None
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await asyncio.wait_for(backend.child_idle.wait(), 10)
+        child_handle = _run_handle_from_receipt(store)
+        child_path = Path(store.agent_children()[child_handle]["child_session_path"])
+        lock_fd = os.open(child_path / ".lock", os.O_RDWR | os.O_CREAT)
+        await asyncio.wait_for(
+            asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
+        )
+        # test-contract: latency the child's store lock stays held past the commit deadline
+        # A thread releases it: the in-process child's store writes block the loop
+        # thread while the lock is held, so a loop timer could never fire.
+        release = threading.Timer(
+            1.25 if outcome == "delivered" else 0.5, fcntl.flock, (lock_fd, fcntl.LOCK_UN)
+        )
+        release.start()
+        backend.child_idle.clear()
+        sent = await loop.tool_registry.execute(
+            ToolCall(
+                "send-while-locked",
+                "agent_send",
+                {"child_instance_id": child_handle, "message": "wake child"},
+            )
+        )
+        if outcome == "delivered":
+            assert sent["isError"] is False, sent["content"]
+            await asyncio.wait_for(backend.follow_up_seen.wait(), 10)
+        else:
+            assert sent["isError"] is True
+            assert "timed out before the queue could be changed" in (
+                sent["content"][0]["text"]
+            )
+            # A second send queues behind any late append of the first, so once
+            # it is committed the child's log shows whether the first was written.
+            monkeypatch.setattr(
+                pending_delivery_module, "AGENT_SEND_COMMIT_TIMEOUT_SECONDS", real_deadline
+            )
+            backend.child_idle.clear()
+            settled = await loop.tool_registry.execute(
+                ToolCall(
+                    "settle",
+                    "agent_send",
+                    {"child_instance_id": child_handle, "message": "settle"},
+                )
+            )
+            assert settled["isError"] is False, settled["content"]
+            await asyncio.wait_for(backend.child_idle.wait(), 10)
+            child_store = ConversationStore(
+                child_path.parent, session_id=child_path.name, _read_only=True
+            )
+            try:
+                assert [
+                    entry.data["text"]
+                    for entry in resident_entries(child_store)
+                    if entry.type == "pending_prompt"
+                ] == ["settle"]
+            finally:
+                child_store.close()
+            assert not backend.follow_up_seen.is_set()
+    finally:
+        if release is not None:
+            release.cancel()
+            release.join(10)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        loop._background_owner.cancel_all()
+        await asyncio.wait_for(loop._background_owner.wait(), 10)
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confirm_deadline", "reported"),
+    [(None, "cancellation_confirmed"), (0.2, "cancellation_unconfirmed")],
+    ids=["lock-held-past-old-1s-deadline", "lock-held-past-deadline"],
+)
+async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    confirm_deadline: float | None,
+    reported: str,
+) -> None:
+    """The cancel confirm writes the child's store, so a held lock delays it.
+
+    Either the cancel is confirmed, or the result says it may still complete,
+    because the confirmation keeps running and the child ends canceled.
+    """
+    from zeta.agent import background_owner
+
+    backend = CancelIdleTreeBackend(with_grandchild=False)
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    if confirm_deadline is not None:
+        # test-contract: seam a short confirm wait keeps the held-lock row fast
+        monkeypatch.setattr(
+            background_owner, "AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS", confirm_deadline
+        )
+    transition_idle = run_consumer_module._transition_idle
+
+    def observe_idle(child_store: ConversationStore) -> None:
+        transition_idle(child_store)
+        lifecycle = child_store.agent_lifecycle() or {}
+        handle = lifecycle.get("handle")
+        # The first idle comes before the immediate finish reminder turn, whose store
+        # writes would land inside the lock hold; wait until that turn has run.
+        if isinstance(handle, str) and handle.count(":") == 1 and backend.calls["child"] >= 2:
+            backend.child_idle.set()
+
+    # test-contract: seam observes the exact idle transition without a sleep
+    monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        skill_catalog=SkillCatalog.empty(),
+        max_agent_depth=3,
+    )
+    loop.explicit_finish = True
+    lock_fd: int | None = None
+    release: threading.Timer | None = None
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await asyncio.wait_for(backend.child_idle.wait(), 10)
+        child_handle = _run_handle_from_receipt(store)
+        child_path = Path(store.agent_children()[child_handle]["child_session_path"])
+        lock_fd = os.open(child_path / ".lock", os.O_RDWR | os.O_CREAT)
+        await asyncio.wait_for(
+            asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
+        )
+        # The deadline row releases at 2 s, past its 0.2 s confirm wait, so a lost
+        # confirm timeout fails an assertion instead of hanging.
+        release_after = 1.25 if reported == "cancellation_confirmed" else 2.0
+        # test-contract: latency the child's store lock stays held past the confirm wait
+        # A thread releases it: the in-process child's store writes block the loop
+        # thread while the lock is held, so a loop timer could never fire.
+        release = threading.Timer(release_after, fcntl.flock, (lock_fd, fcntl.LOCK_UN))
+        release.start()
+        canceled = await loop.tool_registry.execute(
+            ToolCall("cancel-while-locked", "agent_cancel", {"handle": child_handle})
+        )
+        assert canceled["structuredContent"]["status"] == reported, canceled["content"]
+        if reported == "cancellation_unconfirmed":
+            assert "may still complete" in canceled["content"][0]["text"]
+        await asyncio.wait_for(loop._background_owner.wait(), 10)
+        status = await loop.tool_registry.execute(
+            ToolCall("canceled-status", "agent_status", {"handle": child_handle})
+        )
+        child_status = status["structuredContent"]["children"][0]
+        assert child_status["state"] == "canceled"
+    finally:
+        if release is not None:
+            release.cancel()
+            release.join(10)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        loop._background_owner.cancel_all()
+        await asyncio.wait_for(loop._background_owner.wait(), 10)
+        await loop.close()
         store.close()
 
 

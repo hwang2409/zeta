@@ -70,7 +70,8 @@ if TYPE_CHECKING:
     from ..core.store._client_delivery import ClientSteeringClaim
     from .background_owner import BackgroundAgentOwner
 
-AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 1.0
+# Off-loop wait for the child store lock; one child fsync took 1.1 s on a loaded host.
+AGENT_SEND_COMMIT_TIMEOUT_SECONDS = 10.0
 SHUTDOWN_DELIVERY_TIMEOUT_SECONDS = 1.0
 _PREVIEW_WHITESPACE = re.compile(r"\s+")
 _LOGGER = logging.getLogger(__name__)
