@@ -4,7 +4,6 @@ import json
 import os
 import shlex
 import threading
-import time
 from io import StringIO
 from pathlib import Path
 
@@ -76,7 +75,7 @@ async def test_relative_file_tools_follow_bash_cd(
 
 @pytest.mark.asyncio
 async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sub = tmp_path / "sub"
     sub.mkdir()
@@ -85,25 +84,35 @@ async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
     # another holder of the session lock (a writer thread or another process)
     lock_fd = os.open(store.session_dir / ".lock", os.O_RDWR)
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    release = threading.Timer(1.0, fcntl.flock, (lock_fd, fcntl.LOCK_UN))
-    gaps: list[float] = []
+    released_by: list[str] = []
+    release_lock = threading.Lock()
 
-    async def tick() -> None:
-        while True:
-            before = time.monotonic()
-            await asyncio.sleep(0.01)
-            gaps.append(time.monotonic() - before)
+    def release(by: str) -> None:
+        with release_lock:
+            if not released_by:
+                released_by.append(by)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
-    ticker = asyncio.create_task(tick())
+    writing = threading.Event()
+    set_bash_cwd = store.set_bash_cwd
+
+    def tracked_set_bash_cwd(cwd: str) -> None:
+        writing.set()
+        set_bash_cwd(cwd)
+
+    # test-contract: seam signals that the cwd write has reached the session lock
+    monkeypatch.setattr(store, "set_bash_cwd", tracked_set_bash_cwd)
+    # hang guard: a write blocked on the loop can only be freed from another thread
+    guard = threading.Timer(5, release, ("hang guard",))
+    guard.start()
+    call = asyncio.ensure_future(
+        registry.execute(ToolCall("cd", "bash", {"command": "cd sub"}))
+    )
     try:
-        started = time.monotonic()
-        release.start()
-        result = await await_or_fail(
-            registry.execute(ToolCall("cd", "bash", {"command": "cd sub"})),
-            what="bash cd",
-        )
-        assert time.monotonic() - started >= 0.9, "bash never waited for the held lock"
-        assert max(gaps) < 0.5, f"the loop stalled {max(gaps):.3f} s on the session lock"
+        assert await asyncio.to_thread(writing.wait, 10)
+        release("loop")
+        result = await await_or_fail(call, what="bash cd")
+        assert released_by == ["loop"], "bash cd blocked the event loop on the session lock"
         assert result["structuredContent"]["cwd_after"] == str(sub)
         assert registry.bash_cwd == str(sub)
         fresh = ConversationStore(tmp_path / "sessions", session_id=store.session_id)
@@ -112,9 +121,10 @@ async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
         finally:
             fresh.close()
     finally:
-        ticker.cancel()
-        await asyncio.gather(ticker, return_exceptions=True)
-        release.join(5)
+        guard.cancel()
+        release("cleanup")
+        call.cancel()
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 10)
         os.close(lock_fd)
         await registry.close()
         store.close()
