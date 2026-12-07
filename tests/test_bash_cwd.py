@@ -221,7 +221,9 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
     finally:
         if registry is not parent:
             await registry.close()
+            child_store.close()
         await parent.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -333,6 +335,8 @@ async def test_delegated_shell_approval_uses_persisted_bash_cwd(
         )
     finally:
         await registry.close()
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
