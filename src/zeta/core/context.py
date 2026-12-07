@@ -720,8 +720,14 @@ class ContextAssembler(ContextMarkerMixin):
         all_messages = [*system_messages, *(item.message for item in items)]
         context = self._context(all_messages, False)
         total_tokens = self._request_budget.calibrated_tokens(context.token_count)
-        should_compact = force or self.compaction_policy.should_compact(
-            total_tokens, self.trigger_token_budget
+        # a context over the assembly budget (admission less the reserve) needs work
+        # even below the trigger, or the request would be assembled again
+        should_compact = (
+            force
+            or context.token_count > assembly_budget
+            or self.compaction_policy.should_compact(
+                total_tokens, self.trigger_token_budget
+            )
         )
         adaptive_tail = committed_tokens > assembly_budget
         if adaptive_tail:
@@ -893,9 +899,12 @@ class ContextAssembler(ContextMarkerMixin):
             if not bypass_hysteresis and growth < max(
                 1, int(assembly_budget * HYSTERESIS_RATIO)
             ):
-                return self._plan_reuse_eviction(
+                reuse = self._plan_reuse_eviction(
                     branch, active_source_seqs, system_messages, assembly_budget
                 )
+                # an old view that no longer fits gets a new eviction plan, not a summary
+                if reuse.outcome == "reuse":
+                    return reuse
         candidates = [item for index, item in enumerate(items) if index != latest_user]
         latest_user_item = items[latest_user] if latest_user is not None else None
         source_entries = {

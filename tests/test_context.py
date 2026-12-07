@@ -743,10 +743,12 @@ async def test_truncated_assembly_is_admitted_under_calibrated_budget(
     )
     assert assembler.estimator_token_budget < assembler.token_budget
 
-    assembled = await assembler.assemble_context()
-
-    # the first assembly fits the budget admission enforces: no second, emergency pass
-    admitted = await assembler.admit_request(assembled.messages, ())
+    try:
+        assembled = await assembler.assemble_context()
+        # the first assembly fits the budget admission enforces: no second, emergency pass
+        admitted = await assembler.admit_request(assembled.messages, ())
+    finally:
+        store.close()
     assert admitted.estimated_tokens <= assembler.estimator_token_budget
 
 
@@ -785,6 +787,7 @@ async def test_after_tools_request_at_budget_edge_assembles_once(
         ]
     finally:
         await loop.close()
+        store.close()
 
     # the truncated tool result fills the budget left after the tool schemas:
     # each provider request takes exactly one assembly and is sent
