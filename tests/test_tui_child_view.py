@@ -420,12 +420,12 @@ def test_tui_renders_relocated_child_registration(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("producer", [
     "hook", "retry", "account", "notification", "thought", "failure",
-    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "background", "approval", "fork", "sustained", "stale-page", "shutdown",
+    "cancel", "cancel-partial", "passthrough", "macro", "tool", "nested", "background", "approval", "fork", "sustained", "overlap", "stale-page", "shutdown", "rebuild",
 ])
 async def test_root_paint_survives_child_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str,
 ) -> None:
-    if producer in {"stale-page", "shutdown"}:
+    if producer in {"stale-page", "shutdown", "rebuild"}:
         await _run_root_paint_case(tmp_path, monkeypatch, producer, hidden=True)
         return
     visible = await _run_root_paint_case(tmp_path / "visible", monkeypatch, producer, hidden=False)
@@ -445,12 +445,19 @@ async def _run_root_paint_case(
                 depth=1, agent_type="worker", description="worker 1",
             )
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
+        if producer == "rebuild":
+            # More than one 128-row page, so Page Up must read older root history.
+            for index in range(300):
+                store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"root-B5R-history-{index:03d}")]))
         hooks = HookManager((), session_id="root")
+        receipts: list[StreamEvent] = []
         policy = ApprovalPolicy(default="ask", store=store) if producer == "approval" else None
         loop = AgentLoop(FakeBackend([]), store, hooks=hooks, skill_catalog=SkillCatalog.empty(), approval_policy=policy)
         app = TUIApp(loop, provider="codex", model="offline", resumed=True, zeta_home=home, approval_policy=policy)
 
         async def foreground_turn(*args, **kwargs):
+            for receipt in receipts:
+                yield receipt
             if producer == "retry":
                 yield StreamEvent(StreamEventType.RETRY, data={"text": rows[1]})
             elif producer == "account":
@@ -508,6 +515,9 @@ async def _run_root_paint_case(
                         card = next(iter(app._transcript._card_units.values())).card
                         assert card.transcript_source is not None
                         await card.refresh_tail(final=True)
+                    if producer == "rebuild":
+                        await _rebuild_during_child_view(app, pipe, monkeypatch)
+                        return []
                     if hidden:
                         await _enter_child(app, pipe, child_id="1")
                     if producer == "stale-page":
@@ -588,6 +598,32 @@ async def _run_root_paint_case(
                             assert 0 < len(app._agent_navigation.transcript_control._child_pager.descriptors) <= 4
                         notice(rows[0])
                         notice(rows[1])
+                    elif producer == "overlap":
+                        delta = await store.commit_async(AppendConversationRows((
+                            ConversationRow("notification", {
+                                "kind": "task_exited", "origin": "notification", "task_id": "b5r",
+                                "headline": rows[1], "exit_code": 0, "output_tail": "",
+                            }),
+                        )), store.conversation_generation)
+                        entry = delta.committed_entries[-1]
+                        receipts.append(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+                            **entry.data, "notification_id": entry.id,
+                        }))
+                        marker = store.mark_agent_notifications_presented_to_tui_async
+                        marks: list[list[str]] = []
+
+                        async def held_marker(ids):
+                            marks.append(ids)
+                            await await_or_fail(release_marker.wait(), what="release receipt marker")
+                            await marker(ids)
+
+                        monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", held_marker)
+                        # Two foreground deliveries of one receipt overlap before its marker lands.
+                        turns = [asyncio.create_task(app._consume_turn("offline receipt")) for _ in range(2)]
+                        await _wait_until(lambda: len(marks) == 2 or any(turn.done() for turn in turns), what="both foreground receipts delivered")
+                        release_marker.set()
+                        for turn in turns:
+                            await await_or_fail(turn, what="foreground receipt turn")
                     elif producer.startswith("cancel"):
                         with pytest.raises(asyncio.CancelledError):
                             await app._consume_turn("offline foreground fixture")
@@ -608,6 +644,8 @@ async def _run_root_paint_case(
                     "cancel-partial": ["root-B5R-partial", "[aborted]"],
                     "failure": ["root-B5R-partial", rows[1]],
                     "nested": [rows[1], "root-B5R-inner"],
+                    # Like main, foreground suppression reads only the durable marker.
+                    "overlap": [rows[1], rows[1]],
                 }.get(producer, [rows[1]])
                 assert drawn == [rows[0], *expected_middle, rows[-1]], f"{producer} row must return once in order: {drawn!r}"
                 if producer == "sustained":
@@ -698,6 +736,41 @@ async def _repaint_notification(app, monkeypatch, marker_started, release_marker
             await await_or_fail(task, what="receipt marker committed")
         assert (await _terminal_text(app)).count(receipt) == 1, "theme repaint must preserve exactly one durable receipt"
     finally:
+        theme.set_active_palette(previous)
+
+
+async def _rebuild_during_child_view(app, pipe, monkeypatch) -> None:
+    source = app._root_pager.source
+    original_page = source.page
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def held_page(*args, **kwargs):
+        started.set()
+        await await_or_fail(release.wait(), what="release root rebuild read")
+        return await original_page(*args, **kwargs)
+
+    previous = theme.active_palette()
+    try:
+        monkeypatch.setattr(source, "page", held_page)
+        palette = next(name for name in theme.list_available() if name != previous.name)
+        with set_app(app._active_session.app):
+            assert app.slash_theme(palette) == f"theme: {palette}"
+        await await_or_fail(started.wait(), what="root rebuild read in flight")
+        await _enter_child(app, pipe, child_id="1")
+        release.set()
+        await _return_to_root(app, pipe)
+        await _wait_until(lambda: not app._root_pager._loads, what="root rebuild read settled")
+        assert app._root_pager.can_load_older, "a /theme rebuild interrupted by a child view must keep the root's older edge"
+        for _ in range(80):
+            previous_screen = await _terminal_text(app)
+            if "root-B5R-history-000" in previous_screen:
+                break
+            await _send(pipe, "\x1b[5~")
+            await _wait_until(lambda previous_screen=previous_screen: _drawn_terminal_text(app) != previous_screen, what="Page Up redraw")
+        else:
+            pytest.fail("Page Up never reached the oldest root row after the rebuild")
+    finally:
+        release.set()
         theme.set_active_palette(previous)
 
 

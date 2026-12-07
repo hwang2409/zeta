@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import RenderableType
 from rich.text import Text
@@ -56,6 +56,9 @@ from .render import (
     render_markdown,
     render_thought,
 )
+
+if TYPE_CHECKING:
+    from .transcript.paged_history import TUIHistoryPage
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
 _MAX_DEFERRED_TOOL_UPDATES = 64
@@ -675,10 +678,13 @@ class CheckpointTranscriptMixin:
             pager.reset(endpoint_id=endpoint)
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
-        generation, source = pager.generation, pager.source
         anchor = transcript.durable_scroll_anchor
         page = None
-        if (
+        if root:
+            page = await self._read_root_rebuild()
+            if page is None:
+                return
+        elif (
             not reset
             and direction == "older"
             and anchor is not None
@@ -692,8 +698,8 @@ class CheckpointTranscriptMixin:
             page = await pager.reveal(anchor[0])
         if page is None or not page.segments:
             page = await pager.load(direction)
-        empty_reset = root and reset and generation == pager.generation and source is pager.source
-        if self._exit_requested or not (page.units or empty_reset):
+        # An empty root rebuild still paints, so the old rows go away.
+        if self._exit_requested or not (page.units or root):
             return
         same_view = path == self._viewed_session_path() and pager is control.history_pager
         if not root and not same_view:
@@ -704,6 +710,33 @@ class CheckpointTranscriptMixin:
         if self._history_marker_tasks:
             await asyncio.gather(*tuple(self._history_marker_tasks))
         self._invalidate_prompt()
+
+    async def _read_root_rebuild(self) -> TUIHistoryPage | None:
+        """Read the first page of an explicit root rebuild; None when it lost the root.
+
+        A view swap cancels the outgoing pager's reads, but a rebuild is not a view
+        read, so it reads again. Only a newer rebuild or close takes the root over.
+        """
+
+        pager = self._root_pager
+        self._root_rebuild = rebuild = object()
+        while True:
+            generation, source = pager.generation, pager.source
+            try:
+                page = await pager.load()
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                page = None
+            if (
+                self._exit_requested
+                or source is None
+                or source is not pager.source
+                or rebuild is not self._root_rebuild
+            ):
+                return None
+            if page is not None and generation == pager.generation:
+                return page
 
     def _paint_loaded_history(self, transcript, *, active: bool) -> None:
         # The place shown now, not at the read's start: a move during the read wins.

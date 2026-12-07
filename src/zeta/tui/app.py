@@ -302,11 +302,11 @@ class TUIApp(
             replay_provider_loader=lambda: session_replay_provider(session_dir),
         )
         self._root_pager = PagedTranscriptHistory(self._history_source)
+        self._root_rebuild: object | None = None
         self._user_nav_presses: deque[str] = deque()
         self._user_nav_task: asyncio.Task[None] | None = None
         # Root view from before the finder opened: (follow tail, top row, pages).
         self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
-        self._presenting_notifications: set[str] = set()
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
         self._live_sequence = 0
