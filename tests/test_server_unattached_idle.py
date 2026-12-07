@@ -163,7 +163,7 @@ async def test_a_request_before_attaching_restarts_the_deadline(
     monkeypatch.setitem(registry.HANDLERS, MethodDescriptor.LIST_SESSIONS, gated)
     clients: list[ReplayClient] = []
     try:
-        await _connected(server, transport, clients, extra=MULTI)
+        owner = await _connected(server, transport, clients, extra=MULTI)
         active = await _unattached_observer(server, transport, clients)
         await active.send(2, "list_sessions", {})
         await await_or_fail(started.wait(), what="gated list_sessions started")
@@ -172,6 +172,8 @@ async def test_a_request_before_attaching_restarts_the_deadline(
         assert await _next_frame(probe) == IDLE_EXPIRED
         gate.set()
         assert "result" in await active.response(2)
+        # a round trip elsewhere lets a deadline wrongly counted from the request start fire first
+        assert "result" in await owner.request(2, "list_sessions", {})
         assert "result" in await active.request(3, "list_sessions", {}), "the deadline counted time inside a request"
         # with no further request the restarted deadline still closes it
         assert await _next_frame(active) == IDLE_EXPIRED
