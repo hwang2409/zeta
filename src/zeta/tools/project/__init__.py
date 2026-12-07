@@ -94,7 +94,8 @@ def register(registry: ToolRegistry) -> None:
         description=(
             "Read the current project's bounded memory or recorded session references. "
             "Memory entries come in 64 KiB pages: pass `kind` to read one entry kind and "
-            "pass the returned `next_offset` as `offset` for the next page."
+            "pass the returned `next_offset` as `offset` for the next page. "
+            "Offsets shift if memory changes between calls."
         ),
         parameters={
             "type": "object",

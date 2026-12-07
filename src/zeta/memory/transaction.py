@@ -85,6 +85,9 @@ class HealthyMemoryProjection:
         while byte_cap is not None and len(str(value).encode()) > byte_cap and entries:
             entries.pop()
             value["entries_truncated"] = True
+        if value["entries_truncated"] and not entries:
+            # Returning next_offset == offset would make a paging caller loop.
+            raise ProjectRegistryError(f"memory entry at offset {offset} does not fit the byte cap")
         return value
 
     def mirror_files(self) -> dict[str, str]:

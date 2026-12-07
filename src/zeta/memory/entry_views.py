@@ -139,7 +139,7 @@ def inspect_value(
         ),
         key=lambda item: (item.updated_at, item.id),
         reverse=True,
-    )[:inactive_limit]
+    )[:inactive_limit] if offset == 0 else []  # later pages do not repeat the inactive list
     schema = dataclasses.asdict(state.schema)
     schema["kinds"] = [dataclasses.asdict(kind) for kind in state.schema.kinds]
     result: dict[str, object] = {

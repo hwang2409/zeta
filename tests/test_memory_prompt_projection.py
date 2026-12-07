@@ -24,6 +24,7 @@ from zeta.memory.entry_store import (
     ResolveOperation,
 )
 from zeta.memory.prompt_projection import MEMORY_PROMPT_BYTE_CAP, render_entry_memory
+from zeta.project_errors import ProjectRegistryError
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.project_registry_state import ProjectRegistryState
@@ -313,6 +314,29 @@ def test_project_tool_pages_state_left_out_of_the_prompt(tmp_path: Path) -> None
     wire = event_contract.tool_end(end)
     assert wire["tool_call"]["arguments"] == arguments
     assert wire["tool_result"]["structured_content"]["next_offset"] is None
+
+
+def test_project_memory_page_never_returns_its_own_offset(tmp_path: Path) -> None:
+    _home, _workspace, registry, project_id = _entry_project(tmp_path)
+    added = _fill(
+        registry,
+        project_id,
+        (AddOperation("state", "resolved", _source(1)), AddOperation("state", "big " + "s" * 4_000, _source(2))),
+    )
+    resolved = next(e.id for e in added.entries.values() if isinstance(e, MemoryEntry) and e.text == "resolved")
+    snapshot = registry._entry_memory_state(project_id)
+    registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=snapshot.digest,
+        operations=(ResolveOperation(resolved, _source(3)),),
+        reconciliation_key=_key("resolve"),
+    )
+    projection = registry.memory_transactions.read(project_id)
+
+    assert [row["id"] for row in projection.view(kind="state")["inactive"]] == [resolved]
+    assert projection.view(kind="state", offset=1)["inactive"] == []
+    with pytest.raises(ProjectRegistryError, match="offset 0 does not fit"):
+        projection.view(byte_cap=2_048, kind="state")
 
 
 def test_format_one_prompt_block_is_byte_identical_golden(tmp_path: Path) -> None:
