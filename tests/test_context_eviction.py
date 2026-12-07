@@ -3308,7 +3308,8 @@ async def _pinned_request_eviction(
     old_call, old_result = tool_pair("read", "read-old", "old output\n" * 3000)
     store.append_message(old_call)
     store.append_message(old_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
     store.append_message(
         with_message_origin(
             text(MessageRole.USER, "latest request verbatim"), MessageOrigin.USER
@@ -3317,7 +3318,8 @@ async def _pinned_request_eviction(
     new_call, new_result = tool_pair("read", "read-new", "new output\n" * 100)
     store.append_message(new_call)
     store.append_message(new_result)
-    assert assembler.needs_compaction()
+    assert await assembler.prepare_context()
+    assembler.discard_prepared_context()
 
     context = await assembler.assemble_context()
 
@@ -3633,6 +3635,43 @@ async def test_forced_retry_reuses_existing_eviction_inside_hysteresis(
     assert [message.to_dict() for message in retried.messages] == [
         message.to_dict() for message in first.messages
     ]
+
+
+@pytest.mark.asyncio
+async def test_reserved_assembly_below_trigger_evicts_without_summary(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    store.append_message(with_message_origin(text(MessageRole.USER, "request"), MessageOrigin.USER))
+    for index in range(4):
+        call, result = tool_pair("read", f"read-{index}", f"output {index}\n" * 150)
+        store.append_message(call)
+        store.append_message(result)
+        store.append_message(text(MessageRole.ASSISTANT, f"Read result {index} consumed."))
+    store.append_message(with_message_origin(text(MessageRole.USER, "next request"), MessageOrigin.USER))
+    policy = EmptyEvictionPolicy()
+    assembler = ContextAssembler(
+        store,
+        token_budget=2_000,
+        retained_tail=1,
+        compaction_policy=policy,
+    )
+    try:
+        first = await assembler.assemble_context()
+        markers = store.compaction_marker_count()
+        # the reserve (tool schemas) leaves less room than the evicted view needs
+        reserve = assembler.estimator_token_budget - first.token_count + 400
+
+        reserved = await assembler.assemble_context(reserved_estimator_tokens=reserve)
+    finally:
+        store.close()
+
+    # below the trigger, but over what admission leaves after the reserve
+    assert reserved.token_count <= assembler.estimator_token_budget - reserve
+    # the old view no longer fits: a new eviction, not a summary
+    assert policy.calls == 0
+    assert store.compaction_marker_count() == markers + 1
+    assert "next request" in rendered_text(reserved.messages)
 
 
 @pytest.mark.asyncio
