@@ -338,6 +338,29 @@ def test_remote_view_shows_host_approval_rows() -> None:
     assert "approval aborted (turn_canceled) on host · write path=a.txt" in rendered, rendered
 
 
+def test_remote_view_names_the_child_that_owns_a_host_approval() -> None:
+    from zeta.core.approval import ApprovalRequest
+    from zeta.server.approval_lifecycle import ApprovalLifecycle
+
+    lifecycle = ApprovalLifecycle(
+        request_turn_failure=lambda: None, policy=lambda: None, session_id=lambda: "abc123",
+        parent_store=lambda: None, offload=lambda *_args: None, is_closing=lambda: False,
+    )
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for child, harness in (("abc123:1", None), ("abc123:2", "agy")):
+        request = ApprovalRequest(
+            "call-1", ToolCall("call-1", "bash", {"command": "git push"}),
+            child_instance_id=child, harness=harness,
+        )
+        payload = lifecycle.observe(request)
+        frame = bytes(FrameCodec().notification(EventDescriptor.APPROVAL_REQUEST, "abc123", **payload))
+        for event in decode_line(frame):
+            state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "approval pending on host · abc123:1 · bash git push" in rendered, rendered
+    assert "approval pending on host · abc123:2 (agy) · bash git push" in rendered, rendered
+
+
 def test_remote_view_shows_truncated_reply_note_from_the_serve_frame() -> None:
     from tests.support.serve_contract import validate_frame
 

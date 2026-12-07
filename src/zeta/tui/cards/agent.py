@@ -141,6 +141,10 @@ def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
     return [_TailLine(f"… +{omitted} lines"), *retained]
 
 
+def _count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _truncate(value: str, limit: int) -> str:
     if len(value) <= limit:
         return value
@@ -294,11 +298,12 @@ class AgentCard:
 
     @classmethod
     def _turns_from_content(cls, content: str) -> int:
+        # Progress lines name the turn in progress; the turns used are the ones before it.
         turns = [
             int(match.group(1))
             for match in re.finditer(r"\bturn\s+(\d+)\b", content, re.IGNORECASE)
         ]
-        return max(turns, default=0)
+        return max(max(turns, default=1) - 1, 0)
 
     @classmethod
     def _step(cls, content: str) -> str:
@@ -328,7 +333,7 @@ class AgentCard:
         if agent_type:
             fields.insert(0, agent_type)
         fields.extend(
-            (f"{elapsed_seconds:.1f}s", f"{turns_used} turns", f"depth {depth}")
+            (f"{elapsed_seconds:.1f}s", _count(turns_used, "turn"), f"depth {depth}")
         )
         model = cls._model(call)
         if model:
@@ -426,7 +431,8 @@ class AgentCard:
                 ):
                     lines.extend(
                         _TailLine(f"{role}: {text_line}")
-                        for text_line in block["text"].splitlines() or [""]
+                        for text_line in block["text"].splitlines()
+                        if text_line.strip()
                     )
                 elif block_type == "tool_use" and isinstance(
                     block.get("tool_call"), dict
@@ -621,13 +627,13 @@ class AgentCard:
         if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
             lead[-1] += f" ({harness})"
         lead.append(receipt_status)
-        details = [f"{turns} turns"]
+        details = [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
             details.append(f"{elapsed:.1f}s")
         if display_depth > 1:
             details.append(f"depth {display_depth}")
         if tool_calls is not None:
-            details.append(f"{tool_calls} tool calls")
+            details.append(_count(tool_calls, "tool call"))
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
             details.append(model)
@@ -1158,7 +1164,7 @@ class AgentRunCommandMixin:
             return "no live runs"
         return "\n".join(
             f"{row['run_id']}  {row['description']}  "
-            f"[{row['agent_type']}]  ({row['turns_used']} turns)"
+            f"[{row['agent_type']}]  ({_count(row['turns_used'], 'turn')})"
             for row in runs
         )
 
