@@ -1555,7 +1555,8 @@ def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> No
     workflows = {p.name: yaml.safe_load(p.read_text()) for p in Path(".github/workflows").glob("*.yml")}
     main = workflows["ci-macos-main.yml"]
     # A replaced pending run leaves no checks; a job-level group leaves cancelled red ones (ZETA-127).
-    assert main["concurrency"] == {"group": "ci-macos-main", "cancel-in-progress": False}
+    # Per ref: a dispatch on another branch never replaces a pending main run.
+    assert main["concurrency"] == {"group": "ci-macos-main-${{ github.ref }}", "cancel-in-progress": False}
     assert main[True] == {"push": {"branches": ["main"]}, "workflow_dispatch": None}
     assert main["permissions"] == {"contents": "read"}
     assert [job["name"] for job in main["jobs"].values()] == [
