@@ -16353,32 +16353,37 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    manager = SessionManager(home)
-    opened = await asyncio.to_thread(
-        manager.create, provider="codex", model="offline", cwd=tmp_path
-    )
-    account_context = await asyncio.to_thread(
-        SessionAccountContext.load, home, manager, opened.metadata
-    )
-    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
-    loop.account_context = account_context
-    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-    app._presenter.print_unit = lambda _renderable: None
     try:
+        # the holder bootstraps the fresh home; the test writer must not race its lease
         wait_ready(ready, what="provider login lock holder")
-        result = await app._slash_commands.dispatch_async(
-            app, "/accounts login anthropic work"
+        manager = SessionManager(home)
+        opened = await asyncio.to_thread(
+            manager.create, provider="codex", model="offline", cwd=tmp_path
         )
+        account_context = await asyncio.to_thread(
+            SessionAccountContext.load, home, manager, opened.metadata
+        )
+        loop = AgentLoop(
+            FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()
+        )
+        loop.account_context = account_context
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
+        app._presenter.print_unit = lambda _renderable: None
+        try:
+            result = await app._slash_commands.dispatch_async(
+                app, "/accounts login anthropic work"
+            )
 
-        assert result == (
-            "login failed: a login for this provider is already in progress; "
-            "close the other login and retry"
-        )
+            assert result == (
+                "login failed: a login for this provider is already in progress; "
+                "close the other login and retry"
+            )
+        finally:
+            await app.close()
+            opened.store.close()
     finally:
         release.set()
         holder.join(timeout=10)
-        await app.close()
-        opened.store.close()
     assert holder.exitcode == 0
 
 
