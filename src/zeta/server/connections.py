@@ -136,6 +136,7 @@ EVENT_FEATURES = {
     EventDescriptor.SESSION_RETENTION: _EventRoute(frozenset({"session_retention"}), legacy_observers=True),
     EventDescriptor.TODO_UPDATED: _EventRoute(frozenset({"run_work"})),
     EventDescriptor.ZETA_UPDATED: _EventRoute(frozenset({"zeta_updated"}), destination="global"),
+    EventDescriptor.SERVER_CLOSING: _EventRoute(destination="global"),
     EventDescriptor.PARKED_SESSION_CHANGED: _EventRoute(frozenset({"session_park"}), destination="connection"),
 }
 OPTIONAL_FIELD_FEATURES = {

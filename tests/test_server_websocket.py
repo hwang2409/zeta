@@ -571,6 +571,7 @@ async def test_websocket_token_file_lifecycle_and_loopback_bind(tmp_path: Path) 
             "controller_token": server._websocket.controller_token,
             "observer_token": server._websocket.observer_token,
             "pid": os.getpid(),
+            "instance_id": server.instance_id,
             "origins": ["http://127.0.0.1:5173"],
             "ws_auth": ["subprotocol", "query"],
         }

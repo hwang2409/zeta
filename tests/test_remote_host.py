@@ -129,7 +129,7 @@ async def test_probe_stops_when_peer_closes_and_ignores_notifications(tmp_path: 
     server = await asyncio.start_unix_server(lambda reader, writer: _probe_peer(reader, writer), path)
     try:
         descriptor = Descriptor(str(path), "session", os.getpid())
-        assert await asyncio.wait_for(asyncio.to_thread(_probe_state, descriptor), 10) == "running"
+        assert await asyncio.wait_for(asyncio.to_thread(_probe_state, descriptor), 10) == (None, "running")
     finally:
         server.close()
         await server.wait_closed()

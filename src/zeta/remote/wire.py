@@ -15,6 +15,8 @@ from ..protocol.types import Message, StreamEvent, StreamEventType
 MAX_FRAME_BYTES = 256 * 1024
 MAX_HISTORY_ROWS = 4096
 HISTORY_REQUEST_ID = 2
+# the link-ended reason a server_closing frame sets; EOF follows it
+SERVER_CLOSED = "the remote zeta closed the connection"
 _EVENT_KEYS = ("message", "delta", "tool_call", "tool_result", "error", "data")
 
 
@@ -49,8 +51,11 @@ def _renderable_events() -> dict[str, StreamEventType]:
     return {wire.value: kind for kind, wire in STREAM_EVENT_WIRE_EVENTS.items()}
 
 
-def decode_line(raw: bytes) -> tuple[StreamEvent, ...]:
-    """Return the renderable events in one serve frame; raise only on a bad frame."""
+def decode_line(raw: bytes) -> tuple[StreamEvent | str, ...]:
+    """Return the renderable events in one serve frame; raise only on a bad frame.
+
+    A ``server_closing`` frame returns ``SERVER_CLOSED``, the reason the link will end.
+    """
     if len(raw) > MAX_FRAME_BYTES:
         raise RemoteWireError("remote frame is too large")
     try:
@@ -64,6 +69,8 @@ def decode_line(raw: bytes) -> tuple[StreamEvent, ...]:
     params = frame.get("params")
     if frame.get("method") != "event" or not isinstance(params, dict):
         return ()
+    if params.get("event") == "server_closing":
+        return (SERVER_CLOSED,)
     event = _event(params)
     return () if event is None else (event,)
 
