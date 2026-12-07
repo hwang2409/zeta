@@ -295,7 +295,7 @@ async def test_websearch_receipt_shows_backend_from_real_tool_content(
     result = await execute(registry)
     call = ToolCall("search", "websearch", {"query": "zeta"})
     content = result["content"][0]["text"]
-    summary = _receipt_arguments(call, content)
+    summary = _receipt_arguments(call, content, structured=result["structuredContent"])
     assert "codex" in summary
     assert "1 results" in summary
 
