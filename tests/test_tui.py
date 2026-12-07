@@ -978,7 +978,8 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     store.close()
 
 
-def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
     output = StringIO()
     with ConversationStore(tmp_path / "sessions") as store:
         entry = seed_completion(store,
@@ -990,11 +991,12 @@ def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None
             background_metadata=("background_macro", "session_shutdown"),
         )
         app = _test_tui_app(store, output)
-        # zeta exits while a child view owns the transcript.
-        app._agent_navigation.current_path = tmp_path / "child"
-        assert app._agent_navigation.child_view_active
+        async with owned_app(app):
+            # zeta exits while a child view owns the transcript.
+            app._agent_navigation.current_path = tmp_path / "child"
+            assert app._agent_navigation.child_view_active
 
-        surface_shutdown_notifications(app, set())
+            surface_shutdown_notifications(app, set())
 
         assert "/zzdeploy" in Text.from_ansi(output.getvalue()).plain, output.getvalue()
         assert store.is_agent_notification_presented_to_tui(entry.id)
