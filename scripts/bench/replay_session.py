@@ -18,16 +18,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Copies only named sessions, storage format and linked project context; "
+            "Copies only named root sessions (without their child-agent trees unless "
+            "--with-children), storage format and linked project context; "
             "never copies credential stores or unrelated home data. Requires 20 GiB "
             "free before copying and verifies independent files (one link each) "
             "before starting COMMAND. Refuses live sessions and removes its temporary "
             "ZETA_HOME on exit, failure or catchable interruption. This is not a "
             "network or command sandbox."
         ),
-        usage="%(prog)s --session ID [--session ID ...] -- COMMAND [ARG ...]",
+        usage="%(prog)s --session ID [--session ID ...] [--with-children] -- COMMAND [ARG ...]",
     )
     parser.add_argument("--session", action="append", required=True, metavar="ID")
+    parser.add_argument(
+        "--with-children", action="store_true",
+        help="also copy each session's agents/ tree (often most of its size)",
+    )
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
@@ -56,7 +61,7 @@ def main() -> int:
                 if pending is not None:
                     interrupt(pending, None)
                 home = Path(temp) / "home"
-                copy_replay_home(source, home, args.session)
+                copy_replay_home(source, home, args.session, children=args.with_children)
                 env = {k: v for k, v in os.environ.items() if not is_credential_name(k)}
                 env.update(
                     ZETA_HOME=str(home), ZETA_ACCOUNT_HOME=str(home),
