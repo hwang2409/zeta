@@ -12595,8 +12595,8 @@ async def test_serve_cross_provider_model_change_updates_account_context(
         )
         assert runtime.loop.account_context.active_provider == "anthropic"
         assert runtime.loop.account_context.switch_sequence == 1
+        # Codex reasoning never reaches anthropic, not even as unsigned text.
         assert runtime.loop._account_safe_context([native])[0].content == [
-            ThinkingContent("codex"),
             TextContent("answer"),
         ]
         await model_selection.apply(runtime, "gpt-5.4", "ask")

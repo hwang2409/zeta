@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import multiprocessing
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -311,46 +311,61 @@ def _retention_lock_path(home: Path, domain: str) -> Path:
     return home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, domain)
 
 
-def _hold_retention_root(home_text: str, session_id: str, ready, command, crashed: bool) -> None:
-    home = Path(home_text)
-    active = os.open(_retention_lock_path(home, "planner-active"), os.O_RDWR)
-    root = os.open(home / "sessions" / session_id, os.O_RDONLY)
-    fcntl.flock(active, fcntl.LOCK_SH)
-    fcntl.flock(root, fcntl.LOCK_EX)
-    ready.send(True)
-    if not crashed:
+class _RetentionHolder:
+    """Preview's retention locks, held on this process's own fresh fds.
+
+    flock binds to the open file description, so serve's and the CLI's fds
+    conflict with these exactly as with a planner in another process.
+    """
+
+    def __init__(self, home: Path, session_id: str, *, crashed: bool) -> None:
+        lock_dir = home / ".domain-locks"
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        for domain in ("planner-active", "user-open-request"):
+            _retention_lock_path(home, domain).touch(exist_ok=True)
+        self._home = home
+        self._fds = [
+            os.open(_retention_lock_path(home, "planner-active"), os.O_RDWR),
+            os.open(home / "sessions" / session_id, os.O_RDONLY),
+        ]
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.error: BaseException | None = None
+        try:
+            fcntl.flock(self._fds[0], fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(self._fds[1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            self._close_fds()
+            raise
+        if crashed:
+            # closing the last fd drops the flocks, as process death does
+            self._close_fds()
+            return
+        self._thread = threading.Thread(target=self._yield_on_request, daemon=True)
+        self._thread.start()
+
+    def _yield_on_request(self) -> None:
         from zeta.session_retention.handshake import planner_request_pending
 
-        while not planner_request_pending(home) and not command.poll():
-            pass
-    # crashed: released at once, as by process death
-    fcntl.flock(root, fcntl.LOCK_UN)
-    fcntl.flock(active, fcntl.LOCK_UN)
-    os.close(root)
-    os.close(active)
-    # stay alive until the test's command, so its send never meets a closed pipe
-    assert command.poll(30)
+        try:
+            while not planner_request_pending(self._home):
+                if self._stop.wait(0.001):
+                    break
+        except BaseException as error:  # noqa: BLE001 - reported by release()
+            self.error = error
+        finally:
+            self._close_fds()
 
+    def _close_fds(self) -> None:
+        while self._fds:
+            os.close(self._fds.pop())
 
-def _start_retention_holder(home: Path, session_id: str, *, crashed: bool = False):
-    lock_dir = home / ".domain-locks"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    for domain in ("planner-active", "user-open-request"):
-        _retention_lock_path(home, domain).touch(exist_ok=True)
-    context = multiprocessing.get_context("spawn")
-    ready_recv, ready_send = context.Pipe(False)
-    command_recv, command_send = context.Pipe(False)
-    process = context.Process(
-        target=_hold_retention_root,
-        args=(str(home), session_id, ready_send, command_recv, crashed),
-    )
-    process.start()
-    if not ready_recv.poll(10):
-        process.terminate()
-        process.join(10)
-        pytest.fail("retention holder did not become ready")
-    assert ready_recv.recv()
-    return process, command_send
+    def release(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(10)
+            assert not self._thread.is_alive(), "retention holder did not stop"
+        assert self.error is None, self.error
 
 
 @pytest.mark.asyncio
@@ -366,7 +381,7 @@ async def test_real_serve_access_matrix_never_busy_or_partial(
         (home / "retention-arm.json").write_text("{}\n")
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     reader, writer = await _connect(server)
-    holder = command = None
+    holder = None
     try:
         await _hello(
             reader,
@@ -375,9 +390,7 @@ async def test_real_serve_access_matrix_never_busy_or_partial(
             features=["list_sessions_paging", "projects", "session_replay_seq"],
         )
         if owner_state not in {"none", "idle"}:
-            holder, command = _start_retention_holder(
-                home, sid, crashed=owner_state == "crashed"
-            )
+            holder = _RetentionHolder(home, sid, crashed=owner_state == "crashed")
         if route.startswith("resume") and route != "resume-reconnect":
             frames = await _request(reader, writer, 2, "resume", {"session_id": sid})
             result = next(frame for frame in reversed(frames) if "result" in frame or "error" in frame)
@@ -440,12 +453,11 @@ async def test_real_serve_access_matrix_never_busy_or_partial(
         if owner_state == "mid-preview" and route != "list-project" and route in {"list-full", "list-paged"}:
                 assert sid in {row["session_id"] for row in rows}
     finally:
-        if holder is not None:
-            command.send(True)
-            holder.join(10)
-        await close_serve(server, writer)
-        if holder is not None:
-            assert holder.exitcode == 0
+        try:
+            if holder is not None:
+                holder.release()
+        finally:
+            await close_serve(server, writer)
         if owner_state == "mid-preview":
             await asyncio.to_thread(_seed_preview, home)
             assert (home / "retention-state.json").is_file()
@@ -461,14 +473,12 @@ def test_cli_session_list_and_rename_survive_retention_owner(
     home = tmp_path / "home"
     sid = _seed_matrix_session(home, tmp_path, "rename")
     monkeypatch.setenv("ZETA_HOME", str(home))
-    holder = command = None
+    holder = None
     try:
         if owner_state == "armed-mid-pass":
             (home / "retention-arm.json").write_text("{}\n")
         if owner_state != "idle":
-            holder, command = _start_retention_holder(
-                home, sid, crashed=owner_state == "crashed"
-            )
+            holder = _RetentionHolder(home, sid, crashed=owner_state == "crashed")
         assert cli_main_module.main(["session", "list"]) == 0
         listed = capsys.readouterr().out
         assert sid[:8] in listed
@@ -477,10 +487,7 @@ def test_cli_session_list_and_rename_survive_retention_owner(
         assert SessionManager(home).read_metadata(sid).name == "from-cli"
     finally:
         if holder is not None:
-            command.send(True)
-            holder.join(10)
-        if holder is not None:
-            assert holder.exitcode == 0
+            holder.release()
 
 
 @pytest.mark.parametrize(
@@ -492,7 +499,7 @@ def test_tui_resume_entry_survives_retention_owner(
     home = tmp_path / "home"
     sid = _seed_matrix_session(home, tmp_path, "resume")
     monkeypatch.setenv("ZETA_HOME", str(home))
-    holder = command = None
+    holder = None
     seen: list[str] = []
 
     class _App:
@@ -525,19 +532,14 @@ def test_tui_resume_entry_survives_retention_owner(
         if owner_state == "armed-mid-pass":
             (home / "retention-arm.json").write_text("{}\n")
         if owner_state != "idle":
-            holder, command = _start_retention_holder(
-                home, sid, crashed=owner_state == "crashed"
-            )
+            holder = _RetentionHolder(home, sid, crashed=owner_state == "crashed")
         assert cli_main_module.main(["--resume", sid]) == 0
         assert seen == [sid]
     finally:
         if app is not None and not app.loop.store._closed:
             app.loop.store.close()
         if holder is not None:
-            command.send(True)
-            holder.join(10)
-        if holder is not None:
-            assert holder.exitcode == 0
+            holder.release()
 
 
 @pytest.mark.asyncio

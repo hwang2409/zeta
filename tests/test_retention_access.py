@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import multiprocessing
 import os
 from pathlib import Path
 
@@ -17,31 +16,6 @@ from zeta.locking import RETENTION_HOME_ID, domain_lock_name
 
 def _lock_path(home: Path, domain: str) -> Path:
     return home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, domain)
-
-
-def _child_lock_holder(home_text: str, ready, command, *, crash: bool = False) -> None:
-    home = Path(home_text)
-    active = os.open(_lock_path(home, "planner-active"), os.O_RDWR)
-    target = os.open(_lock_path(home, "target"), os.O_RDWR)
-    fcntl.flock(active, fcntl.LOCK_SH)
-    fcntl.flock(target, fcntl.LOCK_SH)
-    ready.send(True)
-    if crash:
-        return
-    command.recv()
-    fcntl.flock(active, fcntl.LOCK_UN)
-    fcntl.flock(target, fcntl.LOCK_UN)
-    os.close(active)
-    os.close(target)
-
-
-def _child_target_holder(home_text: str, ready, command) -> None:
-    target = os.open(_lock_path(Path(home_text), "target"), os.O_RDWR)
-    fcntl.flock(target, fcntl.LOCK_SH)
-    ready.send(True)
-    command.recv()
-    fcntl.flock(target, fcntl.LOCK_UN)
-    os.close(target)
 
 
 def _prepare(home: Path, *, epoch: int = 11) -> None:
@@ -63,38 +37,35 @@ def _blocked(fd: int):
     return acquire
 
 
-def _start_target_holder(home: Path):
-    context = multiprocessing.get_context("fork")
-    ready_recv, ready_send = context.Pipe(False)
-    command_recv, command_send = context.Pipe(False)
-    process = context.Process(
-        target=_child_target_holder, args=(str(home), ready_send, command_recv)
-    )
-    process.start()
-    if not ready_recv.poll(10):
-        process.terminate()
-        process.join(10)
-        pytest.fail("target holder did not become ready")
-    assert ready_recv.recv()
-    return process, command_send
+class _Holder:
+    """Shared flocks on fresh fds of this process.
+
+    flock binds to the open file description, so the primitive's own fds
+    conflict with these exactly as with a holder in another process.
+    """
+
+    def __init__(self, home: Path, *domains: str) -> None:
+        self._fds: list[int] = []
+        try:
+            for domain in domains:
+                self._fds.append(os.open(_lock_path(home, domain), os.O_RDWR))
+                fcntl.flock(self._fds[-1], fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BaseException:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        # closing the last fd drops the flock, as process death does
+        while self._fds:
+            os.close(self._fds.pop())
 
 
-def _start_holder(home: Path, *, crash: bool = False):
-    context = multiprocessing.get_context("fork")
-    ready_recv, ready_send = context.Pipe(False)
-    command_recv, command_send = context.Pipe(False)
-    process = context.Process(
-        target=_child_lock_holder,
-        args=(str(home), ready_send, command_recv),
-        kwargs={"crash": crash},
-    )
-    process.start()
-    if not ready_recv.poll(10):
-        process.terminate()
-        process.join(10)
-        pytest.fail("lock holder did not become ready")
-    assert ready_recv.recv()
-    return process, command_send
+def _start_target_holder(home: Path) -> _Holder:
+    return _Holder(home, "target")
+
+
+def _start_holder(home: Path) -> _Holder:
+    return _Holder(home, "planner-active", "target")
 
 
 def test_non_retention_holder_keeps_original_typed_error(tmp_path: Path) -> None:
@@ -103,7 +74,7 @@ def test_non_retention_holder_keeps_original_typed_error(tmp_path: Path) -> None
     lock_dir.mkdir()
     target_path = lock_dir / domain_lock_name(RETENTION_HOME_ID, "target")
     target_path.touch()
-    process, command = _start_target_holder(tmp_path)
+    holder = _start_target_holder(tmp_path)
     target = _target(tmp_path)
     try:
         error = RuntimeError("original")
@@ -115,14 +86,12 @@ def test_non_retention_holder_keeps_original_typed_error(tmp_path: Path) -> None
         assert not (lock_dir / domain_lock_name(RETENTION_HOME_ID, "user-open-request")).exists()
     finally:
         os.close(target)
-        command.send(True)
-        process.join(10)
-        assert process.exitcode == 0
+        holder.release()
 
 
 def test_request_ack_and_retry_releases_the_target(tmp_path: Path) -> None:
     _prepare(tmp_path)
-    process, command = _start_holder(tmp_path)
+    holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     now = [0.0]
     waits = 0
@@ -135,8 +104,7 @@ def test_request_ack_and_retry_releases_the_target(tmp_path: Path) -> None:
         nonlocal waits, sent
         waits += 1
         if not sent:
-            command.send(True)
-            process.join(10)
+            holder.release()
             sent = True
         now[0] += 0.1
 
@@ -148,19 +116,17 @@ def test_request_ack_and_retry_releases_the_target(tmp_path: Path) -> None:
         assert waits == 1
     finally:
         os.close(target)
-        process.join(10)
-        assert process.exitcode == 0
+        holder.release()
 
 
 def test_timeout_then_retry_can_safely_succeed(tmp_path: Path) -> None:
     _prepare(tmp_path)
-    process, command = _start_holder(tmp_path)
+    holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     now = [0.0]
 
     def wait(_: float) -> None:
-        command.send(True)
-        process.join(10)
+        holder.release()
         now[0] = 3.0
 
     try:
@@ -170,13 +136,12 @@ def test_timeout_then_retry_can_safely_succeed(tmp_path: Path) -> None:
         ) == target
     finally:
         os.close(target)
-        process.join(10)
-        assert process.exitcode == 0
+        holder.release()
 
 
 def test_timeout_with_active_planner_is_a_retention_yield_error(tmp_path: Path) -> None:
     _prepare(tmp_path)
-    process, _ = _start_holder(tmp_path)
+    holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     now = [3.0]
     try:
@@ -187,17 +152,14 @@ def test_timeout_with_active_planner_is_a_retention_yield_error(tmp_path: Path) 
             )
     finally:
         os.close(target)
-        process.terminate()
-        process.join(10)
+        holder.release()
 
 
 def test_planner_crash_releases_the_target(tmp_path: Path) -> None:
     _prepare(tmp_path)
-    process, _ = _start_holder(tmp_path, crash=True)
+    _start_holder(tmp_path).release()  # the planner dies holding its locks
     target = _target(tmp_path)
     try:
-        process.join(10)
-        assert process.exitcode == 0
         assert acquire_after_retention_yield(
             tmp_path, _blocked(target), lambda exc: exc,
             clock=lambda: 3.0, wait=lambda _: None,
@@ -214,7 +176,7 @@ def test_planner_that_ends_its_pass_after_the_refusal_does_not_refuse_the_user(
     # user's refused try and the active-planner check (a listing once dropped
     # an idle session from `list_sessions` this way).
     _prepare(tmp_path)
-    process, command = _start_holder(tmp_path)
+    holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     tries = 0
 
@@ -225,8 +187,7 @@ def test_planner_that_ends_its_pass_after_the_refusal_does_not_refuse_the_user(
             return _blocked(target)()
         except BlockingIOError:
             if tries == 1:
-                command.send(True)
-                process.join(10)
+                holder.release()
             raise
 
     try:
@@ -240,8 +201,7 @@ def test_planner_that_ends_its_pass_after_the_refusal_does_not_refuse_the_user(
         assert result == target, "a finished planner must not refuse the user"
     finally:
         os.close(target)
-        process.join(10)
-        assert process.exitcode == 0
+        holder.release()
 
 
 def test_new_planner_pass_after_a_failed_retry_still_yields_to_the_user(
@@ -251,28 +211,26 @@ def test_new_planner_pass_after_a_failed_retry_still_yields_to_the_user(
     # target before the user's retry: the user must wait for that pass to
     # yield instead of getting "in use".
     _prepare(tmp_path)
-    first_pass, end_first = _start_holder(tmp_path)
-    second_pass = end_second = None
+    first_pass = _start_holder(tmp_path)
+    second_pass = None
     target = _target(tmp_path)
     tries = 0
 
     def acquire() -> object:
-        nonlocal tries, second_pass, end_second
+        nonlocal tries, second_pass
         tries += 1
         if tries == 2:
-            second_pass, end_second = _start_holder(tmp_path)
+            second_pass = _start_holder(tmp_path)
         try:
             return _blocked(target)()
         except BlockingIOError:
             if tries == 1:
-                end_first.send(True)
-                first_pass.join(10)
+                first_pass.release()
             raise
 
     def wait(_: float) -> None:
         # the second pass sees the user request and yields.
-        end_second.send(True)
-        second_pass.join(10)
+        second_pass.release()
 
     try:
         try:
@@ -285,19 +243,16 @@ def test_new_planner_pass_after_a_failed_retry_still_yields_to_the_user(
         assert result == target, "a new planner pass must yield, not refuse the user"
     finally:
         os.close(target)
-        for process, command in ((first_pass, end_first), (second_pass, end_second)):
-            if process is not None:
-                if process.is_alive():
-                    command.send(True)
-                process.join(10)
-                assert process.exitcode == 0
+        for holder in (first_pass, second_pass):
+            if holder is not None:
+                holder.release()
 
 
 @pytest.mark.asyncio
 @pytest.mark.retention_on_loop_allowed
 async def test_on_loop_contention_rejects_before_wait(tmp_path: Path) -> None:
     _prepare(tmp_path)
-    process, _ = _start_holder(tmp_path)
+    holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     waited = False
 
@@ -313,8 +268,7 @@ async def test_on_loop_contention_rejects_before_wait(tmp_path: Path) -> None:
         assert not waited
     finally:
         os.close(target)
-        process.terminate()
-        process.join(10)
+        holder.release()
 
 
 def test_epoch_ten_keeps_old_refusal_without_handshake_files(tmp_path: Path) -> None:
@@ -323,7 +277,7 @@ def test_epoch_ten_keeps_old_refusal_without_handshake_files(tmp_path: Path) -> 
     lock_dir.mkdir()
     target_path = lock_dir / domain_lock_name(RETENTION_HOME_ID, "target")
     target_path.touch()
-    process, command = _start_target_holder(tmp_path)
+    holder = _start_target_holder(tmp_path)
     target = os.open(target_path, os.O_RDWR)
     try:
         with pytest.raises(RuntimeError, match="original"):
@@ -334,9 +288,7 @@ def test_epoch_ten_keeps_old_refusal_without_handshake_files(tmp_path: Path) -> 
         assert not (lock_dir / domain_lock_name(RETENTION_HOME_ID, "user-open-request")).exists()
     finally:
         os.close(target)
-        command.send(True)
-        process.join(10)
-        assert process.exitcode == 0
+        holder.release()
 
 
 @pytest.mark.asyncio

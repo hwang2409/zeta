@@ -43,14 +43,14 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import Message
+from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
-from . import overlay, theme
+from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
     AgentRunCommandMixin,
@@ -218,7 +218,6 @@ class TUIApp(
         key_remap: Any | None = None,
         project_dir: str | Path | None = None,
         project_eligible: bool | None = None,
-        resumed: bool = False,
         on_session_close: Callable[[], Awaitable[None]] | None = None,
         foreground_event_publisher: ForegroundEventPublisher | None = None,
         observer_host: Any | None = None,
@@ -261,7 +260,6 @@ class TUIApp(
         self._on_session_close = on_session_close
         self._init_runtime_close()
         self._init_fork_runtime()
-        self._resumed_session = resumed
         self._startup_replay_active = False
         self._startup_submissions: list[tuple[str, bool]] = []
         self._pending_attachments: list[Path] = []
@@ -311,6 +309,7 @@ class TUIApp(
         self._live_sequence = 0
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
+        self._printing_notice = False
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -1246,26 +1245,80 @@ class TUIApp(
 
     def _append_transcript(self, renderable: RenderableType | None) -> None:
         # The shared pager holds the child's pages; root reloads from its anchor on return.
-        if renderable is not None and not self._agent_navigation.child_view_active:
+        if renderable is None or self._agent_navigation.child_view_active:
+            return
+        if self._rendering_history:
             self._transcript.append(renderable)
-            if not self._rendering_history:
-                entry_id = self.loop.store.active_branch_head_id()
-                # The head is the newest branch row; a notice follows it.
-                position = self.loop.store.active_branch_length()
-                if entry_id is None or entry_id == self._agent_navigation.transcript_control.history_pager.endpoint_id:
-                    self._live_sequence += 1
-                    entry_id = f"live:{self._live_sequence}"
-                    unit_ordinal = 0
-                else:
-                    position -= 1
-                    if entry_id != self._live_entry_id:
-                        self._live_entry_id = entry_id
-                        self._live_unit_ordinal = 0
-                    unit_ordinal = self._live_unit_ordinal
-                    self._live_unit_ordinal += 1
-                self._agent_navigation.transcript_control.history_pager.append_live(
-                    entry_id, renderable, position=position, unit_ordinal=unit_ordinal
-                )
+            return
+        pager = self._agent_navigation.transcript_control.history_pager
+        entry_id = self.loop.store.active_branch_head_id()
+        # The head is the newest branch row; a notice follows it.
+        position = self.loop.store.active_branch_length()
+        unit_ordinal = 0
+        if self._printing_notice:
+            entry_id = pager.append_notice(renderable, after=entry_id, position=position)
+        elif entry_id is None or entry_id == pager.endpoint_id:
+            self._live_sequence += 1
+            entry_id = f"live:{self._live_sequence}"
+            pager.append_live(entry_id, renderable, position=position)
+        else:
+            position -= 1
+            if entry_id != self._live_entry_id:
+                self._live_entry_id = entry_id
+                self._live_unit_ordinal = 0
+            unit_ordinal = self._live_unit_ordinal
+            self._live_unit_ordinal += 1
+            pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
+        # The row names its place now, as a repaint would, so a reload restores the view to it.
+        if not entry_id.startswith("live:"):
+            self._transcript.begin_history_entry(entry_id, unit_ordinal)
+        self._transcript.append(renderable)
+        self._transcript.end_history_entry()
+
+    def _print_notice(
+        self, renderable: RenderableType | None, *, blank_before: bool | None = False
+    ) -> None:
+        """Print a row the store never holds: the one path for every notice.
+
+        Paging keeps a notice next to the stored row it follows. Other prints echo
+        rows the store writes, and a reload shows those stored rows instead.
+        ``blank_before=None`` prints the row raw, with no unit spacing.
+        """
+
+        self._printing_notice = True
+        try:
+            if blank_before is None:
+                self._print(renderable)
+            else:
+                self._print_unit(renderable, blank_before=blank_before)
+        finally:
+            self._printing_notice = False
+
+    def _print_event_row(
+        self,
+        event: StreamEvent,
+        rendered: RenderableType | None,
+        *,
+        in_turn: bool,
+        blank_before: bool | None,
+        receipt_id: str | None = None,
+        stored: bool = False,
+    ) -> None:
+        """Print one rendered event row: ``render.event_row`` picks notice or echo.
+
+        Notices, receipts and background echoes wait out a child view; an in-turn
+        echo does not, because the reload on return paints its stored twin.
+        """
+
+        notice = render.event_row(event, stored=stored) is render.EventRow.NOTICE
+        if notice or receipt_id is not None or not in_turn:
+            self._root_notices.publish(
+                rendered, receipt_id=receipt_id, blank_before=blank_before, notice=notice
+            )
+        elif blank_before is None:
+            self._print(rendered)
+        else:
+            self._print_unit(rendered, blank_before=blank_before)
 
     def _print(self, renderable: RenderableType | None) -> None:
         if renderable is not None:
@@ -1296,16 +1349,17 @@ class TUIApp(
             except (OSError, RuntimeError) as exc: return f"project instructions editor error: {exc} ({path})"
             return (f"project instructions editor error: exited with status {status} ({path})" if status else f"project instructions: {path} (applies to new and resumed sessions)")
         return run()
-    def _print_system(self, output: str) -> None:
-        self._print_unit(
-            Text(
-                f"system · {output}",
-                style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
-            )
+    def _system_row(self, output: str) -> Text:
+        return Text(
+            f"system · {output}",
+            style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
         )
 
+    def _print_system(self, output: str) -> None:
+        self._print_notice(self._system_row(output))
+
     def _print_hook_notice(self, output: str) -> None:
-        self._print_unit(Text(f"hook · {output}", style=theme.DIM))
+        self._print_notice(Text(f"hook · {output}", style=theme.DIM))
 
 
 
