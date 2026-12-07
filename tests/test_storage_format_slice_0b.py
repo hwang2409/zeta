@@ -494,16 +494,18 @@ def test_shape_lock_serializes_two_process_publishers(tmp_path: Path) -> None:
         args=(str(home), str(directory), "known", 2, entered, release),
     )
     writer_a.start()
-    wait_ready(entered, what="first shape publisher")
-    writer_b = context.Process(
-        target=_publish_shape_field,
-        args=(str(home), str(directory), "future-field", True),
-    )
-    writer_b.start()
-    if not _shape_process_lock_is_held(home, directory, "state.json"):
-        writer_b.join(timeout=10)
-    release.set()
-    writer_a.join(timeout=10)
+    try:
+        wait_ready(entered, what="first shape publisher")
+        writer_b = context.Process(
+            target=_publish_shape_field,
+            args=(str(home), str(directory), "future-field", True),
+        )
+        writer_b.start()
+        if not _shape_process_lock_is_held(home, directory, "state.json"):
+            writer_b.join(timeout=10)
+    finally:
+        release.set()
+        writer_a.join(timeout=10)
     join_spawned(writer_b, what="second shape publisher")
     assert not writer_a.is_alive()
     assert not writer_b.is_alive()

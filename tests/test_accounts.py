@@ -1562,8 +1562,8 @@ def test_concurrent_login_is_rejected_per_provider(tmp_path: Path) -> None:
         target=_login_lock_worker, args=(str(tmp_path), ready, release)
     )
     process.start()
-    wait_ready(ready, what="login lock holder")
     try:
+        wait_ready(ready, what="login lock holder")
         with (
             pytest.raises(AccountError, match="login.*already in progress"),
             AccountStore(tmp_path).provider_login_lock("anthropic"),
@@ -1650,9 +1650,9 @@ def test_cli_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    wait_ready(ready, what="provider login lock holder")
     monkeypatch.setenv("ZETA_HOME", str(home))
     try:
+        wait_ready(ready, what="provider login lock holder")
         assert cli_main.main(["login", "anthropic", "--account", "work"]) == 1
         assert capsys.readouterr().err == (
             "login failed: a login for this provider is already in progress; "

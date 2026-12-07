@@ -16346,7 +16346,6 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    wait_ready(ready, what="provider login lock holder")
     manager = SessionManager(home)
     opened = await asyncio.to_thread(
         manager.create, provider="codex", model="offline", cwd=tmp_path
@@ -16359,6 +16358,7 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._presenter.print_unit = lambda _renderable: None
     try:
+        wait_ready(ready, what="provider login lock holder")
         result = await app._slash_commands.dispatch_async(
             app, "/accounts login anthropic work"
         )

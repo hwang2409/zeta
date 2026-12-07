@@ -332,7 +332,10 @@ async def readline_ready(
     what: str,
     timeout: float = SPAWN_DEADLINE_SECONDS,
 ) -> bytes:
-    """Read a subprocess's ready line; on timeout, fail with the phase."""
+    """Read a subprocess's ready line; on timeout, fail with the phase.
+
+    On EOF it returns b"" and does not fail; callers assert on the content.
+    """
     try:
         return await asyncio.wait_for(stream.readline(), timeout)
     except TimeoutError:
