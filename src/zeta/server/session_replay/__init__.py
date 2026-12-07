@@ -261,7 +261,8 @@ class SessionReplay:
             self._charges[key] = current
         return current
 
-    def _drop_charges(self, key: ChargeKey) -> None:
+    def drop_charges(self, key: ChargeKey) -> None:
+        """Forget every charge of key, for example a stream that already ended."""
         current = self._charges.pop(key, None)
         if current is not None:
             self._records -= current.records
@@ -312,12 +313,12 @@ class SessionReplay:
                 record.charged = False
             else:
                 self.take_deferred(scope, record)
-        self._drop_charges(scope)
+        self.drop_charges(scope)
         ended: list[ReplayEnd] = []
         for connection, pending in tuple(self._pending.items()):
             if pending.scope == scope:
                 self._pending.pop(connection)
-                self._drop_charges(pending.stream_id)
+                self.drop_charges(pending.stream_id)
                 for held in pending.frames:
                     self._receipts.settle(held.receipt)
                 self._next_sequences.pop(connection)
@@ -325,7 +326,7 @@ class SessionReplay:
         for connection, subscription in tuple(self._subscriptions.items()):
             if subscription.scope == scope:
                 self._subscriptions.pop(connection)
-                self._drop_charges(subscription.stream_id)
+                self.drop_charges(subscription.stream_id)
                 self._next_sequences.pop(connection)
                 ended.append(ReplayEnd(connection, subscription.interaction_generation, subscription))
         return ended
@@ -583,7 +584,7 @@ class SessionReplay:
         selection = pending or ended
         if selection is None:
             return None
-        self._drop_charges(selection.stream_id)
+        self.drop_charges(selection.stream_id)
         for frame in self.deferred(selection.scope):
             if isinstance(frame, DeferredOutput) and frame.connection is connection:
                 self.take_deferred(selection.scope, frame)

@@ -147,6 +147,9 @@ class ReplayOutput:
                 self.invalidate_replay_scope(victim, "evicted")
             elif (connection := self.replay.connection_for(victim)) is not None:
                 self.invalidate_replay_connection(connection, reason="evicted")
+            else:
+                # an ended stream left charges behind (a failed join activation): free them
+                self.replay.drop_charges(victim)
             if victim == key:
                 return False
         return True

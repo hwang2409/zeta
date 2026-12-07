@@ -68,6 +68,7 @@ ROWS = (
     "approval_reconnect_rejoin",
     "global_cap_self_eviction",
     "stream_ended_unnegotiated",
+    "global_orphan_victim",
 )
 
 
@@ -1372,6 +1373,26 @@ async def _stream_ended_unnegotiated(
         await server.close()
 
 
+async def _global_orphan_victim(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, client, session_id = await _started(tmp_path, transport)
+    try:
+        stream_id = (await _join(client, session_id))["result"]["replay"]["stream_id"]
+        assert server.connections is not None
+        replay = server.connections.replay
+        # test-contract: seam charges left by a stream that ended without dropping them
+        replay._ledger("orphan-stream")
+        assert replay.reserve("orphan-stream", 10_000) is None
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 1)
+        await _publish(server, session_id)
+        await _assert_events(client, stream_id, 1)
+        assert "orphan-stream" not in replay._charges, "the orphaned charges were not freed"
+    finally:
+        await client.close()
+        await server.close()
+
+
 async def _not_implemented(tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch) -> None:
     del tmp_path, transport, monkeypatch
     pytest.fail("table row has not been implemented")
@@ -1413,6 +1434,7 @@ SCENARIOS.update(
     approval_reconnect_rejoin=_approval_reconnect_rejoin,
     global_cap_self_eviction=_global_cap_self_eviction,
     stream_ended_unnegotiated=_stream_ended_unnegotiated,
+    global_orphan_victim=_global_orphan_victim,
 )
 
 
