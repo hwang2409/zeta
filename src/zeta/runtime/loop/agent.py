@@ -941,12 +941,18 @@ class AgentLoop(
                                 partial(account_context.ensure_account_state, self),
                             )
                             self._set_pre_dispatch_step("preparing context")
+                        # a tool result can announce new tools; give that refresh its capped wait
+                        await self._wait_for_pending_mcp_refreshes()
+                        active_tools = self._active_tool_schemas()
+                        # assembly leaves room for the tool schemas admission counts
+                        tool_reserve = await step_delivery.reserved_tool_tokens(active_tools)
                         try:
                             should_compact = await watchdog.wait(
                                 "context preparation", "preparing context",
                                 partial(
                                     self.context_assembler.prepare_context,
                                     force=retrying_context,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -961,6 +967,7 @@ class AgentLoop(
                                     backend=self.backend,
                                     force=retrying_context,
                                     emergency=retrying_context,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -975,6 +982,7 @@ class AgentLoop(
                                     backend=self.backend,
                                     force=True,
                                     emergency=True,
+                                    reserved_estimator_tokens=tool_reserve,
                                     system_append=host_instruction,
                                 ),
                             )
@@ -996,9 +1004,6 @@ class AgentLoop(
                                     "token_count": context.token_count,
                                 },
                             )
-                        # a tool result can announce new tools; give that refresh its capped wait
-                        await self._wait_for_pending_mcp_refreshes()
-                        active_tools = self._active_tool_schemas()
                         notification_context = system_message if notification_turn else None
                         self._set_pre_dispatch_step("admitting request")
                         if owner is not None:
