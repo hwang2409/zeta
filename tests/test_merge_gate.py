@@ -29,6 +29,8 @@ scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
 args = sys.argv[1:]
 if args[:2] == ["api", "--include"]:
     key = args[3] + " " + args[4].removeprefix("repos/{owner}/{repo}/").split("?")[0]
+elif args[0] == "api":  # a raw read such as a job log
+    key = "LOG " + args[1].removeprefix("repos/{owner}/{repo}/")
 elif args[:2] in (["pr", "merge"], ["run", "rerun"]):
     key = args[1] + " " + args[2]
 else:
@@ -59,6 +61,9 @@ with open(scenario_path + ".lock", "a") as lock:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
 status = reply.get("status", 200)
 sys.stderr.write(reply.get("stderr", ""))
+if "text" in reply:
+    print(reply["text"])
+    sys.exit(reply.get("exit", 0))
 if "raw" in reply:
     print(reply["raw"])
     sys.exit(1)
@@ -1067,3 +1072,98 @@ def test_status_drops_green_and_red_receipts_older_than_14_days(gate: Harness) -
     assert code == 0, output
     assert gate.receipt(old) is None and not (gate.state / "receipts" / f"{old}.lock").exists()
     assert gate.receipt(fresh)["state"] == "green" and gate.receipt(stuck)["state"] == "verifying"
+
+
+def land(gate: Harness, pr: int, age: float) -> str:
+    """Merge a one-file PR into main the way GitHub does, landed age seconds ago."""
+    repo = gate.repo
+    side = repo.pull(pr, {f"pr{pr}.txt": "x"})
+    git(repo.work, "checkout", "-q", "main")
+    date = f"@{int(time.time() - age)} +0000"
+    subprocess.run(["git", "merge", "-q", "--no-ff", "-m", f"Merge pull request #{pr} from o/b{pr}", side],
+                   cwd=repo.work, check=True, timeout=GUARD, capture_output=True,
+                   env={**os.environ, "GIT_COMMITTER_DATE": date})
+    git(repo.work, "push", "-q", "origin", "main")
+    repo.main = git(repo.work, "rev-parse", "HEAD")
+    return repo.main
+
+
+def ci(mac: str | None, ruff: str = "success") -> dict:
+    """One main commit's checks: its own CI run (macOS as given, None for no macOS check) and py3.12."""
+    return runs_reply((REQUIRED[0], "completed", "success"), ("ruff", "completed", ruff), (PY312, "completed", "success"),
+                      *([(MAC, "completed", mac)] if mac else []))
+
+
+FAILED_LOG = "FAILED tests/test_x.py::test_a - AssertionError\nFAILED tests/test_x.py::test_b - KeyError\n"
+RANGE = "#24, #23, #22"  # c2..c4 below: macOS on c1 (#21) is the last own result before red c4
+
+
+@pytest.mark.parametrize("case, macs, action, code, expect", [
+    # verify the receipt of c2 (#22) on main c1..c5 = #21..#25; macs lists each commit's own macOS
+    ("own green", ["success", "success", None, None, None], "verify", 0, {}),
+    ("own missing, later green covers", ["success", None, None, "success", None], "verify", 0,
+     {"macos_covered_by": 3}),
+    ("later cancelled or replaced is never green", ["success", None, "cancelled", None, None], "verify", 5, {}),
+    ("later red names every PR in range", ["success", None, None, "failure", None], "verify", 6,
+     {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
+    ("missing CI run takes a later commit's CI after 20 min", ["success", "no CI run", None, "success", None],
+     "verify", 0, {"covered_by": 2, "cover_reason": "ci-run-missing", "macos_covered_by": 3}),
+    ("missing CI run waits during the first 20 min", ["success", "no CI run", None, "success", None],
+     "verify recent", 5, {}),
+    ("existing red CI run stays red", ["success", "ruff red", "success", None, None], "verify", 6, {}),
+    # run PR #30 while main macOS is red on c4 with FAILED tests/test_x.py
+    ("hold refuses a PR touching the failing test", ["success", None, None, "failure", None], "run test", 1, {}),
+    ("hold admits an unrelated PR", ["success", None, None, "failure", None], "run other", 0, {}),
+    ("hold admits a fix green on labeled macOS", ["success", None, None, "failure", None], "run test macos", 0, {}),
+    ("hold clears after a later green", ["success", None, None, "failure", "success"], "run test", 0, {}),
+    ("unreadable log holds nothing", ["success", None, None, "failure", None], "run test unreadable", 0, {}),
+])
+def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
+    gate: Harness, case: str, macs: list, action: str, code: int, expect: dict
+) -> None:
+    age = 0 if "recent" in action else 30 * 60
+    commits = [land(gate, 21 + index, age) for index in range(5)]
+    for sha, mac in zip(commits, macs):
+        if mac == "no CI run":
+            reply = runs_reply((PY312, "completed", "success"))
+        else:
+            reply = ci("success" if mac == "ruff red" else mac, "failure" if mac == "ruff red" else "success")
+        gate.set(f"GET commits/{sha}/check-runs", reply)
+    gate.set("GET actions/workflows/ci.yml/runs", {"body": {"total_count": 0, "workflow_runs": []}})
+    gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
+        {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
+        {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"},
+    ]}})
+    gate.set("LOG actions/jobs/902/logs", {"exit": 1, "text": ""} if "unreadable" in action else {"text": FAILED_LOG})
+    red = commits[3][:12]
+    if action.startswith("verify"):
+        target = commits[1]
+        put_receipt(gate, target, "verifying", 22)
+        got, output = gate.run("verify", target, "--deadline-min", "0.02")
+        receipt = gate.receipt(target)
+        assert got == code, output
+        assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
+        for key, value in expect.items():
+            assert receipt[key] == (commits[value] if isinstance(value, int) else value), (key, receipt)
+        assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
+        if "suspects" in expect:
+            assert f"macOS red range: {RANGE}" in output, output
+        if case == "existing red CI run stays red":
+            assert receipt["failing"] == ["ruff"] and "covered_by" not in receipt, receipt
+        return
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py" if " test" in action else "other.txt": "fix"})
+    gate.set("GET pulls/30", pr_reply(head, ("macos",) if "macos" in action else ()))
+    got, output = gate.run("run", "30", "--lane", "a")
+    assert got == code, output
+    held = f"main macOS red on {red} (merged in range: {RANGE}) fails tests/test_x.py"
+    if code:
+        assert held in output and "add the `macos` label" in output and gate.merges() == [], output
+    elif "macos" in action:
+        assert f"{held}; admitted: macOS green on {head[:12]}" in output, output
+    elif "unreadable" in action:
+        assert f"warning: main macOS red on {red} (merged in range: {RANGE}): no failing test file" in output, output
+    else:
+        assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
+    if not code:
+        assert len(gate.merges()) == 1, output
