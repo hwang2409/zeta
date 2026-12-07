@@ -17,7 +17,6 @@ from typing import Any, BinaryIO, TypedDict
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
-from ...core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record
@@ -84,8 +83,8 @@ class _OutputCapture:
         self._append_text(self._decoder.decode(chunk, final=False))
 
     def finish(self) -> None:
-        # No flush: the spill worker's seek flushes off-loop.
         self._append_text(self._decoder.decode(b"", final=True))
+        self._full.flush()
 
     def close(self) -> None:
         self._full.close()
@@ -100,20 +99,6 @@ class _OutputCapture:
                 remaining -= 1
             encoded = encoded[:remaining]
         self._data.extend(encoded)
-
-
-def _open_captures(limit: int) -> tuple[_OutputCapture, _OutputCapture]:
-    stdout = _OutputCapture(limit)
-    try:
-        return stdout, _OutputCapture(limit)
-    except BaseException:
-        stdout.close()
-        raise
-
-
-def _close_files(files: tuple[Any, ...]) -> None:
-    for file in files:
-        file.close()
 
 
 def _shell_env_overrides(
@@ -368,7 +353,8 @@ async def _bash(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
     process: ToolProcess | None = None
-    captures: tuple[_OutputCapture, _OutputCapture] | None = None
+    stdout_capture = _OutputCapture(output_limit)
+    stderr_capture = _OutputCapture(output_limit)
     stdout_reader: asyncio.Task[None] | None = None
     stderr_reader: asyncio.Task[None] | None = None
     process_wait: asyncio.Task[int] | None = None
@@ -381,16 +367,9 @@ async def _bash(
     record: tool_process_record.ToolProcessRecord | None = None
     try:
         try:
-            # Tempfile creation can stall for seconds under filesystem contention.
-            environment, captures = await run_owned_thread_call(
-                lambda: (
-                    tool_subprocess_env(_shell_env_overrides(execution_context, start_cwd)),
-                    _open_captures(output_limit),
-                ),
-                lambda result: _close_files(result[1]),
-                close_is_thread_safe=True,
+            environment = await asyncio.to_thread(
+                tool_subprocess_env, _shell_env_overrides(execution_context, start_cwd)
             )
-            stdout_capture, stderr_capture = captures
             if (session_dir := registry.session_dir) is not None and execution_context is not None:
                 # Synchronous (about 0.1 ms), so a cancel cannot lose the returned fd and its lock.
                 record = tool_process_record.open_record(session_dir, execution_context.tool_call.id)
@@ -556,6 +535,10 @@ async def _bash(
             if waiter is not None and not waiter.done():
                 waiter.cancel()
         await asyncio.gather(*(waiter for waiter in (abort_wait, timeout_wait) if waiter is not None), return_exceptions=True)
+        if log_handle is not None:
+            log_handle.close()
+        stdout_capture.close()
+        stderr_capture.close()
         if cwd_fd >= 0:
             os.close(cwd_fd)
         if write_fd >= 0:
@@ -566,10 +549,6 @@ async def _bash(
                 record.remove()
             else:
                 record.close_parent_fd()
-        # Closing a large unlinked tempfile frees its blocks; do it off-loop, last.
-        files = (*(() if log_handle is None else (log_handle,)), *(captures or ()))
-        if files:
-            await run_must_complete_thread_call(lambda: _close_files(files))
 
 
 def register(registry: ToolRegistry) -> None:

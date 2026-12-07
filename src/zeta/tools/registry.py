@@ -38,12 +38,7 @@ from ..core.approval import (
 from ..core.approval import canceled_result as _canceled_result
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
-from ..protocol.types import (
-    StructuredToolResult,
-    ToolCall,
-    ToolResult,
-    ToolSchema,
-)
+from ..protocol.types import StructuredToolResult, ToolCall, ToolResult, ToolSchema
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.execution import (
     NestedToolExecutor,
@@ -969,19 +964,16 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._approval_gate.hook = hook
 
     async def update_bash_cwd(self, cwd: str) -> None:
-        if (store := self._session_store) is None:
-            self.bash_cwd = cwd
-            return
         try:
-            await store.set_bash_cwd_async(cwd)
-        finally:
-            # A cancel can arrive after the commit; mirror what the store holds.
-            self.bash_cwd = store.bash_cwd
+            if (store := self._session_store) is not None:
+                await store.set_bash_cwd_async(cwd)
+        finally:  # a cancel can land after the commit: mirror what the store holds
+            self.bash_cwd = cwd if self._session_store is None else self._session_store.bash_cwd
 
     async def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
         try:
             await self.update_bash_cwd(fallback)
-        finally:
+        finally:  # keep the notice when a cancel lands after the commit
             if self.bash_cwd == fallback:
                 self._cwd_recovery_notices.append((removed_cwd, fallback))
 
