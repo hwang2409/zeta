@@ -1815,8 +1815,10 @@ async def test_session_replay_join_admits_response_before_held_events(
         session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"]["session"]
         join = asyncio.create_task(_request(reader, writer, 3, "session_history_and_subscribe", {"session_id": session["session_id"]}))
         await await_or_fail(entered.wait(), what="join response write")
+        control = server.controllers.attached().control
         for _ in range(3):
-            await await_or_fail(server.controllers.attached().control._notify(EventDescriptor.TURN_START, session["session_id"], data={}), what="publish replay event")
+            # admit without waiting for the owner's write: the response write is held
+            server.publish_session_event(control.event_source(session["session_id"]), EventDescriptor.TURN_START, data={})
         release.set()
         assert (await await_or_fail(join, what="join response"))[-1]["result"]["replay"]["history_seq"] == 0
         events = [await await_or_fail(_event(reader, "turn_start"), what="replay event") for _ in range(3)]
