@@ -32,6 +32,12 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
+from ._sessions_guard import (
+    SESSIONS_PROTECTED,
+    WRITE_TOOLS,
+    command_mutates_sessions,
+    path_in_sessions,
+)
 
 __all__ = [
     "ApprovalAbortPolicy",
@@ -332,7 +338,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         default: ApprovalDecision | str = ApprovalDecision.ASK,
         persistent_grants_allowed: bool = True,
         store: ConversationStore | None = None,
+        sessions_dir: str | os.PathLike[str] | None = None,
     ) -> None:
+        # The running process's own session tree; agent tool calls never mutate it.
+        self._sessions_dir = None if sessions_dir is None else os.path.realpath(sessions_dir)
         self._rule_resolver: Callable[[str | ApprovalRule], ApprovalRule] | None = None
         self._rule_sources: dict[str, tuple[str | ApprovalRule, ...]] = {}
         self._notices: list[str] = []
@@ -576,6 +585,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
 
+        if self._mutates_sessions(capability):
+            return ApprovalDecision.DENY
         if capability.tool == "bash":
             decision, _ = self._decide_bash(capability)
             return decision
@@ -597,6 +608,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self, capability: ApprovalCapability, *,
         delegated_cwd: tuple[str, Callable[[], str]] | None = None,
     ) -> bool:
+        if self._sessions_dir is not None and await asyncio.to_thread(
+            lambda: self._mutates_sessions(
+                capability, None if delegated_cwd is None else delegated_cwd[1]()
+            )
+        ):
+            return True
         if not self._always_deny:
             return False
         if capability.tool == "bash":
@@ -624,6 +641,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target_cwd: str | None,
         delegated: bool,
     ) -> Authorization:
+        if self._mutates_sessions(capability, target_cwd if delegated else None):
+            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
         kind = str(capability.binding)
         if kind == "path":
             decision, target, scoped = self._decide_path(
@@ -698,6 +717,28 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if not ready.cancelled():
                 self.discard_authorization(request_key)
             raise
+
+    def _mutates_sessions(self, capability: ApprovalCapability, cwd: str | None = None) -> bool:
+        """Check shell commands and write targets; `cwd` is the delegated effective cwd."""
+        sessions = self._sessions_dir
+        kind = str(capability.binding)
+        value = capability.subject_value
+        if sessions is None or kind not in ("path", "cwd"):
+            return False
+        if cwd is None:
+            cwd = capability.path_cwd
+            requested = capability.arguments.get("cwd") if kind == "cwd" else None
+            if isinstance(requested, str) and requested:
+                requested = os.path.expanduser(requested)
+                cwd = requested if cwd is None else os.path.join(cwd, requested)
+        if kind == "path":
+            return (capability.tool in WRITE_TOOLS and isinstance(value, str)
+                    and path_in_sessions(value, cwd, sessions))
+        commands = value.commands if isinstance(value, BashApprovalBatch) else (value,)
+        return any(
+            isinstance(command, str) and command_mutates_sessions(command, cwd, sessions)
+            for command in commands
+        )
 
     def _retained(self, key: ApprovalKey) -> Authorization | None:
         entry = self._pending.get(key)

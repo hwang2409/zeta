@@ -617,7 +617,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if definition is None:
             raise KeyError(name)
         capability = resolve_capability(definition, arguments)
-        if capability.binding is ApprovalBinding.PATH:
+        if capability.binding is not ApprovalBinding.NONE:
             capability = replace(capability, path_cwd=self.bash_cwd)
         return capability
 
