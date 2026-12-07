@@ -579,6 +579,25 @@ def test_redact_secrets_overlapping_patterns_yield_one_clean_marker(
     assert leaked == []
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('use password="fake words"; next', 'use [secret omitted]; next'),
+        ("use password='fake \"words\"'; next", 'use [secret omitted]; next'),
+        (r'use password="fake \"words"; next', 'use [secret omitted]; next'),
+        (r'use password="fake words\\"; next', 'use [secret omitted]; next'),
+        ("use password='fake words\nmore text", 'use [secret omitted]'),
+        ('use password="fake words\\', 'use [secret omitted]'),
+        ('password=bare;secret="fake words" next', '[secret omitted] next'),
+        ("password=\"fake secret='words\" next", '[secret omitted] next'),
+    ],
+)
+def test_redact_secrets_quoted_assignments(text: str, expected: str) -> None:
+    from zeta.memory.safety import redact_secrets
+
+    assert redact_secrets(text) == expected
+
+
 _SK_DASH_KEYS = [
     "sk-test-0000000000000000",
     "sk-proj-AbCdEfGhIjKlMnOpQrStUv0123456789",

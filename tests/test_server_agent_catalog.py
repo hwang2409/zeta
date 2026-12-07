@@ -70,8 +70,10 @@ async def test_observer_catalog_pages_without_attaching_a_session(formatted_home
         assert len(first["revision"]) == 64
         assert first["data"]["items"] == [{
             "run_id": "a:1:2", "session_id": "a", "parent_run_id": "a:1", "description": "test child",
+            "execution_kind": "native", "harness": None, "model": None,
             "agent_type": "worker", "status": "completed", "accepts_follow_ups": False,
             "turns_used": 2, "tool_count": 1, "current_step": "completed", "elapsed_seconds": 2,
+            "last_progress_at": None, "seconds_since_progress": None,
             "started_at": "2026-11-19T00:00:00+00:00", "finished_at": "2026-11-19T00:00:02+00:00",
         }]
         cursor = first["data"]["next_cursor"]
@@ -140,7 +142,7 @@ async def test_catalog_reads_local_live_progress(formatted_home: Path) -> None:
             with ConversationStore(formatted_home / "sessions" / "root" / "agents", session_id="1") as child:
                 try:
                     child.start_agent_lifecycle(
-                        handle="root:1", started_at="2026-11-19T00:00:00+00:00",
+                        model="offline", handle="root:1", started_at="2026-11-19T00:00:00+00:00",
                         depth=1, agent_type="worker", description="test child",
                     )
                     durable = child.agent_lifecycle_path.read_bytes()

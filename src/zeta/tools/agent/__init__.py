@@ -7,11 +7,13 @@ import json
 import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ...accounts.status import (
     AccountStatus,
@@ -24,6 +26,7 @@ from ...agent.explicit_finish import (
 )
 from ...agent.presets import (
     GENERAL_PRESET,
+    AgentPreset,
     AgentType,
 )
 from ...agent.receipt import (
@@ -48,8 +51,12 @@ from ...core.checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
-from ...core.child_lifecycle import select_legacy_child_lifecycle
-from ...core.child_runs import read_child_lifecycle
+from ...core.child_lifecycle import (
+    NEON_MODELS,
+    select_legacy_child_lifecycle,
+    valid_child_model,
+)
+from ...core.child_runs import progress_age, read_child_lifecycle
 from ...core.session_files import (
     child_directory,
     open_session_file,
@@ -57,7 +64,8 @@ from ...core.session_files import (
     session_root,
 )
 from ...core.store import ConversationStore
-from ...models.catalog import known_model_names
+from ...core.transcript_recovery.stream import TranscriptObservation
+from ...protocol.terminal_error import TerminalError, read_terminal_error
 from ...protocol.types import (
     Message,
     StructuredContentValue,
@@ -324,9 +332,71 @@ def _read_child_file(store: ConversationStore, child_path: Path, name: str) -> b
 
 
 def _read_child_lifecycle(
-    store: ConversationStore, child_path: Path
+    store: ConversationStore, child_path: Path, *, recovery: Callable[[], bool] | None = None
 ) -> tuple[object, str | None]:
-    return read_child_lifecycle(store, child_path, read_state=read_agent_lifecycle_state)
+    return read_child_lifecycle(
+        store, child_path, read_state=read_agent_lifecycle_state, recovery=recovery
+    )
+
+
+def _transcript_entries(
+    rows: Iterable[tuple[bytes, bool, Callable[[], object], ConversationEntry | None]],
+    child_path: Path,
+) -> list[ConversationEntry]:
+    entries = []
+    for index, (line, final, decode, entry) in enumerate(rows):
+        try:
+            row = decode()
+        except ConversationIntegrityError as exc:
+            if final and not line.endswith(b"\n") and isinstance(
+                exc.__cause__, (json.JSONDecodeError, UnicodeError)
+            ):
+                break
+            raise ConversationIntegrityError(
+                f"invalid conversation row {index + 1}: {child_path}"
+            ) from exc
+        if index == 0:
+            if not isinstance(row, dict) or row.get("type") != "header":
+                raise ConversationIntegrityError(
+                    f"unsupported conversation schema: {child_path}"
+                )
+            continue
+        if not isinstance(row, dict):
+            raise ConversationIntegrityError(
+                f"conversation row {index + 1} is not an object: {child_path}"
+            )
+        entries.append(entry if entry is not None else ConversationEntry.from_dict(row))
+    return entries
+
+
+def _transcript_messages(entries: list[ConversationEntry]) -> Iterable[ConversationEntry]:
+    by_id = {entry.id: entry for entry in entries}
+    current = entries[-1] if entries else None
+    branch: list[ConversationEntry] = []
+    seen: set[str] = set()
+    while current is not None:
+        if current.id in seen:
+            raise ConversationIntegrityError(f"conversation parent cycle at {current.id}")
+        seen.add(current.id)
+        branch.append(current)
+        current = by_id.get(current.parent_id) if current.parent_id else None
+    return (entry for entry in reversed(branch) if entry.type == "message")
+
+
+def _validate_observed_transcript(child_path: Path, observation: TranscriptObservation) -> None:
+    if observation.store_validated:
+        return
+    # Discovery rejects some transcripts status can still display (e.g. a torn tail).
+    entries = _transcript_entries(
+        ((row.data, row.final, lambda row=row: observation.decode(row),
+          observation.entries.get(row.row_number)) for row in observation.rows()),
+        child_path,
+    )
+    validated = {id(observation.entries[number]) for number in observation.messages}
+    for entry in _transcript_messages(entries):
+        if id(entry) not in validated:
+            Message.from_dict(entry.data["message"])
+    observation.finish_digest()
 
 
 def _read_agent_transcript(
@@ -345,47 +415,13 @@ def _read_agent_transcript(
                 after = os.fstat(handle.fileno())
             after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
         rows = raw.splitlines(keepends=True)
-        entries: list[ConversationEntry] = []
-        for index, line in enumerate(rows):
-            try:
-                row = load_session_json(line)
-            except ConversationIntegrityError as exc:
-                if (
-                    index == len(rows) - 1
-                    and not line.endswith(b"\n")
-                    and isinstance(exc.__cause__, (json.JSONDecodeError, UnicodeError))
-                ):
-                    break
-                raise ConversationIntegrityError(
-                    f"invalid conversation row {index + 1}: {child_path}"
-                ) from exc
-            if index == 0:
-                if not isinstance(row, dict) or row.get("type") != "header":
-                    raise ConversationIntegrityError(
-                        f"unsupported conversation schema: {child_path}"
-                    )
-                continue
-            if not isinstance(row, dict):
-                raise ConversationIntegrityError(
-                    f"conversation row {index + 1} is not an object: {child_path}"
-                )
-            entries.append(ConversationEntry.from_dict(row))
-        by_id = {entry.id: entry for entry in entries}
-        current = entries[-1] if entries else None
-        branch: list[ConversationEntry] = []
-        seen: set[str] = set()
-        while current is not None:
-            if current.id in seen:
-                raise ConversationIntegrityError(
-                    f"conversation parent cycle at {current.id}"
-                )
-            seen.add(current.id)
-            branch.append(current)
-            current = by_id.get(current.parent_id) if current.parent_id else None
+        entries = _transcript_entries(
+            ((line, index == len(rows) - 1, lambda line=line: load_session_json(line), None)
+             for index, line in enumerate(rows)),
+            child_path,
+        )
         messages = [
-            Message.from_dict(entry.data["message"])
-            for entry in reversed(branch)
-            if entry.type == "message"
+            Message.from_dict(entry.data["message"]) for entry in _transcript_messages(entries)
         ]
         output = _serialize_agent_transcript(messages)
         return after_key, output, after_key == key
@@ -444,6 +480,7 @@ def _lost_agent_status(
         finished_at="unknown",
         elapsed=0.0,
         current_step="lost",
+        seconds_since_progress=None,
         reason="lost: owner process exited",
     )
     if requested:
@@ -509,6 +546,7 @@ def _project_agent_status(
         "turns_used": turns_used,
         "tool_calls": tool_calls,
         "current_step": current_step,
+        **progress_age(lifecycle),
         "depth": depth,
         "agent_type": agent_type,
         "description": description,
@@ -521,6 +559,8 @@ def _project_agent_status(
     if projection is not None:
         item["handoff_path"] = projection.handoff_path
         item["final_result"] = projection.readable_text
+    if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
+        item["terminal_error"] = dict(error)
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -583,6 +623,13 @@ def _truncate_status_text(value: str, max_bytes: int) -> str:
     return best
 
 
+def _progress_text(child: dict[str, StructuredContentValue]) -> str:
+    if child.get("state") not in _NONTERMINAL_AGENT_STATES:
+        return ""
+    seconds = child.get("seconds_since_progress")
+    return f"last_progress: {seconds:.1f}s ago; " if isinstance(seconds, float) else "last_progress: unknown; "
+
+
 def _status_response(
     children: list[dict[str, StructuredContentValue]],
     *,
@@ -599,7 +646,7 @@ def _status_response(
             "child {handle}: state: {state}; started_at: {started_at}; "
             "finished_at: {finished_at}; elapsed: {elapsed:.2f}s; "
             "turns_used: {turns_used}; step: {current_step}; "
-            "{cwd_field}result: {final_result}{report_status_field}{reason_field}"
+            "{progress_field}{cwd_field}result: {final_result}{report_status_field}{reason_field}"
         ).format(
             **{
                 **child,
@@ -607,6 +654,7 @@ def _status_response(
                 "cwd_field": (
                     f"cwd: {child['cwd']}; " if child.get("cwd") else ""
                 ),
+                "progress_field": _progress_text(child),
                 "report_status_field": (
                     f"; report_status: {child['report_status']}"
                     if child.get("report_status")
@@ -954,6 +1002,7 @@ def agent_result(
     canceled: bool = False,
     notice: str | None = None,
     notice_items: Sequence[str] | None = None,
+    terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
@@ -981,6 +1030,8 @@ def agent_result(
             include_stats=include_stats,
         )
     state = terminal_state(error=error, canceled=canceled, status=status)
+    if state == "failed" and terminal_error is not None:
+        structured_content["terminal_error"] = terminal_error
     return build_agent_receipt(
         state,
         text,
@@ -1020,26 +1071,92 @@ async def _agent(
     )
 
 
-def agent_model_parameter(
-    allowed_models: tuple[str, ...] | None,
-) -> dict[str, object]:
-    choices = (
-        "Known model names include: " + ", ".join(known_model_names()) + ". "
-        if allowed_models is None
-        else "Allowed models: " + (", ".join(allowed_models) or "none") + ". "
-    )
-    return {
-        "type": "string",
-        "description": choices + (
-            "Override the profile's model (or the inherited parent model if the profile "
-            "does not set one). The provider follows from the model. Implies background "
-            "unless background is passed explicitly; --print runs children synchronously."
-        ),
-    }
+@dataclass(frozen=True, slots=True)
+class PresetModelPolicy:
+    preset: AgentPreset
+    rule: Literal["native", "agy_neon", "model_forbidden"]
+    explicit_models: tuple[str, ...] | None
+    implicit_model: str | None
+    implicit_allowed: bool
+
+    def provider_condition(self) -> dict[str, object]:
+        selection = [
+            {"required": [key], "properties": {key: {"const": self.preset.name}}}
+            for key in ("preset", "agent_type")
+        ]
+        if self.preset.name == GENERAL_PRESET.name:
+            selection.append({"not": {"anyOf": [{"required": [key]} for key in ("preset", "agent_type")]}})
+        model: dict[str, object] = {}
+        if self.explicit_models is None:
+            model["not"] = {"enum": list(NEON_MODELS)}
+        elif self.explicit_models:
+            model["enum"] = list(self.explicit_models)
+        else:
+            model = {"not": {}}
+        then: dict[str, object] = {"properties": {"model": model}}
+        if not self.implicit_allowed:
+            then["required"] = ["model"]
+        return {"if": {"anyOf": selection}, "then": then}
 
 
-def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
-    """Build the catalog-dependent agent tool schema without registry state."""
+@dataclass(frozen=True, slots=True)
+class AgentModelAdmission:
+    preset: AgentPreset | None
+    requested_model: str | None = None
+    effective_model: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentModelPolicy:
+    registered_description: str
+    registered_parameters: dict[str, object]
+    provider_description: str
+    provider_parameters: dict[str, object]
+    presets: tuple[PresetModelPolicy, ...]
+
+    def admit(self, arguments: Mapping[str, object]) -> AgentModelAdmission:
+        if "preset" in arguments and "agent_type" in arguments:
+            return AgentModelAdmission(None, error="pass only one of preset and agent_type")
+        name = arguments.get("preset", arguments.get("agent_type", GENERAL_PRESET.name))
+        selected = next((entry for entry in self.presets if entry.preset.name == name), None)
+        if selected is None:
+            names = ", ".join(entry.preset.name for entry in self.presets)
+            return AgentModelAdmission(None, error=f"unknown agent_type/preset; expected one of: {names}")
+        model = arguments.get("model")
+        if "model" not in arguments:
+            if selected.implicit_allowed:
+                return AgentModelAdmission(selected.preset, effective_model=selected.implicit_model)
+            error = "agy requires an explicit Neon model" if selected.rule == "agy_neon" else "no allowed native default model; pass an explicit model"
+        elif not isinstance(model, str) or not valid_child_model(model):
+            error = "model must be a nonempty bounded string"
+        elif selected.rule == "model_forbidden":
+            error = "this harness does not accept a model selector"
+        elif selected.rule == "native" and model in NEON_MODELS:
+            error = "Neon models require an agy preset"
+        elif selected.explicit_models is None or model in selected.explicit_models:
+            return AgentModelAdmission(selected.preset, model, model)
+        else:
+            error = "model override is not allowed; allowed models: " + (", ".join(selected.explicit_models) or "none")
+        return AgentModelAdmission(selected.preset, error=error)
+
+
+def agent_model_policy(
+    catalog: AgentCatalog, *, configured_model: str | None = None, inherited_model: str | None = None,
+) -> AgentModelPolicy:
+    """Build the registered and provider views from the same admission rules."""
+    domain = catalog.allowed_model_names(configured_model, inherited_model)
+    native = None if domain is None else tuple(model for model in domain if model not in NEON_MODELS)
+    rules = []
+    for preset in catalog.agents:
+        implicit = preset.model if preset.model is not None else inherited_model
+        if preset.harness == "agy":
+            rule = PresetModelPolicy(preset, "agy_neon", NEON_MODELS, None, False)
+        elif preset.harness is not None:
+            rule = PresetModelPolicy(preset, "model_forbidden", (), None, True)
+        else:
+            rule = PresetModelPolicy(preset, "native", native, implicit, valid_child_model(implicit) and implicit not in NEON_MODELS)
+        rules.append(rule)
 
     agent_names = catalog.names()
     agent_description = catalog.description()
@@ -1077,7 +1194,17 @@ def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
                     "Alias for agent_type. Select a preset from the session catalog."
                 ),
             },
-            "model": agent_model_parameter(catalog.allowed_model_names(None, None)),
+            "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": (
+                    "Native: override the preset or inherited model; Neon is excluded. "
+                    "An agy preset requires one explicit model: " + ", ".join(NEON_MODELS) + ". "
+                    "Other harnesses do not accept model. An explicit model implies background "
+                    "unless background is set; --print runs native children synchronously."
+                ),
+            },
             "cwd": {
                 "type": "string",
                 "description": (
@@ -1103,17 +1230,22 @@ def agent_tool_schema(catalog: AgentCatalog) -> tuple[str, dict[str, object]]:
         "required": ["prompt", "description"],
         "additionalProperties": False,
     }
-    return description, parameters
+    provider = deepcopy(parameters)
+    provider["allOf"] = [
+        {"not": {"required": ["preset", "agent_type"]}},
+        *(rule.provider_condition() for rule in rules),
+    ]
+    return AgentModelPolicy(description, parameters, description, provider, tuple(rules))
 
 
 def register(registry: ToolRegistry) -> None:
-    description, parameters = agent_tool_schema(registry.agent_catalog)
+    policy = agent_model_policy(registry.agent_catalog)
     registry.register_session_tool(
         "agent",
         _agent,
         binding="shared",
-        description=description,
-        parameters=parameters,
+        description=policy.registered_description,
+        parameters=policy.registered_parameters,
         requires_approval=False,
         parallel_safe=True,
     )

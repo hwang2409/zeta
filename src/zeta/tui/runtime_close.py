@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 
-from ..runtime.cleanup import close_session
+from ..accounts.home import AccountHomes, keep_request_admission
+from ..runtime.cleanup import CloseOnce, close_session
 from .bootstrap import surface_shutdown_notifications
+
+logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("tui runtime close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 class RuntimeCloseMixin:
@@ -18,15 +26,16 @@ class RuntimeCloseMixin:
     def _init_runtime_close(self) -> None:
         self._closed = False
         self._closing = False
-        self._close_task: asyncio.Task[None] | None = None
+        self._account_homes: AccountHomes | None = None
+        self._close_task: CloseOnce | None = None
         self._stop_child_activity_watch: Callable[[], None] | None = None
 
     async def close(self) -> None:
         if self._closed:
             return
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close_runtime())
-        await asyncio.shield(self._close_task)
+            self._close_task = CloseOnce(self._close_runtime(), _report_close_failure)
+        await self._close_task.wait(finish_before_cancel=False)
 
     async def _cancel_account_switch(self) -> None:
         task = getattr(self, "_account_switch_task", None)
@@ -45,8 +54,18 @@ class RuntimeCloseMixin:
             asyncio.gather(task, return_exceptions=True), timeout=10
         )
 
+    async def _cancel_observer_start(self) -> None:
+        # Settle first: a late start failure must not print after the terminal is restored.
+        task = getattr(self, "_observer_start", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _close_runtime(self) -> None:
         self._closing = True
+        await self._cancel_observer_start()
+        if self._account_homes is not None:
+            self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         first_error: BaseException | None = None
 
         def attempt(action: Callable[[], object]) -> object | None:
@@ -138,6 +157,8 @@ class RuntimeCloseMixin:
                 )
             )
         finally:
+            if self._account_homes is not None:
+                await attempt_async(self._account_homes.close)
             attempt(lambda: self._finder_field.close())
             attempt(lambda: self._decisions_answer_field.close())
             self._workspace_snapshot_store = None
@@ -147,6 +168,7 @@ class RuntimeCloseMixin:
                 attempt(foreground_event_publisher.close)
             attempt(lambda: self.loop.set_background_wake_callback(None))
             attempt(self._detach_ui_notice_sinks)
+            await attempt_async(self._transcript.drain_final_tails)
             attempt(lambda: self.loop.set_mcp_prompt_refresh(None))
             attempt(
                 lambda: self.loop.tool_registry.background_tasks.set_notice_sink(None)

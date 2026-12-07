@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from zeta.agent.receipt import agent_stats, build_agent_receipt, receipt_tool_result
 from zeta.core.store import ConversationIntegrityError, ConversationStore
 from zeta.protocol.types import (
@@ -28,7 +29,7 @@ def _running_child(parent: ConversationStore, call: ToolCall, index: str) -> Pat
     child = ConversationStore(parent.session_dir / "agents", session_id=index)
     child.mark_agent_parent(call.id)
     child.start_agent_lifecycle(
-        handle=f"{parent.session_id}:{index}",
+        model="offline", handle=f"{parent.session_id}:{index}",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -81,6 +82,45 @@ async def _restart(tmp_path: Path) -> tuple[AgentLoop, ConversationStore]:
         store.close()
         raise
     return loop, store
+
+
+@pytest.mark.asyncio
+async def test_restart_refreshes_repaired_child_state_despite_repeated_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def seed() -> ConversationStore:
+        root = ConversationStore(tmp_path, session_id="root")
+        _running_child(root, ToolCall("agent-1", "agent", {"prompt": "w"}), "1")
+        return root
+
+    store = await asyncio.to_thread(seed)
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+    refreshing = asyncio.Event()
+    release = asyncio.Event()
+    refresh = store._refresh_off_loop
+
+    async def gated_refresh() -> None:
+        refreshing.set()
+        await await_or_fail(release.wait(), what="release recovery refresh")
+        await refresh()
+
+    # test-contract: seam pause recovery at the refresh after releasing its leases.
+    monkeypatch.setattr(store, "_refresh_off_loop", gated_refresh)
+    activation = asyncio.create_task(loop.activate())
+    try:
+        await await_or_fail(refreshing.wait(), what="recovery reached resident refresh")
+        activation.cancel()
+        # Deliver the second cancel after activation handles the first, before refresh resumes.
+        asyncio.get_running_loop().call_soon(activation.cancel)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(activation, what="canceled activation joined recovery")
+        assert not store.agent_children(), "canceled activation left the repaired child marker visible"
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(activation, return_exceptions=True), 10)
+        await await_or_fail(loop.close(), what="close runtime")
+        await asyncio.to_thread(store.close)
 
 
 @pytest.mark.asyncio

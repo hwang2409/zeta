@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ import pytest
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from zeta.agent.presets import GENERAL_PRESET
 from zeta.cli.main import build_parser, main
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRule
 from zeta.core.session import SessionManager, env_home
@@ -33,6 +35,7 @@ from zeta.protocol.types import (
 from zeta.runtime.headless import DENIAL_MARKER, drive_turn, run_headless
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 
@@ -348,7 +351,10 @@ def test_headless_waits_for_cross_model_agent(
 ) -> None:
     from zeta.tui import app as app_module
 
-    child_backend = FakeBackend([
+    class LunaBackend(FakeBackend):
+        model = "gpt-5.6-luna"
+
+    child_backend = LunaBackend([
         ScriptedTurn(
             tool_calls=[ToolCall("child-read", "read", {"path": "missing"})],
             usage={"input_tokens": 7, "output_tokens": 2},
@@ -358,10 +364,12 @@ def test_headless_waits_for_cross_model_agent(
             usage={"input_tokens": 3, "output_tokens": 1},
         ),
     ])
-    monkeypatch.setattr(
-        "zeta.agent.runner.resolve_child_backend",
-        lambda *_args: (child_backend, None),
-    )
+
+    def resolve_child_backend(_loop, model):
+        assert model == child_backend.model
+        return child_backend, None
+
+    monkeypatch.setattr("zeta.agent.runner.resolve_child_backend", resolve_child_backend)
     parent_backend = FakeBackend(
         [
             ScriptedTurn(
@@ -392,6 +400,10 @@ def test_headless_waits_for_cross_model_agent(
         max_turns=3,
         skill_catalog=SkillCatalog.empty(),
         skip_mcp_mount=True,
+        agent_catalog=AgentCatalog((
+            GENERAL_PRESET,
+            replace(GENERAL_PRESET, name="luna", model=child_backend.model),
+        )),
     )
 
     async def close() -> None:

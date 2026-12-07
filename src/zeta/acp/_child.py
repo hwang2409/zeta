@@ -1,0 +1,179 @@
+"""Run ACP turns inside the existing durable child lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from functools import partial
+from typing import TYPE_CHECKING
+
+from ..agent.background_lifecycle import _complete_despite_cancellation
+from ..agent.child_run_owner import ChildControlError, ChildRunTransitionOwner
+from ..core.store._async_writes import _CheckpointExternalChildCommand
+from ..protocol.types import (
+    MESSAGE_ORIGIN_METADATA,
+    Message,
+    MessageOrigin,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
+from ..runtime.offload import await_joined_offload
+from .config import ACPAgentConfig, ACPConfigError, load_acp_config
+
+if TYPE_CHECKING:
+    from ..core.store import ConversationStore
+    from ..runtime.loop import AgentLoop
+    from ..tools._shared.tool_process_record import ExternalProcessRecord
+    from ..tools.agent.approval import ChildApprovalPolicy
+    from .session import ACPSession
+
+type _IdleWake = Callable[[Callable[[], Awaitable[None]], float | None], Awaitable[bool]]
+type _ExternalTurn = Callable[
+    [AgentLoop, str, MessageOrigin, Callable[[], None]], AsyncIterator[StreamEvent]
+]
+
+
+@dataclass(frozen=True)
+class _ExternalChild:
+    harness: str
+    config: ACPAgentConfig
+    selected_model: str | None
+    session_id: str | None = None
+    prompt_seq: int = 0
+    ready: asyncio.Future[None] | None = None
+
+    @classmethod
+    async def select(
+        cls, loop: AgentLoop, harness: str, *, background: bool, selected_model: str | None,
+    ) -> _ExternalChild:
+        if not background or loop.plan_mode:
+            raise ChildControlError(
+                "invalid_params", detail="agent error: external profiles require background execution outside plan mode",
+            )
+        if not loop.store.external_child_process_enabled:
+            raise ChildControlError(
+                "state_unavailable", detail="agent error: external children require the current home storage format",
+            )
+        scope = getattr(loop, "_live_config_scope", None)
+        try:
+            configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
+        except ACPConfigError as exc:
+            raise ChildControlError("state_unavailable", detail=str(exc)) from exc
+        config = configs.get(harness)
+        if config is None:
+            raise ChildControlError(
+                "state_unavailable", detail=f"agent error: {harness} is not enabled in home acp.json",
+            )
+        return cls(harness, config, selected_model)
+
+    def resume_descriptor(self, cwd: str, description: str, depth: int, max_turns: int | None) -> dict[str, object]:
+        return {"harness": self.harness, "process": None, "cwd": cwd, "description": description, "depth": depth,
+                "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": max_turns}
+
+    @asynccontextmanager
+    async def open_turns(
+        self, parent_store: ConversationStore, child_store: ConversationStore,
+        owner: ChildRunTransitionOwner, approval_policy: ChildApprovalPolicy | None,
+        publish: Callable[[str, ToolCall], None],
+    ) -> AsyncIterator[tuple[_ExternalTurn, dict[str, _IdleWake]]]:
+        from .client import ACPError
+        from .session import ACPSession
+
+        async def checkpoint(**fields: object) -> None:
+            await parent_store._commit_storage_command(_CheckpointExternalChildCommand(
+                run_id=owner.run_id, checkpoint=fields,
+            ))
+
+        async def commit_process(record: ExternalProcessRecord) -> None:
+            await checkpoint(process=asdict(record))
+
+        request_approval = (
+            partial(approval_policy._request_external_approval, owner=owner, publish=publish)
+            if approval_policy is not None else None
+        )
+        session = ACPSession(child_store.session_dir, request_approval)
+
+        async def close() -> None:
+            try:
+                await owner._withdraw_external_questions()
+            finally:
+                await session.close()
+                if session.record is not None:
+                    await checkpoint(process=None)
+
+        try:
+            try:
+                await session.start(
+                    self.config, str(child_store.cwd), owner.run_id, self.harness, commit_process,
+                    session_id=self.session_id, selected_model=self.selected_model,
+                )
+            except (OSError, ValueError, ACPError) as exc:
+                if self.ready is not None and not (isinstance(exc, ACPError) and exc.kind in {"acp_limit", "acp_timeout"}):
+                    raise ACPError("state_unavailable", "external_session_nonrecoverable") from exc
+                raise
+            if self.session_id is None:
+                await checkpoint(session_id=session.transport.session_id)
+            sequence = self.prompt_seq
+
+            async def prompt(text: str) -> tuple[str, int]:
+                nonlocal sequence
+                sequence += 1
+                await checkpoint(prompt_seq=sequence, prompt_state="pending")
+                try:
+                    return await session.prompt(text)
+                except Exception:
+                    await checkpoint(prompt_state="failed")
+                    raise
+
+            if self.ready is not None and not self.ready.done():
+                self.ready.set_result(None)
+            yield partial(_turn, session, owner, prompt, checkpoint), {"idle_wait": session.wait_for_idle_wake}
+        finally:
+            cleanup = asyncio.create_task(close())
+            if await _complete_despite_cancellation(cleanup):
+                raise asyncio.CancelledError
+
+
+async def _turn(
+    session: ACPSession, owner: ChildRunTransitionOwner,
+    send_prompt: Callable[[str], Awaitable[tuple[str, int]]], checkpoint: Callable[..., Awaitable[None]],
+    child: AgentLoop, prompt: str, origin: MessageOrigin,
+    record_tool_call: Callable[[], None],
+) -> AsyncIterator[StreamEvent]:
+    flow = await child._ensure_step_delivery()
+    if prompt:
+        await child.store.append_message_async(Message(
+            MessageRole.USER, [TextContent(prompt)], metadata={MESSAGE_ORIGIN_METADATA: origin.value},
+        ))
+    request = await flow.prepare_request("idle_start", (), prefer_question_answer=session.question is not None)
+    if request.overflow_message is not None:
+        raise ValueError("external child input exceeds the delivery budget")
+    suffix = [block.text for msg in request.messages for block in msg.content if isinstance(block, TextContent)]
+    text = "\n\n".join(part for part in (prompt, *suffix) if part)
+    if not text:
+        return
+    control = child.child_turn_control
+    if control is not None:
+        control.begin_completion()
+    yield StreamEvent(StreamEventType.TURN_START)
+    # Delivery already admitted to the vendor must never re-enter the request queue after a crash.
+    publications = await child._acknowledge_step_delivery(flow, set())
+    for event in child._delivery_publication_events(publications):
+        child._publish_background_event(event)
+    result, called = await send_prompt(text)
+    for _ in range(called):
+        record_tool_call()
+    reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
+    await child.store.append_message_async(reply)
+    await checkpoint(prompt_state="complete")
+    if control is not None:
+        control.finish_completion()
+    # A one-shot child cannot take the answer, so its final question line is its result.
+    if session.question is not None and child.store.accepts_follow_ups:
+        await owner._ask_external_parent(session.question)
+    yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})

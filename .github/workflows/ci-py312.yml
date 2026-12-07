@@ -1,0 +1,71 @@
+name: CI py3.12
+
+# Main-only checks, run on every push to main and never on a pull request, so
+# no check from here, even a skipped one, shows on a PR. Python 3.12 runs in
+# full here (ZETA-70): pull requests test Python 3.14 only (ci.yml). The
+# main-only-quarantine job runs quarantined flaky tests (ZETA-133) on
+# Python 3.14; every PR shard skips them. It never depends on pr-coverage, and
+# `pytest (ubuntu-latest)` is not a required check.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-py312-shards:
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/workflows/pytest
+        with:
+          python-version: ${{ matrix.python-version }}
+          shard: ${{ matrix.shard }}
+          shard-count: 4
+
+  # Quarantined flaky tests run here on main pushes only, on Python 3.14 where
+  # they flaked; every shard (PR and main) skips them via tests/support/main_only.py.
+  # ZETA-133: overlay-opener startup params; back on PRs after 20 clean main runs.
+  main-only-quarantine:
+    name: main-only quarantined tests (ubuntu-latest, py3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: Run the quarantined tests
+        env:
+          RUN_MAIN_ONLY_TESTS: "1"
+        run: >-
+          uv run --python 3.14 --frozen --extra otel --extra code pytest -q
+          "tests/test_tui_root_navigation.py" -k "overlay_opener and startup"
+
+  ubuntu-py312:
+    name: pytest (ubuntu-latest)
+    # merge_gate verify waits on this check, so it covers both jobs.
+    needs: [ubuntu-py312-shards, main-only-quarantine]
+    # always() so a canceled run reports a failure instead of a skip.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.ubuntu-py312-shards.result }}
+          QUARANTINE_RESULT: ${{ needs.main-only-quarantine.result }}
+        run: test "$SHARD_RESULT" = success && test "$QUARANTINE_RESULT" = success

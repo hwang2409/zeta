@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 import httpx
 
 from ..accounts.store import AccountCredentials
+from ..core.http_privacy import UpstreamResponse, response_from_error
 from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
 from .anthropic_payload import (
     ANTHROPIC_MAX_BASE64_CHARACTERS,
@@ -41,6 +42,8 @@ from .anthropic_errors import (
     AnthropicHTTPError,
     AnthropicStreamError,
     http_error as _http_error,
+    error_body_type,
+    public_error_type,
 )
 from .completion import (
     MAX_STALL_RETRIES,
@@ -336,21 +339,20 @@ class AnthropicCredentialDriver:
                 f"{self.provider_label} OAuth token refresh failed with HTTP "
                 f"{response.status_code}"
             )
-            if outcome is OAuthRefreshFailure.LOGIN_REQUIRED:
-                raise AnthropicLoginRequiredError(
-                    message, status_code=response.status_code
-                )
-            raise self.http_error_type(
-                message,
-                status_code=response.status_code,
-                retryable=outcome is OAuthRefreshFailure.TRANSIENT,
+            error = (
+                AnthropicLoginRequiredError(message, status_code=response.status_code)
+                if outcome is OAuthRefreshFailure.LOGIN_REQUIRED else
+                self.http_error_type(message, status_code=response.status_code,
+                                     retryable=outcome is OAuthRefreshFailure.TRANSIENT)
             )
+            error.upstream_response = UpstreamResponse(response.status_code, error_body_type(response_body))
+            raise error
         try:
             return _tokens_from_response(response.json(), refresh_token)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise self.auth_error_type(
-                f"{self.provider_label} OAuth token response is invalid"
-            ) from exc
+            error = self.auth_error_type(f"{self.provider_label} OAuth token response is invalid")
+            error.upstream_response = UpstreamResponse(response.status_code)
+            raise error from exc
 
     def auth_headers(self, token: str) -> dict[str, str]:
         return {"authorization": f"Bearer {token}"}
@@ -494,6 +496,7 @@ class AnthropicBackend(CompletionBackend):
         stall_seconds: float = TRANSPORT_IDLE_SECONDS,
         stall_retries: int = MAX_STALL_RETRIES,
         oauth_compat_setting: bool = False,
+        registered_account_only: bool = False,
     ) -> None:
         default_max_tokens, default_thinking_budget = model_output_limits(model)
         if max_tokens is None:
@@ -512,10 +515,13 @@ class AnthropicBackend(CompletionBackend):
 
             token_store = credential_store("claude")
             assert token_store is not None
+        if registered_account_only and not isinstance(token_store, AccountCredentials):
+            raise ValueError("registered account credentials required")
+        self._registered_account_only = registered_account_only
         self.token_store = token_store
         self.client = client
-        self._lease = HTTPClientLease(client)
-        self.diagnostics_path = (
+        self._lease = HTTPClientLease(client, trust_env=not registered_account_only)
+        self.diagnostics_path = None if registered_account_only else (
             Path(diagnostics_path)
             if diagnostics_path is not None
             else _default_diagnostics_path(self.token_store)
@@ -571,19 +577,19 @@ class AnthropicBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.retire()
-        try:
-            if isinstance(self.token_store, AccountCredentials):
-                await self.token_store.store.aclose()
-        finally:
-            self._lease.start_close()
-            outcome = await close_transport_resources(
-                self._lease.aclose(report_failure), report_failure=report_failure
-            )
-        return outcome
+        self._lease.start_close()
+        return await close_transport_resources(
+            self._lease.aclose(report_failure), report_failure=report_failure
+        )
 
     async def _refresh_token(self) -> str:
-        return await self._lease.refresh(self.token_store.refresh_token)
+        store = self.token_store
+        refresh = (
+            store.refresh_existing_token
+            if self._registered_account_only and isinstance(store, AccountCredentials)
+            else store.refresh_token
+        )
+        return await self._lease.refresh(refresh)
 
     async def _complete_once(
         self,
@@ -615,13 +621,17 @@ class AnthropicBackend(CompletionBackend):
         stream_context = None
         entered = False
         completed = False
+        status = None
         primary_exception: BaseException | None = None
         try:
             if token is None:
-                if probe:
-                    token = await self.token_store.access_token(client)
-                else:
-                    token = await self._lease.turn_token(self.token_store.access_token)
+                store = self.token_store
+                access = (
+                    store.access_existing_token
+                    if self._registered_account_only and isinstance(store, AccountCredentials)
+                    else store.access_token
+                )
+                token = await access(client) if probe else await self._lease.turn_token(access)
             payload = {
                 "model": self.model, "messages": [{"role": "user", "content": "x"}],
                 "max_tokens": 1, "stream": True,
@@ -631,6 +641,7 @@ class AnthropicBackend(CompletionBackend):
                 model=self.model,
                 max_tokens=self.max_tokens,
                 thinking_budget=self.thinking_budget,
+                normalize_history=not self._registered_account_only,
             )
             oauth_compat = _oauth_compat_enabled(
                 self.token_store, setting_enabled=self.oauth_compat_setting
@@ -664,6 +675,7 @@ class AnthropicBackend(CompletionBackend):
             )
             response = await stream_context.__aenter__()
             entered = True
+            status = response.status_code
             try:
                 if response.status_code >= 400:
                     account = getattr(self.token_store, "account", None)
@@ -678,8 +690,11 @@ class AnthropicBackend(CompletionBackend):
                     diagnostics_path=self.diagnostics_path,
                     model=self.model,
                     stream_started_at=stream_started_at,
+                    messages_events=self._registered_account_only,
                 ):
                     completed = is_completion_sentinel(event)
+                    if self._registered_account_only and event.type is StreamEventType.MESSAGE_END:
+                        event = replace(event, upstream_response=UpstreamResponse(status))
                     yield event
             except AnthropicBackendError as exc:
                 primary_exception = exc
@@ -710,9 +725,16 @@ class AnthropicBackend(CompletionBackend):
                 provider="claude",
             )
             if primary_exception is not None:
+                if status is not None and isinstance(primary_exception, Exception):
+                    facts = response_from_error(primary_exception)
+                    if facts is None:
+                        kind = getattr(primary_exception, "anthropic_error_type", None)
+                        primary_exception.upstream_response = UpstreamResponse(status, kind)
                 raise primary_exception
 
     def _record_retry_exhausted(self, error: RuntimeError, retries: int) -> None:
+        if self.diagnostics_path is None:
+            return
         StreamDiagnostics.record_retry_exhausted(
             self.diagnostics_path,
             error,
@@ -721,12 +743,20 @@ class AnthropicBackend(CompletionBackend):
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessagesEvent(StreamEvent):
+    """Decoded wire facts for the standalone Messages proxy, not session events."""
+
+    frame: dict[str, Any]
+
+
 async def _decode_response(
     response: httpx.Response,
     *,
     diagnostics_path: Path | None = None,
     model: str | None = None,
     stream_started_at: float | None = None,
+    messages_events: bool = False,
 ) -> AsyncIterator[StreamEvent]:
     decoder = SSEEventAccumulator("Anthropic", AnthropicStreamError)
     blocks: dict[int, _BlockState] = {}
@@ -734,6 +764,7 @@ async def _decode_response(
     stopped_blocks: set[int] = set()
     usage: dict[str, Any] = {}
     stop_reason: str | None = None
+    has_stop_sequence = False
     finished = False
     progress = StreamProgressDiagnostics()
     message_state = "not-started"
@@ -774,18 +805,16 @@ async def _decode_response(
                 closed_blocks=closed_block_count,
                 stop_reason=stop_reason,
             )
-        return StreamEvent(
-            translated.type,
-            message=translated.message,
-            data={
-                **translated.data,
-                "usage": normalize_usage(usage),
-                "stop_reason": stop_reason,
-            },
-        )
+        return with_message_facts(translated)
+
+    def with_message_facts(event: StreamEvent) -> StreamEvent:
+        data = {**event.data, "usage": normalize_usage(usage), "stop_reason": stop_reason}
+        if has_stop_sequence:
+            data["has_stop_sequence"] = True
+        return StreamEvent(event.type, message=event.message, data=data)
 
     def process_record(record: tuple[str, dict[str, Any]]) -> StreamEvent | None:
-        nonlocal message_state, stop_reason
+        nonlocal message_state, stop_reason, has_stop_sequence
         event, payload = record
         event_type = payload.get("type", event)
         truncation_counts = None
@@ -803,7 +832,8 @@ async def _decode_response(
         if type(event_type) is str:
             message_state = _advance_message_state(message_state, event_type)
         translated = _translate_event(
-            event, payload, blocks, active_blocks, stopped_blocks, usage
+            event, payload, blocks, active_blocks, stopped_blocks, usage,
+            messages_events=messages_events,
         )
         if (
             translated is not None
@@ -824,6 +854,7 @@ async def _decode_response(
             if not isinstance(delta, Mapping):
                 raise AnthropicStreamError("Anthropic message delta is invalid")
             stop_reason = delta.get("stop_reason")
+            has_stop_sequence |= delta.get("stop_sequence") is not None
         if (
             translated is not None
             and translated.type is StreamEventType.MESSAGE_END
@@ -876,15 +907,7 @@ async def _decode_response(
             if translated is None:
                 continue
             if translated.type is StreamEventType.MESSAGE_END:
-                translated = StreamEvent(
-                    translated.type,
-                    message=translated.message,
-                    data={
-                        **translated.data,
-                        "usage": normalize_usage(usage),
-                        "stop_reason": stop_reason,
-                    },
-                )
+                translated = with_message_facts(translated)
                 finished = True
             yield translated
             if provider_error is not None:
@@ -906,15 +929,7 @@ async def _decode_response(
         translated, provider_error = process_provider_error(record)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
-                translated = StreamEvent(
-                    translated.type,
-                    message=translated.message,
-                    data={
-                        **translated.data,
-                        "usage": normalize_usage(usage),
-                        "stop_reason": stop_reason,
-                    },
-                )
+                translated = with_message_facts(translated)
                 yield translated
                 if provider_error is not None:
                     raise provider_error
@@ -938,6 +953,8 @@ def _translate_event(
     active_blocks: set[int],
     stopped_blocks: set[int],
     usage: dict[str, Any],
+    *,
+    messages_events: bool = False,
 ) -> StreamEvent | None:
     event_type = payload.get("type", event)
     if type(event_type) is not str:
@@ -947,13 +964,15 @@ def _translate_event(
         if not isinstance(detail, Mapping):
             raise AnthropicStreamError("Anthropic stream error payload is invalid")
         error = decode_stream_error(detail, include_message=True)
-        raise AnthropicStreamError(
+        failure = AnthropicStreamError(
             error.message,
             code=error.code,
             status_code=error.status_code,
             retryable=error.retry_reason is not None,
             retry_reason=error.retry_reason,
         )
+        failure.anthropic_error_type = public_error_type(detail)
+        raise failure
     if event_type == "message_start":
         message = payload.get("message", {})
         if isinstance(message, Mapping):
@@ -964,6 +983,8 @@ def _translate_event(
                 usage.update(initial_usage)
             else:
                 raise AnthropicStreamError("Anthropic message usage is invalid")
+            if messages_events:
+                return MessagesEvent(StreamEventType.MESSAGE_START, frame={"usage": normalize_usage(usage)})
             return StreamEvent(
                 StreamEventType.MESSAGE_START,
                 data={key: message[key] for key in ("id", "model", "role") if key in message},
@@ -1009,6 +1030,16 @@ def _translate_event(
         else:
             raise AnthropicStreamError("unsupported Anthropic content block type")
         active_blocks.add(index)
+        if messages_events:
+            block_state = blocks[index]
+            public_block: dict[str, Any] = {"type": block_state.kind}
+            if kind == "text":
+                public_block["text"] = ""
+            elif kind == "tool_use":
+                public_block.update(id=block_state.call_id, name=block_state.name, input=block_state.initial_input or {})
+            return MessagesEvent(StreamEventType.MESSAGE_UPDATE, frame={
+                "type": "content_block_start", "index": index, "content_block": public_block,
+            })
         if kind == "redacted_thinking":
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
@@ -1040,6 +1071,10 @@ def _translate_event(
                 raise AnthropicStreamError("Anthropic text delta has the wrong block type")
             text = _required_string(delta, "text")
             block.text += text
+            if messages_events:
+                return MessagesEvent(StreamEventType.MESSAGE_UPDATE, delta=text, frame={
+                    "type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text},
+                })
             return StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text)
         if kind == "thinking_delta":
             if block.kind != "thinking":
@@ -1070,6 +1105,16 @@ def _translate_event(
             partial = _required_string(delta, "partial_json")
             block.input_json += partial
             call = ToolCall(block.call_id, block.name, {})
+            if messages_events:
+                return MessagesEvent(
+                    StreamEventType.MESSAGE_UPDATE,
+                    tool_call=call,
+                    data={"tool_call_delta": partial, "index": index},
+                    frame={
+                        "type": "content_block_delta", "index": index,
+                        "delta": {"type": "input_json_delta", "partial_json": partial},
+                    },
+                )
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
                 tool_call=call,
@@ -1089,6 +1134,12 @@ def _translate_event(
         active_blocks.remove(index)
         stopped_blocks.add(index)
         block = blocks[index]
+        if messages_events:
+            return MessagesEvent(
+                StreamEventType.MESSAGE_UPDATE,
+                data={"tool_call_completed": True, "index": index} if block.kind == "tool_use" else {},
+                frame={"type": "content_block_stop", "index": index},
+            )
         if block.kind == "tool_use":
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
@@ -1267,6 +1318,7 @@ def build_messages_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     try:
         return _build_messages_payload(
@@ -1275,6 +1327,7 @@ def build_messages_payload(
             model=model,
             max_tokens=max_tokens,
             thinking_budget=thinking_budget,
+            normalize_history=normalize_history,
         )
     except ValueError as exc:
         raise AnthropicHTTPError(str(exc)) from exc
@@ -1287,6 +1340,7 @@ def build_request_payload(
     model: str,
     max_tokens: int,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
+    normalize_history: bool = True,
 ) -> dict[str, Any]:
     payload = build_messages_payload(
         messages,
@@ -1294,6 +1348,7 @@ def build_request_payload(
         model=model,
         max_tokens=max_tokens,
         thinking_budget=thinking_budget,
+        normalize_history=normalize_history,
     )
     # ponytail: four cache slots are reserved for tools, system, and two turn boundaries.
     identity = {

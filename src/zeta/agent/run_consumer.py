@@ -97,32 +97,35 @@ def _finalize_result(
 ) -> dict[str, object]:
     if isinstance(result.get("explicitFinishReport"), dict):
         return result
-    if segment_reports and receipt_components is not None:
+    failed = bool(result.get("isError"))
+    if not failed and segment_reports and receipt_components is not None:
         receipt_components["report"] = segment_reports[
             -2 if len(segment_reports) > 1 else -1
         ]
         if len(segment_reports) > 1:
             receipt_components["reply"] = segment_reports[-1]
-    state: TerminalState = "failed" if result.get("isError") else "completed"
+    state: TerminalState = "failed" if failed else "completed"
     raw_text = ""
     content = result.get("content")
     if isinstance(content, list) and content and isinstance(content[0], dict):
         raw_text = str(content[0].get("text", ""))
-    if not segment_reports and raw_text:
+    if not failed and not segment_reports and raw_text:
         segment_reports.append(_without_agent_receipt_suffix(raw_text))
     report = (
         segment_reports[-2 if len(segment_reports) > 1 else -1]
-        if receipt_components is not None
+        if not failed
+        and receipt_components is not None
         and segment_reports
         and (len(segment_reports) > 1 or delivered_follow_up)
         else ""
     )
     reply = (
         segment_reports[-1]
-        if segment_reports and len(segment_reports) > 1
+        if not failed and len(segment_reports) > 1
         else raw_text
     )
-    if folded:
+    # Failed runs show the terminal text, not earlier reports or folded notices.
+    if folded and not failed:
         head, trailer = _fold_text(folded)
         reply = f"{reply}{trailer}" if reply else trailer
         if report:
@@ -221,17 +224,17 @@ async def consume_run(
         def show_idle() -> None:
             child_loop._publish_background_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION,
-                data={
+                data=owner.lifecycle_notice({
                     "origin": "notification", "kind": "child_idle", "status": "child_idle",
                     "child_instance_id": owner.run_id, "child_session_path": str(child_store.session_dir),
                     "description": child_loop._background_owner.description(owner.run_id),
                     "text": text, "display_only": True,
-                },
+                }),
             ))
 
         flow = await child_loop._ensure_step_delivery()
         show_idle()
-        while owner.pending_questions() and (settlement or not flow.has_pending_edge):
+        while owner.pending_questions() and (settlement or kwargs.get("_external_turn") or not flow.has_pending_edge):
             action = await idle_lifecycle.wait_for_idle_action(
                 lambda: channel.wait(owner.run_id), owner, display_only=True,
             )
@@ -376,10 +379,11 @@ async def consume_run(
                         publish_stalled,
                     )
                     if stalled_result == "suppressed" and not ordinary_idle_presented:
+                        assert owner is not None
                         child_loop._publish_background_event(
                             StreamEvent(
                                 StreamEventType.AGENT_NOTIFICATION,
-                                data={
+                                data=owner.lifecycle_notice({
                                     "origin": "notification",
                                     "kind": "child_idle",
                                     "child_instance_id": str(
@@ -390,7 +394,7 @@ async def consume_run(
                                     "status": "child_idle",
                                     "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
                                     "display_only": True,
-                                },
+                                }),
                             )
                         )
                         ordinary_idle_presented = True

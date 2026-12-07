@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_questions import answer_question_id
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -302,10 +303,11 @@ def _existing_notification(
         task_id = data.get("task_id")
         if type(task_id) is str:
             return store.task_exit_notification(task_id)
+    if kind == "child_question":
+        return store._delivery_fold.question_cards.get((data["child_instance_id"], dedupe_key))
     key_field = {
         "task_exit": "task_id",
         "inbox": "project_id",
-        "child_question": "question_id",
     }.get(kind)
     if key_field is None:
         return None
@@ -383,11 +385,7 @@ def _child_question_mutation_rows(
                         "child_instance_id": child_id,
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
-                        **(
-                            {"agent_description": entry.data["agent_description"]}
-                            if "agent_description" in entry.data
-                            else {}
-                        ),
+                        **{key: entry.data[key] for key in ("agent_description", "harness") if key in entry.data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "
@@ -489,9 +487,17 @@ def _stage_delivery_request(
     notification_selector: NotificationSelector,
     notification_context: Message | None = None,
     ignore_prompts: bool = False,
+    prefer_question_answer: bool = False,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
+        if prefer_question_answer and pending_prompts:
+            questions = store._delivery_fold.child_questions
+            for index, entry in enumerate(pending_prompts):
+                question = questions.get(answer_question_id(entry.data["text"]))
+                if question is not None and question.data["state"] == "answered":
+                    pending_prompts.insert(0, pending_prompts.pop(index))
+                    break
         pending_notifications = [
             entry
             for entry in store._delivery_fold.active_notifications.values()
@@ -726,6 +732,7 @@ class StepDeliveryStoreMixin:
         notification_selector: NotificationSelector,
         notification_context: Message | None = None,
         ignore_prompts: bool = False,
+        prefer_question_answer: bool = False,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
@@ -734,6 +741,7 @@ class StepDeliveryStoreMixin:
             notification_selector,
             notification_context,
             ignore_prompts,
+            prefer_question_answer,
         )
 
     def _acknowledge_staged_delivery(

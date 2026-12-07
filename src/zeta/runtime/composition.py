@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext, account_provider
+from ..accounts.home import AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -21,7 +22,7 @@ from ..core.project_context import (
     load_project_context,
     resolve_project_context_from_projects,
 )
-from ..core.session import OpenedSession, SessionManager
+from ..core.session import OpenedSession, SessionManager, account_home
 from ..core.slash import resolve_session_budget
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
@@ -38,6 +39,7 @@ from ..telemetry import Telemetry
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.registry import ToolRegistry
+from ..tools.relay import register_relay
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
@@ -76,6 +78,7 @@ class RuntimeComposition:
     repo_root: Path
     external_tools: ExternalToolDiscovery
     budget_pinned: bool
+    account_homes: AccountHomes
     memory_reconciler: AutoMemoryReconciler | None = None
     project_registry_busy: bool = False
 
@@ -90,6 +93,7 @@ def compose_runtime(
     model: str | None,
     project_context: ProjectContext,
     backend_builder: BackendBuilder,
+    account_homes: AccountHomes | None = None,
     opened: OpenedSession | None = None,
     on_completion_success: Callable[[], Awaitable[None] | None] | None = None,
     on_plan_mode_change: Callable[[bool], Awaitable[None] | None] | None = None,
@@ -103,12 +107,13 @@ def compose_runtime(
     memory_notice: Callable[[str], None] | None = None,
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
+    durable_relay: bool = False,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
-        tool_process_record.stop_orphaned_tool_processes(opened.store)
+        tool_process_record.check_interrupted_tool_processes(opened.store)
         tool_process_record.sweep(opened.store.session_dir)
     with ExitStack() as cleanup:
         resuming = opened is not None
@@ -169,7 +174,10 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
-        account_context = SessionAccountContext.load(home, manager, metadata)
+        homes = account_homes if account_homes is not None else AccountHomes()
+        account_context = SessionAccountContext.load(
+            home, manager, metadata, account_runtime=homes.open(account_home(home))
+        )
         if require_selected_account:
             account_context.require_active_available(provider)
         backend_kwargs.update(account_context.backend_kwargs(provider))
@@ -211,10 +219,15 @@ def compose_runtime(
                 opened.store.execution_lease,
             )
         )
+        default = ApprovalDecision.ASK
+        if not config.enforce_approvals:
+            default = metadata.approval_mode or (
+                ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK
+            )
         policy = ApprovalPolicy(
             store=opened.store,
-            default=metadata.approval_mode
-            or (ApprovalDecision.ALLOW if config.yolo else ApprovalDecision.ASK),
+            default=default,
+            persistent_grants_allowed=not config.enforce_approvals,
             always_allow=config.approval_allow,
             always_deny=config.approval_deny,
             always_ask=config.approval_ask,
@@ -245,7 +258,6 @@ def compose_runtime(
             if account_provider(memory_provider) is not None:
                 memory_account = account_context.resolve(memory_provider)
         loop_kwargs: dict[str, Any] = {
-            "approval_policy": policy,
             "configured_model": config.configured_model,
             "hooks": (
                 load_hooks_for_provider(home, provider)
@@ -272,6 +284,8 @@ def compose_runtime(
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
             opened.store.cwd,
+            approval_policy=policy,
+            enforce_approvals=config.enforce_approvals,
             skill_catalog=skill_catalog,
             agent_catalog=agent_catalog,
             project_id=metadata.project_id,
@@ -320,6 +334,10 @@ def compose_runtime(
             telemetry=telemetry,
             **loop_kwargs,
         )
+        if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
+            register_relay(registry, lambda: loop.relay_bridge)
+        if metadata.project_id and not metadata.parent_session_id:
+            loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.explicit_finish = config.agents_explicit_finish
 
         def prepare_project_context(projection: Any) -> ProjectContext:
@@ -397,6 +415,7 @@ def compose_runtime(
                                 config.memory_model,
                                 home=home,
                                 account=memory_account,
+                                account_runtime=account_context.account_runtime,
                                 require_credentials=True,
                                 stall_seconds=config.stream_stall_seconds,
                                 stall_retries=config.stream_stall_retries,
@@ -460,6 +479,7 @@ def compose_runtime(
         if background_event_sink is not None:
             loop.set_background_event_sink(background_event_sink)
         composition = RuntimeComposition(
+            account_homes=homes,
             opened=opened,
             loop=loop,
             policy=policy,

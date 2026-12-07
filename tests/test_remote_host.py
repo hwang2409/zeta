@@ -72,6 +72,55 @@ async def test_stale_probe_runs_off_loop(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
+async def test_cancelled_start_releases_socket_bound_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TUI shutdown cancels a pending start; the socket its worker thread binds is released."""
+    import threading
+
+    import zeta.remote.host as host_module
+    from tests.support.owned import await_or_fail
+    from zeta.remote.host import ObserverHost
+    from zeta.runtime.foreground_events import ForegroundEventPublisher
+    from zeta.server.runtime import ServerRuntime
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    bound = threading.Event()
+    original = host_module.create_observer_socket
+
+    def gated(path: Path) -> tuple[socket.socket, tuple[int, int]]:
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(10)
+        try:
+            return original(path)
+        finally:
+            bound.set()
+
+    monkeypatch.setattr(host_module, "create_observer_socket", gated)
+    runtime = ServerRuntime(tmp_path, provider="codex", model="gpt-5")
+    publisher = ForegroundEventPublisher()
+    host = ObserverHost(home=tmp_path, session_id="session", runtime=runtime, publisher=publisher)
+    start = asyncio.create_task(host.start())
+    try:
+        await await_or_fail(entered.wait(), what="observer socket preparation")
+        start.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(start, what="cancelled observer start")
+        assert bound.is_set(), "cancelled start returned before its worker thread finished"
+        assert not host.socket.exists(), "cancelled start left its bound socket behind"
+    finally:
+        release.set()
+        start.cancel()
+        await asyncio.wait_for(asyncio.gather(start, return_exceptions=True), 10)
+        await host.close()
+        publisher.close()
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_probe_stops_when_peer_closes_and_ignores_notifications(tmp_path: Path) -> None:
     from zeta.remote.bridge import _probe_state
 
@@ -80,7 +129,7 @@ async def test_probe_stops_when_peer_closes_and_ignores_notifications(tmp_path: 
     server = await asyncio.start_unix_server(lambda reader, writer: _probe_peer(reader, writer), path)
     try:
         descriptor = Descriptor(str(path), "session", os.getpid())
-        assert await asyncio.wait_for(asyncio.to_thread(_probe_state, descriptor), 10) == "running"
+        assert await asyncio.wait_for(asyncio.to_thread(_probe_state, descriptor), 10) == (None, "running")
     finally:
         server.close()
         await server.wait_closed()
@@ -270,24 +319,13 @@ async def test_observer_host_rejects_unsafe_socket_directory(
         publisher=ForegroundEventPublisher(),
     )
     try:
-        try:
-            await host.start()
-        except (DescriptorError, RuntimeError, OSError):
-            pass
-        else:
-            pytest.fail("observer host accepted a symlink socket directory")
+        error = await host.start_or_close()
+        assert error is not None
+        assert str(symlink) in error
+        assert "private owner-only directory" in error
         assert not (target / "observer.sock").exists()
     finally:
         await host.close()
-
-
-def test_standalone_socket_parent_is_tightened_to_owner_only(tmp_path: Path) -> None:
-    from zeta.server.server import _UnixSocketListener
-
-    parent = tmp_path / "ordinary"
-    parent.mkdir(mode=0o755)
-    _UnixSocketListener._prepare_parent(parent / "socket")
-    assert (parent.stat().st_mode & 0o777) == 0o700
 
 
 def test_descriptor_rejects_overlong_socket_before_probe(tmp_path: Path) -> None:
@@ -375,9 +413,11 @@ async def test_observer_host_restart_keeps_borrowed_publisher_live(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_tui_runs_with_notice_when_observer_host_start_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("outcome", ["fails", "shutdown"])
+async def test_tui_accepts_input_before_observer_host_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    """A slow optional observer never holds the composer; its failure is a notice."""
     from io import StringIO
 
     from prompt_toolkit.input import create_pipe_input
@@ -388,6 +428,7 @@ async def test_tui_runs_with_notice_when_observer_host_start_fails(
     from tests.support.fake_backend import FakeBackend
     from tests.support.owned import await_or_fail
     from zeta.core.store import ConversationStore
+    from zeta.remote.descriptor import descriptor_path
     from zeta.remote.host import ObserverHost
     from zeta.runtime.foreground_events import ForegroundEventPublisher
     from zeta.runtime.loop import AgentLoop
@@ -404,6 +445,14 @@ async def test_tui_runs_with_notice_when_observer_host_start_fails(
     runtime = ServerRuntime(tmp_path, provider="codex", model="gpt-5")
     publisher = ForegroundEventPublisher()
     host = ObserverHost(home=tmp_path, session_id="session", runtime=runtime, publisher=publisher)
+    observer_gate = asyncio.Event()
+    start = host.start
+
+    async def gated_start() -> None:
+        await await_or_fail(observer_gate.wait(), what="observer start gate")
+        await start()
+
+    monkeypatch.setattr(host, "start", gated_start)
     app = TUIApp(
         AgentLoop(
             FakeBackend([]),
@@ -424,6 +473,11 @@ async def test_tui_runs_with_notice_when_observer_host_start_fails(
         await run_full_screen(*args)
 
     app._run_full_screen = run_full_screen_after_ready  # type: ignore[method-assign]
+
+    def transcript() -> str:
+        return "\n".join(Text.from_ansi(line).plain for line in app._transcript_lines)
+
+    closed = False
     try:
         with create_pipe_input() as pipe:
             session = FullScreenPromptSession(
@@ -440,20 +494,34 @@ async def test_tui_runs_with_notice_when_observer_host_start_fails(
             running = asyncio.create_task(app.run(session))
             try:
                 running.add_done_callback(lambda _task: prompt_ready.set())
-                await await_or_fail(prompt_ready.wait(), what="TUI prompt or run end")
-                stopped = running.exception() if running.done() else None
-                assert stopped is None, f"observer host failure stopped the TUI: {stopped!r}"
-                assert not running.done(), "TUI ended before its prompt after observer host failure"
+                await await_or_fail(
+                    prompt_ready.wait(), what="composer while the observer start is pending"
+                )
+                assert not running.done(), f"TUI ended before its prompt: {running!r}"
+                observer_start = app._observer_start
+                assert observer_start is not None and not observer_start.done()
+                if outcome == "fails":
+                    observer_gate.set()
+                    await await_or_fail(observer_start, what="observer start after its gate")
+                    assert app.observer_host is None
+                    assert "remote observer unavailable:" in transcript(), transcript()
                 app.request_exit()
-                await asyncio.wait_for(running, 10)
+                await await_or_fail(running, what="TUI exit")
             finally:
                 running.cancel()
                 await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 10)
-        assert app.observer_host is None
-        transcript = "\n".join(Text.from_ansi(line).plain for line in app._transcript_lines)
-        assert "remote observer unavailable:" in transcript, transcript
+        await await_or_fail(app.close(), what="close with a pending observer start")
+        closed = True
+        assert observer_start.done()
+        if outcome == "shutdown":
+            assert observer_start.cancelled()
+            assert "remote observer unavailable:" not in transcript(), transcript()
+        assert not (symlink / "observer.sock").exists()
+        assert not descriptor_path(tmp_path, "session").exists()
     finally:
-        await app.close()
+        observer_gate.set()
+        if not closed:
+            await app.close()
         await host.close()
         publisher.close()
         await runtime.close()

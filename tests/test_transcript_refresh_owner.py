@@ -23,6 +23,7 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     original_close = AgentLoop.close
+    failures: list[str | None] = []
 
     async def close_after_refresh(self: AgentLoop, **kwargs: object) -> tuple[str, ...]:
         # Let a pending transcript-index refresh reach its failure observation
@@ -39,10 +40,15 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
                 asyncio.gather(*refresh_tasks),
                 what="transcript refresh observation",
             )
+        failures.append(self.transcript_index_failure())
         return await original_close(self, **kwargs)
 
     monkeypatch.setattr(AgentLoop, "close", close_after_refresh)
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "home"))
+    parent = tmp_path / "real"
+    parent.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent, target_is_directory=True)
+    monkeypatch.setenv("ZETA_HOME", str(alias / "home"))
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -59,6 +65,7 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
     caplog.clear()
     caplog.set_level(logging.WARNING)
 
+    failures.clear()
     second = parser.parse_args(
         ["--provider", "codex", "--resume", session.session_id, "-p", "second turn"]
     )
@@ -71,5 +78,9 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
         m for m in messages if m.startswith("could not refresh transcript index")
     ]
     assert len(refresh_warnings) == 1, messages
-    assert str(projects.resolve() / session.project_id) in refresh_warnings[0]
+    assert str(projects / session.project_id) in refresh_warnings[0]
+    assert failures == [
+        refresh_warnings[0].removeprefix("could not refresh transcript index: ")
+        + "; pending changes will retry on the next transcript refresh or search"
+    ]
     assert "Not a directory" in refresh_warnings[0]

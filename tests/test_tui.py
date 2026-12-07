@@ -75,7 +75,12 @@ from tests.support.credentials import (
 )
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import reject_provider_token_exchange
-from tests.support.notification_fixtures import notification_payloads
+from tests.support.notification_fixtures import (
+    bind_notice_owner,
+    notification_payloads,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
 from tests.support.processes import open_pty, read_pty_until, reap_process
 from tests.support.tui_render import render_full_screen as _render_full_screen
@@ -108,7 +113,7 @@ from zeta.providers.anthropic import (
     OAuthTokens,
 )
 from zeta.providers.codex import DEFAULT_CODEX_MODEL, CodexBackend
-from zeta.providers.completion import owned_completion
+from zeta.providers.completion import MAX_PROVIDER_ATTEMPTS, owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop import persistence as persistence_module
@@ -715,7 +720,7 @@ async def test_live_notification_presentation_survives_tui_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-presentation",
         child_session_path="/tmp/child-presentation",
         description="child",
@@ -732,19 +737,15 @@ async def test_live_notification_presentation_survives_tui_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    prepared = await flow.prepare_request("terminal_fallback", [], None)
+    prepared = await flow.prepare_request("terminal_fallback", [])
     assert prepared.notification_ids == (notification.id,)
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
 
-    await app._print_special_event(
-        event,
-        rendered,
-        suppress_errors=False,
-        user_text="",
-        retry_message=Message(MessageRole.USER, [TextContent("")]),
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    await await_or_fail(app._await_notification_presentation(marker), what="present notification")
 
     assert store.agent_notifications()
     assert store.is_agent_notification_presented_to_tui(notification.id)
@@ -781,7 +782,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-canceled-presentation",
         child_session_path="/tmp/child-canceled-presentation",
         description="child",
@@ -798,7 +799,7 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         console=Console(file=output, force_terminal=False, width=160),
     )
     flow = await loop._ensure_step_delivery()
-    await flow.prepare_request("terminal_fallback", [], None)
+    await flow.prepare_request("terminal_fallback", [])
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
@@ -811,15 +812,9 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
 
     monkeypatch.setattr(app, "_print_unit", record_print)
     await store._async_write_lock.acquire()
-    presentation = asyncio.create_task(
-        app._print_special_event(
-            event,
-            rendered,
-            suppress_errors=False,
-            user_text="",
-            retry_message=Message(MessageRole.USER, [TextContent("")]),
-        )
-    )
+    visible, marker = app._present_agent_notification(event, blank_before=True)
+    assert visible and marker is not None
+    presentation = asyncio.create_task(app._await_notification_presentation(marker))
     try:
         await await_or_fail(
             rendered_output.wait(), what="notification render output"
@@ -957,7 +952,7 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    entry = store.append_agent_notification(
+    entry = seed_completion(store,
         "macro:late-kill",
         child_session_path="/tmp/macro.log",
         description="/deploy",
@@ -1095,6 +1090,77 @@ def test_background_agent_card_survives_parent_tool_completion() -> None:
     )
     assert not presenter.has_active_agent
     assert "completed" in Text.from_ansi(transcript.render(120)).plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [("canceled", "canceled"), ("completed", "completed"), ("error", "failed")],
+)
+async def test_resident_background_agent_card_shows_terminal_state_and_tail(
+    tmp_path: Path, status: str, label: str
+) -> None:
+    from zeta.agent.receipt import receipt_tool_result
+    from zeta.tools.agent import agent_result
+
+    def write_child_tail() -> Path:
+        with ConversationStore(tmp_path / "agents", session_id="1") as child:
+            child.append_message(
+                Message(MessageRole.ASSISTANT, [TextContent("native child tail")])
+            )
+            return child.session_dir
+
+    child_path = await asyncio.to_thread(write_child_tail)
+    call = ToolCall(
+        "background-1",
+        "agent",
+        {"prompt": "inspect", "description": "ordinary native child", "background": True},
+    )
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript,
+        _test_console(),
+        lambda: True,
+        lambda renderable: transcript.append(renderable) if renderable else None,
+    )
+
+    def settle(state: str, text: str) -> None:
+        turns = 0 if state == "running" else 1
+        payload = agent_result(
+            text,
+            error=state in {"error", "canceled"},
+            turns_used=turns,
+            child_session_path=str(child_path),
+            status=state,
+            stats={"turns_used": turns, "elapsed": 1.0, "tool_calls": 0},
+            canceled=state == "canceled",
+        )
+        presenter.handle_tool_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=call,
+                tool_result=receipt_tool_result(call.id, payload),
+            ),
+            aborted=False,
+        )
+
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call),
+        aborted=False,
+    )
+    settle("running", "background agent started")
+    pending = Text.from_ansi(transcript.render(120)).plain
+    settle(status, "background child stopped by user" if status == "canceled" else "result")
+    await await_or_fail(transcript.drain_final_tails(), what="final child tail")
+    final = Text.from_ansi(transcript.render(120)).plain
+
+    assert " · running" in pending
+    assert "assistant: native child tail" in final
+    header = next(line for line in final.splitlines() if "ordinary native child" in line)
+    assert f" · {label}" in header
+    assert " · running" not in header
+    if status == "canceled":
+        assert "background child stopped by user" in final
 
 
 def _contains_background_sgr(value: str) -> bool:
@@ -1465,6 +1531,12 @@ class WaitingFailureBackend(CompletionBackend):
 class RaisedErrorBackend(CompletionBackend):
     def __init__(self, error: Exception) -> None:
         self.error = error
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1473,6 +1545,7 @@ class RaisedErrorBackend(CompletionBackend):
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
         del messages, tool_schemas
+        self.attempts += 1
         raise self.error
         yield
 
@@ -1498,6 +1571,12 @@ class GhostPreviewBackend(CompletionBackend):
 class EventBackend(CompletionBackend):
     def __init__(self, event: StreamEvent) -> None:
         self.event = event
+        self.attempts = 0
+        self.retry_waits: list[float] = []
+
+    async def _completion_wait(self, delay: float) -> None:
+        # the completion owner's backoff seam: record each retry wait, do not sleep it
+        self.retry_waits.append(delay)
 
     @owned_completion
     async def complete(
@@ -1505,6 +1584,7 @@ class EventBackend(CompletionBackend):
         messages: Sequence[Message],
         tool_schemas: Sequence[ToolSchema],
     ) -> AsyncIterator[StreamEvent]:
+        self.attempts += 1
         yield StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             content=TextContent("| name | value |\n| --- | --- |"),
@@ -1705,16 +1785,74 @@ def test_task_safety_kill_renders_cause() -> None:
     assert cause in renderable_plain(rendered)
 
 
-def test_every_durable_notification_kind_has_non_error_rendering() -> None:
-    payloads = _notification_payloads()
+@pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
+def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
+    payload = _notification_payloads()[kind]
+    if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
+        assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
+    else:
+        _assert_readable_notification(payload)
 
-    assert set(payloads) == set(NOTIFICATION_KINDS)
-    for kind in NOTIFICATION_KINDS:
-        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payloads[kind])
-        rendered = render_agent_notification(event)
-        assert rendered is not None, kind
-        assert rendered.style != theme.ERROR, kind
-        assert render_event(event) is not None, kind
+
+_COMPLETION = _notification_payloads()["agent_completion"]
+_COMPLETION_STATS = {
+    "elapsed": 609.074, "turns_used": 50, "tool_calls": 125,
+    "error": False, "canceled": False,
+}
+_QUESTION = {**_notification_payloads()["child_question"], "agent_description": "worker"}
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param({**_COMPLETION, "stats": _COMPLETION_STATS}, "50 turns", id="normal"),
+        pytest.param({
+            **_COMPLETION, "stats": _COMPLETION_STATS,
+            "report_status": "done", "summary": "checks passed", "verdict": "pass",
+            "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
+        }, "summary: checks passed", id="explicit-finish"),
+        pytest.param({
+            **_COMPLETION, "status": "canceled", "text": "background child canceled",
+            "stats": {**_COMPLETION_STATS, "canceled": True, "turns_used": 0},
+        }, "reason: background child canceled", id="canceled"),
+        pytest.param({
+            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS,
+            "handoff_path": "/sessions/root/agents/1/turn-limit-handoff.md",
+        }, "handoff: /sessions/root/agents/1/turn-limit-handoff.md", id="turn-limit"),
+        pytest.param({
+            **_COMPLETION, "background_owner": "background_macro", "stats": _COMPLETION_STATS,
+        }, "⏺ worker · completed", id="background-macro"),
+        pytest.param({
+            **_notification_payloads()["child_idle"],
+            "text": "child root:1 notes (no reply needed; it keeps working): PR opened",
+        }, "note ← worker :1 · running", id="child-note"),
+        pytest.param(_QUESTION, "continue?", id="question-without-options"),
+        pytest.param({**_QUESTION, "options": ["yes", "no"]}, "yes", id="question-with-options"),
+        pytest.param({
+            **_notification_payloads()["task_exited"], "output_tail": "ok",
+            "background_owner": "run_background", "background_phase": "natural_exit",
+            "log_path": "/tasks/task-1.log", "note": "all checks passed",
+        }, "all checks passed", id="background-task"),
+    ],
+)
+def test_observed_notification_shapes_render_readable_cards(
+    payload: dict[str, object], expected: str,
+) -> None:
+    assert expected in _assert_readable_notification(payload)
+
+
+def _assert_readable_notification(payload: dict[str, object]) -> str:
+    rendered = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload))
+    assert rendered is not None
+    output = StringIO()
+    Console(file=output, width=120, color_system=None).print(rendered)
+    plain = output.getvalue()
+    assert plain.strip()
+    assert "notification unavailable" not in plain
+    for key in payload:
+        assert f'"{key}":' not in plain
+        assert f"'{key}':" not in plain
+    return plain
 
 
 def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEvent]:
@@ -1723,6 +1861,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
         name,
         {
             "path": "sample.txt",
+            "agent": "sample",
             "command": "printf sample",
             "script": "output(\"sample\")",
             "content": "sample",
@@ -1771,12 +1910,18 @@ async def test_default_registered_tools_render_start_and_end(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> None:
+async def test_every_session_mode_tool_renders_start_and_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
+    from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
 
+    # Exercise config-gated tools in the same render contract as unconditional built-ins.
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
         for index in range(5)
@@ -1833,6 +1978,7 @@ async def test_every_session_mode_tool_renders_start_and_end(tmp_path: Path) -> 
     )
     attention_fork.unregister("request_attention")
     register_fork(attention_fork)
+    register_relay(top_level, lambda: pytest.fail("tool rendering must not access relay"))
     registries = {
         "top-level": top_level,
         "serve": top_level,
@@ -1982,6 +2128,9 @@ def test_scrollback_stream_events_render() -> None:
             StreamEventType.AGENT_NOTIFICATION,
             data=_notification_payloads()["agent_completion"],
         ),
+        StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
+            StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
+        ),
         StreamEventType.CONFIG_CHANGED: StreamEvent(
             StreamEventType.CONFIG_CHANGED,
             data={"message": "agent profiles changed: added specialist"},
@@ -2103,6 +2252,7 @@ def test_agent_notification_renders_one_compact_receipt_line() -> None:
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": "completed",
             "text": "full child result that belongs in the child transcript",
@@ -2123,6 +2273,7 @@ def _agent_notification_event() -> StreamEvent:
     return StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": "completed",
             "text": "ignored",
@@ -2212,6 +2363,7 @@ def test_agent_notification_failures_show_bounded_reason(
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect repository",
             "status": status,
             "text": "reason " + "x" * 200,
@@ -2235,6 +2387,7 @@ def test_agent_notification_name_stays_on_one_terminal_row() -> None:
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
+            "background_owner": "background_macro",
             "description": "inspect " + "repository " * 30,
             "status": "completed",
             "text": "ignored",
@@ -2267,6 +2420,7 @@ def test_agent_notification_strips_all_child_terminal_controls(control: str) -> 
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": f"inspect {control} repository",
                 "status": "error",
                 "text": f"reason {control} details",
@@ -2294,6 +2448,7 @@ def test_agent_notification_wide_name_reserves_status_and_stats() -> None:
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "界" * 100,
                 "status": "completed",
                 "text": "ignored",
@@ -2324,6 +2479,7 @@ def test_agent_notification_elapsed_normalizes_after_rounding(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
@@ -2354,6 +2510,7 @@ def test_agent_notification_conflicting_state_fails_closed(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": status,
                 "text": "child reason",
@@ -2373,6 +2530,7 @@ def test_agent_notification_omits_missing_stats() -> None:
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
+                "background_owner": "background_macro",
                 "description": "inspect repository",
                 "status": "completed",
                 "text": "ignored",
@@ -4722,9 +4880,10 @@ async def test_oauth_refresh_rejection_renders_as_login_problem(tmp_path: Path) 
 async def test_transport_failure_shapes_render_error_cards(
     tmp_path: Path, error: Exception
 ) -> None:
+    backend = RaisedErrorBackend(error)
     app = TUIApp(
         AgentLoop(
-            RaisedErrorBackend(error),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -4740,6 +4899,9 @@ async def test_transport_failure_shapes_render_error_cards(
     plain = "\n".join(renderable_plain(item) for item in rendered)
     assert "provider failure · " in plain
     assert str(error) in plain
+    retried = not isinstance(error, ValueError)
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -5463,6 +5625,37 @@ def test_idle_agent_card_reports_count_fd_floor_and_warning(tmp_path: Path) -> N
     assert "warning: more than 16 idle children" in plain
 
 
+def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_path: Path) -> None:
+    from zeta.core.agent_progress import remove_live_agent_lifecycle
+
+    started = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    with ConversationStore(tmp_path) as parent:
+        children = [ConversationStore(parent.session_dir / "agents", session_id=str(index)) for index in (1, 2)]
+        try:
+            for index, child in enumerate(children, 1):
+                child.start_agent_lifecycle(
+                    handle=f"{parent.session_id}:{index}", started_at=started,
+                    depth=1, agent_type="worker", description="stalled", model="offline",
+                )
+            old = children[1]
+            record = json.loads(old.agent_lifecycle_path.read_text(encoding="utf-8"))
+            del record["last_progress_at"]
+            old.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+            remove_live_agent_lifecycle(old.agent_lifecycle_path)
+            rendered = []
+            for child in children:
+                card = AgentCard(ToolCall("agent-stalled", "agent", {"prompt": "inspect", "description": "stalled"}))
+                card.set_child_session_path(str(child.session_dir))
+                rendered.append(renderable_plain(card.current()))
+                card.release_transcript_source()
+        finally:
+            for child in children:
+                remove_live_agent_lifecycle(child.agent_lifecycle_path)
+                child.close()
+    assert "last progress 5m00s ago" in rendered[0] or "last progress 5m01s ago" in rendered[0]
+    assert "last progress unknown" in rendered[1]
+
+
 def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
     call = ToolCall(
         "agent-running",
@@ -5773,18 +5966,18 @@ def test_child_idle_card_names_a_note_as_note(
 
 
 @pytest.mark.asyncio
-async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> None:
+async def test_held_input_notice_stays_durable_without_root_scrollback(tmp_path: Path) -> None:
     output = StringIO()
     app = _test_tui_app(ConversationStore(tmp_path / "root"), output)
     child_store = ConversationStore(tmp_path / "child")
     child_store.start_agent_lifecycle(
-        handle="root:1",
+        model="offline", handle="root:1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="worker",
         description="stopped worker",
     )
-    child_store.append_agent_notification(
+    seed_completion(child_store,
         "root:notice",
         child_session_path=str(child_store.session_dir),
         description="held input",
@@ -5800,6 +5993,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
         agent_instance_id="root:1",
         agent_depth=1,
     )
+    bind_notice_owner(app.loop._background_owner, child_store, "root:1")
     child_loop.set_background_event_sink(app.loop._publish_background_event)
     try:
         flow = await await_or_fail(
@@ -5821,9 +6015,15 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
             backend.started.clear()
         [event async for event in child_loop.run_notification_turn()]
 
-        rendered = output.getvalue()
-        assert "stopped worker" in rendered
-        assert "Input not delivered" in rendered
+        assert "Input not delivered" not in output.getvalue()
+        receipts = app.loop.store.agent_notifications(pending_only=False)
+        assert any(
+            entry.data.get("kind") == "child_idle"
+            and entry.data.get("display_only") is True
+            and entry.data.get("child_instance_id") == "root:1"
+            and "Input not delivered" in entry.data["text"]
+            for entry in receipts
+        )
         assert backend.calls == 2
     finally:
         await await_or_fail(child_loop.close(), what="child loop close")
@@ -5834,7 +6034,7 @@ async def test_held_input_notice_renders_on_root_transcript(tmp_path: Path) -> N
 def test_agent_card_reads_process_local_progress(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:child",
+        model="offline", handle="parent:child",
         started_at="2026-10-12T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -7370,7 +7570,8 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\nlive_pending_approvals: 1 (approval-1 (bash))\n"
+        "checkpoint_count: 2\napproval enforcement: off\n"
+        "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
         "  cache_hit_rate: 60.0%\n  child_cache_read_tokens: 0\n"
@@ -7384,6 +7585,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "context_files: /repo/AGENTS.md\n"
         "hooks: stop: true\nautomatic_memory_failure: none\n"
         "transcript_index_failure: none\nproject_context_health: healthy\n"
+        "relay authority: information\n"
         "\0overlay-rule\0\n"
         "↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"
     )
@@ -7702,6 +7904,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     class EarlyCloseRetryBackend(CompletionBackend):
         def __init__(self) -> None:
             self.calls = 0
+            self.retry_waits: list[float] = []
+
+        async def _completion_wait(self, delay: float) -> None:
+            self.retry_waits.append(delay)
 
         @owned_completion
         async def complete(
@@ -7735,9 +7941,10 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
             )
 
     output = StringIO()
+    backend = EarlyCloseRetryBackend()
     app = TUIApp(
         AgentLoop(
-            EarlyCloseRetryBackend(),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             tool_schemas=[],
             skill_catalog=SkillCatalog.empty(),
@@ -7754,6 +7961,8 @@ async def test_early_close_retry_drops_inline_partial_from_scrollback(
     assert "post-retry reply" in plain
     assert "pre-close partial" not in plain
     assert "discard-me" not in plain
+    assert backend.calls == 2
+    assert len(backend.retry_waits) == 1
 
 
 @pytest.mark.asyncio
@@ -8188,9 +8397,10 @@ async def test_verbose_transition_flushes_before_raw_event(
     event: StreamEvent,
     raw_marker: str,
 ) -> None:
+    backend = EventBackend(event)
     app = TUIApp(
         AgentLoop(
-            EventBackend(event),
+            backend,
             ConversationStore(tmp_path / "sessions"),
             skill_catalog=SkillCatalog.empty(),
         ),
@@ -8221,6 +8431,10 @@ async def test_verbose_transition_flushes_before_raw_event(
         if getattr(item, "plain", "").startswith("{") and raw_marker in item.plain
     )
     assert line_index < raw_index
+    # a thinking-only stream ends early and retries; tool events end the turn at once
+    retried = event.type is StreamEventType.MESSAGE_UPDATE
+    assert backend.attempts == (MAX_PROVIDER_ATTEMPTS if retried else 1)
+    assert len(backend.retry_waits) == backend.attempts - 1
     await app.close()
 
 
@@ -8325,6 +8539,58 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
 
     rendered = output.getvalue()
     assert rendered.index("name") < rendered.index("second")
+
+
+@pytest.mark.asyncio
+async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GateBackend()
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(
+            backend,
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False),
+    )
+    loop = asyncio.get_running_loop()
+    after_failure = loop.create_future()
+    presented: list[str] = []
+    print_user = app._print_user
+
+    def fail_once(message: Message) -> None:
+        text = next(
+            block.text for block in message.content if isinstance(block, TextContent)
+        )
+        presented.append(text)
+        if text == "broken" and presented.count("broken") == 1:
+            loop.call_soon(lambda: after_failure.set_result(presented.copy()))
+            raise RuntimeError("failed to present steer")
+        print_user(message)
+
+    # test-contract: seam inject a presentation exception before provider admission
+    monkeypatch.setattr(app, "_print_user", fail_once)
+    try:
+        app._submit_input("first")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        app._submit_input("broken")
+        app._submit_input("\\ follow-up")
+
+        assert await await_or_fail(after_failure, what="steer presentation") == [
+            "first",
+            "broken",
+        ]
+        backend.release.set()
+        await wait_until(lambda: "reply 1" in output.getvalue())
+        assert presented == ["first", "broken", "follow-up"]
+        assert output.getvalue().index("reply 0") < output.getvalue().index("follow-up")
+    finally:
+        backend.release.set()
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -9532,7 +9798,7 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         )
         child.mark_agent_parent(call.id, agent_type="worker")
         child.start_agent_lifecycle(
-            handle=f"{root.session_id}:{number}",
+            model="offline", handle=f"{root.session_id}:{number}",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
@@ -9599,6 +9865,18 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
         "zeta.tui.runtime.prompt.start_tui_stall_watchdog", lambda *args, **kwargs: None
     )
 
+    watcher_started = asyncio.Event()
+    watcher = None
+    watch_proxy_status = app._watch_proxy_status
+
+    async def observe_proxy_status():
+        nonlocal watcher
+        watcher = asyncio.current_task()
+        watcher_started.set()
+        await watch_proxy_status()
+
+    # test-contract: seam capture the real watcher's lifetime with the watchdog disabled.
+    monkeypatch.setattr(app, "_watch_proxy_status", observe_proxy_status)
     with create_pipe_input() as pipe:
         session = FullScreenPromptSession(input=pipe, output=DummyOutput())
         run_task = asyncio.create_task(app.run(session))
@@ -9607,11 +9885,16 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
             "TUI input did not start during activation recovery"
         )
         try:
+            await await_or_fail(watcher_started.wait(), what="proxy status watcher started")
             app.request_exit()
             await asyncio.wait_for(activation_cancelled.wait(), 10)
             recovery_release.set()
             await asyncio.wait_for(run_task, 10)
+            assert watcher is not None and watcher.done(), "proxy status watcher outlived TUI run"
         finally:
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join proxy status watcher")
             recovery_release.set()
             if not run_task.done():
                 run_task.cancel()
@@ -10282,83 +10565,6 @@ def _test_tui_app(store: ConversationStore, output: StringIO) -> TUIApp:
             color_system="truecolor",
         ),
     )
-
-
-@pytest.mark.parametrize(
-    "states",
-    [
-        (("running", "provider recovered"), ("completed", "· completed")),
-        (("stopped", "suspended: provider unavailable, retry stopped"),),
-        (("failed", "· failed"),),
-        (("canceled", "· canceled"),),
-        (("running", "provider recovered"), ("normal_exit", "suspended for restart")),
-        (("idle", "provider recovered"), ("finishing", "provider recovered")),
-    ],
-    ids=["completed", "retry-cap", "failed", "canceled", "restart", "active"],
-)
-async def test_provider_suspension_notice_tracks_lifecycle(
-    tmp_path: Path, states: tuple[tuple[str, str], ...]
-) -> None:
-    from zeta.core.agent_progress import post_child_progress, publish_child_ended
-
-    store = ConversationStore(tmp_path / "sessions")
-    app = _test_tui_app(store, StringIO())
-    run_id = f"{store.session_id}:1"
-    first = "2026-11-27T08:11:48+00:00"
-    later = "2026-11-27T08:12:18+00:00"
-    retrying = "suspended: provider unavailable, retrying (next retry: {})"
-    lifecycle = {
-        "handle": run_id, "description": "worker", "agent_type": "general",
-        "turns_used": 0, "tool_calls": 0, "current_step": "thinking",
-        "started_at": first, "finished_at": None, "elapsed": 0.0,
-    }
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(app.run(_display_session(app, pipe, True)))
-        try:
-            await wait_until(lambda: app._full_screen_active() and app.interaction_ready())
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": first,
-            })
-            await asyncio.sleep(0)  # Drain the already queued lifecycle callback.
-            app._handle_background_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
-                "kind": "child_suspended", "child_instance_id": run_id,
-                "description": "worker", "next_retry_at": first,
-            }))
-            assert retrying.format(first) in app._transcript.render(120)
-
-            post_child_progress(store, {
-                **lifecycle, "state": "suspended", "suspension_reason": "provider_unavailable",
-                "retry_state": "retrying", "next_retry_at": later,
-            })
-            await asyncio.sleep(0)
-            display = Text.from_ansi(app._transcript.render(120)).plain
-            assert retrying.format(later) in display
-            assert first not in display
-
-            mismatches = []
-            for state, expected in states:
-                row = {**lifecycle, "state": state}
-                if state in {"completed", "failed", "canceled"}:
-                    publish_child_ended(run_id, 1, {**row, "finished_at": later})
-                else:
-                    if state == "stopped":
-                        row.update(state="suspended", suspension_reason="provider_unavailable", retry_state="stopped")
-                    elif state == "normal_exit":
-                        row.update(state="suspended", suspension_reason="normal_exit")
-                    post_child_progress(store, row)
-                await asyncio.sleep(0)
-                display = Text.from_ansi(app._transcript.render(120)).plain
-                if expected not in display or "retrying" in display or later in display:
-                    lines = [line.strip(" │") for line in display.splitlines() if "│" in line]
-                    mismatches.append((state, expected, lines))
-            assert not mismatches, "the same card must replace the retry text at each lifecycle transition"
-        finally:
-            pipe.send_text("\x04")
-            try:
-                await await_or_fail(task, what="close the TUI prompt")
-            finally:
-                await close_owned_app(app)
 
 
 async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> str:
@@ -11642,7 +11848,9 @@ def test_full_screen_transcript_reflows_logical_text_at_narrow_widths(
     assert "abcdefghijk" in plain
 
 
-def test_app_status_prefers_latest_provider_usage(tmp_path: Path) -> None:
+def test_app_status_prefers_latest_provider_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
+    monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
     app = TUIApp(
         AgentLoop(
             GateBackend(),
@@ -14800,7 +15008,7 @@ async def test_background_wake_and_submission_share_one_provider_consumer(
 
     backend = SerialBackend()
     store = ConversationStore(tmp_path)
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -14892,7 +15100,7 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         )
     )
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("working")]))
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -14911,11 +15119,22 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         console=Console(file=output, force_terminal=False),
     )
 
-    await app._consume_turn("", notification=True)
+    try:
+        await app._consume_turn("", notification=True)
 
-    rendered = Text.from_ansi(output.getvalue()).plain
-    assert "model returned an empty response" not in rendered
-    assert "no response" not in rendered
+        rendered = Text.from_ansi(output.getvalue()).plain
+        assert "turn started by agent completion" in rendered
+        assert "model returned an empty response" not in rendered
+        assert "no response" not in rendered
+
+        output.truncate(0)
+        output.seek(0)
+        await app._rebuild_transcript_async()
+        replayed = Text.from_ansi(output.getvalue()).plain
+        assert replayed.count("turn started by agent completion") == 1
+    finally:
+        await app.loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -15043,7 +15262,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
         expected_allowance = 512 if expected_budget == 8_192 else 8_192
         assert loop.context_assembler.delivery_notification_budget == expected_allowance
         assert payloads[0]["options"]["num_ctx"] == expected_budget
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15051,7 +15270,7 @@ async def test_tui_ollama_model_switch_keeps_budget_equal_everywhere(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await loop.close()
@@ -15487,7 +15706,7 @@ async def test_account_switch_serializes_real_prompt_submission(
     loop.tool_registry.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._active_session = app._make_session()
-    app._presenter.print_unit = lambda _renderable: None
+    app._presenter.print_unit = lambda _renderable, **_kwargs: None
     entered = asyncio.Event()
     release = asyncio.Event()
     original_switch = SessionAccountContext.switch_active
@@ -15519,14 +15738,10 @@ async def test_account_switch_serializes_real_prompt_submission(
         await asyncio.sleep(0)
         assert not app.account_switch_pending
         assert loop.backend is switched_backend
-        await wait_until(
-            lambda: any(
-                entry.state.value == "dispatched"
-                for entry in app._submissions._entries.values()
-            )
-        )
+        await wait_until(lambda: bool(switched_backend.calls))
         await wait_until(lambda: not app._submissions.active)
         assert await asyncio.to_thread(context.resolve, "codex") == second
+        assert len(switched_backend.calls) == 1
         assert initial_backend.calls == []
     finally:
         release.set()
@@ -15660,7 +15875,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
         assert loop.context_assembler.trigger_token_budget == 900_000
         assert loop.context_assembler.delivery_notification_budget == 8_192
         assert loop.backend.token_budget == 1_000_000
-        loop.store.append_agent_notification_if_absent(
+        seed_completion_once(loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -15668,7 +15883,7 @@ async def test_account_switch_applies_prepared_compaction_budget(
             text="done",
         )
         flow = await loop._ensure_step_delivery()
-        assert (await flow.prepare_request("after_tools", [], None)).notification_ids
+        assert (await flow.prepare_request("after_tools", [])).notification_ids
     finally:
         await loop.close()
         opened.store.close()
@@ -16424,7 +16639,7 @@ async def test_low_capacity_notice_real_render_path(tmp_path: Path) -> None:
     )
     assert loop.step_delivery is not None
     await loop.step_delivery.initialize()
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "c" * 80,
         child_session_path="p" * 200,
         description="d" * 120,
@@ -17942,9 +18157,11 @@ async def test_root_tui_paging_render_path_table(
             assert app._transcript.durable_scroll_anchor == moved_anchor
         elif journey == "mixed-live-durable":
             app._agent_navigation.transcript_control.history_pager.reset(endpoint_id=durable.id)
-            app._agent_navigation.transcript_control.history_pager.append_live(durable.id, Text("live-A"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-B", Text("live-B"))
-            app._agent_navigation.transcript_control.history_pager.append_live("live-C", Text("live-C"))
+            pager = app._agent_navigation.transcript_control.history_pager
+            tail = app.loop.store.active_branch_length()
+            pager.append_live(durable.id, Text("live-A"), position=tail - 1)
+            pager.append_live("live-B", Text("live-B"), position=tail)
+            pager.append_live("live-C", Text("live-C"), position=tail)
             page = await app._history_source.reveal(durable.id)
             app._agent_navigation.transcript_control.history_pager.adopt(page, direction="newer")
             app._render_resident_history()
@@ -18282,3 +18499,42 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         assert navigation.transcript_control.history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True])
+async def test_codex_proxy_process_status_renders_separately_from_viewed_session(tmp_path, monkeypatch, child):
+    from zeta.subscription_proxy.status import ProcessStatusSnapshot
+    from zeta.tui.runtime import prompt
+
+    monkeypatch.setattr(prompt.time, "monotonic_ns", lambda: 100_000_000_000)
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path, codex_proxy_configured=True,
+    )
+    # test-contract: seam supply the latest process-only reading without filesystem polling.
+    app._proxy_process_status = ProcessStatusSnapshot(4321, "a" * 32, 137_000_000_000)
+    if child:
+        app._agent_navigation.current_path = app._agent_navigation.root_path / "fake-child"
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    width, height = 120, 40
+    payload = "subscription proxy (PID 4321): saving Codex token, up to 37s"
+
+    def paint():
+        screen = render_full_screen(session, width, height=height)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        return "\n".join("".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height))
+
+    try:
+        assert payload in paint()
+        await asyncio.wait_for(app._slash_commands.dispatch_async(app, "/status"), 10)
+        rendered = paint()
+        assert rendered.count(payload) == 2
+        assert ("parent codex_proxy: configured" in rendered) == child
+        assert "codex_proxy: configured" in rendered
+        assert "parent subscription proxy" not in rendered
+    finally:
+        await app.close()

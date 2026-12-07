@@ -22,6 +22,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
 from zeta.voice import VoiceRuntime, VoiceState, VoiceStateError
+from zeta.voice.audio import MicrophoneSource
 from zeta.voice.process import OwnedProcess
 
 
@@ -102,6 +103,21 @@ def _voice_files(home: Path) -> list[str]:
     root = home / "tmp" / "voice"
     names = [path.name for path in root.rglob("*")] if root.exists() else []
     return sorted(name for name in names if name != "lock" and len(name) != 16)
+
+
+@pytest.mark.asyncio
+async def test_microphone_start_failure_reports_stderr_and_clears_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\nprintf 'device denied\\n' >&2\nexit 1\n")
+    ffmpeg.chmod(0o755)
+    monkeypatch.setattr("zeta.voice.audio.shutil.which", lambda _: str(ffmpeg))
+    source = MicrophoneSource()
+    with pytest.raises(RuntimeError) as exc:
+        await asyncio.wait_for(source.start(tmp_path / "capture.wav"), 10)
+    assert "device denied" in str(exc.value)
+    assert source._process is None
 
 
 @pytest.mark.asyncio

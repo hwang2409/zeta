@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -16,10 +18,11 @@ from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import TextContent, ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
-from zeta.server.control import NotificationPresentation
+from zeta.server.event_contract import notification_payload, notification_wire_event
 from zeta.skills import SkillCatalog
+from zeta.tui.render import render_event
 
 
 def _loop(store, monkeypatch, turns, *, limit=None):
@@ -121,12 +124,14 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
             assert not ended
             assert not (path / "turn-limit-handoff.md").exists()
             if not restart:
-                async def send(event, session_id, **fields):
-                    assert event.value == "child_question"
-                    assert f'"Re {card.data["question_id"]}: "' in fields["data"]["text"]
-                    return True
-
-                await NotificationPresentation().publish(session_id, card.data, "1.2", send)
+                assert notification_wire_event(card.data["kind"], "1.2").value == "child_question"
+                assert f'"Re {card.data["question_id"]}: "' in notification_payload(card.data)["text"]
+                output = StringIO()
+                Console(file=output, width=120, color_system=None).print(render_event(StreamEvent(
+                    StreamEventType.AGENT_NOTIFICATION, data=card.data,
+                )))
+                assert f":{run_id.rsplit(':', 1)[-1]} · pending" in output.getvalue()
+                assert "harness" not in card.data
                 assert len(loop.backend.calls) == 1, "refused finish must not dispatch again before the answer"
                 assert await _answer(loop, run_id, card) is None
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")
@@ -269,6 +274,7 @@ def _serve_notices(store):
 @pytest.mark.asyncio
 async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observe):
     from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.tui.render import render_event
 
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         loop = _loop(store, monkeypatch, [ScriptedTurn(tool_calls=[ASK, _finish("early")])])
@@ -279,7 +285,10 @@ async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observ
             await await_or_fail(reached.wait(), what="hold for answer")
             card, = _cards(store)
             assert "pending" in _tui_text(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=card.data))
+            question_key = (run_id, card.data["question_id"])
+            assert store.delivery_fold.question_cards[question_key].id == card.id
             store.acknowledge_agent_notification(card.id)
+            assert store.delivery_fold.question_cards[question_key].id == card.id
             canceled = await loop.tool_registry.execute(ToolCall("cancel", "agent_cancel", {"handle": run_id}))
             assert not canceled.get("isError"), canceled
             await await_or_fail(loop._background_owner.wait(), what="finish cancellation")
@@ -289,7 +298,8 @@ async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observ
             assert len(close_cards) == 1, "cancel must close the acknowledged question card once"
             close, = close_cards
             assert close.data["question_id"] == card.data["question_id"]
-            assert "withdrawn" in _tui_text(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=close.data))
+            assert question_key not in store.delivery_fold.question_cards
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=close.data)) is None
             assert [row["status"] for row in _serve_notices(store)
                     if row.get("kind") == "child_question_withdrawn"] == ["withdrawn"]
         finally:

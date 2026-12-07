@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -534,17 +535,25 @@ def _is_idle_frame(frame: FrameType) -> bool:
     )
 
 
+@lru_cache(maxsize=2048)
+def _inspect_filename(filename: str) -> tuple[bool, str]:
+    path = Path(filename)
+    return _is_relevant_path(path), str(path)[-_MAX_PATH_CHARS:]
+
+
 def _trim_stack(frame: FrameType) -> list[tuple[str, int, str]]:
     frames: list[tuple[str, int, str]] = []
     innermost = True
+    inspect_filename = _inspect_filename
     while frame is not None and len(frames) < _MAX_FRAMES:
-        path = Path(frame.f_code.co_filename)
-        if innermost or _is_relevant_path(path):
+        code = frame.f_code
+        is_relevant, normalized = inspect_filename(code.co_filename)
+        if innermost or is_relevant:
             frames.append(
                 (
-                    str(path)[-_MAX_PATH_CHARS:],
+                    normalized,
                     frame.f_lineno,
-                    frame.f_code.co_name[-_MAX_FUNCTION_CHARS:],
+                    code.co_name[-_MAX_FUNCTION_CHARS:],
                 )
             )
         innermost = False

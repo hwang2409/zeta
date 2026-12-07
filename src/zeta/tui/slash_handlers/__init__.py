@@ -33,8 +33,10 @@ from ...accounts.login import (
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
+from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
+from ...core.permission_grants import permission_snapshot
 from ...core.project_context import project_command_view
 from ...core.session import (
     SessionError,
@@ -68,7 +70,7 @@ from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
-from .permissions import format_permissions, revoke_permissions
+from .permissions import publish_permissions
 
 
 def _validate_model_name(provider: str, model: str) -> None:
@@ -104,18 +106,19 @@ class SlashHandlerMixin:
         )
         return ""
 
-    def slash_permissions(self, args: str) -> str:
-        """Inspect the active policy or explicitly revoke session grants."""
-
+    def prepare_slash_permissions(self, args: str) -> PermissionsInput:
         registry = self.loop.tool_registry
-        if args.strip():
-            return revoke_permissions(registry.approval_policy, args)
-        return format_permissions(
-            registry.approval_policy,
-            registry.tool_policy,
-            settings_path=(self._zeta_home or env_home()) / "settings.toml",
-            plan_mode=self.loop.plan_mode,
+        policy = registry.approval_policy
+        return PermissionsInput(
+            args.strip(), self._zeta_home or env_home(),
+            permission_snapshot(policy) if policy is not None else None,
+            policy.notices if policy is not None else (),
+            registry.tool_policy, self.loop.plan_mode,
+            self._cli_yolo, self._enforce_approvals,
         )
+
+    def publish_slash_permissions(self, result: PermissionsResult) -> str:
+        return publish_permissions(result, self.loop.tool_registry.approval_policy)
 
     async def slash_deny(self, args: str) -> str:
         """Deny the first pending request, or the request with this key."""
@@ -175,6 +178,7 @@ class SlashHandlerMixin:
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
             otel_receiver=self._otel_receiver(),
+            codex_proxy_configured=self._codex_proxy_configured,
         )
 
     def _otel_status(self) -> str:
@@ -326,6 +330,18 @@ class SlashHandlerMixin:
         return ""
 
     async def _login_account(self, requested: list[str]) -> str:
+        from ...providers.google_unavailable import (
+            GOOGLE_LOGIN_HELP,
+            GOOGLE_LOGIN_LABEL,
+            GoogleIntegrationUnavailable,
+            require_login_available,
+        )
+
+        if len(requested) > 1:
+            try:
+                require_login_available(requested[1])
+            except GoogleIntegrationUnavailable as exc:
+                return f"{GOOGLE_LOGIN_LABEL}. {exc}"
         unavailable = self._accounts_switching_unavailable()
         if unavailable is not None:
             return f"account unchanged: {unavailable}"
@@ -333,7 +349,10 @@ class SlashHandlerMixin:
         if context is None:
             return "accounts unavailable for this session"
         if len(requested) != 3 or requested[1] not in {"anthropic", "codex"}:
-            return "usage: /accounts login <anthropic|codex> <label>"
+            return (
+                "usage: /accounts login <anthropic|codex|google> <label>\n"
+                f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}"
+            )
         try:
             await asyncio.to_thread(
                 login_named_account, context.home, requested[1], requested[2]
@@ -572,6 +591,7 @@ class SlashHandlerMixin:
                 self.model,
                 home=context.home,
                 account=selected,
+                account_runtime=context.account_runtime,
                 token_budget=self.loop.context_assembler.token_budget,
             )
             return backend
@@ -1058,6 +1078,16 @@ class SlashHandlerMixin:
         except (InboxError, OSError) as exc:
             return f"project inbox unavailable: {exc}"
         return state
+
+    async def slash_relay_authority(self, args: str) -> str:
+        if self._viewed_session_path() != self.loop.store.session_dir:
+            return (
+                "relay authority requires a top-level project session"
+                if args.strip() else "relay authority: information"
+            )
+        if args.strip() and (self.active or self.pending_approvals):
+            return "relay authority unchanged: wait for the session to become idle"
+        return await self.loop.slash_relay_authority(args)
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

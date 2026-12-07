@@ -26,6 +26,7 @@ from ..core.checkpoints.workspace import (
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.gc_policy import freeze_long_lived_heap
+from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -49,6 +50,7 @@ from ..protocol.types import (
 from . import theme
 from .cards.base import strip_terminal_controls
 from .render import (
+    NotificationDisposition,
     is_retryable_error,
     render_event,
     render_markdown,
@@ -607,19 +609,15 @@ class CheckpointTranscriptMixin:
             self._submit_input(value, internal=internal)
         return True
 
-    def _persist_rendered_notifications(
-        self, rendered_notifications: list[str], *, asynchronous: bool = False
-    ) -> Awaitable[None] | None:
-        if not rendered_notifications:
+    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[None] | None:
+        if not notification_ids:
             return None
-        if asynchronous:
-            return self.loop.store.mark_agent_notifications_presented_to_tui_async(
-                rendered_notifications
-            )
-        self.loop.store.mark_agent_notifications_presented_to_tui(
-            rendered_notifications
+        task = asyncio.create_task(
+            self.loop.store.mark_agent_notifications_presented_to_tui_async(notification_ids)
         )
-        return None
+        self._history_marker_tasks.add(task)
+        task.add_done_callback(self._history_marker_tasks.discard)
+        return task
 
     def _rebuild_transcript(self) -> None:
         """Reset root paging after a branch or repair change."""
@@ -678,7 +676,22 @@ class CheckpointTranscriptMixin:
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
         generation, source = pager.generation, pager.source
-        page = await pager.load(direction)
+        anchor = transcript.durable_scroll_anchor
+        page = None
+        if (
+            not reset
+            and direction == "older"
+            and anchor is not None
+            and not anchor[0].startswith("live:")
+            and anchor[0] not in {
+                unit.entry_id for resident in pager.pages for unit in resident.units
+            }
+        ):
+            # The view shows rows the pager evicted: read the rows around them,
+            # not the page before the pager's oldest row, or the repaint loses the view.
+            page = await pager.reveal(anchor[0])
+        if page is None or not page.segments:
+            page = await pager.load(direction)
         empty_reset = root and reset and generation == pager.generation and source is pager.source
         if self._exit_requested or not (page.units or empty_reset):
             return
@@ -703,7 +716,7 @@ class CheckpointTranscriptMixin:
             transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
-        rendered_notifications: list[str] = []
+        settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
         pages = self._root_pager.pages
@@ -713,32 +726,31 @@ class CheckpointTranscriptMixin:
             for unit in page.units
             if hasattr(unit.value, "type")
         )
-        live_values = tuple(
-            unit.value
+        live_units = tuple(
+            unit
             for page in pages
             for unit in page.units
             if not hasattr(unit.value, "type")
         )
         self._rendering_history = True
         try:
-            for _ in self._render_history_entries(entries, rendered_notifications):
+            for _ in self._render_history_entries(entries, settled_notifications):
                 pass
         finally:
             self._rendering_history = False
-        if live_values:
-            self._transcript.adopt_units(live_values)
-        marker_write = self._persist_rendered_notifications(
-            rendered_notifications, asynchronous=True
-        )
-        if marker_write is not None:
-            task = asyncio.create_task(marker_write)
-            self._history_marker_tasks.add(task)
-            task.add_done_callback(self._history_marker_tasks.discard)
+        for unit in live_units:
+            # A printed row of a stored entry keeps its identity, so the view can
+            # be restored to it after the next repaint; notices have none.
+            if not unit.entry_id.startswith("live:"):
+                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+            self._transcript.adopt_units((unit.value,))
+            self._transcript.end_history_entry()
+        self._settle_tui_notifications(settled_notifications)
 
     def _render_history_entries(
         self,
         branch: tuple[Any, ...],
-        rendered_notifications: list[str],
+        settled_notifications: list[str],
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
@@ -790,7 +802,13 @@ class CheckpointTranscriptMixin:
                     yield
                     continue
                 if entry.type != "message":
-                    if (
+                    if (data := wake_turn_start_data(entry)) is not None:
+                        rendered = self._presenter.render_event(
+                            StreamEvent(StreamEventType.TURN_START, data=data)
+                        )
+                        if rendered is not None:
+                            self._print_unit(rendered, blank_before=True)
+                    elif (
                         entry.type == "warning"
                         and entry.data.get("kind") == "transcript_recovery"
                     ):
@@ -807,12 +825,13 @@ class CheckpointTranscriptMixin:
                             "notification_id": entry.id,
                             **project_notification_data(entry.data),
                         }
-                        rendered = self._presenter.render_event(
+                        projected = self._presenter.project_agent_notification(
                             StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
                         )
-                        if rendered is not None:
-                            self._print_unit(rendered, blank_before=True)
-                            rendered_notifications.append(entry.id)
+                        if projected is not None:
+                            if projected is not NotificationDisposition.SUPPRESSED:
+                                self._print_unit(projected, blank_before=True)
+                            settled_notifications.append(entry.id)
                     yield
                     continue
                 message = entry.message

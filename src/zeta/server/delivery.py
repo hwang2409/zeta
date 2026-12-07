@@ -29,11 +29,13 @@ from ..protocol.types import (
 from . import event_contract
 from .handlers import validation
 from .protocol import ErrorDescriptor, ProtocolError
+from .session_replay import image_echo_handles
 from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from ..protocol.types import StreamEvent
     from .control import ServeControl
     from .runtime import SessionState
     from .session_controllers import SessionUse
@@ -204,7 +206,7 @@ class DeliveryRequests:
         message = prepared.message
         text = params.get("text", "")
         assert isinstance(text, str)
-        if delivery_id is None:
+        if delivery_id is None and not image_echo_handles(features):
             try:
                 await control.user_message(text, "send", features, prepared.attachments)
             except asyncio.CancelledError:
@@ -217,22 +219,37 @@ class DeliveryRequests:
             )
             return {"accepted": True, "session_id": runtime.session_id}
 
-        tagged = tag_client_delivery(message, delivery_id, prepared.payload_digest)
+        if delivery_id is not None:
+            message = tag_client_delivery(message, delivery_id, prepared.payload_digest)
         outcome: dict[str, object] = {
             "accepted": True,
             "session_id": runtime.session_id,
         }
+        store = runtime.opened.store
+        attachment_row: tuple[int, str] | None = None
+
+        def capture_attachment_row() -> None:
+            nonlocal attachment_row
+            # The message is the last row of this commit, including when tagged.
+            row_id = store.active_branch_head_id()
+            assert row_id is not None
+            attachment_row = (store.active_branch_head_sequence(), row_id)
+
         canceled_after_commit = False
         try:
-            await runtime.opened.store.append_client_delivery_async(
-                delivery_id,
-                "send",
-                "delivered",
-                outcome,
-                message=tagged,
-            )
+            if delivery_id is None:
+                await store.append_message_async(message, on_persisted=capture_attachment_row)
+            else:
+                await store.append_client_delivery_async(
+                    delivery_id,
+                    "send",
+                    "delivered",
+                    outcome,
+                    message=message,
+                    on_persisted=capture_attachment_row,
+                )
         except asyncio.CancelledError:
-            if runtime.opened.store.client_delivery(delivery_id) is None:
+            if attachment_row is None:
                 await asyncio.to_thread(
                     send_images.cleanup_image_delivery, runtime, prepared
                 )
@@ -246,10 +263,11 @@ class DeliveryRequests:
                 features,
                 prepared.attachments,
                 delivery_id=delivery_id,
+                attachment_row=attachment_row,
             ),
             lambda: control.start_turn(
                 text,
-                tagged,
+                message,
                 persist_user_message=False,
                 allow_assistant_reset="assistant_reset" in features,
             ),
@@ -312,17 +330,18 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        inbox_message_ids: tuple[str, ...] = (),
     ) -> None:
         """Finish durable lifecycle work despite cancellation of the turn task."""
 
-        owner_task = asyncio.current_task()
         task = asyncio.create_task(
-            self._finalize_turn(
+            self._write_turn_end(
                 session_id,
                 state,
                 turn_id,
                 outcome,
-                owner_task=owner_task,
+                inbox_message_ids=inbox_message_ids,
             )
         )
         while not task.done():
@@ -332,14 +351,14 @@ class DeliveryRequests:
                 pass
         task.result()
 
-    async def _finalize_turn(
+    async def _write_turn_end(
         self,
         session_id: str,
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
         *,
-        owner_task: asyncio.Task[Any] | None,
+        inbox_message_ids: tuple[str, ...],
     ) -> None:
         # a completed turn keeps its unconsumed steering: continue_after_turn
         # starts the next turn with it once turn_end is published.
@@ -357,8 +376,8 @@ class DeliveryRequests:
             TurnOutcome.FAILED: "error",
             TurnOutcome.DISCONNECTED: "disconnect",
         }[outcome]
-        await state.opened.store.append_turn_end_async(turn_id, turn_reason)
-        self._release_turn(state, owner_task)
+        store = state.opened.store
+        await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids)
 
     async def finalize_or_fail(
         self,
@@ -366,35 +385,41 @@ class DeliveryRequests:
         state: SessionState,
         turn_id: str,
         outcome: TurnOutcome,
+        *,
+        agent_end: StreamEvent | None = None,
     ) -> TurnOutcome:
         """Finalize the turn; if that raises, end it as failed so the client
         still gets an error, turn_end, and agent_end, and no steer stays queued."""
         try:
-            await self.finalize_turn(session_id, state, turn_id, outcome)
-            return outcome
-        except Exception as exc:  # a raise here would wedge the session
-            logger.exception(
-                "serve turn finalization failed: session=%s turn=%s",
+            try:
+                await self.finalize_turn(
+                    session_id, state, turn_id, outcome,
+                    inbox_message_ids=() if agent_end is None else agent_end.inbox_message_ids,
+                )
+                return outcome
+            except Exception as exc:  # a raise here would wedge the session
+                logger.exception(
+                    "serve turn finalization failed: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                )
+                error = {"code": "server_error", "message": str(exc)}
+            try:
+                await self._drop_steering(session_id, state, "failed")
+            except Exception:  # the turn must still be released
+                logger.exception(
+                    "dropping steering after failed finalization failed: session=%s",
+                    session_id,
+                )
+            await self._control._notify(
+                event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
                 session_id,
-                turn_id,
+                error=error,
+                data={},
             )
-            error = {"code": "server_error", "message": str(exc)}
-        try:
-            await self._drop_steering(session_id, state, "failed")
-        except Exception:  # the turn must still be released
-            logger.exception(
-                "dropping steering after failed finalization failed: session=%s",
-                session_id,
-            )
+            return TurnOutcome.FAILED
         finally:
             self._release_turn(state, asyncio.current_task())
-        await self._control._notify(
-            event_contract.STREAM_EVENT_WIRE_EVENTS[StreamEventType.ERROR],
-            session_id,
-            error=error,
-            data={},
-        )
-        return TurnOutcome.FAILED
 
     def _release_turn(
         self, state: SessionState, owner_task: asyncio.Task[Any] | None
@@ -437,7 +462,7 @@ class DeliveryRequests:
                 # request reads the queued steering, and its end wakes as needed.
                 return
             steering = state.opened.store.pending_client_steering()
-            if steering is None:
+            if not steering:
                 control._schedule_background_wake(session_id)
                 return
             controllers = control.server.controllers
@@ -456,7 +481,7 @@ class DeliveryRequests:
                 control.start_turn(
                     "\n\n".join(
                         block.text
-                        for message in steering.messages
+                        for message in steering
                         for block in message.content
                         if isinstance(block, TextContent)
                     ),

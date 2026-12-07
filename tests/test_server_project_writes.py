@@ -205,9 +205,10 @@ async def test_memory_set_with_a_secret_is_refused_and_writes_nothing(tmp_path: 
 
 
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.parametrize("first_consumed", (False, True), ids=("unconsumed", "completed"))
 @pytest.mark.asyncio
 async def test_inbox_send_is_the_user_send_and_idempotent(
-    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, transport: Transport, first_consumed: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     alpha, beta = await _off_loop(_projects, tmp_path)
     monkeypatch.setenv("ZETA_TEST_SCRIPTED_PROVIDER", "1")
@@ -246,11 +247,31 @@ async def test_inbox_send_is_the_user_send_and_idempotent(
             refused = await controller.request(4, "project_inbox_send", {"project_id": beta, **forged})
             assert refused["error"]["data"] == {"code": "invalid_params"}
 
+        pending_batches: asyncio.Queue[list[str]] = asyncio.Queue()
+        if not first_consumed:
+            runtime = server.controllers.attached().runtime
+            store = runtime.opened.store
+
+            def hold_wake(_session_id: str) -> None:
+                # The wire notice comes from the turn. Read the durable batch before admission.
+                notices = [entry for entry in store.agent_notifications() if entry.data["kind"] == "project_inbox"]
+                pending_batches.put_nowait(max(notices, key=lambda entry: entry.seq).data["message_ids"])
+
+            # test-contract: seam observe committed inbox input without admitting a turn
+            runtime.set_background_wake_sink(hold_wake)
+
+        async def next_notice_ids() -> list[str]:
+            if not first_consumed:
+                return await await_or_fail(pending_batches.get(), what="committed inbox wake batch")
+            notice = await controller.event("project_inbox_notification")
+            return notice["data"]["message_ids"]
+
         params = {"project_id": alpha, "mutation": message}
         sent = (await controller.request(5, "project_inbox_send", params))["result"]
         message_id = sent["data"]["message_id"]
-        notice = await controller.event("project_inbox_notification")
-        assert notice["data"]["message_ids"] == [message_id]
+        assert await next_notice_ids() == [message_id]
+        if first_consumed:
+            await controller.event("agent_end")  # published after the receipt commits
         assert (await controller.request(6, "project_inbox_send", params))["result"] == sent
         changed = await controller.request(7, "project_inbox_send", {
             "project_id": alpha, "mutation": {**message, "body": "different"},
@@ -260,9 +281,9 @@ async def test_inbox_send_is_the_user_send_and_idempotent(
         second = (await controller.request(8, "project_inbox_send", {
             "project_id": alpha, "mutation": {**message, "delivery_id": "web-2"},
         }))["result"]["data"]["message_id"]
-        notice = await controller.event("project_inbox_notification")
-        # The poller names every unclaimed message; the retry added no second copy of the first.
-        assert sorted(notice["data"]["message_ids"]) == sorted([message_id, second])
+        # A retry adds no copy. Only a completed consuming turn removes the first id from wakes.
+        expected = [second] if first_consumed else [message_id, second]
+        assert sorted(await next_notice_ids()) == sorted(expected)
 
         inbox = (await controller.request(9, "project_inbox", {"project_id": alpha}))["result"]
         rows = {row["id"]: row for row in inbox["messages"]}

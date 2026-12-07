@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.branch_reads import branch_entries
+from tests.support.notification_fixtures import seed_completion
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -209,7 +210,17 @@ def test_fast_path_detects_same_size_rewrite_with_restored_mtime(
         store.path,
         ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
     )
-    assert store.path.stat().st_ctime_ns != original_stat.st_ctime_ns
+    rewritten_stat = store.path.stat()
+    assert (
+        rewritten_stat.st_ino,
+        rewritten_stat.st_size,
+        rewritten_stat.st_mtime_ns,
+    ) == (original_stat.st_ino, original_stat.st_size, original_stat.st_mtime_ns)
+    # Linux stamps ctime from the coarse kernel clock, so a rewrite in the same
+    # tick keeps the observed ctime. Date the store's observation before the
+    # rewrite so only ctime tells them apart on every filesystem.
+    device, inode, ctime_ns = store._log_identity
+    store._log_identity = (device, inode, ctime_ns - 1)
 
     store._sync_log_without_waiting()
 
@@ -264,7 +275,7 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("history")]), MessageOrigin.USER))
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -419,7 +430,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
     )
     notification = apply(
         "notification append",
-        lambda: store.append_agent_notification(
+        lambda: seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",

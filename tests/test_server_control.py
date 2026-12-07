@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
+import threading
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Sequence
@@ -16,6 +18,7 @@ import pytest
 
 import zeta.core.session as session_module
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import bind_notice_owner, seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.raw_frames import assert_raw_frames_preserved
 from tests.support.serve_close import close_serve
@@ -24,6 +27,7 @@ from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from tests.test_server import (
     TIMEOUT,
+    _configure_acp_for_wire_baseline,
     _connect,
     _read_raw,
     _request,
@@ -32,7 +36,7 @@ from tests.test_server_observers import _controller_event_stream
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.finish_gate import FinishGateState
 from zeta.agent.run_consumer import consume_run
-from zeta.core.store import ConversationStore
+from zeta.core.store import RECENT_ROW_WINDOW, ConversationStore
 from zeta.protocol.types import (
     CompletionBackend,
     Message,
@@ -45,10 +49,12 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
+from zeta.server.approval_settlement.owner import queue_traceback
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.control import ServeControl
-from zeta.server.protocol import EventDescriptor, FrameCodec
+from zeta.server.protocol import EventDescriptor, FrameCodec, FrameWriteCancelled
 from zeta.server.server import _Client
+from zeta.server.session_controllers import SessionControllers
 from zeta.skills import SkillCatalog
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -128,10 +134,177 @@ class _ControllerConnection:
         pass
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["child", "memory"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "close"])
+async def test_controller_publisher_lifetime(tmp_path, monkeypatch, caplog, source, outcome) -> None:
+    server = ZetaServer(home=tmp_path, provider="codex")
+    record = server.controllers.attached()
+    control = record.control
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+    failure = RuntimeError("publisher failed")
+    task = None
+    loop, loop_thread = asyncio.get_running_loop(), threading.get_ident()
+    flushed = asyncio.Event()
+    caplog.set_level(logging.ERROR, logger="tests.publisher_flush")
+
+    def observe(entry: logging.LogRecord) -> bool:
+        if entry.name == "tests.publisher_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        return True
+
+    caplog.handler.addFilter(observe)
+
+    async def publish(*args, **kwargs):
+        started.set_result(asyncio.current_task())
+        await await_or_fail(release.wait(), what="release the injected publisher")
+        if outcome == "failure":
+            raise failure
+
+    try:
+        if source == "child":
+            # test-contract: seam hold the child publisher before transport admission.
+            monkeypatch.setattr(control, "_event", publish)
+            # test-contract: seam invoke the child sink, which schedules without awaiting.
+            control._publish_background_event("session", StreamEvent(StreamEventType.AGENT_END))
+        else:
+            # test-contract: seam hold the memory publisher before transport admission.
+            monkeypatch.setattr(control, "_notify", publish)
+            with monkeypatch.context() as patch:
+                patch.setattr(server, "connections", object())
+                # test-contract: seam invoke the memory sink without a socket.
+                control._publish_memory_notice("session", "updated")
+        task = await await_or_fail(started, what="start the publisher")
+        if outcome != "close":
+            release.set()
+            await await_or_fail(asyncio.wait((task,)), what="finish publication")
+        await await_or_fail(asyncio.shield(server.controllers.retire(record)), what="retire the record")
+        assert task.done(), f"{source} publisher outlived controller close"
+        # every traceback queued before this flush record is written before it
+        queue_traceback(logging.getLogger("tests.publisher_flush"), "flush",
+                        exc_info=(Exception, Exception("flush"), None))
+        await await_or_fail(flushed.wait(), what="flush the traceback writer")
+        logged = [entry for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
+        assert len(logged) == (1 if outcome == "failure" else 0)
+        # a synchronous handler must not run on the serve loop
+        assert all(entry.thread != loop_thread for entry in logged), "publisher failure logged on the loop"
+    finally:
+        caplog.handler.removeFilter(observe)
+        release.set()
+        if task is not None:
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="clean up publication")
+        await await_or_fail(server.close(), what="close serve")
+
+
 def _frame(connection: _ControllerConnection, label: str) -> bytes:
     return connection.codec.notification(
         EventDescriptor.ASSISTANT_DELTA, "session", delta=label
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failed", "canceled", "written"])
+async def test_receipt_settles_with_frame(monkeypatch, outcome) -> None:
+    registry = ConnectionRegistry(asyncio.get_running_loop(), lambda *_: None)
+    connection = _ControllerConnection()
+    registry.register(connection)
+    registry.negotiate_role(connection, "controller", "1.2", frozenset())
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = connection._write_physical
+    attempts = 0
+    attempt = None
+
+    async def gated_write(frame):
+        nonlocal attempts
+        if b"receipt-proof" not in frame:
+            return await write(frame)
+        attempts += 1
+        if attempts == 1:
+            entered.set()
+            try:
+                await await_or_fail(release.wait(), what="settle first physical receipt write")
+            except asyncio.CancelledError:
+                raise FrameWriteCancelled(written=False) from None
+            if outcome == "failed":
+                return False
+        return await write(frame)
+
+    async def publish():
+        return await registry.publish_session(
+            connection, EventDescriptor.SUB_AGENT_RECEIPT, "session", wait_for_write=True,
+            data={"notification_id": "receipt-proof"},
+        ).delivered()
+
+    # test-contract: seam hold or reject the first physical receipt write.
+    monkeypatch.setattr(connection, "_write_physical", gated_write)
+    try:
+        assert await registry.send(connection, _frame(connection, "hello"))
+        attempt = asyncio.create_task(publish())
+        await await_or_fail(entered.wait(), what="start first receipt write")
+        assert await await_or_fail(publish(), what="suppress the overlapping receipt")
+        if outcome == "canceled":
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(attempt, what="cancel original delivery")
+        else:
+            release.set()
+            assert await await_or_fail(attempt, what="settle original delivery") == (outcome == "written")
+        assert await await_or_fail(publish(), what="retry only an unwritten receipt")
+        assert attempts == (1 if outcome == "written" else 2)
+        assert sum(b"receipt-proof" in frame for frame in connection.frames) == 1
+    finally:
+        release.set()
+        if attempt is not None:
+            await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
+        registry.release(connection)
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_receipt_window_keeps_in_flight_duplicates_suppressed(monkeypatch) -> None:
+    registry = ConnectionRegistry(asyncio.get_running_loop(), lambda *_: None)
+    slow, fast = _ControllerConnection(), _ControllerConnection()
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempt = None
+
+    async def gated_write(frame):
+        entered.set()
+        await await_or_fail(release.wait(), what="release the slow receipt write")
+        slow.frames.append(frame)
+        return True
+
+    async def publish(connection, session_id, notification_id):
+        return await registry.publish_session(
+            connection, EventDescriptor.SUB_AGENT_RECEIPT, session_id, wait_for_write=True,
+            data={"notification_id": notification_id},
+        ).delivered()
+
+    try:
+        for connection in (slow, fast):
+            registry.register(connection)
+            registry.negotiate_role(connection, "controller", "1.2", frozenset({"multi_controller"}))
+            registry.activate_controller(connection)
+            assert await registry.send(connection, _frame(connection, "hello"))
+        # test-contract: seam keep one physical write in flight while another output drains.
+        monkeypatch.setattr(slow, "_write_physical", gated_write)
+        attempt = asyncio.create_task(publish(slow, "slow", "held-receipt"))
+        await await_or_fail(entered.wait(), what="start the slow receipt write")
+        for index in range(RECENT_ROW_WINDOW + 1):
+            assert await publish(fast, "fast", str(index))
+        assert len(registry._receipts) <= RECENT_ROW_WINDOW + 1, "successful receipt history must be bounded"
+        assert await await_or_fail(publish(slow, "slow", "held-receipt"), what="suppress the in-flight duplicate")
+        assert await publish(fast, "fast", str(RECENT_ROW_WINDOW))
+        assert len(fast.frames) == RECENT_ROW_WINDOW + 2  # hello and one write per unique key
+        release.set()
+        assert await await_or_fail(attempt, what="finish the slow receipt write")
+    finally:
+        release.set()
+        if attempt is not None:
+            await await_or_fail(asyncio.gather(attempt, return_exceptions=True), what="join receipt caller")
+        for connection in (slow, fast):
+            registry.release(connection)
+        await registry.aclose()
 
 
 @pytest.mark.asyncio
@@ -143,9 +316,8 @@ async def test_memory_updated_during_pre_hello_claim_is_delivered_after_hello() 
         connection, "controller", "1.2", frozenset({"memory_updated"})
     )
     control = object.__new__(ServeControl)
-    control.server = SimpleNamespace(
-        connections=registry, controllers=SimpleNamespace(is_closing=lambda _control: False)
-    )
+    control.runtime = SimpleNamespace(opened=None)
+    control.server = SimpleNamespace(connections=registry, controllers=SessionControllers(control))
     control._notify = lambda event, session_id=None, **fields: (
         registry.publish_session(connection, event, session_id, wait_for_write=True, **fields).delivered()
     )
@@ -618,7 +790,9 @@ async def test_serve_control_detach_preserves_controller_raw_bytes(
     actual_controller = await _controller_event_stream(
         tmp_path, monkeypatch, observer=False
     )
-    actual_direct = await _capture_direct_raw_stream(tmp_path / "direct", monkeypatch)
+    direct_home = tmp_path / "direct"
+    _configure_acp_for_wire_baseline(direct_home)
+    actual_direct = await _capture_direct_raw_stream(direct_home, monkeypatch)
     assert_raw_frames_preserved(
         actual_controller, b"".join(expected_frames[:split])
     )
@@ -721,7 +895,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
         child_loop.explicit_finish = True
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         child_store.start_agent_lifecycle(
-            handle=child_instance_id,
+            model="offline", handle=child_instance_id,
             started_at="2026-01-01T00:00:00+00:00",
             depth=child_instance_id.count(":"),
             agent_type="worker",
@@ -732,6 +906,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             owned_work=lambda: (),
             delivering_prompt_id=lambda: None,
         )
+        child_loop._child_run_owner.run_id = child_instance_id
         root_loop._background_owner.conversation_channel.register_loop(
             child_instance_id
         )
@@ -813,13 +988,13 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         child_store.start_agent_lifecycle(
-            handle="root:1",
+            model="offline", handle="root:1",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="worker",
             description="stopped worker",
         )
-        child_store.append_agent_notification(
+        seed_completion(child_store,
             "root:notice",
             child_session_path=str(child_store.session_dir),
             description="held input",
@@ -835,6 +1010,7 @@ async def test_held_input_notice_reaches_serve_as_display_only_child_idle(
             agent_instance_id="root:1",
             agent_depth=1,
         )
+        bind_notice_owner(root_loop._background_owner, child_store, "root:1")
         child_loop.set_background_event_sink(root_loop._publish_background_event)
         flow = await await_or_fail(
             child_loop._ensure_step_delivery(), what="child flow"
@@ -927,7 +1103,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         await asyncio.wait_for(backend.finalization_entered.wait(), TIMEOUT)
         server.connections.release(next(iter(server.connections.clients()), None))
         await next(iter(server.connections.clients()), None).close()
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "first",
             child_session_path="/tmp/first",
             description="first",
@@ -937,7 +1113,7 @@ async def test_post_turn_wake_runs_without_controller(tmp_path: Path) -> None:
         backend.release_finalization.set()
         await asyncio.wait_for(backend.woke.wait(), TIMEOUT)
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "later",
             child_session_path="/tmp/later",
             description="later",
@@ -1017,7 +1193,7 @@ async def _serve_after_first_turn(tmp_path: Path):
 
 
 def _schedule_wake(server: ZetaServer, session_id: str) -> None:
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",

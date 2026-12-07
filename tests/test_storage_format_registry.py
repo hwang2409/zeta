@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import inspect
 import json
 import os
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
+from zeta.acp.config import load_acp_config
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
 from zeta.attention_records import AttentionRecord
@@ -45,6 +51,7 @@ from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
 from zeta.memory.entry_sync import parse_resolution_candidates
+from zeta.oauth import GoogleAccountState
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
@@ -68,8 +75,11 @@ from zeta.remote_sync.project_publish import (
 )
 from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
+    StorageFormatError,
+    WriterLease,
     _read_manifest,
     compare_registry_dumps,
+    open_writer,
     reject_unknown_keys,
     validate_retention_arm,
     validate_retention_history,
@@ -79,6 +89,83 @@ from zeta.storage_format import (
     validate_retention_state,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
+
+
+@pytest.mark.parametrize("race", ["double-close", "retain-vs-close"])
+def test_writer_lease_reference_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    barrier = threading.Barrier(2)
+    retain_at_lock = threading.Event()
+    resume_retain = threading.Event()
+    registry_lock = storage_format._REGISTRY_LOCK
+    caller = threading.current_thread()
+    worker = threading.local()
+
+    class ScheduledLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() is not caller and not getattr(worker, "scheduled", False):
+                worker.scheduled = True
+                if race == "double-close":
+                    barrier.wait(timeout=10)
+                else:
+                    retain_at_lock.set()
+                    assert resume_retain.wait(10), "retain was not released"
+            registry_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            registry_lock.__exit__(*exc)
+
+    class ScheduledLease(WriterLease):
+        def __setattr__(self, name: str, value: object) -> None:
+            # Lock-entry scheduling alone cannot pause both old closes before either sets the flag.
+            if (
+                name == "_closed"
+                and value is True
+                and threading.current_thread() is not caller
+                and not storage_format._STATE.held
+            ):
+                barrier.wait(timeout=10)
+            super().__setattr__(name, value)
+
+    async def reopen_on_event_loop() -> None:
+        # Reusing a registered writer is allowed here; taking a new file lock is not.
+        with open_writer(tmp_path):
+            pass
+
+    if race == "double-close":
+        monkeypatch.setattr(storage_format, "WriterLease", ScheduledLease)
+    with (
+        open_writer(tmp_path) as lease,
+        monkeypatch.context() as schedule,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        # test-contract: seam choose which worker reaches the real registry lock first.
+        schedule.setattr(storage_format, "_REGISTRY_LOCK", ScheduledLock())
+        if race == "double-close":
+            with lease.retain():
+                first = pool.submit(lease.close)
+                second = pool.submit(lease.close)
+                first.result(timeout=10)
+                second.result(timeout=10)
+                try:
+                    asyncio.run(reopen_on_event_loop())
+                except StorageFormatError as exc:
+                    pytest.fail(f"double close detached a live lease: {exc}")
+        else:
+            retaining = pool.submit(lease.retain)
+            try:
+                assert retain_at_lock.wait(10), "retain did not reach the registry lock"
+                lease.close()
+            finally:
+                resume_retain.set()
+            with pytest.raises(StorageFormatError, match="lease is closed"):
+                stale = retaining.result(timeout=10)
+                # On the old path the detached descriptor is already invalid.
+                with suppress(ValueError):
+                    stale.close()
+                pytest.fail("retain returned a lease after its entry was detached")
+
 
 Validator = Callable[[dict[str, object]], object]
 
@@ -138,7 +225,9 @@ def test_every_registry_name_has_one_production_owner() -> None:
     }
 
 
-def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> None:
+def test_strict_production_validators_are_bound_to_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ConversationStore(tmp_path / "session")
 
     def store_entry(entry_type: str) -> Validator:
@@ -148,6 +237,15 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
             return True
 
         return validate
+
+    def acp_root(payload: dict[str, object]) -> object:
+        (tmp_path / "acp.json").write_text(json.dumps(payload), encoding="utf-8")
+        with monkeypatch.context() as env:
+            env.setenv("ZETA_HOME", str(tmp_path))
+            return load_acp_config()
+
+    def acp_agent(payload: dict[str, object]) -> object:
+        return acp_root({"agents": {"test-agent": payload}})
 
     def hook_root(payload: dict[str, object]) -> object:
         return _parse_hooks(payload, tmp_path / "hooks.toml")
@@ -481,6 +579,10 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "description": "work", "background": True, "follow_up": True, "explicit_finish": False,
         "account_pins": "selected", "selected_accounts": {},
     }
+    external = {
+        "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None,
+        "harness": "agy", "process": None, "cwd": "/tmp", "depth": 1, "description": "work",
+    }
     recovered = {
         "kind": "child_recovered", "origin": "notification", "logical_id": "child-recovered:root:1:1",
         "child_instance_id": "root:1", "episode": 1, "child_session_path": "/tmp/agents/1",
@@ -493,9 +595,31 @@ def test_strict_production_validators_are_bound_to_registry(tmp_path: Path) -> N
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
     cases = [
+        ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
+        ShapeCase(
+            "acp_agent_config",
+            acp_agent,
+            {"command": "agent", "args": [], "enabled": True},
+            frozenset({"command", "args"}),
+        ),
+        ShapeCase(
+            "oauth.google",
+            GoogleAccountState.from_mapping,
+            {
+                "version": 1,
+                "access_mode": "antigravity",
+                "project_id": "fake-project",
+                "paid_tier_id": "fake-tier",
+                "region": "fake-region",
+                "api_endpoint": "https://fake.googleapis.com",
+                "account_binding": "a" * 64,
+            },
+            frozenset({"version", "access_mode", "project_id", "paid_tier_id", "api_endpoint", "account_binding"}),
+        ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
+        ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),

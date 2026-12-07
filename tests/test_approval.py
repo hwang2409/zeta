@@ -2,9 +2,10 @@ import asyncio
 import re
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from random import Random
-from threading import Event
+from threading import Event, get_ident
 from typing import Any
 
 import pytest
@@ -12,12 +13,14 @@ import pytest
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from zeta.core import approval
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalRule,
+    BashApprovalBatch,
     parse_approval_rule,
 )
 from zeta.core.store import ConversationIntegrityError, ConversationStore
@@ -126,9 +129,62 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
     assert not called
 
 
+@pytest.mark.parametrize("tier", ["deny", "ask", "allow"])
+async def test_exempt_bash_batch_deny_matching_runs_off_loop(tier, monkeypatch):
+    loop_thread = get_ident()
+    match_threads = []
+    bash_subjects = approval._bash_subjects
+
+    def record_thread(command, *, restrictive):
+        match_threads.append(get_ident())
+        return bash_subjects(command, restrictive=restrictive)
+
+    # test-contract: seam observe the thread without replacing shell matching
+    monkeypatch.setattr(approval, "_bash_subjects", record_thread)
+    policy = ApprovalPolicy(
+        default=ApprovalDecision.ASK,
+        always_deny={"bash(echo deny)"},
+        always_ask={"bash(echo ask)"},
+        always_allow={"bash(echo allow)"},
+    )
+    commands = ("echo first", f"echo {tier}")
+    arguments = {"command": "\n".join(commands)}
+    call = ToolCall("exempt-bash", "bash", arguments)
+    capability = replace(_capability("bash", arguments), subject_value=BashApprovalBatch(commands))
+    gate = ApprovalGate(policy, hook=None)
+
+    result = await gate.run(
+        call, arguments, AbortGenerationRegistry().new_generation(), lambda current: current,
+        skip_approval=True, capability=capability,
+    )
+
+    assert match_threads and loop_thread not in match_threads, "bash matching ran on the event loop or did not run"
+    assert result.result == (ToolResult(call.id, "tool execution denied", True) if tier == "deny" else None)
+
+
 @pytest.fixture(scope="module")
 def approval_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("approval")
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        (("printf one", "printf two"), ApprovalDecision.ALLOW),
+        (("printf one", "pwd"), ApprovalDecision.ASK),
+        (("pwd", "false"), ApprovalDecision.DENY),
+    ],
+)
+def test_bash_batch_approval_uses_most_restrictive_span(
+    commands: tuple[str, ...], expected: ApprovalDecision,
+) -> None:
+    policy = ApprovalPolicy(
+        always_allow={"bash(printf *)"}, always_ask={"bash(pwd)"},
+        always_deny={"bash(false)"}, default=ApprovalDecision.ALLOW,
+    )
+    batch = replace(_capability("bash", {}), subject_value=BashApprovalBatch(commands))
+
+    assert policy.decide(batch) == expected
 
 
 def test_policy_rules_and_default_decision() -> None:
@@ -823,7 +879,6 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
 @pytest.mark.asyncio
 async def test_pending_request_wins_over_policy_change_after_restart(
     approval_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     call = ToolCall("call-1", "echo", {})
     first_store = ConversationStore(approval_root, session_id="session")
@@ -844,23 +899,9 @@ skill_catalog=SkillCatalog.empty(),
     executed: list[bool] = []
     registry.register("echo", lambda arguments: executed.append(True) or "ran")
     approval_claimed = asyncio.Event()
-    authorize = changed_policy.authorize
-
-    async def claim_pending(
-        tool_call: ToolCall,
-        abort_signal: ToolAbortSignal,
-        *,
-        capability: object,
-    ) -> ApprovalDecision | None:
-        approval_claimed.set()
-        return await authorize(
-            tool_call,
-            abort_signal,
-            capability=capability,  # type: ignore[arg-type]
-        )
-
-    monkeypatch.setattr(changed_policy, "authorize", claim_pending)
-    task = asyncio.create_task(registry.execute(call))
+    task = asyncio.create_task(registry.execute(
+        call, _lifecycle_sink=_approval_started_sink(approval_claimed),
+    ))
 
     await asyncio.wait_for(approval_claimed.wait(), timeout=10)
     assert not task.done()
@@ -1336,10 +1377,7 @@ def test_bash_command_policy(
     arguments = {"command": command} if command is not None else {"cmd": "git status"}
     capability = bash_rule_registry.resolve_call("bash", arguments)
 
-    assert (
-        policy.decide(capability),
-        policy.decide_for_child(capability, parent_cwd=tmp_path, child_cwd=tmp_path),
-    ) == (expected, expected)
+    assert policy.decide(capability) is expected
 
 
 def test_bash_scoped_allow_subjects_are_also_veto_subjects() -> None:

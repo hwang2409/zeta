@@ -7,6 +7,7 @@ import asyncio
 import fcntl
 import inspect
 import json
+import logging
 import multiprocessing
 import os
 import queue
@@ -39,12 +40,25 @@ import zeta.server.protocol as protocol_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
-from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.fake_backend import (
+    FakeBackend,
+    OfflineBackend,
+    PerActorFakeBackend,
+    ScriptedTurn,
+)
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
+from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
+    EventOwner,
     assert_event_order,
     event_owner,
     frames_for_call,
@@ -124,8 +138,10 @@ from zeta.server.approval_lifecycle import (
     Start,
     approval_display_fields,
 )
-from zeta.server.connections import EVENT_FEATURES, Admission
-from zeta.server.control import NotificationPresentation, ServeControl
+from zeta.server.approval_settlement.approval_grants import GrantPublication
+from zeta.server.approval_settlement.owner import queue_traceback
+from zeta.server.connections import Admission
+from zeta.server.control import ServeControl
 from zeta.server.event_contract import (
     LIVE_NOTIFICATION_KINDS,
     NOTIFICATION_WIRE_EVENTS,
@@ -159,21 +175,6 @@ TIMEOUT = 30
 
 async def _open_session(home: Path, session_id: str):
     return await asyncio.to_thread(SessionManager(home).open, session_id)
-
-
-def _client_notifier(client: _Client):
-    async def notify(
-        event: EventDescriptor,
-        session_id: str | None = None,
-        *,
-        replay_row: object = None,  # replay covers; this raw client has no stream
-        **fields: object,
-    ) -> bool:
-        return await client._write(
-            client.codec.notification(event, session_id, **fields)
-        )
-
-    return notify
 
 
 def _hold_registry_lock_after_start(
@@ -213,115 +214,6 @@ def test_every_stream_event_has_a_wire_mapping() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notification_presentation_retries_failed_send() -> None:
-    presentation = NotificationPresentation()
-    attempts = 0
-
-    async def send(*args: object, **kwargs: object) -> bool:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise ConnectionError("send failed")
-        return True
-
-    notification = {"notification_id": "notification-1"}
-    with pytest.raises(ConnectionError, match="send failed"):
-        await presentation.publish("session-1", notification, "1.0", send)
-    await presentation.publish("session-1", notification, "1.0", send)
-
-    assert attempts == 2
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_disconnected_codec_write(
-    tmp_path: Path,
-) -> None:
-    class DisconnectedWriter:
-        def write(self, payload: bytes) -> None:
-            raise ConnectionError("disconnected")
-
-        async def drain(self) -> None:
-            raise AssertionError("drain must not run after a failed write")
-
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    client = _Client(server, asyncio.StreamReader(), DisconnectedWriter())
-    notification = {"notification_id": "notification-1"}
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-    healthy = HealthyWriter()
-    client.writer = healthy
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
-async def test_notification_presentation_retries_after_cancel_before_write(
-    tmp_path: Path,
-) -> None:
-    class HealthyWriter:
-        def __init__(self) -> None:
-            self.frames: list[bytes] = []
-
-        def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
-
-        async def drain(self) -> None:
-            pass
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex")
-    healthy = HealthyWriter()
-    client = _Client(server, asyncio.StreamReader(), healthy)
-    notification = {"notification_id": "notification-1"}
-
-    await client._write_lock.acquire()
-    blocked = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not client._write_lock._waiters:
-        await asyncio.sleep(0)
-    blocked.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await blocked
-    client._write_lock.release()
-    assert healthy.frames == []
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", _client_notifier(client)
-    )
-
-    receipts = [
-        json.loads(frame)
-        for frame in healthy.frames
-        if json.loads(frame)["params"]["event"] == "sub_agent_receipt"
-    ]
-    assert len(receipts) == 1
-    assert receipts[0]["params"]["data"]["notification_id"] == "notification-1"
-
-
-@pytest.mark.asyncio
 async def test_canceled_write_to_stalled_client_aborts_within_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,48 +231,27 @@ async def test_canceled_write_to_stalled_client_aborts_within_grace(
     class StalledWriter:
         def __init__(self) -> None:
             self.transport = StalledTransport()
-            self.frames: list[bytes] = []
+            self.entered = asyncio.Event()
 
         def write(self, payload: bytes) -> None:
-            self.frames.append(payload)
+            self.entered.set()
 
         async def drain(self) -> None:
-            await self.transport.closed.wait()
+            await asyncio.wait_for(self.transport.closed.wait(), TIMEOUT)
             raise ConnectionResetError("aborted")
 
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     writer = StalledWriter()
     client = _Client(server, asyncio.StreamReader(), writer)
-    notification = {"notification_id": "notification-1"}
-    publish = asyncio.create_task(
-        server.notification_presentations.publish(
-            "session-1", notification, "1.0", _client_notifier(client)
-        )
-    )
-    while not writer.frames:
-        await asyncio.sleep(0)
+    frame = client.codec.notification(EventDescriptor.SUB_AGENT_RECEIPT, "session-1", data={})
+    publish = asyncio.create_task(client._write(frame))
+    await asyncio.wait_for(writer.entered.wait(), TIMEOUT)
     publish.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(publish, 2)
     assert writer.transport.aborted
     assert not client._write_lock.locked()
-
-    healthy = asyncio.Event()
-    writer.transport.closed = healthy
-    healthy.set()
-    sent: list[str] = []
-
-    async def record(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        sent.append(event)
-        return True
-
-    await server.notification_presentations.publish(
-        "session-1", notification, "1.0", record
-    )
-    assert sent == ["sub_agent_receipt"]
 
 
 @pytest.mark.asyncio
@@ -956,7 +827,7 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
         expected = [
             ("sub_agent_receipt", kind)
             for kind in NOTIFICATION_KINDS
-            if not EVENT_FEATURES[notification_wire_event(kind, "1.1")].features
+            if not notification_wire_event(kind, "1.1").features
         ]
         assert [
             (frame["params"]["event"], frame["params"]["data"]["kind"])
@@ -978,29 +849,40 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
         )[-1]["result"]
         assert hello["protocol_version"] == "1.2"
         await _request(reader, writer, 2, "new_session", {"provider": "codex"})
-        session_id = server.controllers.attached().runtime.session_id
-        for kind in (*NOTIFICATION_KINDS, "future_kind"):
-            data = {"kind": kind}
-            if kind == "child_question":
-                data["agent_description"] = "nested verifier"
+        runtime = server.controllers.attached().runtime
+        session_id = runtime.session_id
+        payloads = notification_payloads()
+        payloads["child_question"]["agent_description"] = "nested verifier"
+        entries = runtime.opened.store.append_many(
+            ("notification", payloads[kind]) for kind in NOTIFICATION_KINDS
+        )
+        live_payloads = [{**entry.data, "notification_id": entry.id} for entry in entries]
+        live_payloads.append({"kind": "future_kind"})
+        for data in live_payloads:
             await server.controllers.attached().control._event(
-                StreamEvent(
-                    StreamEventType.AGENT_NOTIFICATION,
-                    data=data,
-                ),
+                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data),
                 session_id=session_id,
             )
-        notifications = [
-            (await _read(reader))["params"]
-            for _ in (*NOTIFICATION_KINDS, "future_kind")
-        ]
+        notifications = [(await _read(reader))["params"] for _ in live_payloads]
 
         assert [item["event"] for item in notifications] == [
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        question = notifications[NOTIFICATION_KINDS.index("child_question")]
-        assert question["data"]["agent_description"] == "nested verifier"
+        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        assert [item["data"] for item in notifications] == [
+            {**expected_payloads[kind], "notification_id": entry.id}
+            for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
+        ] + [{"kind": "future_kind"}]
+
+        history = (
+            await _request(reader, writer, 3, "session_history", {"session_id": session_id})
+        )[-1]["result"]["messages"]
+        by_id = {row["id"]: row["notification"] for row in history if "notification" in row}
+        # History intentionally rewrites project inbox text, which is not a child notice.
+        for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True):
+            if kind != "project_inbox":
+                assert by_id[entry.id] == expected_payloads[kind]
     finally:
         await close_serve(server, writer)
 
@@ -1293,7 +1175,7 @@ class BlockingThenCaptureBackend:
         )
 
 
-class DelegatedApprovalBackend:
+class DelegatedApprovalBackend(OfflineBackend):
     def __init__(
         self,
         parent_call: ToolCall,
@@ -1335,7 +1217,7 @@ class DelegatedApprovalBackend:
             yield event
 
 
-class NestedDelegatedApprovalBackend:
+class NestedDelegatedApprovalBackend(OfflineBackend):
     def __init__(self, target: Path) -> None:
         child = ToolCall(
             "child-agent",
@@ -1367,6 +1249,7 @@ class NestedDelegatedApprovalBackend:
                 ScriptedTurn([TextContent("must not continue")]),
             ]
         )
+        self.child_held = asyncio.Event()
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
@@ -1381,6 +1264,14 @@ class NestedDelegatedApprovalBackend:
             backend = self.grandchild
         elif "child prompt" in prompts:
             backend = self.child
+            if backend.calls:
+                # Hold the child mid-turn until the test cancels it; a child that
+                # finishes on its own settles the grandchild approval before it
+                # is published, and no approval_request ever reaches the client.
+                self.child_held.set()
+                await await_or_fail(
+                    asyncio.Event().wait(), timeout=TIMEOUT, what="child cancel"
+                )
         else:
             backend = self.parent
         async for event in backend.complete(
@@ -1389,7 +1280,7 @@ class NestedDelegatedApprovalBackend:
             yield event
 
 
-class BackgroundChildAndForegroundToolBackend:
+class BackgroundChildAndForegroundToolBackend(OfflineBackend):
     def __init__(self, command: str) -> None:
         self.command = command
         self.child_started = asyncio.Event()
@@ -2554,6 +2445,26 @@ async def test_foreground_and_delegated_same_raw_id_distinct_request_ids_and_mat
         await close_serve(server, writer)
 
 
+def _observe_controller_write(
+    server: ZetaServer, monkeypatch: pytest.MonkeyPatch, owner: EventOwner
+) -> asyncio.Event:
+    controller = server.connections.legacy_controller_holder
+    assert controller is not None
+    connection = controller.connection
+    original_write = connection._write_physical
+    observed = asyncio.Event()
+
+    async def observe_write(payload: bytes) -> bool:
+        written = await original_write(payload)
+        if written and event_owner(json.loads(payload)) == owner:
+            observed.set()
+        return written
+
+    # test-contract: seam only a successful physical write proves wire order
+    monkeypatch.setattr(connection, "_write_physical", observe_write)
+    return observed
+
+
 @pytest.mark.asyncio
 async def test_child_cancel_while_approval_pending_emits_one_matching_approval_end(
     tmp_path: Path,
@@ -2574,45 +2485,20 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         socket_path=_socket_path(tmp_path),
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
-    parent_tool_end_release = asyncio.Event()
-    parent_tool_end_sent = asyncio.Event()
-    approval_end_release = asyncio.Event()
-    notify = server.controllers.attached().control._notify
-
-    async def wait_for_gate(gate: asyncio.Event, name: str) -> None:
-        try:
-            await asyncio.wait_for(gate.wait(), 10)
-        except TimeoutError:
-            pytest.fail(f"{name} was not released within 10 s")
-
-    async def force_parent_tool_end_before_approval_end(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        tool_call = fields.get("tool_call")
-        is_parent_tool_end = (
-            event == "tool_end"
-            and isinstance(tool_call, dict)
-            and tool_call.get("id") == "agent-one"
-        )
-        if is_parent_tool_end:
-            await wait_for_gate(parent_tool_end_release, "parent tool_end release gate")
-        elif event == "approval_end":
-            await wait_for_gate(approval_end_release, "approval_end release gate")
-        published = await notify(event, session_id, **fields)
-        if is_parent_tool_end:
-            parent_tool_end_sent.set()
-        return published
-
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(
-        server.controllers.attached().control, "_notify", force_parent_tool_end_before_approval_end
-    )
     reader, writer = await _ready(server)
     background_wait: asyncio.Task[None] | None = None
     try:
+        parent_tool_owner = (
+            "tool_end", server.controllers.attached().runtime.session_id, agent.id
+        )
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, parent_tool_owner
+        )
         await _request(reader, writer, 3, "send", {"text": "delegate"})
-        approval = await _event(reader, "approval_request")
+        frames = await _frames_until_event(reader, "approval_request")
+        approval = _named_events(frames, "approval_request")[0]
         assert approval["delegated"] is True
+        await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
             approval["agent_instance_id"]
@@ -2621,14 +2507,12 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         background_wait = asyncio.create_task(
             asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
         )
-        frames = await _request(reader, writer, 4, "status")
-        parent_tool_end_release.set()
-        await wait_for_gate(parent_tool_end_sent, "parent tool_end publication gate")
-        approval_end_release.set()
+        frames += await _request(reader, writer, 4, "status")
         try:
             async with asyncio.timeout(10):
                 while not _named_events(frames, "approval_end"):
                     frames.append(await _read(reader))
+                through_approval_end = len(frames)
                 while True:
                     frame = await _read(reader)
                     frames.append(frame)
@@ -2649,11 +2533,15 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         # test-contract: seam exact lifecycle cardinality is the protocol contract
         assert len(ends) == 1
         assert [event["request_id"] for event in ends] == [approval["request_id"]]
+        # A later child completion notice can reuse the parent tool-call id.
+        assert_event_order(
+            frames[:through_approval_end],
+            parent_tool_owner,
+            ("approval_end", approval["session_id"], approval["request_id"]),
+        )
         assert len(backend.child.calls) == 1
     finally:
         test_error = sys.exception()
-        parent_tool_end_release.set()
-        approval_end_release.set()
         try:
             if background_wait is not None:
                 try:
@@ -2691,7 +2579,6 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
     reader, writer = await _ready(server)
     assert server.controllers.attached().runtime.loop is not None
     owner = server.controllers.attached().runtime.loop._background_owner
-    register_attempted = asyncio.Event()
     original_register = owner.register
     deferred_registration: list[tuple[tuple[object, ...], dict[str, object]]] = []
     grandchild_watchers: list[asyncio.Task[object]] = []
@@ -2727,31 +2614,11 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
             deferred_registration.append((args, kwargs))
             assert isinstance(args[2], asyncio.Task)
             grandchild_watchers.append(args[2])
-            register_attempted.set()
             return
         original_register(*args, **kwargs)
 
-    original_notify = server.controllers.attached().control._notify
-
-    async def cancel_before_grandchild_registration(
-        event: str, session_id: str | None = None, **fields: object
-    ) -> bool:
-        if event == "approval_request" and fields.get("agent_instance_id") is not None:
-            await await_or_fail(
-                register_attempted.wait(),
-                timeout=TIMEOUT,
-                what="grandchild registration attempt",
-            )
-            grandchild_id = str(fields["agent_instance_id"])
-            assert owner.cancel(grandchild_id.rsplit(":", 1)[0])
-            args, kwargs = deferred_registration.pop()
-            original_register(*args, **kwargs)
-        return await original_notify(event, session_id, **fields)
-
     # test-contract: force approval publication before the grandchild is registered
     monkeypatch.setattr(owner, "register", defer_grandchild_registration)
-    # test-contract: seam no public hook controls notification publication order
-    monkeypatch.setattr(server.controllers.attached().control, "_notify", cancel_before_grandchild_registration)
     child_watcher: asyncio.Task[object] | None = None
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
@@ -2760,6 +2627,10 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         child_id = grandchild_id.rsplit(":", 1)[0]
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
+        await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
+        assert owner.cancel(child_id)
+        args, kwargs = deferred_registration.pop()
+        original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
         frame_count = len(frames)
 
@@ -3232,6 +3103,151 @@ async def test_resolve_approval_writes_through_detached_writer(
         assert all(store is not resident for store, _ in calls)
         assert all(thread_id != threading.get_ident() for _, thread_id in calls)
     finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_filtered", "owner_filtered", "block_reply", "reuse_error", "drop_reply", "grant_failure"),
+    [
+        (False, False, True, False, False, False),
+        (False, False, True, False, False, True),
+        (False, True, False, False, False, False),
+        (False, False, False, True, False, False),
+        (False, True, True, True, False, False),
+        (False, False, True, False, True, False),
+        # Filtering is not logging: a filtered request logger leaves the owner to report.
+        (True, False, True, False, False, False),
+        (True, True, False, False, False, False),
+    ],
+)
+async def test_settlement_traceback_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    request_filtered: bool, owner_filtered: bool, block_reply: bool, reuse_error: bool,
+    drop_reply: bool, grant_failure: bool,
+) -> None:
+    error = OSError("private-test-error") if grant_failure else ConversationIntegrityError("private-test-error")
+    call = ToolCall("call-1", "read", {"path": str(tmp_path / "input")})
+    server = ZetaServer(
+        provider="codex", home=tmp_path, socket_path=_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (
+            FakeBackend([ScriptedTurn(tool_calls=[call])]), model or "offline",
+        ),
+    )
+    reader, writer = await _ready(server)
+    caplog.set_level(logging.CRITICAL if owner_filtered else logging.ERROR,
+                     logger="zeta.server.approval_settlement.owner")
+    caplog.set_level(logging.CRITICAL if request_filtered else logging.ERROR, logger="zeta.server.server")
+    caplog.set_level(logging.ERROR, logger="tests.settlement_flush")
+    flushed = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
+    if not block_reply:
+        release.set()
+    release_sink = threading.Event()
+    replied: set[int] = set()
+    records: list[tuple[logging.LogRecord, set[int]]] = []
+    observed: asyncio.Queue[None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    original = _Client._write_physical
+
+    async def gate_reply(client: _Client, frame: bytes) -> bool:
+        if b'"id":4' in frame and b'"error":' in frame:
+            entered.set()
+            await await_or_fail(release.wait(), what="release approval reply writer")
+            if drop_reply:
+                return False
+        written = await original(client, frame)
+        if b'"error":' in frame and written:
+            replied.add(json.loads(frame)["id"])
+        return written
+
+    def observe(record: logging.LogRecord) -> bool:
+        if record.name == "tests.settlement_flush":
+            loop.call_soon_threadsafe(flushed.set)
+        elif record.exc_info and record.name in {
+            "zeta.server.server", "zeta.server.approval_settlement.owner",
+        }:
+            records.append((record, replied.copy()))
+            loop.call_soon_threadsafe(observed.put_nowait, None)
+            if reuse_error and len(records) == 1 and record.thread != loop_thread:
+                release_sink.wait(timeout=10)
+        return True
+
+    async def fail_resolution(*args: object, **kwargs: object) -> None:
+        raise error
+
+    # test-contract: seam — gate the physical writer and observe real log records.
+    monkeypatch.setattr(_Client, "_write_physical", gate_reply)
+    caplog.handler.addFilter(observe)
+    try:
+        await _request(reader, writer, 3, "send", {"text": "read it"})
+        approval = await _event(reader, "approval_request")
+        with monkeypatch.context() as patch:
+            params = {"request_id": approval["request_id"]}
+            if grant_failure:
+                patch.setattr(GrantPublication, "publish", fail_resolution)
+                method = "approve"
+                params["scope"] = "always_tool"
+            else:
+                method = "deny"
+                patch.setattr(ConversationStore, "resolve_approval_async", fail_resolution)
+            if drop_reply:
+                # test-contract: transport — this request intentionally has no response.
+                writer.write(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "deny", "params": params}).encode() + b"\n")
+                await writer.drain()
+            else:
+                await _send(reader, writer, 4, method, params)
+            await await_or_fail(entered.wait(), what="enter approval reply writer")
+            if block_reply:
+                assert not records, "settlement traceback emitted before the error reply"
+            release.set()
+            if not drop_reply:
+                frames = await read_until(reader, lambda frame: frame.get("id") == 4, what="approval reply")
+                message = "approval persistence failed: private-test-error" if grant_failure else "private-test-error"
+                assert frames[-1] == {
+                    "jsonrpc": "2.0", "id": 4,
+                    "error": {"code": -32000, "message": message},
+                }
+            if not (request_filtered and owner_filtered):
+                await await_or_fail(observed.get(), what="approval traceback")
+        if reuse_error:
+            control = server.controllers.attached().control
+            monkeypatch.setattr(control, "pending_approvals", fail_resolution)
+            assert (await _request(reader, writer, 5, "status"))[-1] == {
+                "jsonrpc": "2.0", "id": 5,
+                "error": {"code": -32000, "message": "private-test-error"},
+            }
+            release_sink.set()
+            await await_or_fail(observed.get(), what="independent status traceback")
+        # Close drains settlement tasks; the flush record follows every queued traceback.
+        await await_or_fail(server.close(), what="serve close")
+        queue_traceback(logging.getLogger("tests.settlement_flush"), "flush",
+                        exc_info=(Exception, Exception("flush"), None))
+        await await_or_fail(flushed.wait(), what="flush settlement log worker")
+        expected_replies = (
+            [] if request_filtered and owner_filtered
+            else [set()] if drop_reply
+            else [{4}, {4, 5}] if reuse_error
+            else [{4}]
+        )
+        owner_reports = drop_reply or request_filtered
+        expected_logger = (
+            "zeta.server.approval_settlement.owner" if owner_reports else "zeta.server.server"
+        )
+        assert [seen for _, seen in records] == expected_replies
+        assert all(record.name == expected_logger for record, _ in records)
+        assert all(record.thread != loop_thread for record, _ in records)
+        # Request records omit the message; owner records keep the settled exception and chain.
+        assert all(
+            (record.exc_info[1] is error) if owner_reports
+            else "private-test-error" not in str(record.exc_info[1])
+            for record, _ in records
+        )
+    finally:
+        release.set()
+        release_sink.set()
+        caplog.handler.removeFilter(observe)
         await close_serve(server, writer)
 
 
@@ -4336,15 +4352,12 @@ def test_protocol_schema_documents_all_reviewed_event_contracts() -> None:
         "| `frame_too_large` | `-32007` | none | "
         "outbound frame exceeds the size limit |"
     ) in rows
-    assert (
-        "| `turn_start`, `turn_end`, `agent_start`, `agent_end`, `message_start`, "
-        "`turn_aborted`, `compaction_start`, `compaction_end` | `event` | "
-        "`session_id`, `data: object` |"
-    ) in rows
-    assert (
-        "| `tool_output` | `event`, `tool_call: ToolCall`, `output: string`, "
-        "`data: object` | `session_id` |"
-    ) in rows
+    events = json.loads(
+        (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+    )["events"]
+    assert events["tool_output"]["params"]["required"] == ["data", "event", "output", "tool_call"]
+    for name in ("turn_start", "turn_end", "agent_start", "agent_end", "message_start", "compaction_start", "compaction_end"):
+        assert events[name]["params"]["properties"]["data"]["type"] == "object"
     assert "during tool execution or approval waits" in protocol
 
 
@@ -4590,7 +4603,7 @@ async def test_account_warning_waits_for_successful_hello(tmp_path: Path) -> Non
         writers.append(writer)
         hello = await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
         assert hello[-1]["result"]["notices"] == [
-            "could not clean up account directory /secret"
+            "could not clean up account directory /secret",
         ]
     finally:
         await close_serve(server, *writers)
@@ -5540,10 +5553,11 @@ async def test_session_swap_reserves_child_completion_during_setup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["write", "bash"])
-async def test_delegated_approval_stream_carries_captured_execution_facts(
+@pytest.mark.parametrize("tool_name,delegated", [("write", False), ("write", True), ("bash", True)])
+async def test_approval_stream_carries_captured_execution_facts(
     tmp_path: Path,
     tool_name: str,
+    delegated: bool,
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -5578,7 +5592,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
         parent_call,
         child_call,
         child_prompt="run child tool",
-    )
+    ) if delegated else FakeBackend([ScriptedTurn(tool_calls=[child_call])])
     server = ZetaServer(
         provider="codex",
         home=tmp_path / "home",
@@ -5590,7 +5604,7 @@ async def test_delegated_approval_stream_carries_captured_execution_facts(
     try:
         await _request(reader, writer, 3, "send", {"text": "delegate"})
         approval = await _event(reader, "approval_request")
-        assert approval["delegated"] is True
+        assert approval.get("delegated", False) is delegated
         assert approval["approval_display"][expected_field] == expected_value
         await _request(
             reader,
@@ -5745,6 +5759,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_seconds: float | None = None,
         stall_retries: int | None = None,
         token_budget: int | None = None,
+        account_runtime: object | None = None,
     ) -> tuple[FakeInteractiveBackend, str]:
         tui_calls.append(
             (provider, model, home, stall_seconds, stall_retries, token_budget)
@@ -5761,6 +5776,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_retries: int | None = None,
         require_credentials: bool = False,
         token_budget: int | None = None,
+        account_runtime: object | None = None,
     ) -> tuple[ServerFakeBackend, str]:
         assert not require_credentials
         serve_calls.append(
@@ -6259,7 +6275,7 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -6329,7 +6345,7 @@ async def test_notification_receipt_is_not_republished_after_canceled_turn(
         return written
 
     monkeypatch.setattr(client.codec, "write", gate_after_receipt_bytes)
-    notification = server.controllers.attached().runtime.opened.store.append_agent_notification(
+    notification = seed_completion(server.controllers.attached().runtime.opened.store,
         "child-retry",
         child_session_path="/tmp/child-retry",
         description="child",
@@ -6407,7 +6423,7 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
             "text": "legacy done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",
@@ -6471,7 +6487,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
             reader, writer, 4, "hello", {"protocol_version": "1.2"}
         )
         store = server.controllers.attached().runtime.opened.store
-        store.append_agent_notification(
+        seed_completion(store,
             "child-1",
             child_session_path="/tmp/child-1",
             description="child",
@@ -6722,6 +6738,7 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
             "plan_mode": False,
+            "relay_authority": "information",
         }
         for model, mode in (("invalid", "ask"), ("gpt-5.6-luna", "invalid")):
             assert (await rpc("set_settings", model=model, approval_mode=mode))[
@@ -6772,6 +6789,7 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
         assert (await rpc("session_settings"))["result"] == {
             **settings,
             "plan_mode": False,
+            "relay_authority": "information",
         }
         assert not (tmp_path / "settings.json").exists()
     finally:
@@ -6964,7 +6982,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
         assert assembler.delivery_notification_budget == (
             512 if target_budget == 8_192 else 8_192
         )
-        runtime.loop.store.append_agent_notification_if_absent(
+        seed_completion_once(runtime.loop.store,
             "pending-child",
             child_session_path="/tmp/child",
             description="pending",
@@ -6972,7 +6990,7 @@ async def test_serve_model_transition_recomputes_every_budget_and_admission(
             text="done",
         )
         flow = await runtime.loop._ensure_step_delivery()
-        prepared = await flow.prepare_request("after_tools", [], None)
+        prepared = await flow.prepare_request("after_tools", [])
         assert prepared.notification_ids
     finally:
         await close_serve(server, writer)
@@ -8674,7 +8692,7 @@ async def test_session_management_lifecycle_and_active_delete(tmp_path):
             assert (tmp_path / "sessions" / sid).exists()
         assert (
             await _request(reader, writer, 5, "delete_session", {"session_id": sid})
-        )[-1]["result"] == {"session_id": sid}
+        )[-1]["result"] == {"session_id": sid, "index_repair": None}
         assert not (tmp_path / "sessions" / sid).exists()
         assert all(
             row["session_id"] != sid
@@ -9072,7 +9090,14 @@ async def _raw_response_line(
     return frames[-1].raw.decode().removesuffix("\n")
 
 
+def _configure_acp_for_wire_baseline(home: Path) -> None:
+    # Keep the byte baseline focused on slash compatibility, without a startup diagnostic.
+    home.mkdir()
+    (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+
+
 async def _hello_wire_line(home: Path, params: dict[str, Any]) -> str:
+    _configure_acp_for_wire_baseline(home)
     server = ZetaServer(home=home, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
@@ -9242,6 +9267,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         ),
     ]
     observer_home = tmp_path / "hello-observer"
+    _configure_acp_for_wire_baseline(observer_home)
     observer_server = ZetaServer(
         home=observer_home,
         port=0,
@@ -9346,7 +9372,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         "# baseline origin/main 66c084d8; accepted deltas: "
         "W1, W2, W3, W5, text->output, decisions, runs_while_busy"
     )
-    assert observed == rows[1:]
+    assert [without_instance_id(line) for line in observed] == rows[1:]
 
 
 @pytest.mark.asyncio
@@ -11549,7 +11575,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11593,7 +11619,7 @@ async def test_foreground_abort_retries_interrupted_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11655,7 +11681,7 @@ async def test_session_abort_does_not_retry_notification_turn(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11706,7 +11732,7 @@ async def test_repeated_foreground_notification_aborts_schedule_one_retry_each(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11770,7 +11796,7 @@ async def test_foreground_aborts_after_notification_retry_report_idle(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11830,7 +11856,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11885,7 +11911,7 @@ async def test_send_immediately_after_reconnect_does_not_steal_wake_turn(
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer, _session_id = await _ready_extensions(server)
-    server.controllers.attached().runtime.opened.store.append_agent_notification(
+    seed_completion(server.controllers.attached().runtime.opened.store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11957,7 +11983,7 @@ async def test_reconnect_runs_pending_notification_turn_once(tmp_path: Path) -> 
     )
     reader, writer, _session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -11997,7 +12023,7 @@ async def test_repeated_resume_does_not_duplicate_notification_turn(
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    store.append_agent_notification(
+    seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
@@ -12998,8 +13024,8 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue_serve(
             {"text": oversized, "delivery_id": "oversized-steering"},
         )
         captured = server.controllers.attached().runtime.loop.store.pending_client_steering()
-        assert captured is not None
-        steering_tokens = assembler.estimate_messages(captured.messages)
+        assert captured
+        steering_tokens = assembler.estimate_messages(captured)
         assert server.controllers.attached().runtime.loop.step_delivery is not None
         await server.controllers.attached().runtime.loop.step_delivery.produce(
             pending_delivery_module.PromptInput(
@@ -13412,7 +13438,7 @@ async def test_serve_maps_real_descendant_status_tool_result(tmp_path: Path) -> 
     ):
         call = ToolCall(f"agent-{depth}", "agent", {"prompt": "inspect"})
         target.start_agent_lifecycle(
-            handle=handle,
+            model="offline", handle=handle,
             started_at=f"2026-11-08T00:00:0{depth}+00:00",
             depth=depth,
             agent_type="general",
@@ -13716,35 +13742,12 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
     )
 
     reader, writer = await _ready(server)
-    assert server.connections is not None
-    parent_tool_ended = asyncio.Event()
-    release_parent_turn = asyncio.Event()
-    parent_session_id = server.controllers.attached().runtime.session_id
-    control = server.controllers.attached().control
-    notify = control._notify
-
-    async def force_parent_tool_end_first(event, session_id, **fields):
-        if failure == "cancelled" and event == "approval_end":
-            await asyncio.wait_for(parent_tool_ended.wait(), timeout=10)
-        if (
-            failure == "cancelled"
-            and event == "turn_start"
-            and session_id == parent_session_id
-            and parent_tool_ended.is_set()
-        ):
-            await asyncio.wait_for(release_parent_turn.wait(), timeout=10)
-        published = await notify(event, session_id, **fields)
-        tool_call = fields.get("tool_call") or {}
-        if event == "tool_end" and tool_call.get("id") == agent.id:
-            parent_tool_ended.set()
-        return published
-
-    # test-contract: seam no public event exposes controller admission order
-    monkeypatch.setattr(
-        control, "_notify", force_parent_tool_end_first
-    )
     frames: list[dict[str, Any]] = []
     try:
+        parent_session_id = server.controllers.attached().runtime.session_id
+        parent_tool_end_written = _observe_controller_write(
+            server, monkeypatch, ("tool_end", parent_session_id, agent.id)
+        )
         async with asyncio.timeout(10):
             await _request(reader, writer, 3, "send", {"text": "delegate"})
             frames += await read_until(
@@ -13774,6 +13777,7 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             await asyncio.wait_for(history_write_started.wait(), timeout=10)
             owner = None
             if failure == "cancelled":
+                await asyncio.wait_for(parent_tool_end_written.wait(), 10)
                 record = server.controllers.attached().control._approvals.state.records[
                     (approval["agent_instance_id"], child_call.id)
                 ]
@@ -13846,10 +13850,8 @@ async def test_delegated_history_failure_still_publishes_approval_end_first(
             if any(event_owner(frame) == child_tool_owner for frame in frames):
                 assert_event_order(frames, approval_owner, child_tool_owner)
             assert key not in server.controllers.attached().control._approvals.state.records
-            release_parent_turn.set()
     finally:
         history_release.set()
-        release_parent_turn.set()
         await asyncio.wait_for(close_serve(server, writer), timeout=10)
 
 

@@ -3,23 +3,81 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import os
+import signal
 import sys
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
+from referencing import Registry
+from referencing.jsonschema import DRAFT202012
 from websockets.asyncio.client import ClientConnection, connect
 
 from tests.support.owned import await_or_fail
 from tests.support.sockets import short_socket_path
 
+# readiness is import-bound (~0.3 s warm, ~1.4 s cold under load on a dev Mac; macOS CI runners
+# run 2-5x slower and stall at times), so one deadline covers the whole phase; a hang still fails
+_READY_TIMEOUT = 30
+
 Transport = Literal["unix", "websocket"]
 Role = Literal["controller", "observer"]
 CleanupStep = tuple[str, Callable[[], object | Awaitable[object]]]
+
+SCHEMA_BUNDLE = json.loads(
+    (Path(__file__).parents[2] / "docs" / "serve-protocol.schema.json").read_text(encoding="utf-8")
+)
+_BUNDLE_URI = "urn:zeta:serve-protocol"
+_SCHEMAS = Registry().with_resource(_BUNDLE_URI, DRAFT202012.create_resource(SCHEMA_BUNDLE))
+
+
+@functools.cache
+def _validator(*pointers: str) -> Draft202012Validator:
+    refs = [{"$ref": f"{_BUNDLE_URI}#{pointer}"} for pointer in pointers]
+    return Draft202012Validator(refs[0] if len(refs) == 1 else {"anyOf": refs}, registry=_SCHEMAS)
+
+
+def check_schema(value: object, *pointers: str) -> None:
+    error = best_match(_validator(*pointers).iter_errors(value))
+    assert error is None, (
+        f"serve frame breaks docs/serve-protocol.schema.json {' or '.join(pointers)}: "
+        f"{error.message} at {list(error.absolute_path)} in {value!r}"[:2000]
+    )
+
+
+def validate_frame(frame: dict[str, Any]) -> None:
+    """Check one received event or error frame against the committed schema bundle."""
+    if frame.get("method") == "event":
+        name = frame["params"].get("event")
+        assert name in SCHEMA_BUNDLE["events"], f"serve sent an undeclared event: {name!r}"
+        check_schema(frame["params"], f"/events/{name}/params")
+        return
+    error = frame.get("error")
+    if error is None:
+        return
+    assert type(error.get("code")) is int and type(error.get("message")) is str, error
+    variants = {name: item for name, item in SCHEMA_BUNDLE["errors"].items() if item["code"] == error["code"]}
+    data = error.get("data")
+    coded = data.get("code") if isinstance(data, dict) else None
+    matching = [name for name, item in variants.items() if item["data_code"] is not None and item["data_code"] == coded]
+    matching = matching or [name for name, item in variants.items() if item["data_code"] is None]
+    assert matching, f"serve sent an undeclared error: {error!r}"
+    if data is not None:
+        check_schema(data, *(f"/errors/{name}/data" for name in matching))
+
+
+def validate_hello(params: dict[str, object], reply: dict[str, Any]) -> None:
+    if "result" in reply:
+        check_schema(params, "/hello/params")
+        check_schema(reply["result"], "/hello/result")
+        assert reply["result"]["protocol_version"] in SCHEMA_BUNDLE["protocol_versions"]
 
 
 async def _run_cleanup(
@@ -82,6 +140,8 @@ class ServeClient:
             raw = await self._receive_raw()
             reply = json.loads(raw)
             if reply.get("id") == request_id:
+                if method == "hello":
+                    validate_hello(frame["params"], reply)
                 return raw
             self._events.append(reply)
 
@@ -119,11 +179,16 @@ class ServeClient:
                 self._websocket.recv(), what="WebSocket receive"
             )
             assert isinstance(payload, str), "serve sent a binary WebSocket frame"
-            return payload
+            return self._validated(payload)
         assert self._reader is not None
         line = await await_or_fail(self._reader.readline(), what="Unix socket read")
         assert line, "serve closed the Unix socket"
-        return line.decode()
+        return self._validated(line.decode())
+
+    @staticmethod
+    def _validated(raw: str) -> str:
+        validate_frame(json.loads(raw))
+        return raw
 
 
 class ServeContract:
@@ -141,18 +206,23 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport) -> ServeContract:
+    async def start(cls, root: Path, transport: Transport, *flags: str) -> ServeContract:
         socket_path = short_socket_path(root)
         home = root / "home"
         environment = os.environ.copy()
         environment["ZETA_HOME"] = str(home)
         environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        # a readiness abort (SIGABRT) then dumps where serve was stuck to its stderr
+        environment["PYTHONFAULTHANDLER"] = "1"
         entrypoint = Path(sys.executable).with_name("zeta")
         assert entrypoint.is_file(), (
             f"zeta entrypoint not found beside {sys.executable}"
         )
+        started = asyncio.get_running_loop().time()
         process = await asyncio.create_subprocess_exec(
             entrypoint,
+            *flags,
+
             "serve",
             "--socket",
             str(socket_path),
@@ -167,33 +237,62 @@ class ServeContract:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            assert process.stderr is not None
-            output = bytearray()
-            while True:
-                line = await await_or_fail(
-                    process.stderr.readline(), what="serve readiness read"
-                )
-                output.extend(line)
-                assert line, (
-                    "zeta serve exited before readiness: "
-                    f"{output.decode(errors='replace')}"
-                )
-                if line.startswith(b"zeta serve: websocket ready:"):
-                    break
-        except BaseException as error:
+        seen: list[str] = []
 
+        async def read_until_ready() -> None:
+            assert process.stderr is not None
+            while True:
+                line = await process.stderr.readline()
+                elapsed = asyncio.get_running_loop().time() - started
+                seen.append(f"+{elapsed:.2f}s {line.decode(errors='replace').rstrip()}")
+                assert line, "zeta serve exited before readiness:\n" + "\n".join(seen)
+                if line.startswith(b"zeta serve: websocket ready:"):
+                    return
+
+        try:
+            await await_or_fail(
+                read_until_ready(),
+                timeout=_READY_TIMEOUT,
+                what=lambda: "serve readiness after spawn (stderr so far: "
+                + ("; ".join(seen) or "none")
+                + ")",
+            )
+        except BaseException as error:
+            failure = error
+
+            aborted = False
+
+            def abort() -> None:
+                nonlocal aborted
+                if process.returncode is None:
+                    aborted = True
+                    process.send_signal(signal.SIGABRT)
+
+            async def reap_start() -> None:
+                _, stderr = await await_or_fail(
+                    process.communicate(), what="serve startup reap"
+                )
+                if stderr:
+                    label = "serve stderr after abort" if aborted else "serve stderr"
+                    dump = stderr.decode(errors="replace")
+                    print(f"{label}:\n{dump}", file=sys.__stderr__, flush=True)
+                    failure.add_note(f"{label}:\n{dump}")
+
+            # an ignored abort (or a crash reporter holding the exit) must not leak serve
             def kill() -> None:
                 if process.returncode is None:
                     process.kill()
 
-            async def reap_start() -> None:
-                await await_or_fail(process.communicate(), what="serve startup reap")
+            async def reap_killed() -> None:
+                if process.returncode is None:
+                    await await_or_fail(process.communicate(), what="serve kill reap")
 
             await _run_cleanup(
                 (
-                    ("process kill", kill),
+                    ("process abort", abort),
                     ("process reap", reap_start),
+                    ("process kill", kill),
+                    ("process kill reap", reap_killed),
                     ("socket removal", lambda: socket_path.unlink(missing_ok=True)),
                 ),
                 error,

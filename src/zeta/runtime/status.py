@@ -29,6 +29,7 @@ def capture_slash_status(
     transcript_session_id: str | None = None,
     otel_status: str = "off",
     otel_receiver: str | None = None,
+    codex_proxy_configured: bool | None = None,
 ) -> SlashStatusSnapshot:
     """Capture loop-owned status state without transcript-sized processing."""
 
@@ -38,6 +39,7 @@ def capture_slash_status(
     hooks = loop.hooks
     transcript_store = loop.store
     transcript_refs = transcript_store.branch_refs()
+    relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
     return SlashStatusSnapshot(
         base=SlashStatus(
             session_id=session_id,
@@ -48,6 +50,7 @@ def capture_slash_status(
             tokens_in_current_context=context_assembler.token_count,
             compaction_marker_count=0,
             pending_approvals=pending_approvals,
+            enforce_approvals=loop.tool_registry.enforce_approvals,
             checkpoint_count=0,
             cache_read_input_tokens=context_assembler.cache_read_input_tokens_this_session,
             cache_creation_input_tokens=(
@@ -90,8 +93,17 @@ def capture_slash_status(
                 else ()
             ),
             project_context_health=project_context_health,
+            relay_authority=(
+                loop.relay_authority if transcript_session_id in (None, session_id) else "information"
+            ),
+            relay_status=(
+                " ".join(value for key in ("state", "address", "last_error") if (value := relay[key]))
+                if relay is not None else None
+            ),
             otel_status=otel_status,
             otel_receiver=otel_receiver,
+            codex_proxy_configured=codex_proxy_configured,
+            parent_status=transcript_session_id is not None and transcript_session_id != session_id,
         ),
         transcript_entries=transcript_store.transcript_rows(transcript_refs),
         token_counter=context_assembler.token_counter,

@@ -19,6 +19,12 @@ import pytest
 
 from tests.support.branch_reads import resident_entries
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import (
+    notification_payloads,
+    seed_child_idle,
+    seed_child_question,
+    seed_completion,
+)
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -122,25 +128,31 @@ class Serve:
         ]
 
 
-async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
+async def _serve(
+    tmp_path: Path, transport: Transport, backend: Any, *, controller_extra: tuple[str, ...] = (),
+) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
     observer = await connect_replay(server, transport)
-    await negotiate(controller, extra=CONTROLLER_FEATURES, protocol_version="1.2")
+    await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
-    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery"), protocol_version="1.2")
+    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery", "content_read"), protocol_version="1.2")
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers
+    deferred_facts: dict[DeferredFrame, rows.RowFacts] = {}
 
     def recorded(
         event: EventDescriptor, session_id: str | None, fields: dict[str, Any], replay_row: Any, *rest: Any
     ) -> Any:
         covers = original(event, session_id, fields, replay_row, *rest)
         # a publish-first frame is recorded when its deferred copy is admitted
-        if not isinstance(covers, DeferredFrame):
-            serve.published.append((event, dict(fields), replay_row or rows.RowFacts(), covers))
+        facts = replay_row or rows.RowFacts()
+        if isinstance(covers, DeferredFrame):
+            deferred_facts[covers] = facts
+        else:
+            serve.published.append((event, dict(fields), facts, covers))
         return covers
 
     publish_session = server.connections.publish_session
@@ -153,9 +165,9 @@ async def _serve(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
 
     admit_deferred = server.connections._admit_deferred
 
-    def recorded_deferred(record: DeferredFrame, covers: Any) -> None:
-        serve.published.append((record.event, dict(record.fields), record.facts, covers))
-        admit_deferred(record, covers)
+    def recorded_deferred(record: DeferredFrame, scope: Any, covers: Any) -> None:
+        serve.published.append((record.event, dict(record.fields), deferred_facts.pop(record), covers))
+        admit_deferred(record, scope, covers)
 
     # test-contract: seam observe each publication's internal covers before the wire strips it
     server.connections._replay_covers = recorded  # type: ignore[method-assign]
@@ -186,6 +198,11 @@ def _history_rows_for(
 ) -> list[dict[str, Any]]:
     """The history rows that present the same effect as one live frame."""
     data = fields.get("data") or {}
+    if event is EventDescriptor.TURN_START:
+        return [
+            row for row in history
+            if row.get("event") == event.value and row["data"]["cause"] == data["cause"]
+        ]
     if isinstance(data, dict) and "notification_id" in data:
         return [row for row in history if row.get("id") == data["notification_id"]]
     if event in {EventDescriptor.APPROVAL_REQUEST, EventDescriptor.APPROVAL_END}:
@@ -304,7 +321,10 @@ async def _send_images(serve: Serve) -> None:
     await serve.controller.request(
         serve.request_id(), "send_images", {"session_id": serve.session_id, "text": "image-marker", "images": [image]}
     )
-    await _wait_event(serve.observer, "user_message", text="image-marker")
+    echo = await _wait_event(serve.observer, "user_message", text="image-marker")
+    (attachment,) = echo["attachments"]
+    response = await serve.observer.request(serve.request_id(), "content_read", {"handle": attachment["handle"]})
+    assert base64.b64decode(response["result"]["data"]) == PNG
     await _wait_event(serve.observer, "agent_end")
 
 
@@ -435,10 +455,10 @@ async def _background(
 
 
 NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
-    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: store.append_agent_notification(
+    EventDescriptor.SUB_AGENT_RECEIPT: lambda store: seed_completion(store,
         "child-done", child_session_path="/tmp/child", description="child", status="completed", text="done"
     ),
-    EventDescriptor.CHILD_IDLE: lambda store: store.append_child_idle_notification(
+    EventDescriptor.CHILD_IDLE: lambda store: seed_child_idle(store,
         "child-idle", child_session_path="/tmp/child", description="child", text="idle"
     ),
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
@@ -447,11 +467,11 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.PROJECT_INBOX_NOTIFICATION: lambda store: store.append_inbox_notification_if_absent(
         "project-1", ["message-1"]
     ),
-    EventDescriptor.CHILD_QUESTION: lambda store: store.append_child_question(
+    EventDescriptor.CHILD_QUESTION: lambda store: seed_child_question(store,
         child_instance_id="child-q", question_id="question-1", question="which?"
     ),
     EventDescriptor.CHILD_QUESTION_WITHDRAWN: lambda store: (
-        store.append_child_question(
+        seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
         ),
         store.close_child_questions("child-w", reason="finished"),
@@ -464,11 +484,10 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
         if event in {EventDescriptor.CHILD_RECOVERED, EventDescriptor.CHILD_SUSPENDED}:
             # Recovery publishes immediately, not as part of the next model turn.
             store = serve.store
-            notice, _ = store.append_child_recovered(
-                f"{store.session_id}:1", 1, path="/tmp/child", description="child",
-                suspension={"code": "server_error", "text": "suspended: provider unavailable"}
-                if event is EventDescriptor.CHILD_SUSPENDED else None
-            )
+            kind = "child_suspended" if event is EventDescriptor.CHILD_SUSPENDED else "child_recovered"
+            data = {**notification_payloads()[kind], "child_instance_id": f"{store.session_id}:1",
+                    "logical_id": f"{kind.replace('_', '-')}:{store.session_id}:1:1"}
+            notice, _ = store.append_child_recovered(data)
             await serve.server.controllers.attached().control._event(
                 StreamEvent(StreamEventType.AGENT_NOTIFICATION,
                             data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq),
@@ -481,6 +500,12 @@ def _notification(event: EventDescriptor) -> Callable[[Serve, Any], Awaitable[No
         await _wait_event(serve.observer, "agent_end")
 
     return run
+
+
+async def _notification_wake(serve: Serve, _backend: Any) -> None:
+    NOTIFICATIONS[EventDescriptor.TASK_EXIT_NOTIFICATION](serve.store)
+    serve.server.controllers.attached().runtime.loop.notify_background_persisted()
+    await _wait_event(serve.observer, "agent_end")
 
 
 async def _dropped_steer(serve: Serve, backend: BlockingBackend) -> None:
@@ -532,6 +557,9 @@ SCENARIOS = {
     ),
     "send_plain": Scenario("send_plain", lambda tmp: _text_backend("ok"), lambda s, b: _send_plain(s)),
     "send_images": Scenario("send_images", lambda tmp: _text_backend("ok"), lambda s, b: _send_images(s)),
+    "send_images_content_read": Scenario(
+        "send_images_content_read", lambda tmp: _text_backend("ok"), lambda s, b: _send_images(s)
+    ),
     "send_skill": Scenario("send_skill", lambda tmp: _text_backend("ok"), lambda s, b: _send_skill(s)),
     "assistant_failed": Scenario(
         "assistant_failed", lambda tmp: TruncatedBackend(), lambda s, b: _assistant_failed(s)
@@ -541,6 +569,7 @@ SCENARIOS = {
     "background_child_idle": Scenario(
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
+    "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
     "dropped_steer": Scenario("dropped_steer", lambda tmp: BlockingBackend(), _dropped_steer),
     "synthetic_abort": Scenario("synthetic_abort", lambda tmp: FakeBackend([]), lambda s, b: _synthetic_abort(s)),
     **{
@@ -555,6 +584,8 @@ SCENARIOS = {
 
 # which scenarios produce each row-backed route; a new table entry without one fails P
 PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
+    (EventDescriptor.TURN_START, "durable"): ("notification_wake",),
+    (EventDescriptor.USER_MESSAGE, "committed"): ("send_images_content_read",),
     (EventDescriptor.USER_MESSAGE, "delivered"): ("delivery_idle", "delivery_after_newer_row"),
     (EventDescriptor.USER_MESSAGE, "undelivered"): ("send_plain", "send_images", "send_skill"),
     (EventDescriptor.ASSISTANT_MESSAGE, ""): ("delivery_idle", "assistant_failed"),
@@ -593,7 +624,8 @@ def _case_id(case: tuple[Route, str]) -> str:
 async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tuple[Serve, list[dict[str, Any]]]:
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
-    serve = await _serve(tmp_path, transport, backend)
+    controller_extra = ("content_read",) if name == "send_images_content_read" else ()
+    serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
     try:
         await serve.join(serve.observer)
         await scenario.run(serve, backend)

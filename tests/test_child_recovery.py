@@ -6,12 +6,10 @@ import json
 import os
 import shutil
 import threading
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -25,8 +23,10 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
+from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
+from zeta.tools.agent import _read_agent_status
 from zeta.tui.render import render_event
 
 
@@ -163,9 +163,13 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
                 f"child-recovered:{run_id}:1", f"child-recovered:{run_id}:2",
             ]
             assert not store.agent_completion_notifications_by_child()
-            output = StringIO()
-            Console(file=output, width=100).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notices[0].data)))
-            assert "recovered" in output.getvalue()
+            status, = _read_agent_status(store, requested_handle=run_id)
+            assert status["state"] == "running"
+            for notice in notices:
+                assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)) is None
+                row, = _history_entry_rows(notice, {}, fidelity=True)
+                assert row["notification"]["logical_id"] == notice.data["logical_id"]
+                assert "recovered" in row["content"][0]["text"]
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
 
@@ -245,10 +249,11 @@ async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_th
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["pending", "selected", "unavailable", "auxiliary-missing", "active-missing"])
+@pytest.mark.parametrize("phase", ["pending", "selected", "unavailable", "busy", "auxiliary-missing", "active-missing"])
 async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_path, monkeypatch, phase):
     from types import SimpleNamespace
 
+    from zeta.accounts import AccountCredentialLockTimeoutError
     from zeta.accounts.session import SessionAccountContext
     from zeta.accounts.store import AccountStore
     from zeta.agent.presets import GENERAL_PRESET
@@ -270,7 +275,7 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
 
         def restore_child_snapshot(self, provider, pins):
             restarts.append(("restore", provider, pins))
-            return SimpleNamespace(snapshot=lambda: pins)
+            return SimpleNamespace(snapshot=lambda: pins, backend_kwargs=lambda provider: {})
 
     def resolve(loop, requested, *, pinned_context):
         assert requested == model
@@ -285,14 +290,24 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
         entered.set()
         await await_or_fail(release.wait(), what="release resumed child")
 
-    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
+    if phase == "busy":
+        class LockedCredentials:
+            def read(self):
+                raise AccountCredentialLockTimeoutError()
+
+        backend = _ObservedBackend([], lambda _: None)
+        backend.model = model
+        monkeypatch.setattr("zeta.agent.child_context.credential_store", lambda *a, **kw: LockedCredentials())
+        monkeypatch.setattr("zeta.agent.child_context.build_backend", lambda *a, **kw: (backend, model))
+    else:
+        monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
     monkeypatch.setattr(runner, "consume_child", consume)
     root = tmp_path / "sessions"
     with ConversationStore(root, cwd=tmp_path) as store:
         session_id = store.session_id
         run_id = f"{session_id}:1"
         with ConversationStore(store.session_dir / "agents", session_id="1") as child:
-            child.start_agent_lifecycle(handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="saved work")
+            child.start_agent_lifecycle(model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="saved work")
             path = child.session_dir
         store.register_agent_child(
             ToolCall("saved-call", "agent", {"model": model, "max_turns": 4}),
@@ -326,11 +341,15 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
                 assert restarts.pop(0) == (("select", "codex") if phase == "pending" else ("restore", "codex", accounts))
             descriptor = store.agent_children()[run_id]["resume"]
             assert (descriptor["account_pins"], descriptor["selected_accounts"]) == ("selected", accounts)
-            if phase in {"unavailable", "active-missing"}:
+            if phase in {"unavailable", "active-missing", "busy"}:
                 blocked, _ = read_child_lifecycle(store, path)
                 assert isinstance(blocked, LoadedAgentLifecycle)
                 assert blocked.value["state"] == "suspended"
-                assert blocked.value["recovery_blocked"] == "saved model or account is unavailable"
+                expected = (
+                    "credentials are busy; reopen the parent session to retry recovery"
+                    if phase == "busy" else "saved model or account is unavailable"
+                )
+                assert blocked.value.get("recovery_blocked") == expected
                 assert not entered.is_set()
                 assert not store.agent_notifications(pending_only=False)
             else:
@@ -738,7 +757,7 @@ async def test_tool_call_counted_while_progress_saves_is_kept(tmp_path, monkeypa
     monkeypatch.setattr(agent_state, "live_agent_lifecycle", held)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         *_, save_progress = turn_limit.make_child_progress_callbacks(
             loop=None, child_store=store, child_marker_key="child-1", child_tool_call_id="call", recoverable=True,
@@ -766,7 +785,7 @@ async def test_progress_save_queued_behind_a_rest_does_not_write(tmp_path, monke
     writes = _record_lifecycle_writes(monkeypatch)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         commit, queued, release, saved = store._commit_storage_command, asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -820,7 +839,7 @@ async def test_canceled_progress_save_keeps_tool_call_counted_meanwhile(tmp_path
     monkeypatch.setattr(agent_state, "live_agent_lifecycle", held)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         *_, save_progress = turn_limit.make_child_progress_callbacks(
             loop=None, child_store=store, child_marker_key="child-1", child_tool_call_id="call", recoverable=True,
@@ -847,7 +866,7 @@ async def test_failed_progress_save_logs_and_next_interval_saves(tmp_path, monke
     _fast_progress_saves(monkeypatch)
     with ConversationStore(tmp_path / "child") as store:
         store.start_agent_lifecycle(
-            handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
+            model="offline", handle="child-1", started_at="2026-01-01T00:00:00+00:00", depth=1, agent_type="worker", description="work",
         )
         commit, saved = store._commit_storage_command, asyncio.Event()
         calls = []

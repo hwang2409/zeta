@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import io
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,11 +15,13 @@ from threading import Event
 
 import pytest
 
-from tests.support.server_client import tcp_token
+from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp, request, tcp_token
 from zeta.cli.main import main
 from zeta.core import session as session_module
 from zeta.core.session import SessionError, SessionInUseError, SessionManager
 from zeta.core.store import ConversationStore, TranscriptLoadError
+from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -24,6 +29,8 @@ from zeta.protocol.types import (
     TextContent,
     with_message_origin,
 )
+from zeta.server import ZetaServer
+from zeta.transcript_search.index import TranscriptIndex
 
 
 def closed_session(tmp_path):
@@ -74,6 +81,99 @@ def test_rename_refuses_aberrant_files(tmp_path, name, kind):
     with pytest.raises(SessionError):
         manager.rename(sid, "changed")
     assert sentinel.read_text() == "keep"
+
+
+def project_sessions(home, cwd, count):
+    project_id = ProjectRegistry(home / "projects").create_project("demo", "demo", str(cwd)).project_id
+    sids = []
+    for _ in range(count):
+        opened = SessionManager(home).create(
+            provider="codex", model="offline", cwd=cwd, project_id=project_id, auto_project=False,
+        )
+        opened.store.close()
+        sids.append(opened.metadata.session_id)
+    return project_id, sids
+
+
+def locked_index(self, session_id):
+    raise sqlite3.OperationalError("database is locked")
+
+
+def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    manager = SessionManager(home)
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+
+    def unlink_fails(*_args, **_kwargs):
+        raise OSError("registry unwritable")
+
+    monkeypatch.setattr(ProjectRegistry, "remove_session_links", unlink_fails)
+    index_repair = manager.delete(sid)
+    assert not (manager.sessions_dir / sid).exists()
+    assert index_repair is not None, "derived index failure must be reported"
+    assert f"project {project_id} still links deleted session {sid}" in index_repair
+    assert sid in index_repair and f"zeta project index {project_id} rebuild" in index_repair
+    # A retry after the commit point removes nothing more and says why.
+    with pytest.raises(SessionError, match="not found"):
+        manager.delete(sid)
+    assert (manager.sessions_dir / kept).exists()
+    # The CLI reports success, then the repair warning.
+    assert main(["session", "delete", kept, "--force"]) == 0
+    out, err = capsys.readouterr()
+    assert f"deleted {kept}" in out
+    assert "warning:" in err and "rebuild" in err
+    assert not (manager.sessions_dir / kept).exists()
+
+
+def test_delete_unlinks_project_session_so_index_rebuild_succeeds(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (sid, kept) = project_sessions(home, tmp_path, 2)
+    registry = ProjectRegistry(home / "projects")
+    assert main(["session", "delete", sid, "--force"]) == 0
+    linked = {link["session_id"] for link in registry.list_session_links(project_id)}
+    assert linked == {kept}, "delete must remove the deleted session's project link"
+    capsys.readouterr()
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    project_id, (gone, _) = project_sessions(home, tmp_path, 2)
+    # A stale link, as left by deletes made before delete removed links.
+    shutil.rmtree(home / "sessions" / gone)
+    assert main(["project", "index", project_id, "rebuild"]) == 0, capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    project_id, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
+    monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
+    server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
+    await asyncio.wait_for(server.start(), 10)
+    reader, writer = await asyncio.wait_for(open_serve_tcp(server), 10)
+    try:
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
+        result = (await request(reader, writer, 2, "delete_session", {"session_id": sid}))[-1]["result"]
+        assert result["session_id"] == sid
+        assert "rebuild" in result["index_repair"]
+        assert not (home / "sessions" / sid).exists()
+        registry = ProjectRegistry(home / "projects")
+        assert await asyncio.to_thread(registry.list_session_links, project_id) == []
+        retry = (await request(reader, writer, 3, "delete_session", {"session_id": sid}))[-1]
+        assert "not found" in retry["error"]["message"]
+    finally:
+        await close_serve(server, writer)
 
 
 def test_delete_refuses_every_open_store_until_last_close(tmp_path, monkeypatch):
@@ -249,7 +349,7 @@ def test_export_refuses_external_conversation_symlink(tmp_path):
     path.unlink()
     path.symlink_to(sentinel)
     with pytest.raises(SessionError):
-        manager.export(sid)
+        manager.export(sid, io.StringIO())
     assert sentinel.read_bytes() == b'{"secret":"outside"}\n'
 
 
@@ -484,7 +584,9 @@ def test_storage_operations_never_pass_full_session_paths_to_os(tmp_path, monkey
         store._write_agent_lifecycle()
         store._load_session_state()
         assert manager.rename(sid, "renamed").name == "renamed"
-        assert "saved" in manager.export(sid)
+        exported = io.StringIO()
+        manager.export(sid, exported)
+        assert "saved" in exported.getvalue()
         assert [item.session_id for item in manager.list_sessions()] == [sid]
         store.close()
         manager.delete(sid)
@@ -541,8 +643,12 @@ def test_read_rejects_hardlinked_session_file(tmp_path):
     os.link(outside, directory / "state.json")
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(SessionError, match="regular, unshared file"):
+        with pytest.raises(SessionError) as failure:
             read_session_file(directory_fd, "state.json")
+        assert str(failure.value) == (
+            "session file state.json has link count 2: another hard link to this file exists. "
+            "Remove that copy, never the session's own file."
+        )
     finally:
         os.close(directory_fd)
 

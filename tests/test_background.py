@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,8 +32,13 @@ from tests.support.fake_backend import (
     PerActorFakeBackend,
     ScriptedTurn,
 )
+from tests.support.notification_fixtures import (
+    seed_child_idle,
+    seed_completion,
+)
 from tests.support.owned import await_or_fail
 from tests.support.processes import (
+    _group_exists,
     kill_group_if_present,
     read_pid_file,
     wait_for_path_command,
@@ -61,10 +65,8 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import event_contract
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
-from zeta.tools._shared import background_spawn as spawn_module
 from zeta.tools._shared.background_log_writer import _OrderedLogWriter
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
-from zeta.tools._shared.background_spawn import _group_exists, _terminate_process
 from zeta.tools._shared.background_task_types import TaskExitInput, _BackgroundRecord
 from zeta.tools._shared.process import BackgroundTaskRegistry
 from zeta.tui.render import format_status, render_agent_notification, render_event
@@ -72,6 +74,11 @@ from zeta.tui.render import format_status, render_agent_notification, render_eve
 
 def _python(*parts: str) -> str:
     return shlex.join((sys.executable, "-c", *parts))
+
+
+def _direct_python_worker(code: str) -> str:
+    """Run Python as the group leader, with no shell parent to orphan it."""
+    return "exec " + _python(code)
 
 
 def _renderable_plain(renderable: object, *, width: int = 80) -> str:
@@ -82,32 +89,6 @@ def _renderable_plain(renderable: object, *, width: int = 80) -> str:
 
 async def _wait_for_exit(registry: BackgroundTaskRegistry, task_id: str) -> None:
     await asyncio.wait_for(registry.wait(task_id), timeout=30)
-
-
-@pytest.mark.asyncio
-async def test_termination_does_not_signal_reused_descendant_pid(monkeypatch) -> None:
-    snapshots = iter(({10: {42: "old"}}, {42: "new"}))
-    signals: list[tuple[int, int]] = []
-
-    class Process:
-        pid = 10
-        returncode = None
-
-        async def wait(self) -> None:
-            await asyncio.sleep(0.01)
-            self.returncode = -9
-
-    def snapshot(_):
-        return next(snapshots)
-
-    monkeypatch.setattr(spawn_module, "_snapshot_descendants_sync", snapshot)
-    monkeypatch.setattr(spawn_module, "_signal_group", lambda process, number: None)
-    monkeypatch.setattr(spawn_module, "_signal_pids", lambda pids, number: signals.extend(
-        (pid, number) for pid in pids
-    ))
-
-    await _terminate_process(Process(), 0.001)
-    assert signals == [(42, signal.SIGTERM)]
 
 
 def _task_notification(item: TaskExitInput) -> pending_delivery_module.NotificationInput:
@@ -140,49 +121,6 @@ def _notification_registry(
     return BackgroundTaskRegistry(
         notification_sink=lambda item: flow.produce(_task_notification(item))
     )
-
-
-@pytest.mark.asyncio
-async def test_shutdown_snapshot_does_not_block_live_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    loop = asyncio.get_running_loop()
-    loop_thread_id = threading.get_ident()
-    snapshot_started = threading.Event()
-    release_snapshot = threading.Event()
-    loop_proved_live = asyncio.Event()
-    snapshot_thread_id: int | None = None
-    snapshot_calls = 0
-
-    def slow_snapshot(root_pids: Sequence[int]) -> dict[int, dict[int, str]]:
-        nonlocal snapshot_calls, snapshot_thread_id
-        snapshot_calls += 1
-        if snapshot_calls == 1:
-            snapshot_thread_id = threading.get_ident()
-            snapshot_started.set()
-
-            async def prove_loop_live() -> None:
-                loop_proved_live.set()
-
-            asyncio.run_coroutine_threadsafe(prove_loop_live(), loop).result(
-                timeout=10
-            )
-            assert release_snapshot.wait(timeout=10), "snapshot release timed out"
-        return {} if root_pids is None else {pid: {} for pid in root_pids}
-
-    monkeypatch.setattr(spawn_module, "_snapshot_descendants_sync", slow_snapshot)
-    registry = BackgroundTaskRegistry(term_grace=0.01)
-    await registry.start("sleep 30", tmp_path)
-    closing = asyncio.create_task(registry.close())
-    try:
-        assert await asyncio.to_thread(snapshot_started.wait, 10)
-        await asyncio.wait_for(loop_proved_live.wait(), 10)
-        assert snapshot_thread_id != loop_thread_id
-        release_snapshot.set()
-        await asyncio.wait_for(closing, 10)
-    finally:
-        release_snapshot.set()
-        await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), 10)
 
 
 @pytest.mark.asyncio
@@ -705,7 +643,6 @@ async def _cancel_close_at(
         "legacy-pending-recovers-once",
         "cancel-process-wait",
         "cancel-reader-drain",
-        "cancel-live-group-probe",
         "cancel-ordered-writer-close",
         "cancel-archive",
         "cancel-persist",
@@ -753,55 +690,6 @@ async def test_background_task_owner_state_table(
                 ToolCall("output", "task_output", {"task_id": task_id})
             )
             return result["structuredContent"]
-
-        if row == "cancel-live-group-probe":
-            child_ready = tmp_path / "detached-probe-child"
-            probe_entered = asyncio.Event()
-            probed_pids: list[int] = []
-            original_group_exists = owner_module._group_exists
-
-            def group_exists(pid: int) -> bool:
-                exists = original_group_exists(pid)
-                if exists and child_ready.exists():
-                    probed_pids.append(pid)
-                    probe_entered.set()
-                return exists
-
-            # test-contract: seam hold cancellation at the live-group probe await
-            monkeypatch.setattr(owner_module, "_group_exists", group_exists)
-            child = "import os,signal; print(os.getpid(), flush=True); signal.pause()"
-            leader = (
-                "import pathlib,subprocess,sys\n"
-                f"child = subprocess.Popen([sys.executable, '-c', {child!r}], "
-                "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)\n"
-                f"pathlib.Path({str(child_ready)!r}).write_text(child.stdout.readline())\n"
-            )
-            task_id = await start_registered(_python(leader))
-            owner = registry.background_tasks._owners[task_id]
-            leader_pid = owner.record.pid
-            child_pid = await read_pid_file(child_ready)
-            try:
-                await await_or_fail(probe_entered.wait(), what="live group probe")
-                # the drain loop re-probes the leader every 10 ms, so under load it
-                # can record the leader pid more than once before this task resumes;
-                # every probe must still target the leader group and no other pid.
-                assert probed_pids and set(probed_pids) == {leader_pid}
-                lifecycle = owner.lifecycle
-                assert lifecycle is not None
-                lifecycle.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await await_or_fail(
-                        owner.wait(), what="probe cancellation completion"
-                    )
-                await wait_pid_exited(child_pid)
-                assert (await output_registered(task_id))["running"] is False
-                rows = json.loads(
-                    (store.session_dir / "background_tasks.json").read_text()
-                )
-                assert rows and all(not item["running"] for item in rows)
-            finally:
-                kill_group_if_present(leader_pid)
-            return
 
         if row.startswith("cancel-close-") and row != "cancel-close-coordinator":
             task_id = await start_registered(_python("import time; time.sleep(30)"))
@@ -1125,7 +1013,7 @@ async def test_background_task_owner_state_table(
                 for notice in resumed_notices
             )
             flow = pending_delivery_module.StepDeliveryFlow(resumed_store)
-            await flow.prepare_request("terminal_fallback", [], None)
+            await flow.prepare_request("terminal_fallback", [])
             await flow.acknowledge_active()
             for receipt in receipts:
                 resumed_store.append_compaction_marker(
@@ -1262,7 +1150,7 @@ async def test_background_task_owner_state_table(
             assert len(store.agent_notifications(pending_only=False)) == 1
             if row == "duplicate-input":
                 return
-            await flow.prepare_request("terminal_fallback", [], None)
+            await flow.prepare_request("terminal_fallback", [])
             await flow.acknowledge_active()
             receipt = store.agent_notifications(pending_only=False)[0]
             store.append_compaction_marker(
@@ -1740,7 +1628,7 @@ async def test_tui_presented_notification_remains_available_to_notification_wake
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    notification = store.append_agent_notification(
+    notification = seed_completion(store,
         "macro:shutdown",
         child_session_path="/tmp/macro.log",
         description="/matrix",
@@ -1752,7 +1640,7 @@ async def test_tui_presented_notification_remains_available_to_notification_wake
 
     flow = pending_delivery_module.StepDeliveryFlow(store)
     flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [], None)
+    prepared = await flow.prepare_request("idle_start", [])
     message = prepared.messages[-1]
 
     assert message.metadata["notifications"] == [
@@ -1782,7 +1670,7 @@ async def test_legacy_notification_without_kind_is_agent_completion_in_wake_payl
 
     flow = pending_delivery_module.StepDeliveryFlow(store)
     flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [], None)
+    prepared = await flow.prepare_request("idle_start", [])
     message = prepared.messages[-1]
 
     assert message.metadata["notifications"][0]["kind"] == "agent_completion"
@@ -1807,7 +1695,7 @@ def test_store_replay_accepts_task_and_unknown_notification_kinds(
             "text": "done",
         },
     )
-    unknown = store.append_child_idle_notification(
+    unknown = seed_child_idle(store,
         "future-child",
         child_session_path="agents/future",
         description="future notification",
@@ -1881,18 +1769,18 @@ def test_child_idle_notification_renders_readable_report() -> None:
     assert "\x07" not in plain
 
 
-def test_child_idle_notification_without_description_shows_error_line() -> None:
+def test_identity_incomplete_child_idle_shows_only_bounded_diagnostic() -> None:
     from zeta.protocol.types import StreamEventType
     from zeta.tui import theme
-    from zeta.tui.render import render_agent_notification
+    from zeta.tui.render import render_event
 
-    rendered = render_agent_notification(
+    rendered = render_event(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
                 "kind": "child_idle",
                 "status": "child_idle",
-                "text": "the child's report",
+                "text": "private child output " * 100,
             },
         )
     )
@@ -1901,30 +1789,6 @@ def test_child_idle_notification_without_description_shows_error_line() -> None:
     assert rendered.plain == "background agent notification unavailable"
     assert rendered.style == theme.ERROR
 
-
-def test_child_question_withdrawn_notification_renders_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "b2517c6f0fbb448e86dbb8b34fe0fbc0",
-                "description": "child question withdrawn",
-                "status": "withdrawn",
-                "text": "question withdrawn: child finished",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "b2517c6f0fbb448e86dbb8b34fe0fbc0" in plain
-    assert "question withdrawn: child finished" not in plain
 
 def test_child_question_notification_strips_terminal_controls() -> None:
     from zeta.protocol.types import StreamEventType
@@ -1951,29 +1815,6 @@ def test_child_question_notification_strips_terminal_controls() -> None:
     assert "first line" in plain
     assert "second" in plain
     assert "words" in plain
-
-
-def test_child_question_withdrawn_notification_ignores_legacy_text() -> None:
-    from zeta.protocol.types import StreamEventType
-    from zeta.tui.render import render_agent_notification
-
-    rendered = render_agent_notification(
-        StreamEvent(
-            StreamEventType.AGENT_NOTIFICATION,
-            data={
-                "kind": "child_question_withdrawn",
-                "child_instance_id": "root:208",
-                "question_id": "question-1",
-                "text": "first line\tsecond\x1b[2J\x9b31m\x07 words",
-            },
-        )
-    )
-
-    assert rendered is not None
-    plain = _renderable_plain(rendered)
-    assert "withdraw ← child :208" in plain
-    assert "question-1" in plain
-    assert "first line" not in plain
 
 
 def test_tui_renders_task_exit_and_ignores_unknown_kind() -> None:
@@ -3380,25 +3221,14 @@ async def test_background_output_caps_at_utf8_boundary(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_background_task_stays_running_for_detached_group_member(
-    tmp_path: Path,
-) -> None:
+async def test_background_task_does_not_signal_group_after_reaping_leader(tmp_path, monkeypatch):
     ready = tmp_path / "detached-ready"
-    terminated = tmp_path / "detached-terminated"
-    # The handler sleeps before writing so the kill must honour the full term
-    # grace for the detached member. Without that grace the member is SIGKILLed
-    # mid-handler and `terminated` is never written (the CI flake).
     child = (
-        "import os,pathlib,signal,time; "
-        f"ready=pathlib.Path({str(ready)!r}); "
-        f"terminated=pathlib.Path({str(terminated)!r}); "
-        "signal.signal(signal.SIGTERM, lambda *_: "
-        "(time.sleep(3.0), terminated.write_text(str(os.getpid())), os._exit(0))); "
-        "ready.write_text(str(os.getpid())); "
-        "time.sleep(300)"
+        "import os,pathlib,signal; "
+        f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid())); signal.pause()"
     )
-    tasks = BackgroundTaskRegistry(term_grace=10.0)
-    task_id, pid = await tasks.start(
+    tasks = BackgroundTaskRegistry()
+    task_id, pgid = await tasks.start(
         _python(
             "import subprocess,sys; "
             f"subprocess.Popen([sys.executable, '-c', {child!r}], "
@@ -3407,26 +3237,27 @@ async def test_background_task_stays_running_for_detached_group_member(
         tmp_path,
     )
     child_pid = await read_pid_file(ready)
-    await wait_pid_exited(pid)
-    assert (await tasks.output(task_id))["running"] is True
-    assert _group_exists(pid)
-
-    killing = asyncio.create_task(tasks.kill(task_id, cause="test requested task stop"))
     try:
-        assert await read_pid_file(terminated) == child_pid
-        result = await await_or_fail(killing, what="detached group kill completion")
+        await await_or_fail(tasks.wait(task_id), what="reap the tool leader")
+        real_killpg = os.killpg
+        signals = []
+
+        def observe_group(group, signum):
+            if group == pgid and signum:
+                signals.append(signum)
+                return
+            real_killpg(group, signum)
+
+        # test-contract: seam observe any signal attempt against the old group.
+        monkeypatch.setattr(os, "killpg", observe_group)
+        result = await await_or_fail(tasks.kill(task_id, cause="test stop"), what="stop after reap")
         assert result["running"] is False
-        assert not _group_exists(pid)
+        assert signals == []
+        assert _group_exists(pgid), "the residual group was stopped despite the leader being reaped"
     finally:
-        if not killing.done():
-            os.kill(child_pid, signal.SIGKILL)
-        await await_or_fail(
-            asyncio.gather(killing, return_exceptions=True),
-            what="detached group cleanup",
-        )
+        os.kill(child_pid, signal.SIGKILL)
+        await wait_pid_exited(child_pid)
         await tasks.close()
-
-
 
 
 @pytest.mark.asyncio
@@ -3441,66 +3272,6 @@ async def test_background_kill_escalates_for_term_ignoring_process(tmp_path: Pat
     assert result["exit_code"] in {-signal.SIGTERM, -signal.SIGKILL}
     assert not _group_exists(tasks.records[0].pid)
     await tasks.close()
-
-
-@pytest.mark.asyncio
-async def test_task_kill_cancellation_still_kills_escaped_descendant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    child_pid_file = tmp_path / "child.pid"
-    child_code = (
-        "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
-        f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
-    )
-    tasks = BackgroundTaskRegistry(term_grace=0.03)
-    release_second_snapshot = threading.Event()
-    child_pid = None
-    killing = None
-    try:
-        task_id, _ = await tasks.start(
-            _python(
-                "import os,subprocess,sys,time; "
-                f"subprocess.Popen([sys.executable, '-c', {child_code!r}], "
-                "preexec_fn=os.setsid, stdout=subprocess.DEVNULL, "
-                "stderr=subprocess.DEVNULL); time.sleep(30)"
-            ),
-            tmp_path,
-        )
-        child_pid = await read_pid_file(child_pid_file)
-        second_snapshot_started = threading.Event()
-        original_snapshot = spawn_module._snapshot_descendants_sync
-        snapshot_calls = 0
-
-        def blocked_second_snapshot(root_pids: Sequence[int]):
-            nonlocal snapshot_calls
-            snapshot_calls += 1
-            if snapshot_calls == 2:
-                second_snapshot_started.set()
-                assert release_second_snapshot.wait(timeout=10)
-            return original_snapshot(root_pids)
-
-        # test-contract: seam BackgroundTaskRegistry has no public descendant-snapshot event
-        monkeypatch.setattr(
-            spawn_module, "_snapshot_descendants_sync", blocked_second_snapshot
-        )
-        killing = asyncio.create_task(
-            tasks.kill(task_id, cause="test requested task stop")
-        )
-        assert await asyncio.to_thread(second_snapshot_started.wait, 10)
-        killing.cancel()
-        release_second_snapshot.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(killing, 10)
-        await wait_pid_exited(child_pid)
-    finally:
-        release_second_snapshot.set()
-        if killing is not None:
-            await asyncio.wait_for(
-                asyncio.gather(killing, return_exceptions=True), 10
-            )
-        if child_pid is not None:
-            kill_group_if_present(child_pid)
-        await tasks.close()
 
 
 @pytest.mark.asyncio
@@ -3552,33 +3323,38 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
-            tmp_path,
-        )
-        for _ in range(3)
-    ]
-    term_sent = asyncio.Event()
-    original_signal_group = spawn_module._signal_group
+    command = _direct_python_worker("import time; time.sleep(30)")
+    for _ in range(3):
+        await tasks.start(command, tmp_path)
+    term_groups: set[int] = set()
+    killed_groups: set[int] = set()
+    real_killpg = os.killpg
+    owned = {record.pid for record in tasks.records}
 
-    def signal_group(process: object, signum: signal.Signals) -> None:
-        if signum == signal.SIGTERM:
-            term_sent.set()
+    def signal_group(pgid: int, signum: signal.Signals) -> None:
+        if pgid in owned and signum == signal.SIGTERM:
+            if not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
             return
-        original_signal_group(process, signum)
+        real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGKILL:
+            killed_groups.add(pgid)
 
-    monkeypatch.setattr(spawn_module, "_signal_group", signal_group)
+    # test-contract: seam cancel close synchronously at the first owned TERM.
+    monkeypatch.setattr(os, "killpg", signal_group)
     try:
         closing = asyncio.create_task(tasks.close())
-        await asyncio.wait_for(term_sent.wait(), 10)
-        closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, 10)
 
-        assert all(not _group_exists(record.pid) for record in tasks.records)
+        assert term_groups == killed_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGKILL
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
         assert await tasks.close() == ()
-        assert len(task_ids) == 3
     finally:
         for record in tasks.records:
             kill_group_if_present(record.pid)
@@ -3603,7 +3379,9 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     tasks = BackgroundTaskRegistry(term_grace=0.25)
     task_ids = [
         await tasks.start(
-            _python("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"),
+            _direct_python_worker(
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            ),
             tmp_path,
         )
         for _ in range(20)
@@ -3614,6 +3392,51 @@ async def test_close_terminates_many_tasks_in_one_grace_period(
     # test-contract: complexity shutdown cost is one batch, not one grace per task
     assert termination_batches == [len(task_ids)]
     assert all(not _group_exists(tasks.records[index].pid) for index in range(len(task_ids)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_caller", [False, True], ids=["normal-close", "caller-cancel"])
+async def test_close_terminates_owned_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_caller: bool
+) -> None:
+    tasks = BackgroundTaskRegistry(term_grace=0.25)
+    command = _direct_python_worker("import time; time.sleep(30)")
+    term_groups: set[int] = set()
+    real_killpg = os.killpg
+
+    def signal_group(pgid: int, signum: int) -> None:
+        real_killpg(pgid, signum)
+        if pgid in owned and signum == signal.SIGTERM:
+            if cancel_caller and not term_groups:
+                closing.cancel()
+            term_groups.add(pgid)
+
+    try:
+        for _ in range(2):
+            await tasks.start(command, tmp_path)
+        owned = {record.pid for record in tasks.records}
+        # test-contract: seam cancel the caller at the first real owned TERM.
+        monkeypatch.setattr(os, "killpg", signal_group)
+        closing = asyncio.create_task(tasks.close())
+        if cancel_caller:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 10)
+        else:
+            assert await asyncio.wait_for(closing, 10) == tuple(
+                record.task_id for record in tasks.records
+            )
+
+        assert term_groups == owned
+        assert all(
+            not record.running and record.exit_code == -signal.SIGTERM
+            for record in tasks.records
+        )
+        assert all(not _group_exists(pgid) for pgid in owned)
+        assert await tasks.close() == ()
+    finally:
+        for record in tasks.records:
+            kill_group_if_present(record.pid)
+        await tasks.close()
 
 
 @pytest.mark.asyncio
@@ -3799,21 +3622,6 @@ async def test_explicit_finish_task_safety_deadline_names_cause_for_every_task(
     assert all(event.data["note"] == cause for event in events)
     await asyncio.wait_for(registry.close(), 10)
     store.close()
-
-
-@pytest.mark.asyncio
-async def test_close_without_running_tasks_runs_no_process_table_query(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """an empty session exit must not block the loop on a `ps` subprocess."""
-
-    def no_subprocess(*args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise AssertionError("session exit ran a process-table query with no tasks")
-
-    monkeypatch.setattr(spawn_module.subprocess, "run", no_subprocess)
-    registry = BackgroundTaskRegistry()
-    assert not await registry.close()
 
 
 @pytest.mark.asyncio

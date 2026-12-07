@@ -9,6 +9,9 @@ with a real store and the real agent runtime. A wire reducer counts lifecycle fa
 from __future__ import annotations
 
 import asyncio
+import logging
+import shutil
+import threading
 from collections.abc import Collection, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -18,7 +21,8 @@ from typing import Any
 import pytest
 
 from tests.support.branch_reads import resident_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion, seed_completion_once
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     ReplayClient,
@@ -27,7 +31,11 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.support.storage_homes import initialize_storage_home
 from zeta.core.checkpoints import load_session_json
+from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
+from zeta.core.store._async_writes import _AppendApprovalHistoryCommand
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -38,6 +46,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
+from zeta.server.approval_settlement.owner import queue_traceback
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -51,7 +60,7 @@ FEATURES = (
 TERMINAL = {"completed", "failed", "canceled"}
 
 
-class Actors:
+class Actors(OfflineBackend):
     """One scripted backend per actor, chosen by the actor's first prompt.
 
     A gated actor holds its first model call until the test releases it; a failing
@@ -580,7 +589,7 @@ def _seed_child(
     )
     parent.append_child_run_started(run_id, parent_run_id, "general", prompt, NOW)
     child.start_agent_lifecycle(
-        handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
+        model="offline", handle=run_id, started_at=NOW, depth=depth, agent_type="general", description=prompt,
     )
     return child
 
@@ -591,7 +600,7 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
     child.finish_agent_lifecycle("completed", final_result="target done")
     if route.background:
-        parent.append_agent_notification(
+        seed_completion(parent,
             run_id, child_session_path=str(child.session_dir), description="target",
             status="completed", text="target done",
         )
@@ -608,8 +617,6 @@ def _install_receipt(parent: Any, child: Any, route: RecoveredRoute, run_id: str
 
 
 def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]:
-    from zeta.core.session import SessionManager
-
     opened = SessionManager(home).create(provider="codex", model="offline", cwd=home)
     top = opened.store
     session_id = top.session_id
@@ -636,7 +643,7 @@ def _seed_crashed_session(home: Path, route: RecoveredRoute) -> tuple[str, Path]
             _install_receipt(parent, target_store, route, target, call_id)
         elif route.state == "mirrored":
             target_store.finish_agent_lifecycle("completed", final_result="target done")
-            top.append_agent_notification(
+            seed_completion(top,
                 target, child_session_path=str(target_store.session_dir), description="target",
                 status="completed", text="target done", display_only=True,
             )
@@ -673,6 +680,67 @@ async def _resumed(tmp_path: Path, transport: Transport, session_id: str) -> Ser
         await _close(serve)
         raise
     return serve
+
+
+@pytest.mark.asyncio
+async def test_relocated_session_replays_terminal_child(tmp_path: Path) -> None:
+    source_home = tmp_path / "source"
+    opened = await asyncio.to_thread(
+        SessionManager(source_home).create, provider="codex", model="offline", cwd=tmp_path
+    )
+    root = opened.store
+    session_id = root.session_id
+    run_id = f"{session_id}:1"
+    source = root.session_dir
+    try:
+        child = _seed_child(root, "call", "child work", run_id, None, background=True, depth=1)
+        with child:
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child answer")]))
+            child.finish_agent_lifecycle("completed", final_result="child answer")
+            receipt, appended = seed_completion_once(
+                root, run_id, child_session_path=str(child.session_dir), description="child work",
+                status="completed", text="child answer",
+            )
+            assert appended is True
+            root.acknowledge_agent_notification(receipt.id)
+    finally:
+        root.close()
+
+    def transcripts(tree: Path) -> dict[Path, tuple[bytes, list[str]]]:
+        snapshot = {}
+        for path in sorted(tree.rglob("conversation.jsonl")):
+            data = path.read_bytes()
+            rows = [load_session_json(line) for line in data.splitlines()]
+            snapshot[path.relative_to(tree)] = (data, [row["id"] for row in rows if row["type"] != "header"])
+        return snapshot
+
+    original = transcripts(source)
+    assert len(original) == 2
+    home = initialize_storage_home(tmp_path / "relocated")
+    target = home / "sessions" / session_id
+    assert shutil.disk_usage(tmp_path).free >= 20 * 1024**3
+    shutil.copytree(source, target)
+    offline = source.rename(source.with_name("offline"))
+    assert not source.exists()
+
+    # The serve resume route reopens through SessionManager.open.
+    serve = await _resumed(home, "unix", session_id)
+    try:
+        observer = await serve.observer()
+        internal = (await serve.join(observer, None))["messages"]
+        params = {"session_id": session_id}
+        plain = (await serve.controller.request(10, "session_history", params))["result"]["messages"]
+        runs = (await serve.controller.request(11, "child_run_list", params))["result"]["runs"]
+        assert not any(row.get("event") in {"child_started", "child_ended"} for row in plain)
+        actual = (
+            len(_lifecycle(internal, "child_started", run_id)),
+            len(_lifecycle(internal, "child_ended", run_id)),
+            [(row["run_id"], row["status"]) for row in runs],
+        )
+        assert actual == (1, 1, [(run_id, "completed")]), "expected one start, one end and one terminal run"
+    finally:
+        await _close(serve)
+    assert transcripts(offline) == transcripts(target) == original
 
 
 @pytest.mark.asyncio
@@ -759,14 +827,14 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
     raced: list[bool] = []
     original = ConversationStore.append_agent_notification_if_absent
 
-    def racing(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        if child_instance_id == target and not kwargs.get("display_only") and not raced:
+    def racing(self: Any, data: dict[str, Any]) -> Any:
+        if data["child_instance_id"] == target and not data.get("display_only") and not raced:
             # the other process's receipt commits first
-            self.append_agent_notification(child_instance_id, **kwargs)
-            entry, created = original(self, child_instance_id, **kwargs)
+            original(self, data)
+            entry, created = original(self, data)
             raced.append(created)
             return entry, created
-        return original(self, child_instance_id, **kwargs)
+        return original(self, data)
 
     # test-contract: seam force the other writer's commit inside the check-then-append window
     monkeypatch.setattr(ConversationStore, "append_agent_notification_if_absent", racing)
@@ -791,6 +859,108 @@ async def test_recovery_that_loses_the_receipt_race_publishes_nothing(
 
 
 # --- delegated child-view approval round trip -------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("history", "settlement"), [
+    ("held", "settles"),
+    ("held", "fails"),
+    ("fails", "fails"),
+])
+async def test_close_settles_background_approval_after_history_write(
+    tmp_path, monkeypatch, caplog, history, settlement,
+) -> None:
+    write = ToolCall("call-write", "write", {"path": str(tmp_path / "approved.txt"), "content": "written"})
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[_agent("agent-1", "child-work", True)]), _text("parent done")],
+        "child-work": [ScriptedTurn(tool_calls=[write]), _text("child done")],
+    }, gate={"child-work"})
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    commit = ConversationStore._run_committed_mutation
+    append = ConversationStore.append_approval_history_async
+    failure = RuntimeError("approval settlement failed")
+    settled = asyncio.Event()
+
+    def hold(store, command, *args):
+        if isinstance(command, _AppendApprovalHistoryCommand) and command.payload["event"] == "approval_request":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10), "release the approval history writer"
+        return commit(store, command, *args)
+
+    async def fail_history(store, payload):
+        if payload["event"] == "approval_request":
+            entered.set()
+            raise OSError("approval history write failed")
+        return await append(store, payload)
+
+    async def fail_settlement(*args, **kwargs):
+        settled.set()
+        raise failure
+
+    if history == "held":
+        # test-contract: durability hold the submitted history mutation through controller close.
+        monkeypatch.setattr(ConversationStore, "_run_committed_mutation", hold)
+    else:
+        # test-contract: durability fail the approval history write before admission.
+        monkeypatch.setattr(ConversationStore, "append_approval_history_async", fail_history)
+    serve = await _open(tmp_path, "unix", backend)
+    close = None
+    try:
+        controller = serve.server.controllers.attached()
+        control = controller.control
+        if settlement == "fails":
+            # test-contract: seam fail the settlement task its owner starts and logs.
+            monkeypatch.setattr(control._approvals, "_settle_record", fail_settlement)
+        await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
+        await await_or_fail(backend.entered["child-work"].wait(), what="start the background child")
+        await serve.controller.event("agent_end")
+        backend.release_all()
+        await await_or_fail(entered.wait(), what="submit approval history")
+        # test-contract: seam observe the admission gate on the held approval.
+        approval = next(record for record in control._approvals._state.records.values()
+                        if isinstance(record.target.key, tuple))
+        if history == "held":
+            released = asyncio.Event()
+            close_control = control.close
+
+            async def signal_control_closed():
+                await close_control()
+                released.set()
+
+            monkeypatch.setattr(control, "close", signal_control_closed)
+            close = serve.server.controllers.retire(controller)
+            await await_or_fail(released.wait(), what="release the controller")
+            release.set()
+        else:
+            await await_or_fail(settled.wait(), what="fail the approval settlement")
+            close = serve.server.controllers.retire(controller)
+        await await_or_fail(asyncio.shield(close), what="retire the controller")
+        if settlement == "settles":
+            assert approval.admitted.done(), "background approval admission was not settled"
+        # every traceback queued before this flush record is written before it
+        flushed = asyncio.Event()
+
+        class _Flush(logging.Handler):
+            def emit(self, record):
+                loop.call_soon_threadsafe(flushed.set)
+
+        flush, handler = logging.getLogger("tests.approval_publisher_flush"), _Flush()
+        flush.addHandler(handler)
+        try:
+            queue_traceback(flush, "flush", exc_info=(Exception, Exception("flush"), None))
+            await await_or_fail(flushed.wait(), what="flush the traceback writer")
+        finally:
+            flush.removeHandler(handler)
+        logged = [entry.name for entry in caplog.records if entry.exc_info and entry.exc_info[1] is failure]
+        assert len(logged) == (1 if settlement == "fails" else 0), f"one owner logs a settlement failure: {logged}"
+    finally:
+        release.set()
+        backend.release_all()
+        if close is not None:
+            await await_or_fail(asyncio.shield(close), what="finish controller retirement")
+        await await_or_fail(_close(serve), what="close serve and its client")
 
 
 def _consecutive(events: list[dict[str, Any]], stream_id: str) -> None:
@@ -1059,9 +1229,9 @@ async def test_parent_receipt_installs_only_after_the_canceled_lifecycle_is_fina
 
     append_if_absent = ConversationStore.append_agent_notification_if_absent
 
-    def receipt_notification(self: Any, child_instance_id: str, **kwargs: Any) -> Any:
-        entry, created = append_if_absent(self, child_instance_id, **kwargs)
-        if created and child_instance_id == state.get("target") and not kwargs.get("display_only"):
+    def receipt_notification(self: Any, data: dict[str, Any]) -> Any:
+        entry, created = append_if_absent(self, data)
+        if created and data["child_instance_id"] == state.get("target") and not data.get("display_only"):
             observe(self)
         return entry, created
 
@@ -1333,11 +1503,9 @@ async def test_cancel_at_each_background_transition_await_still_publishes_one_co
         release.set()
         await await_or_fail(asyncio.wait({watcher}), what="background watcher ended")
         assert watcher.cancelled(), "the deferred cancel was not re-raised"
-        loop = asyncio.get_running_loop()
-        hop = loop.create_future()
-        loop.call_soon_threadsafe(hop.set_result, None)
-        await await_or_fail(hop, what="lifecycle callbacks applied")
-        live = await serve.drain(top)
+        # Status is not a replay barrier; wait for the target's end on the wire.
+        live = await _until(top, "child_ended", target)
+        live += await serve.drain(top)
 
         ends = _lifecycle(live, "child_ended", target)
         assert len(ends) == 1, live

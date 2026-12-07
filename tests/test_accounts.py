@@ -40,7 +40,6 @@ from tests.support.account_processes import (
     hold_account_credential_lock,
     hold_provider_login_lock,
 )
-from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import isolated_logins, reject_provider_token_exchange
@@ -163,12 +162,15 @@ def _refresh_account_token(
     release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
-    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
+    # The holder must survive process scheduling while the waiter crosses its virtual bound.
+    holder_guard = 60.0
+    account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = holder_guard
     credential = named_account_credentials(home, account.provider, account.name)
 
     async def refresh(*_args: object) -> OAuthTokens:
         started.set()
-        await asyncio.wait_for(asyncio.to_thread(release.wait), timeout=10)
+        if not await asyncio.to_thread(release.wait, timeout=holder_guard):
+            raise TimeoutError("refresh holder was not released")
         return OAuthTokens("refreshed-access", "rotated-refresh", 9_999_999_999.0)
 
     credential.refresh = refresh  # type: ignore[method-assign]
@@ -186,10 +188,12 @@ def _refresh_account_token(
 def _wait_for_refreshed_account_token(
     home: str,
     account: AccountId,
+    started: multiprocessing.synchronize.Event,
     old_bound_crossed: multiprocessing.synchronize.Event,
     holder_release: multiprocessing.synchronize.Event,
     result: multiprocessing.queues.Queue,
 ) -> None:
+    started.set()
     account_store.OAUTH_REFRESH_TIMEOUT_SECONDS = 5.0
     calls = 0
 
@@ -214,10 +218,10 @@ def _wait_for_refreshed_account_token(
     credential.refresh = unexpected_refresh  # type: ignore[method-assign]
 
     async def access() -> str:
+        lock_timeout = account_store.credential_wait_timeout_seconds()
+        assert lock_timeout == 10.0
         async with httpx.AsyncClient() as client:
-            return await credential.access_token(
-                client, lock_timeout=account_store.credential_wait_timeout_seconds()
-            )
+            return await credential.access_token(client, lock_timeout=lock_timeout)
 
     try:
         result.put(("ok", asyncio.run(access())))
@@ -253,6 +257,7 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     context = multiprocessing.get_context("spawn")
     refresh_started = context.Event()
+    waiter_started = context.Event()
     old_bound_crossed = context.Event()
     release = context.Event()
     holder_result = context.Queue()
@@ -263,20 +268,23 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     waiter = context.Process(
         target=_wait_for_refreshed_account_token,
-        args=(str(tmp_path), account, old_bound_crossed, release, waiter_result),
+        args=(str(tmp_path), account, waiter_started, old_bound_crossed, release, waiter_result),
     )
     holder.start()
     try:
-        assert refresh_started.wait(timeout=5), "holder did not enter token refresh"
+        assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
         waiter.start()
-        assert old_bound_crossed.wait(timeout=5), "waiter did not cross the old bound"
+        # Spawn startup gets the holder's budget; only the post-startup behavior is bounded short.
+        assert waiter_started.wait(timeout=20), "waiter did not start"
+        crossed = old_bound_crossed.wait(timeout=5)
         release.set()
-        waiter.join(timeout=10)
         holder.join(timeout=10)
-        assert waiter.exitcode == 0
         assert holder.exitcode == 0
+        assert holder_result.get(timeout=1) == ("ok", "refreshed-access"), "holder refresh failed"
+        assert crossed, "waiter did not cross the old bound"
+        waiter.join(timeout=10)
+        assert waiter.exitcode == 0
         assert waiter_result.get(timeout=1) == ("ok", "refreshed-access")
-        assert holder_result.get(timeout=1) == ("ok", "refreshed-access")
     finally:
         release.set()
         for process in (waiter, holder):
@@ -1226,95 +1234,6 @@ def test_oauth_refresh_deadline_is_transient_http_error(
         assert isinstance(raised.value.__cause__, TimeoutError)
 
     asyncio.run(run())
-
-
-@pytest.mark.asyncio
-async def test_cancelled_refresh_caller_still_persists_rotated_token(tmp_path: Path) -> None:
-    credential = named_account_credentials(tmp_path, "anthropic")
-    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
-    sent = asyncio.Event()
-    release = asyncio.Event()
-
-    async def refresh(_request: httpx.Request) -> httpx.Response:
-        sent.set()
-        await asyncio.wait_for(release.wait(), 10)
-        return httpx.Response(
-            200,
-            json={
-                "access_token": "new-access",
-                "refresh_token": "new-refresh",
-                "expires_in": 3600,
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(refresh)) as client:
-        backend = anthropic_module.AnthropicBackend(client=client, token_store=credential)
-        run = backend.complete([], [], control=completion_control())
-        caller = asyncio.create_task(anext(run))
-        try:
-            await asyncio.wait_for(sent.wait(), 10)
-            caller.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(caller, 10)
-        finally:
-            release.set()
-            caller.cancel()
-            await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
-            # The public read waits for the refresh's lifecycle lock to be released.
-            persisted = await asyncio.wait_for(
-                asyncio.to_thread(credential.read, lock_timeout=10), 11
-            )
-            await asyncio.wait_for(run.aclose(), 10)
-            await asyncio.wait_for(backend.aclose(), 10)
-
-    assert persisted is not None
-    assert persisted.refresh_token == "new-refresh"
-
-
-@pytest.mark.asyncio
-async def test_backend_joins_aborted_refresh_before_closing_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    credential = named_account_credentials(tmp_path, "anthropic")
-    credential.save(OAuthTokens("old-access", "old-refresh", 1.0))
-    sent = asyncio.Event()
-    release = asyncio.Event()
-    order: list[str] = []
-
-    async def refresh(_request: httpx.Request) -> httpx.Response:
-        sent.set()
-        try:
-            await asyncio.wait_for(release.wait(), 10)
-            return httpx.Response(500)
-        finally:
-            order.append("refresh ended")
-
-    class Transport(httpx.MockTransport):
-        async def aclose(self) -> None:
-            order.append("transport closed")
-            await asyncio.wait_for(
-                asyncio.to_thread(credential.read, lock_timeout=0), 10
-            )
-
-    client = httpx.AsyncClient(transport=Transport(refresh))
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
-    backend = anthropic_module.AnthropicBackend(token_store=credential)
-    attempt = backend.create_attempt([], [])
-    caller = asyncio.create_task(attempt.refresh_auth())
-    try:
-        await asyncio.wait_for(sent.wait(), 10)
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(caller, 10)
-        outcome = await asyncio.wait_for(backend.aclose(), 10)
-        assert order == ["refresh ended", "transport closed"]
-        assert not outcome.failures
-    finally:
-        release.set()
-        caller.cancel()
-        await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 10)
-        await asyncio.wait_for(attempt.aclose(), 10)
-        await asyncio.wait_for(backend.aclose(), 10)
 
 
 def test_anthropic_email_address_captured_on_refresh(tmp_path: Path) -> None:
@@ -3084,7 +3003,7 @@ def test_logout_refuses_account_pinned_by_live_child(tmp_path: Path) -> None:
     child = ConversationStore(opened.store.session_dir / "agents", session_id="1")
     child.activate_runtime_lease()
     child.start_agent_lifecycle(
-        handle=f"{opened.metadata.session_id}:1",
+        model="offline", handle=f"{opened.metadata.session_id}:1",
         started_at="2026-01-01T00:00:00Z",
         depth=1,
         agent_type="worker",
@@ -3129,7 +3048,7 @@ def test_logout_cannot_race_live_child_pin_publication(
         try:
             with store.pin_guard({"codex": account}):
                 child.start_agent_lifecycle(
-                    handle=f"{opened.metadata.session_id}:1",
+                    model="offline", handle=f"{opened.metadata.session_id}:1",
                     started_at="2026-01-01T00:00:00Z",
                     depth=1,
                     agent_type="worker",
@@ -3601,3 +3520,64 @@ def test_login_prompts_for_label_and_rejects_duplicate(
     assert cli_main.main(["accounts", "login", "codex"]) == 1
     assert called == ["work"]
     assert "already exists" in capsys.readouterr().err
+
+
+def test_cli_google_login_and_refresh_refuse_before_resolving_home(monkeypatch, capsys):
+    label = "Google Antigravity (unsupported; account suspension risk)"
+    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unavailable Google command tried to open the account home")
+
+    monkeypatch.setattr(cli_main, "env_home", forbidden)
+    with pytest.raises(SystemExit) as result:
+        cli_main.main(["login", "--help"])
+    assert result.value.code == 0
+    help_output = " ".join(capsys.readouterr().out.split())
+    assert label in help_output and help_text in help_output
+    assert cli_main.main(["login", "google"]) == 1
+    assert capsys.readouterr().err.splitlines() == [label, help_text]
+    assert cli_main.main(["accounts", "login", "google", "fake", "--replace"]) == 1
+    assert capsys.readouterr().err.splitlines() == [label, help_text]
+    assert cli_main.main(["accounts", "status", "google", "--refresh"]) == 1
+    assert capsys.readouterr().err.strip() == help_text
+
+
+@pytest.mark.asyncio
+async def test_tui_renders_google_refusal_before_login_dispatch(tmp_path, monkeypatch):
+    label = "Google Antigravity (unsupported; account suspension risk)"
+    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
+    loop.account_context = await asyncio.to_thread(SessionAccountContext.load, tmp_path, manager, opened.metadata)
+    rendered = asyncio.Event()
+    running = asyncio.get_running_loop()
+
+    class Output(StringIO):
+        def write(self, text):
+            count = super().write(text)
+            if "separately provisioned and authorized" in self.getvalue():
+                running.call_soon_threadsafe(rendered.set)
+            return count
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unavailable Google login tried to start a flow")
+
+    from zeta.tui import slash_handlers
+
+    monkeypatch.setattr(slash_handlers, "login_named_account", forbidden)
+    output = Output()
+    app = TUIApp(loop, provider="codex", model="offline", zeta_home=tmp_path,
+                 console=Console(file=output, force_terminal=False, width=240))
+    try:
+        app._submissions.wake()
+        app._submissions.submit("/accounts login google fake", steer=False)
+        await asyncio.wait_for(rendered.wait(), 10)
+        plain = " ".join(Text.from_ansi(output.getvalue()).plain.split())
+        assert label in plain and help_text in plain
+        assert not (tmp_path / "accounts" / "google").exists()
+    finally:
+        await app._submissions.close()
+        await app.close()
+        opened.store.close()

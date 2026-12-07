@@ -45,6 +45,7 @@ from zeta.submission.pipeline import SubmissionPipeline
 from zeta.tools import ToolRegistry
 from zeta.tools import registry as registry_module
 from zeta.tools.agent.approval import ChildApprovalPolicy
+from zeta.tools.code._guest import FRAME
 from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.transcript.transcript import TranscriptWidget
 from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
@@ -52,7 +53,7 @@ from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
 
 
-async def run_script(tmp_path, script, *, policy=None, delegated=False, configure=None, on_event=None):
+async def run_script(tmp_path, script, *, policy=None, delegated=False, configure=None, on_event=None, outer_id="outer"):
     skills = SkillCatalog.empty()
     store = ConversationStore(tmp_path / "session", session_id="test", cwd=tmp_path)
     if delegated:
@@ -60,7 +61,7 @@ async def run_script(tmp_path, script, *, policy=None, delegated=False, configur
     registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=skills,
                             approval_policy=policy, code_mode_enabled=True)
     backend = FakeBackend([
-        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(tool_calls=[ToolCall(outer_id, "code", {"script": script})]),
         ScriptedTurn(content=[TextContent("finished")]),
     ])
     loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills, skip_mcp_mount=True)
@@ -78,7 +79,7 @@ async def run_script(tmp_path, script, *, policy=None, delegated=False, configur
         if configure is not None:
             configure(registry)
         await await_or_fail(collect(), what="code mode turn settles")
-        outer = store.tool_result("outer")
+        outer = store.tool_result(outer_id)
         assert outer is not None
         return outer, events, backend.calls
     finally:
@@ -98,6 +99,27 @@ async def test_code_gets_full_contents_of_ten_concurrent_reads(tmp_path):
     assert not result.is_error and json.loads(result.content) == [True] * 10, result.content
 
 
+async def test_uncaught_bash_nonzero_preserves_exit_diagnostic(tmp_path):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, _ = await run_script(
+        tmp_path, "await tools.bash({command: 'printf hello; exit 23'});",
+        policy=policy, on_event=approve,
+    )
+    assert result.is_error
+    calls = result.structured_content["code_mode"]["calls"]
+    assert len(calls) == 1, result.content
+    call, = calls
+    assert (call["name"], call["index"], call["state"]) == ("bash", 1, "error")
+    assert call.get("error") == {
+        "class": "ToolError", "kind": "exit_nonzero", "exit_code": 23,
+    }, f"nested exit diagnostic lost; outer text was {result.content!r}"
+
+
 async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_path):
     result, events, calls = await run_script(tmp_path, "await tools.read({path: 'missing-code-input'});")
     assert result.is_error, result.content
@@ -105,8 +127,8 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     model_result, = (m.tool_result for m in messages if m.tool_result is not None)
     text = model_result.content
     assert "wasm" not in text.lower() and "backtrace" not in text.lower(), text
-    assert text.startswith("Error: could not open path:") and "missing-code-input" in text, text
-
+    assert "Nested call 1: read (error)." in text
+    assert "missing-code-input" not in text
 
     outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
                   and event.tool_call.id == "outer")
@@ -119,7 +141,55 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
         presenter.handle_tool_event(event, aborted=False)
     assert widget.toggle_latest_agent()
     rendered = widget.render(100)
-    assert "Error: could not open path:" in rendered and "wasm backtrace" not in rendered, rendered
+    assert "Nested call 1: read (error)." in rendered and "wasm backtrace" not in rendered, rendered
+
+
+async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
+    private_dir = tmp_path / "private-cwd-canary"
+    private_dir.mkdir()
+    (private_dir / "payload").write_text("private-body-canary\n" * 5000)
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, events, _ = await run_script(private_dir, '''
+        try { await tools.bash({command: 'cat payload; echo credential-canary >&2; exit 31'}); }
+        catch (_) { throw new Error((await tools.read({path: 'payload', limit: 20})).content); }
+    ''', policy=policy, on_event=approve)
+    assert result.is_error
+    bash_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
+                 and event.tool_call.name == "bash")
+    block, = bash_end.tool_result.content_blocks
+    spill_path = block["spill_path"]
+    outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
+                  and event.tool_call.id == "outer")
+    served = tool_end(outer_end, fidelity=True)["tool_result"]
+    assert served["structured_content"] == result.structured_content
+    for token in ("private-body-canary", "credential-canary", "private-cwd-canary", spill_path):
+        assert token not in json.dumps(served), f"private value survived the outer tool-end projection: {token}"
+        assert token not in json.dumps(result.to_dict())
+    failed, completed = served["structured_content"]["code_mode"]["calls"]
+    assert failed["error"] == {
+        "class": "ToolError", "kind": "exit_nonzero", "exit_code": 31,
+        "spill_id": spill_path.rsplit("-", 1)[1].removesuffix(".txt"),
+    }
+    assert completed["state"] == "completed" and "error" not in completed
+
+
+async def test_trapped_call_projection_respects_frame_budget(tmp_path):
+    result, _, _ = await run_script(tmp_path, '''
+        await Promise.all(Array.from({length: 50}, () => tools.read({path: 'missing'})));
+    ''', outer_id="outer-" + "x" * 2900)
+    assert result.is_error
+    projection = result.structured_content["code_mode"]
+    retained = projection["calls"]
+    assert 0 < len(retained) < 50
+    assert projection["omitted_calls"] == 50 - len(retained)
+    assert [row["index"] for row in retained] == list(range(1, len(retained) + 1))
+    assert len(json.dumps(projection).encode()) <= FRAME
+    assert all(row.get("error") == {"class": "ToolError", "kind": "error"} for row in retained)
 
 
 async def test_code_mode_is_off_by_default(tmp_path):
@@ -197,7 +267,7 @@ async def test_code_tool_identity(tmp_path, enabled, name, builtin):
         if builtin:
             # The builtin cannot run even this script without its nested executor.
             assert result.content == '"builtin result"'
-            assert asks == []
+            assert asks == ["subject"]
         else:
             assert result.content == "custom result"
             assert sorted(asks) == ["peer", "subject"]

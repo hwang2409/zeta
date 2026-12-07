@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING, Any
 from ...agent.turn_limit import project_notification_data, project_tool_result_data
 from ...core.context_parts.code_audit import nested_approval_anchors, nested_call_data
 from ...core.store._client_delivery import CLIENT_DELIVERY_METADATA
+from ...core.store._row_history import starts_next_group, wake_turn_start_data
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
     Message,
-    is_passive_harness_message,
-    is_visible_harness_notice,
 )
 from .. import event_contract
+from ..event_contract import notification_payload
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
 
@@ -331,7 +331,7 @@ def history_projection(
     approval_origins = _approval_origins(branch)
     accepted_messages: dict[str, dict[str, object]] = {}
     entries: list[list[Any]] = [[]]
-    runs: dict[str, str] = {}
+    runs: set[str] = set()
     started_entries: list[Any] = []
     ended_run_ids: set[str] = set()
     for entry in branch:
@@ -363,15 +363,7 @@ def history_projection(
                     for request in entry.data.get("approval_requests", [])
                 }
             )
-        if (
-            entry.type == "message"
-            and is_passive_harness_message(entry.data["message"])
-            and not is_visible_harness_notice(entry.data["message"])
-        ):
-            continue
-        if entry.type in {"message", "notification"} or (
-            entry.type == "warning" and entry.data.get("kind") == "transcript_recovery"
-        ):
+        if starts_next_group(entry.type, entry.data):
             entries[-1].append(entry)
             if child_runs and (
                 ended := child_run_lifecycle.ended_entry(store, entry, runs)
@@ -453,6 +445,19 @@ def _attach_row_handle(
     return block
 
 
+def message_image_attachment(
+    path: str, size: int, entry_id: str, index: int, *, fidelity: bool, content_read: bool
+) -> dict[str, object]:
+    return _attach_row_handle(
+        {"type": "attachment", "name": Path(path or "image").name, "size": size},
+        entry_id,
+        "message.content",
+        index,
+        fidelity=fidelity,
+        content_read=content_read,
+    )
+
+
 def _project_tool_call_arguments(
     call: dict[str, object], *, fidelity: bool
 ) -> dict[str, object]:
@@ -530,6 +535,8 @@ def _history_entry_rows(
         )
         return [{"id": entry.id, "role": "system", "event": "approval_end", **payload}]
     if entry_type == "warning":
+        if (data := wake_turn_start_data(entry)) is not None:
+            return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
     if entry_type == "notification":
         data = project_notification_data(entry.data)
@@ -550,7 +557,7 @@ def _history_entry_rows(
                 "role": "system",
                 "content": [{"type": "text", "text": bounded(text, 8000)}],
                 "tool_result": None,
-                "notification": dict(data),
+                "notification": notification_payload(data),
             }
         ]
 
@@ -558,16 +565,11 @@ def _history_entry_rows(
     content = []
     for index, block in enumerate(message.get("content", [])):
         if block.get("type") == "image":
-            attachment = {
-                "type": "attachment",
-                "name": Path(block.get("path") or "image").name,
-                "size": block.get("size") or 0,
-            }
             content.append(
-                _attach_row_handle(
-                    attachment,
+                message_image_attachment(
+                    block.get("path") or "",
+                    block.get("size") or 0,
                     entry.id,
-                    "message.content",
                     index,
                     fidelity=fidelity,
                     content_read=content_read,

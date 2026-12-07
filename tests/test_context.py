@@ -8,6 +8,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import threading
 from tempfile import TemporaryDirectory
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from zeta.core.context import (
     SummaryCompletionError,
 )
 from zeta.context_eviction import EVICTION_KIND
+from zeta.core.context_parts.admission import RequestBudgetExceeded
 from zeta.context_accounting import compact_json_length
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationEntry, ConversationStore
@@ -546,6 +548,44 @@ async def test_tool_call_and_result_force_tail_extension(context_root: Path) -> 
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_retained_tail_keeps_call_before_interleaved_delivery(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    call = ToolCall("call-a", "read", {"path": "a"})
+    try:
+        store.append_message(text(MessageRole.USER, "old " * 100))
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_client_delivery(
+            "delivery-1", "send", "delivered",
+            {"accepted": True, "session_id": store.session_id},
+            message=text(MessageRole.USER, "interleaved"),
+        )
+        store.append_message(
+            Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call.id, "result"))
+        )
+        store.append_message(text(MessageRole.USER, "tail"))
+        backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+        context = await ContextAssembler(
+            store, token_budget=2000, retained_tail=3, token_counter=count, backend=backend
+        ).assemble_context(force=True)
+
+        assert context.compacted
+        preceding_calls: set[str] = set()
+        results: set[str] = set()
+        for message in context.messages:
+            if message.tool_result is not None:
+                call_id = message.tool_result.tool_call_id
+                assert call_id in preceding_calls, f"orphan tool result: {call_id}"
+                results.add(call_id)
+            preceding_calls.update(
+                block.tool_call.id for block in message.content
+                if isinstance(block, ToolUseContent)
+            )
+        assert call.id in results
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -1581,7 +1621,9 @@ def test_marker_replay_chain_uses_bounded_id_comparisons(
         ConversationStore(context_root), token_budget=10_000, retained_tail=1
     )
 
-    items = assembler._visible_items(entries)
+    items = assembler._visible_items(
+        entries, active_source_seqs={entry.seq for entry in entries}
+    )
 
     assert [item.message.role for item in items] == [
         MessageRole.COMPACTION,
@@ -2119,6 +2161,84 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
     assert telemetry[-1]["source_size"] > 0
     assert telemetry[-1]["map_seconds"] >= 0
     assert telemetry[-1]["total_seconds"] >= telemetry[-1]["map_seconds"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "system_words",
+    [
+        pytest.param(13_142, id="half-size"),
+        # Fixed overhead is 30,068 tokens, leaving less than 1/8 of 24,000.
+        pytest.param(24_000, id="near-budget"),
+    ],
+)
+async def test_compaction_splits_source_rejected_by_session_admission(
+    owned_context_store: ConversationStore, system_words: int,
+) -> None:
+    store = owned_context_store
+    store.append_message(
+        text(MessageRole.USER, "fact-1 " + "word " * 14_400 + " fact-2")
+    )
+    store.append_message(text(MessageRole.USER, "current request"))
+    estimates: list[int] = []
+
+    class OrderedBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            estimates.append(assembler.estimate_request(messages, tool_schemas))
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            summary = " ".join(re.findall(r"fact-[12]", source)) or "no facts"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, summary),
+            )
+
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        system_prompt=text(MessageRole.SYSTEM, "word " * system_words),
+        backend=OrderedBackend(),
+    )
+
+    try:
+        assembled = await assembler.assemble_context()
+    except RequestBudgetExceeded as exc:
+        pytest.fail(f"compaction should split and admit the source: {exc}")
+
+    assert assembled.compacted
+    assert len(estimates) >= 3  # At least two maps and a reduce.
+    assert max(estimates) <= 32_000
+    with ConversationStore(store.root_dir, session_id=store.session_id) as reopened:
+        markers = [
+            entry for entry in branch_entries(reopened) if entry.type == "compaction"
+        ]
+    assert len(markers) == 1
+    assert markers[0].data["summary"] == "fact-1 fact-2"
+
+
+@pytest.mark.asyncio
+async def test_compaction_cannot_split_oversized_fixed_prompt(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "old context"))
+    store.append_message(text(MessageRole.USER, "current request"))
+    before = store.path.read_bytes()
+    backend = FakeBackend([])
+    assembler = ContextAssembler(
+        store,
+        token_budget=32_000,
+        retained_tail=1,
+        system_prompt=text(MessageRole.SYSTEM, "word " * 26_000),
+        backend=backend,
+    )
+
+    with pytest.raises(RequestBudgetExceeded, match="exceeds the current context window"):
+        await assembler.assemble_context()
+
+    assert not backend.calls
+    assert store.path.read_bytes() == before
 
 
 @pytest.mark.asyncio

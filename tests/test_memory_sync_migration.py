@@ -20,6 +20,7 @@ import pytest
 
 from tests.support.owned import await_or_fail
 from tests.support.storage_homes import initialize_storage_home
+from zeta import project_memory_history
 from zeta.cli import project as project_cli
 from zeta.core.project_context import load_project_context
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
@@ -42,6 +43,7 @@ from zeta.project_memory_history import PROJECT_MEMORY_FILES
 from zeta.project_registry import ProjectRegistry
 from zeta.remote_sync import (
     LocalTransport,
+    project_publish,
     pull_project_memory,
     push_project_memory,
     resolve_project_memory,
@@ -812,23 +814,34 @@ def test_sync_rejects_migration_manifest_without_source_and_plan_integrity(
 def test_migration_references_survive_bounded_local_and_remote_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    history_limit = 2
+    monkeypatch.setattr(project_memory_history, "MAX_RETAINED_VERSIONS", history_limit)
+    # test-contract: seam exercise the remote publisher's real rollover with two versions
+    monkeypatch.setattr(project_publish, "_MAX_HISTORY", history_limit)
     first = tmp_path / "home"
     second = tmp_path / "second"
     second.mkdir()
     initialize_storage_home(second)
     registry, project_id, contents = _legacy_fixture(tmp_path)
     registry.migrate_memory(project_id, migrated_at="2026-10-09T00:00:00Z")
+    migration_version = registry._entry_memory_state(project_id).version
     transport = LocalTransport(second)
     _add(registry, project_id, "post-migration update 0")
     push_project_memory(first, transport, project_id=project_id)
 
     remote = ProjectRegistry(second / "projects")
-    for index in range(1, 130):
-        _add(registry, project_id, f"post-migration update {index}")
-        publish_remote_version(remote.root / project_id, registry.root / project_id)
+    local_project = registry.root / project_id
+    remote_project = remote.root / project_id
+    _add(registry, project_id, "post-migration update 1")
+    publish_remote_version(remote_project, local_project)
 
-    prepare_project_transfer(registry.root / project_id)
-    prepare_project_transfer(remote.root / project_id)
+    for project in (local_project, remote_project):
+        pointer = json.loads(
+            (project / "memory-current.json").read_text(encoding="utf-8")
+        )
+        assert len(pointer["history"]) == history_limit
+        assert migration_version not in pointer["history"]
+        prepare_project_transfer(project)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "ssh"
@@ -1584,23 +1597,30 @@ def test_interrupted_sync_leaves_no_orphan_artifacts(tmp_path: Path) -> None:
         assert blobs <= referenced
 
 
-def test_sync_state_size_bounded_over_add_sync_compact_cycles(tmp_path: Path) -> None:
+def test_sync_state_size_bounded_over_add_sync_compact_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(project_memory_history, "MAX_RETAINED_VERSIONS", 1)
     first, second = tmp_path / "first", tmp_path / "second"
     local, project_id = _fixture(first, tmp_path / "workspace")
-    push_project_memory(first, LocalTransport(second), project_id=project_id)
-    for seq in range(1, 41):
-        _add(local, project_id, f"temporary {seq}", seq)
-        push_project_memory(first, LocalTransport(second), project_id=project_id)
-        for registry in (local, ProjectRegistry(second / "projects")):
-            current = registry._entry_memory_state(project_id)
-            registry._replace_entry_state_for_test(
-                project_id,
-                dataclasses.replace(current.state, entries={}),
-                expected_digest=current.digest,
-            )
-        push_project_memory(first, LocalTransport(second), project_id=project_id)
-
+    transport = LocalTransport(second)
+    push_project_memory(first, transport, project_id=project_id)
+    entry_id = _add(local, project_id, "temporary entry")
+    push_project_memory(first, transport, project_id=project_id)
     state_path = next((first / "projects" / project_id / "sync").glob("*.json"))
+    assert entry_id in json.loads(state_path.read_text(encoding="utf-8"))["entries"]
+
+    for registry in (local, ProjectRegistry(second / "projects")):
+        current = registry._entry_memory_state(project_id)
+        registry._replace_entry_state_for_test(
+            project_id,
+            dataclasses.replace(current.state, entries={}),
+            expected_digest=current.digest,
+        )
+        versions = registry.root / project_id / "memory-versions" / "versions"
+        assert not (versions / f"{current.version}.json").exists()
+    push_project_memory(first, transport, project_id=project_id)
+
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["entries"] == {}
     assert state_path.stat().st_size < 4096

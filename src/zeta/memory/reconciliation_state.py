@@ -20,7 +20,7 @@ from typing import Any
 
 from ..core.fsio import write_all
 from ..providers.stream_diagnostics import write_stream_diagnostic
-from ..storage_format import PatchRecords, SetValue, WriterLease
+from ..storage_format import PatchRecords, SetValue, StorageFormatError, WriterLease
 
 MAX_SCHEDULED_ATTEMPTS = 3
 _MAX_RECENT_TERMINAL_RECEIPTS = 100
@@ -607,9 +607,11 @@ class ReconciliationState:
         self._publish("early-trigger-consumed")
         return True
 
-    def uncovered_ranges(self, start: int, end: int) -> tuple[tuple[int, int], ...]:
-        """Return ranges not already pending, completed out of order, or terminal."""
-        covered: list[tuple[int, int]] = []
+    def uncovered_ranges(
+        self, start: int, end: int, *, in_flight: tuple[int, int] | None
+    ) -> tuple[tuple[int, int], ...]:
+        """Return ranges not in flight, pending, completed out of order, or terminal."""
+        covered: list[tuple[int, int]] = [] if in_flight is None else [in_flight]
         for name in ("pending_failures", "completed_ranges", "terminal_receipts"):
             covered.extend(
                 (int(item["seq_start"]), int(item["seq_end"]))
@@ -633,10 +635,28 @@ class ReconciliationState:
             result.append((cursor, end))
         return tuple(result)
 
+    def position_before(self, start: int) -> tuple[int, int, int]:
+        """Return the recorded `(seq, end_offset, end_tokens)` nearest below `start`."""
+        best = (self.seq, self.transcript_bytes, self.transcript_tokens)
+        if best[0] >= start:
+            best = (0, 0, 0)
+        for name in ("completed_ranges", "terminal_receipts"):
+            for item in self._value[name]:
+                end, offset = int(item["seq_end"]), item.get("end_offset")
+                if best[0] < end < start and type(offset) is int and offset > 0:
+                    best = (end, offset, int(item.get("end_tokens", 0)))
+        return best
+
     def _complete_unit(self, item: Mapping[str, Any]) -> None:
-        if int(item["seq_end"]) <= self.seq:
+        start, end = int(item["seq_start"]), int(item["seq_end"])
+        completed = self._value["completed_ranges"]
+        # an explicit retry of a terminal receipt can complete a unit already held here.
+        if end <= self.seq or any(
+            int(value["seq_start"]) <= start and end <= int(value["seq_end"])
+            for value in completed
+        ):
             return
-        self._value["completed_ranges"].append(dict(item))
+        completed.append(dict(item))
         self._collapse_ranges()
 
     def _collapse_ranges(self) -> None:
@@ -870,7 +890,6 @@ class ReconciliationState:
         self._value["session_id"] = self.session_id
         self._value["project_id"] = self.project_id
         self._value["reason"] = reason
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         record_names = ("pending_failures", "completed_ranges", "terminal_receipts")
         mutations = [
             SetValue((name,), value)
@@ -893,16 +912,30 @@ class ReconciliationState:
                 )
             )
             self._published_record_ids[name] = current_ids
-        directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            self._storage_lease.publish_json(
-                directory_fd,
-                self.path.name,
-                mutations,
-                self._publish_bytes,
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self._storage_lease.publish_json(
+                    directory_fd,
+                    self.path.name,
+                    mutations,
+                    self._publish_bytes,
+                )
+            finally:
+                os.close(directory_fd)
+        except (OSError, StorageFormatError) as exc:
+            # the in-memory value is now ahead of disk; refuse every later write.
+            cause = self._os_reason(exc) if isinstance(exc, OSError) else str(exc)
+            self._broken += (
+                Broken(
+                    self.path,
+                    f"could not write: {cause}",
+                    "fix the cause and restart",
+                    None,
+                ),
             )
-        finally:
-            os.close(directory_fd)
+            raise
 
     @staticmethod
     def _publish_bytes(directory_fd: int, name: str, payload: bytes) -> None:

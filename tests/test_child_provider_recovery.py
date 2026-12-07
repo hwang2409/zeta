@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -100,12 +101,10 @@ class _RecoveryBackend(_AttemptBackend):
 @pytest.mark.parametrize("scenario", ["false-positive", "send", "restart", "shutdown-suspension", "activation-crash"])
 async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, scenario):
     from datetime import UTC, datetime, timedelta
-    from io import StringIO
-
-    from rich.console import Console
 
     from zeta.agent.pending_delivery import send_to_run
     from zeta.agent.recovery_lease import activate_agent_children
+    from zeta.core.child_runs import child_run_rows
     from zeta.core.store._async_writes import (
         _AppendChildRecoveredCommand,
         _ChildSuspensionCommand,
@@ -138,15 +137,15 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
 
     async def publish_commit(store, command):
         nonlocal crash_before_notice
-        if crash_before_notice and isinstance(command, _AppendChildRecoveredCommand) and command.suspension is None:
+        if crash_before_notice and isinstance(command, _AppendChildRecoveredCommand) and command.data["kind"] == "child_recovered":
             crash_before_notice = False
-            assert lifecycle(store, command.run_id)["state"] == "running", "crash gap starts after activation commits"
+            assert lifecycle(store, command.data["child_instance_id"])["state"] == "running", "crash gap starts after activation commits"
             raise OSError("injected loss before notice append")
         if scenario == "shutdown-suspension" and isinstance(command, _ChildSuspensionCommand) and command.provider_retry is not None:
             notices.put_nowait(("suspending", None))
             await await_or_fail(commit_release.wait(), what="release the child lifecycle write")
         result = await commit(store, command)
-        if isinstance(command, _AppendChildRecoveredCommand) and getattr(command, "suspension", None) is not None:
+        if isinstance(command, _AppendChildRecoveredCommand) and command.data["kind"] == "child_suspended":
             notices.put_nowait(("suspended", result[0].data))
         return result
 
@@ -215,10 +214,13 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
                     assert state["turns_used"] == 0
                     assert state["next_retry_at"] == (epoch + timedelta(seconds=5)).isoformat()
                     deadline = state["retry_deadline_at"]
-                    output = StringIO()
-                    Console(file=output, width=120).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)))
-                    assert "suspended: provider unavailable, retrying" in output.getvalue()
-                    assert state["next_retry_at"] in output.getvalue()
+                    event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)
+                    assert render_event(event) is None
+                    status, = child_run_rows(store)
+                    assert status["run_id"] == run_id
+                    assert status["status"] == "suspended"
+                    assert status["suspension_reason"] == "provider_unavailable"
+                    assert status["next_retry_at"] == state["next_retry_at"]
                     if scenario == "activation-crash":
                         with pytest.raises(OSError, match="injected loss before notice append"):
                             await await_or_fail(send_to_run(store, run_id, "queued", owner=tree, channel=tree.conversation_channel), what="interrupt after activation commit")
@@ -285,20 +287,27 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase,write", [
-    ("running", None),
-    ("provider_suspending", "suspend-state"),
-    ("provider_suspending", "suspend-notice"),
-    ("provider_suspended", None),
-    ("activating", "activate-notice"),
-    ("activating", "activate-state"),
+@pytest.mark.parametrize("phase,write,event,activation", [
+    (phase, write, event, None)
+    for phase, write in [
+        ("running", None),
+        ("provider_suspending", "suspend-state"),
+        ("provider_suspending", "suspend-notice"),
+        ("provider_suspended", None),
+        ("activating", "activate-notice"),
+        ("activating", "activate-state"),
+    ]
+    for event in ["send", "cancel", "shutdown", "probe_success", "probe_failure", "deadline", "finish"]
+] + [
+    ("provider_suspending", "suspend-state", "send", "declined"),
+    ("provider_suspending", "suspend-state", "send", "quiesced"),
+    ("provider_suspending", "suspend-state", "send", "stopped"),
+    ("provider_suspended", None, "probe_success", "declined"),
 ])
-@pytest.mark.parametrize("event", ["send", "cancel", "shutdown", "probe_success", "probe_failure", "deadline", "finish"])
-async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, write, event):
+async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, write, event, activation):
     from datetime import UTC, datetime
 
     from zeta.agent.background_lifecycle import finish_background_child
-    from zeta.agent.child_run_owner import ChildRunTransitionOwner
     from zeta.agent.pending_delivery import StepDeliveryFlow
     from zeta.core.store._async_writes import (
         _AppendChildRecoveredCommand,
@@ -313,6 +322,8 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
     invoked, finish_reached = asyncio.Event(), asyncio.Event()
     enqueued, activations, receipts = [], [], []
     tasks = []
+    retry_activation = None
+    first_activation = asyncio.Event()
 
     def start(coro):
         task = asyncio.create_task(coro)
@@ -339,7 +350,9 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
         schedule = RecoverySchedule("2026-11-27T00:00:15+00:00", 1)
         retry = RecoverySchedule("2026-11-27T00:00:35+00:00", 2)
 
-        def subscribe(*_args, **_kwargs):
+        def subscribe(*_args, activate, **_kwargs):
+            nonlocal retry_activation
+            retry_activation = activate
             subscribed.set()
 
         # test-contract: stop the external scheduler; deliver probe events through the owner.
@@ -348,10 +361,12 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
             run_id = f"{parent.session_id}:1"
             flow = StepDeliveryFlow(child)
             tree.conversation_channel.register_delivery_flow(run_id, flow)
-            owner = ChildRunTransitionOwner(child, "tool", background=True)
-            owner.run_id = run_id
+            owner = tree.begin_run(
+                run_id, child, "tool", start(noop()), noop,
+                parent_store=parent, parent_instance_id=None, description="work",
+                explicit_finish=False, background=True,
+            )
             owner.bind_provider_recovery(loop, backend, "work")
-            owner.attach_setup(tree, start(noop()), noop)
             execution = start(execute())
             owner.attach_runtime(execution, execution.cancel, noop)
             commit = ConversationStore._commit_storage_command
@@ -359,7 +374,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
             async def gate(store, command):
                 edge = None
                 if isinstance(command, _AppendChildRecoveredCommand):
-                    edge = "suspend-notice" if command.suspension is not None else "activate-notice"
+                    edge = "suspend-notice" if command.data["kind"] == "child_suspended" else "activate-notice"
                 elif isinstance(command, _ChildSuspensionCommand):
                     if command.activate is not None:
                         edge = "activate-state"
@@ -371,6 +386,13 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                 if edge == "activate-notice":
                     state = child.agent_lifecycle()
                     assert state is not None and state["state"] == "running", "recovery notice must follow durable activation"
+                if edge == "activate-state" and not first_activation.is_set():
+                    first_activation.set()
+                    if activation == "quiesced":
+                        owner.quiesce()
+                    elif activation is not None:
+                        # Ask the real store to decline the first activation without changing its state.
+                        command = replace(command, activate=command.activate + 1)
                 value = await commit(store, command)
                 if edge == "activate-state" and value is not None and value["state"] == "running":
                     activations.append(value)
@@ -380,7 +402,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
             monkeypatch.setattr(ConversationStore, "_commit_storage_command", gate)
 
             async def suspend_for_provider():
-                await owner.provider_suspend("server_error", 0)
+                await owner.provider_suspend("server_error", 3600 if activation == "stopped" else 0)
                 replayed.set()
 
             async def enqueue():
@@ -406,13 +428,16 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                     await await_or_fail(asyncio.shield(execution), what="execution reaches terminal finish")
                     finish_reached.set()
                     await await_or_fail(finalizer, what="terminal finish joins the current write")
+                elif event == "probe_success" and activation == "declined":
+                    subscribed.clear()
+                    await retry_activation(retry)
                 else:
                     await owner.provider_probe_result(1, event, retry)
 
             try:
-                await owner.start(lambda: child.start_agent_lifecycle(
-                    handle=run_id, started_at=now.isoformat(), depth=1, agent_type="general", description="work",
-                ))
+                await owner.start(lambda: child._to_thread_store(lambda: child.start_agent_lifecycle(
+                    model="offline", handle=run_id, started_at=now.isoformat(), depth=1, agent_type="general", description="work",
+                )))
                 finalizer = start(finish_background_child(
                     child_task=execution, child_store=child, parent_store=parent, tool_call=ToolCall("tool", "agent", {}),
                     child_instance_id=run_id, child_path=str(child.session_dir), description="work", child_turns=lambda: 0,
@@ -435,7 +460,23 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                 if activating is not None:
                     await await_or_fail(activating, what="join initial activation")
 
-                if event not in {"shutdown", "cancel", "finish"}:
+                shutting_down = event == "shutdown" or activation == "quiesced"
+                if activation == "quiesced":
+                    with pytest.raises(asyncio.CancelledError):
+                        await await_or_fail(waiting, what="provider suspend settles after quiesce during activate-now")
+                    assert not subscribed.is_set()
+                    await owner.suspend()
+                elif activation is not None:
+                    await await_or_fail(first_activation.wait(), what="attempt initial activation")
+                    if activation == "stopped":
+                        await await_or_fail(owner.send(enqueue), what="manual send after retry deadline")
+                        assert not subscribed.is_set()
+                    else:
+                        await await_or_fail(subscribed.wait(), what="declined activation restores the retry subscription")
+                        assert not replayed.is_set()
+                        await await_or_fail(retry_activation(retry), what="activate from the retry subscription")
+
+                if not shutting_down and event not in {"cancel", "finish"}:
                     should_replay = (
                         phase == "activating" or phase == "provider_suspended" and event in {"send", "probe_success"}
                         or phase == "provider_suspending" and event == "send"
@@ -455,7 +496,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                         assert "next_retry_at" not in state
                     elif phase == "provider_suspended" and event == "probe_failure":
                         assert state["next_retry_at"] == retry.probe_at
-                    if phase == "provider_suspending" and event == "send":
+                    if phase == "provider_suspending" and event == "send" and activation != "declined":
                         assert not subscribed.is_set()
                     assert not receipts
                     finish.set()
@@ -468,7 +509,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                 assert len(recovered) == committed <= 1
                 if phase == "activating" and event in {"shutdown", "cancel", "finish"}:
                     assert committed == (write == "activate-notice")
-                if event == "shutdown":
+                if shutting_down:
                     assert state["state"] == "suspended"
                     assert state.get("finished_at") is None
                     assert not receipts, "normal shutdown must not publish a terminal receipt"
@@ -488,6 +529,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                         task.cancel()
                 await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="join matrix tasks")
                 await tree.conversation_channel.unregister_delivery_flow(run_id)
+                tree.unregister(run_id)
                 await await_or_fail(loop.close(), what="close parent")
 
 

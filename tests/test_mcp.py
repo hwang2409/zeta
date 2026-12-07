@@ -370,10 +370,8 @@ def _capture_stdio_call(
     async def write_request(
         process: asyncio.subprocess.Process,
         request: dict[str, object],
-        response: asyncio.Future[dict[str, object]],
-        request_id: int,
     ) -> None:
-        await original_write(process, request, response, request_id)
+        await original_write(process, request)
         if request.get("method") == "tools/call":
             request_written.set()
 
@@ -825,11 +823,11 @@ async def test_stdio_write_after_server_exit_preserves_protocol_error(
         stdout=asyncio.subprocess.PIPE,
     )
     client._process = process
-    reader_task = asyncio.create_task(client._read_stdout())
+    reader_task = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
     client._reader_task = reader_task
     try:
-        await process.wait()
-        await reader_task
+        await asyncio.wait_for(process.wait(), 10)
+        await asyncio.wait_for(reader_task, 10)
         assert client._reader_task is None
         with pytest.raises(MCPProtocolError, match="invalid MCP JSON"):
             await client._request("initialize", {})
@@ -861,7 +859,7 @@ async def test_stdio_write_failure_does_not_wait_for_live_stdout(
     assert process.stderr is not None
     await asyncio.wait_for(process.stderr.readexactly(5), timeout=10)
     client._process = process
-    client._reader_task = asyncio.create_task(client._read_stdout())
+    client._reader_task = asyncio.create_task(client._read_stdout(client._generation, asyncio.Future()))
     try:
         with pytest.raises(MCPTransportError, match="closed its input"):
             await asyncio.wait_for(client._request("initialize", {}), timeout=10)
@@ -4333,6 +4331,23 @@ async def test_late_failure_from_removed_client_is_ignored(
     await mount.close()
 
 
+async def test_registry_rejects_duplicate_namespaced_mcp_tool(tmp_path: Path) -> None:
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        registry.register("srv__echo", lambda args: "original", description="original")
+        registry.register("other__echo", lambda args: "other", description="other")
+
+        with pytest.raises(ValueError, match="tool 'srv__echo' is already registered"):
+            registry.register("srv__echo", lambda args: "duplicate")
+
+        assert registry.definitions_by_name["srv__echo"].description == "original"
+        assert registry.definitions_by_name["other__echo"].description == "other"
+    finally:
+        await registry.close()
+
+
 def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) -> None:
     registry = ToolRegistry(
         tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
@@ -4361,9 +4376,10 @@ def test_activation_rejects_foreign_definition_with_same_name(tmp_path: Path) ->
     assert registry.is_mcp_owned("srv__real", owner, 2) is False
     assert registry.is_mcp_owned("srv__real", object(), 1) is False
 
-    # A host replacement becomes the only owner of the current definition.
-    registry.register("srv__real", lambda args: "host")
-    assert registry.is_mcp_owned("srv__real", owner, 1) is False
+    # A host registration cannot replace the live MCP definition.
+    with pytest.raises(ValueError, match="tool 'srv__real' is already registered"):
+        registry.register("srv__real", lambda args: "host")
+    assert registry.is_mcp_owned("srv__real", owner, 1) is True
     registry.unregister("srv__real")
     assert (
         registry.register_mcp("srv__real", handler, owner=owner, generation=2) is True

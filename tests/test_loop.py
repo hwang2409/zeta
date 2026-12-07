@@ -20,7 +20,8 @@ import zeta.providers.codex as codex_module
 import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.completion import completion_control
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts import AccountCredentialLockTimeoutError
 from zeta.agent.finish_gate import finish_gate_message
@@ -68,6 +69,10 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
         assembler.system_prompt = prompt
     else:
         update(prompt)
+
+
+async def _retry_now(_delay: float) -> None:
+    """Skip the provider retry backoff; the retry itself still runs."""
 
 
 @pytest.mark.asyncio
@@ -482,7 +487,7 @@ class AttemptBackend(CompletionBackend):
         raise RetryableProviderFailure()
 
 
-class ParallelChildFailureBackend(CompletionBackend):
+class ParallelChildFailureBackend(OfflineBackend):
     @owned_completion
     async def complete(
         self,
@@ -694,8 +699,8 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
     expected_prefix = (
         f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n"
         "[zeta] background update: Background updates only. "
-        "They do not replace the active user request. Continue and finish the "
-        "active user request; use these updates only when relevant.\n"
+        "One line per new child completion or failure: acknowledge or act before "
+        "the user request unless no reply is needed. Other updates only if relevant.\n"
     )
     if provider == "anthropic":
         notification_text = next(
@@ -731,6 +736,47 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
     assert "project_inbox" in notification_text
     assert "inbox-message-1" in notification_text
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_user_request_includes_one_child_completion_batch_with_instruction(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend([ScriptedTurn([TextContent("response")])])
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+    try:
+        completion = seed_completion(store,
+            "child-1",
+            child_session_path="/tmp/child-1",
+            description="background work",
+            status="completed",
+            text="done",
+        )
+        await collect(loop.run_turn("next request", origin=MessageOrigin.USER))
+
+        (messages, _), = backend.calls
+        assert any(
+            message.role == MessageRole.USER
+            and TextContent("next request") in message.content
+            for message in messages
+        )
+        (batch,) = [
+            message
+            for message in messages
+            if message.metadata.get("zeta_event") == "agent_notifications"
+        ]
+        assert batch.role == MessageRole.SYSTEM
+        assert batch.metadata["zeta.step_delivery"]["notification_ids"] == [completion.id]
+        (content,) = batch.content
+        assert isinstance(content, TextContent)
+        assert (
+            "One line per new child completion or failure: acknowledge or act before "
+            "the user request unless no reply is needed."
+        ) in content.text.split("\n", 1)[0]
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -2012,10 +2058,12 @@ async def test_truncated_stream_persists_stop_reason_metadata(tmp_path: Path) ->
             raise ConnectionError("stream disconnected")
 
     store = ConversationStore(tmp_path)
+    backend = TruncatedBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
-            TruncatedBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -2049,9 +2097,11 @@ async def test_discarded_partial_is_not_finalized_when_stream_then_ends(
             yield StreamEvent(StreamEventType.ASSISTANT_RESET)
 
     store = ConversationStore(tmp_path)
+    backend = PartialOnlyRetryBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
         AgentLoop(
-            PartialOnlyRetryBackend(), store, skill_catalog=SkillCatalog.empty()
+            backend, store, skill_catalog=SkillCatalog.empty()
         ).run_turn("start", origin=MessageOrigin.USER)
     )
 
@@ -2277,6 +2327,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
     child_backend = codex_module.CodexBackend(
         client=client, token_store=TokenStore(), diagnostics_path=None
     )
+    child_backend._completion_wait = _retry_now
     resolved_off_loop = False
 
     def resolve_child_backend(_loop, _model):
@@ -2444,6 +2495,7 @@ async def test_retry_after_codex_stream_error_retryable(tmp_path: Path) -> None:
             )
 
     backend = RetryingCodexBackend()
+    backend._completion_wait = _retry_now
 
     await collect(
         AgentLoop(
@@ -2954,7 +3006,7 @@ async def test_child_agent_survives_transient_provider_error(tmp_path: Path) -> 
         {"prompt": "child work", "description": "retrying child"},
     )
 
-    class RetryingChildBackend(CompletionBackend):
+    class RetryingChildBackend(OfflineBackend):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -3190,8 +3242,10 @@ async def test_no_output_failure_closes_turn_and_persists_marker(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_failed_child_returns_error_and_sibling_survives(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
+    backend = ParallelChildFailureBackend()
+    backend._completion_wait = _retry_now
     events = await collect(
-        AgentLoop(ParallelChildFailureBackend(), store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()).run_turn("delegate", origin=MessageOrigin.USER)
     )
 
     assert events[-1].type is StreamEventType.AGENT_END

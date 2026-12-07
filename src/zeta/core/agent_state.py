@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import valid_killed_task_fields
 from ..agent.resume_descriptor import validate_child_resume
+from ..core.child_lifecycle import resolve_recorded_child_model
+from ..protocol.terminal_error import TerminalError, read_terminal_error
 from ..protocol.types import ToolCall
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -115,6 +117,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     if type(value) is not dict:
         raise ValueError("lifecycle data is not an object")
     lifecycle = value
+    resolve_recorded_child_model(lifecycle)
     state = lifecycle.get("state")
     finished_at = lifecycle.get("finished_at")
     if state not in _AGENT_STATES:
@@ -169,6 +172,10 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         raise ValueError("invalid child metadata elapsed")
     if "final_result" in lifecycle and type(lifecycle["final_result"]) is not str:
         raise ValueError("invalid child final_result")
+    if "terminal_error" in lifecycle and (
+        state != "failed" or read_terminal_error(lifecycle["terminal_error"]) is None
+    ):
+        raise ValueError("invalid child terminal_error")
     return lifecycle
 
 
@@ -575,6 +582,27 @@ class AgentStateMixin:
     def provider_recovery_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.PROVIDER_RECOVERY)
 
+    @property
+    def external_child_process_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.EXTERNAL_CHILD_PROCESS)
+
+    def checkpoint_external_child(self, run_id: str, checkpoint: dict[str, Any]) -> None:
+        with self._append_lock():
+            self._load_session_state()
+            marker = self._child_markers.get(run_id)
+            if marker is None or "harness" not in marker.get("resume", {}):
+                raise ValueError("external child is no longer registered")
+            saved = marker["resume"]
+            process = checkpoint.get("process")
+            if process is not None and (
+                saved["harness"] != process["harness"] or saved["process"] is not None or process["run_id"] != run_id
+            ):
+                raise ValueError("external process does not match the child descriptor")
+            candidate = {**saved, **checkpoint}
+            validate_child_resume(candidate)
+            self._child_markers.put(run_id, {**marker, "resume": candidate})
+            self._write_session_state(self.bash_cwd, self._todo_items)
+
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
             self._load_session_state()
@@ -667,7 +695,7 @@ class AgentStateMixin:
             self._load()
             self._load_session_state()
             if self._agent_lifecycle is not None and live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             agent_type = self.agent_type()
@@ -730,8 +758,38 @@ class AgentStateMixin:
         description: str,
         cwd: str | None = None,
         selected_accounts: dict[str, str] | None = None,
+        harness: str | None = None,
+        model: str,
     ) -> None:
-        """Persist the metadata used by the agent status tool."""
+        """Persist initial status, then publish it as the first progress fact."""
+
+        self.record_agent_lifecycle_start(
+            handle=handle,
+            started_at=started_at,
+            depth=depth,
+            agent_type=agent_type,
+            description=description,
+            cwd=cwd,
+            selected_accounts=selected_accounts,
+            harness=harness,
+            model=model,
+        )
+        self.announce_agent_lifecycle_start()
+
+    def record_agent_lifecycle_start(
+        self,
+        *,
+        handle: str,
+        started_at: str,
+        depth: int,
+        agent_type: str,
+        description: str,
+        cwd: str | None = None,
+        selected_accounts: dict[str, str] | None = None,
+        harness: str | None = None,
+        model: str,
+    ) -> None:
+        """Persist initial status, with the child's identity, and publish nothing."""
 
         _validate_lifecycle_start(
             handle=handle,
@@ -741,6 +799,8 @@ class AgentStateMixin:
             description=description,
             selected_accounts=selected_accounts,
         )
+        identity = {"model": model, **({"harness": harness} if harness is not None else {})}
+        resolve_recorded_child_model(identity)
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -748,6 +808,7 @@ class AgentStateMixin:
                 "handle": handle,
                 "state": "running",
                 "started_at": started_at,
+                "last_progress_at": started_at,
                 "finished_at": None,
                 "elapsed": 0.0,
                 "started_monotonic": time.monotonic(),
@@ -759,6 +820,7 @@ class AgentStateMixin:
                 "agent_type": agent_type,
                 "description": description,
                 "cwd": cwd if cwd else self.cwd,
+                **identity,
                 **(
                     {"selected_accounts": selected_accounts}
                     if selected_accounts
@@ -766,10 +828,19 @@ class AgentStateMixin:
                 ),
             }
             self._write_agent_lifecycle()
-            publish_live_agent_lifecycle(
-                self.agent_lifecycle_path, self._agent_lifecycle
-            )
-            post_child_progress(self, self._agent_lifecycle)
+
+    def announce_agent_lifecycle_start(
+        self, publish_start: Callable[[dict[str, Any]], None] | None = None
+    ) -> None:
+        """Publish the recorded start, then its first progress fact."""
+
+        with self._append_lock():
+            lifecycle = self._agent_lifecycle
+            assert lifecycle is not None
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
+            if publish_start is not None:
+                publish_start(lifecycle)
+            post_child_progress(self, lifecycle)
 
     def update_agent_lifecycle(
         self,
@@ -780,8 +851,14 @@ class AgentStateMixin:
         tool_calls: int | None = None,
         state: str | None = None,
         idle_since: str | None = None,
+        progress: bool = False,
     ) -> None:
-        """Update live progress and the account snapshot; ``tool_calls`` adds to its total."""
+        """Update live progress and the account snapshot; ``tool_calls`` adds to its total.
+
+        ``last_progress_at`` moves only on semantic progress: a finished turn, a
+        tool call start (or ``progress`` for its end), or a state change. Step text
+        alone (holds, stalls, countdowns) and account snapshots are not progress.
+        """
 
         if current_step is not None and not current_step:
             raise ValueError("agent lifecycle step must be nonempty")
@@ -793,13 +870,17 @@ class AgentStateMixin:
             raise ValueError("agent lifecycle live state is invalid")
         if idle_since is not None and not isinstance(idle_since, str):
             raise ValueError("agent lifecycle idle timestamp is invalid")
-        if self._agent_lifecycle is None:
+        # A finished lifecycle is final: a late turn-end or progress write must not reopen or republish it.
+        if self._agent_lifecycle is None or self._agent_lifecycle.get("finished_at") is not None:
             return
         before = (
             self._agent_lifecycle.get("current_step"),
             self._agent_lifecycle.get("state"),
             self._agent_lifecycle.get("account_status"),
         )
+        progress = progress or bool(tool_calls) or (
+            turns_used is not None and turns_used != self._agent_lifecycle.get("turns_used")
+        ) or (state is not None and state != before[1])
         if account_status is not None:
             self._agent_lifecycle["account_status"] = account_status
         if current_step is not None:
@@ -812,6 +893,9 @@ class AgentStateMixin:
             self._agent_lifecycle["state"] = state
         if idle_since is not None:
             self._agent_lifecycle["idle_since"] = idle_since
+        if progress:
+            # In memory only: the next turn, state, or periodic lifecycle save persists it.
+            self._agent_lifecycle["last_progress_at"] = _now()
         self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
         publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
         # Only semantic changes, not turns or elapsed, publish progress.
@@ -863,7 +947,7 @@ class AgentStateMixin:
                 if live is not None:
                     lifecycle.update(live)
                 lifecycle.update(
-                    state="suspended", current_step="suspended", suspended_at=_now(),
+                    state="suspended", current_step="suspended", suspended_at=(now := _now()), last_progress_at=now,
                     suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
                     resume_mode="idle" if lifecycle["state"] == "idle" else "active",
                     # Bank this episode's time; a later process cannot read this monotonic clock.
@@ -881,6 +965,7 @@ class AgentStateMixin:
                 elapsed = _lifecycle_elapsed(lifecycle)
                 lifecycle.update(elapsed=elapsed, started_monotonic=time.monotonic() - elapsed, monotonic_pid=os.getpid())
                 lifecycle["state"] = "idle" if lifecycle["resume_mode"] == "idle" else "running"
+                lifecycle["last_progress_at"] = _now()
                 lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
                 if retry_schedule is not None:
                     lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
@@ -912,11 +997,14 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool | None = None,
         canonical_receipt: bool = False,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         """Persist a terminal child state and its final result text."""
 
         if state not in {"completed", "canceled", "failed"} or not final_result:
             raise ValueError("invalid terminal agent lifecycle")
+        if terminal_error is not None and (state != "failed" or read_terminal_error(terminal_error) is None):
+            raise ValueError("invalid child terminal_error")
         if turns_used is not None and (type(turns_used) is not int or turns_used < 0):
             raise ValueError("agent lifecycle turns must be nonnegative")
         killed_task_fields = {
@@ -933,7 +1021,7 @@ class AgentStateMixin:
             if self._agent_lifecycle is None:
                 return
             if live_lifecycle is not None:
-                for field in ("current_step", "turns_used", "tool_calls", "elapsed"):
+                for field in ("current_step", "turns_used", "tool_calls", "elapsed", "last_progress_at"):
                     if field in live_lifecycle:
                         self._agent_lifecycle[field] = live_lifecycle[field]
             if self._agent_lifecycle.get("finished_at") is not None:
@@ -955,6 +1043,8 @@ class AgentStateMixin:
             _clear_terminal_suspension(self._agent_lifecycle, current_step)
             self._agent_lifecycle["finished_at"] = resolved_finished_at
             self._agent_lifecycle["final_result"] = final_result
+            if terminal_error is not None:
+                self._agent_lifecycle["terminal_error"] = terminal_error
             if canonical_receipt:
                 self._agent_lifecycle["final_result_is_receipt"] = True
             if turns_used is not None:
@@ -1053,6 +1143,7 @@ class AgentStateMixin:
         killed_task_ids_truncated: bool,
         canceled_tool_call_id: str | None = None,
         current_step: str | None = None,
+        terminal_error: TerminalError | None = None,
     ) -> tuple[str, ...]:
         """Transfer direct markers and durably publish one terminal lifecycle."""
 
@@ -1096,6 +1187,7 @@ class AgentStateMixin:
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 canonical_receipt=True,
                 current_step=current_step,
+                terminal_error=terminal_error,
             )
         )
         return tuple(transferred)

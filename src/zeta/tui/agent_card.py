@@ -23,8 +23,10 @@ from rich.text import Text
 from ..agent.child_stream import live_child_text
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import Message, ToolCall
 from . import theme
 from .agent_view_state import (
@@ -764,11 +766,14 @@ class AgentTranscriptControl(UIControl):
         self.on_history_edge = None
         await self._child_pager.close()
         source, self._source = self._source, None
-        if source is not None:
-            if inspect.iscoroutinefunction(source.close):
-                await source.close()
-            else:
-                await asyncio.to_thread(source.close)
+        try:
+            if source is not None:
+                if inspect.iscoroutinefunction(source.close):
+                    await source.close()
+                else:
+                    await asyncio.to_thread(source.close)
+        finally:
+            await self.transcript.drain_final_tails()
 
     def scroll(self, amount: int) -> None:
         self.cancel_finder_return()
@@ -814,6 +819,7 @@ class AgentNavigation:
         self.current_path = self.root_path
         self._path_stack: list[Path] = [self.root_path]
         self._breadcrumb_labels = ["main"]
+        self._terminal_error_message: str | None = None
         self.entries: list[AgentEntry] = []
         self.selected_index = 0
         self._fork_title: str | None = None
@@ -879,6 +885,8 @@ class AgentNavigation:
                 else "class:agent-breadcrumb.child"
             )
             fragments.append((role, label))
+        if self._terminal_error_message is not None:
+            fragments.append(("class:agent-breadcrumb", f" · failed: {self._terminal_error_message}"))
         return fragments
 
     @property
@@ -1280,6 +1288,7 @@ class AgentNavigation:
             tuple(self.entries),
             self.selected_index,
             focused,
+            self._terminal_error_message,
         )
 
     def _rollback_view_transition(self, generation: int) -> None:
@@ -1293,6 +1302,7 @@ class AgentNavigation:
         self.current_path = snapshot.current_path
         self._path_stack = list(snapshot.path_stack)
         self._breadcrumb_labels = list(snapshot.breadcrumb_labels)
+        self._terminal_error_message = snapshot.terminal_error_message
         self.entries = list(snapshot.entries)
         self.selected_index = snapshot.selected_index
         self._resize_list_window()
@@ -1344,7 +1354,13 @@ class AgentNavigation:
         entries.extend(children)
         if path == self.root_path and not children and len(entries) == 1:
             entries.clear()
-        return _PreparedNavigation(tuple(entries))
+        metadata = _durable_agent_metadata(path) if path != self.root_path else {}
+        terminal_error = read_terminal_error(metadata.get("terminal_error"))
+        try:
+            model = (resolve_recorded_child_model(metadata).model or "default") if metadata else None
+        except ValueError:
+            model = "unavailable"
+        return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1366,6 +1382,8 @@ class AgentNavigation:
             )
             self._path_stack.append(path)
             self._breadcrumb_labels.append(label)
+        if prepared.model is not None:
+            self._breadcrumb_labels[-1] = self._breadcrumb_labels[-1].partition(" · model: ")[0] + f" · model: {prepared.model}"
         # A refresh keeps the selected row; a return to root selects the child left.
         selected = (
             self.entries[previous_index].path
@@ -1374,6 +1392,7 @@ class AgentNavigation:
         )
         self.current_path = path
         self.entries = list(prepared.entries)
+        self._terminal_error_message = prepared.terminal_error_message
         if path == self.root_path or path == previous:
             self.selected_index = next(
                 (

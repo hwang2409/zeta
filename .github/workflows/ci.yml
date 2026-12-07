@@ -1,9 +1,12 @@
 name: CI
 
-# Runs on pull requests AND on every push to main. The post-merge run on main
-# is the important half: ZETA-51 and ZETA-52 were both red-main incidents where
-# two pull requests were green independently and only collided once merged, so
-# a pull-request check alone would not have caught either one.
+# Runs on pull requests AND on every push to main. Ubuntu pytest here is
+# Python 3.14 in 8 shards; Python 3.12 runs in full on main pushes only, in
+# ci-py312.yml (ZETA-70), so a pull request reports no py3.12 check. A push to
+# main skips the py3.14 shards only when scripts/pr_coverage.py proves a green
+# PR run tested the same tree and parents (ZETA-159); everything else still
+# runs. Required checks on main: `pytest (ubuntu-latest, py3.14)`, `ruff`,
+# `browser`.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -12,8 +15,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Every main commit needs an Ubuntu, ruff, and browser result; superseded
-  # pull-request runs do not.
+  # Every main commit needs its own result (shards may be covered by the PR
+  # run); superseded pull-request runs do not.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -22,29 +25,103 @@ permissions:
   pull-requests: read
 
 jobs:
-  test:
-    name: pytest (${{ matrix.os }}${{ matrix.python-version != '3.12' && format(', py{0}', matrix.python-version) || '' }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
+  pr-coverage:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      covered: ${{ steps.decide.outputs.covered }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/pr_coverage.py
+
+  ubuntu-py314-shards:
+    needs: pr-coverage
+    if: ${{ always() && !cancelled() && needs.pr-coverage.outputs.covered != 'true' }}
+    name: pytest (ubuntu-latest, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-latest","python-version":"3.12"}]' || '[{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.14"}]') }}
-    # Main keeps one running macOS job and only the newest pending commit.
-    # Other matrix jobs use a unique group and cannot replace it.
-    concurrency:
-      group: ${{ (github.event_name == 'push' && matrix.os == 'macos-latest') && 'ci-macos-main' || format('ci-{0}-{1}-{2}-{3}', github.workflow, github.sha, matrix.os, matrix.python-version) }}
-      cancel-in-progress: false
+        python-version: ["3.14"]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: ./.github/workflows/pytest
-        if: matrix.os == 'ubuntu-latest'
         with:
           python-version: ${{ matrix.python-version }}
+          shard: ${{ matrix.shard }}
+          shard-count: 8
+
+  # Required check. Skipped shards pass only when pr-coverage, which runs on
+  # main pushes alone, proved coverage; on a pull request they always fail it.
+  # always() so a canceled run still reports a failure here: a skipped required
+  # check counts as passed in branch protection.
+  ubuntu-py314:
+    name: pytest (ubuntu-latest, py3.14)
+    needs: [pr-coverage, ubuntu-py314-shards]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.ubuntu-py314-shards.result }}
+          COVERED: ${{ needs.pr-coverage.outputs.covered }}
+        run: test "$SHARD_RESULT" = success || { test "$SHARD_RESULT" = skipped && test "$COVERED" = true; }
+
+  macos-shards:
+    if: github.event_name != 'pull_request'
+    name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/workflows/pytest
-        if: matrix.os == 'macos-latest'
+        with:
+          shard: ${{ matrix.shard }}
+          shard-count: 2
+      - name: Start fresh zeta on old home
+        id: fresh-old-home
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: python scripts/smoke_old_home.py
+      - name: Compare stored-format predecessor
+        id: storage-format
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.fresh-old-home.outcome == 'success' }}
+        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
+      - name: Archive stored-format selection and probes
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.storage-format.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-format-macos-latest-${{ github.sha }}
+          path: |
+            storage-format-artifacts/storage-format-predecessor-sha
+            storage-format-artifacts/storage-format-predecessor.json
+            storage-format-artifacts/storage-format-candidate.json
+            storage-format-artifacts/uv.lock
+
+  macos:
+    name: pytest (macos-latest)
+    needs: macos-shards
+    if: ${{ github.event_name != 'pull_request' && always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHARD_RESULT: ${{ needs.macos-shards.result }}
+        run: test "$SHARD_RESULT" = success
 
   lint:
     name: ruff
@@ -69,6 +146,18 @@ jobs:
       # the pull request.
       - name: Run ruff
         run: uv run --frozen ruff check --output-format github
+
+      # The name records which merge commit this PR run tested; a later push
+      # to main reads it in scripts/pr_coverage.py.
+      - name: Record tested merge commit
+        if: github.event_name == 'pull_request'
+        run: git rev-parse HEAD HEAD^{tree} HEAD^@ > tested-merge.txt
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-merge-${{ github.sha }}
+          path: tested-merge.txt
+          overwrite: true
 
       - name: Reject owner leak baseline growth
         env:
@@ -102,34 +191,25 @@ jobs:
           enable-cache: false
       - name: Run Gamma browser-client protocol tests
         run: uv run --frozen pytest -q tests/test_server_gamma.py
-
-  fresh-old-home:
-    name: fresh zeta on old home (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.7"
-          enable-cache: false
+      # Once per push: the browser job also runs the old-home and stored-format
+      # checks. It already has the uv environment those checks need and ends far
+      # sooner than any pytest shard, so they add no PR wall time. The runner's
+      # Python is 3.12.
       - name: Start installed zeta on empty, login-only, and old homes
+        id: fresh-old-home
+        if: ${{ !cancelled() }}
         run: python scripts/smoke_old_home.py
       - name: Compare stored-format predecessor
+        id: storage-format
+        if: ${{ !cancelled() && steps.fresh-old-home.outcome == 'success' }}
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
       - name: Archive stored-format selection and probes
+        if: ${{ !cancelled() && steps.storage-format.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: storage-format-${{ matrix.os }}-${{ github.sha }}
+          name: storage-format-ubuntu-latest-${{ github.sha }}
           path: |
             storage-format-artifacts/storage-format-predecessor-sha
             storage-format-artifacts/storage-format-predecessor.json

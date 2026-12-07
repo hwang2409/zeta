@@ -167,7 +167,7 @@ def _production_spawn_owner(
     ready: Any,
     release: Any,
 ) -> None:
-    from zeta.tools._shared.tool_spawn import create_tool_subprocess_shell
+    from zeta.core.process.shell import create_tool_subprocess_shell
 
     script = (
         "import os, signal; "
@@ -854,7 +854,9 @@ def test_format_socket_and_execution_lock_order_across_processes(
         _join(contender)
         assert contender.exitcode == 0
 
-        socket_path = tmp_path / "serve.sock"
+        run_dir = tmp_path / "run"
+        run_dir.mkdir(mode=0o700)
+        socket_path = run_dir / "serve.sock"
         socket_lock_fd = os.open(
             f"{socket_path}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600
         )

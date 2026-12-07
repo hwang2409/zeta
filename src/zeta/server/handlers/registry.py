@@ -15,6 +15,7 @@ from ..protocol import (
     Access,
     ApprovalDecision,
     ErrorDescriptor,
+    EventDescriptor,
     MethodDescriptor,
     ProtocolError,
     feature_error,
@@ -31,6 +32,7 @@ from . import (
     settings,
     validation,
 )
+from .resources import interaction
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -75,12 +77,17 @@ class Resolve(Enum):
     OWNED = auto()  # after version and feature checks
     OBSERVER_VIEW = auto()  # owned, except for an observer in multi mode
     SELECTED = auto()  # once, at the handler's validated session_id
+    INTERACTION_JOIN = auto()  # exact target and replay reserved together
     NONE = auto()  # global or sessionless: the handler gets None
 
 
 _O, _S, _N, _F = Resolve.OWNED, Resolve.SELECTED, Resolve.NONE, Resolve.OWNED_FIRST
 _V = Resolve.OBSERVER_VIEW
 _M = MethodDescriptor
+INTERACTION_METHODS = frozenset({
+    _M.SEND, _M.SEND_IMAGES, _M.STEER, _M.CLEAR_STEERING, _M.ABORT, _M.APPROVE, _M.DENY,
+    _M.SET_SETTINGS, _M.SESSION_SETTINGS, _M.STATUS,
+})
 RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LIST_SESSIONS: _N,
     _M.NEW_SESSION: _O,
@@ -97,6 +104,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.SESSION_TREE: _S,
     _M.SESSION_HISTORY: _S,
     _M.SESSION_HISTORY_AND_SUBSCRIBE: _S,
+    (interaction.FEATURE, interaction.JOIN): Resolve.INTERACTION_JOIN,
     _M.CHILD_RUN_HISTORY: _S,
     _M.CHILD_RUN_EVENTS: _S,
     _M.CONTENT_READ: _V,
@@ -190,6 +198,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_management_v1", "mcp_auth_status"): _N,
     ("mcp_management_v1", "mcp_auth_cancel"): _O,
     ("mcp_management_v1", "mcp_auth_logout"): _O,
+    ("process_status_v1", "process_status"): _N,
+
     # project_init_v1
     ("project_init_v1", "project_init"): _O,
     # project_writes_v1
@@ -206,14 +216,21 @@ def _policy_key(descriptor: MethodDescriptor | ResourceDescriptor) -> MethodDesc
     return descriptor
 
 
-if RESOLVE.keys() != {_policy_key(item) for item in (*MethodDescriptor, *RESOURCE_METHODS)} or any(
-    (RESOLVE[_policy_key(item)] is Resolve.OWNED_FIRST) != (item.access is Access.SESSION_MUTATION)
-    or (
-        item.access in {Access.DELIVERY, Access.CONTROLLER_WRITE}
-        and RESOLVE[_policy_key(item)] is not Resolve.OWNED
+def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, policy: Resolve) -> bool:
+    if _policy_key(descriptor) == (interaction.FEATURE, interaction.JOIN):
+        return descriptor.access is Access.CONTROLLER_WRITE and policy is Resolve.INTERACTION_JOIN
+    access = descriptor.access
+    return (
+        policy is not Resolve.INTERACTION_JOIN
+        and (policy is Resolve.OWNED_FIRST) == (access is Access.SESSION_MUTATION)
+        and (access not in {Access.DELIVERY, Access.CONTROLLER_WRITE} or policy is Resolve.OWNED)
+        and (access is not Access.READ or policy is not Resolve.OWNED)
+        and (access is Access.READ or policy is not Resolve.OBSERVER_VIEW)
     )
-    or (item.access is Access.READ and RESOLVE[_policy_key(item)] is Resolve.OWNED)
-    or (item.access is not Access.READ and RESOLVE[_policy_key(item)] is Resolve.OBSERVER_VIEW)
+
+
+if RESOLVE.keys() != {_policy_key(item) for item in (*MethodDescriptor, *RESOURCE_METHODS)} or any(
+    not _valid_resolve_policy(item, RESOLVE[_policy_key(item)])
     for item in (*MethodDescriptor, *RESOURCE_METHODS)
 ):
     raise RuntimeError("serve method resolve policies are not exhaustive")
@@ -277,7 +294,7 @@ async def abort(client, request_id, params, controller):
     if controller.runtime.opened is None:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session")
     return await controller.control.abort(
-        abort_scope.parse_abort_scope(params, client.features)
+        abort_scope.parse_abort_scope(params, client.features), use=controller
     )
 
 
@@ -295,6 +312,8 @@ async def status(client, request_id, params, controller):
         if runtime.opened is None:
             snapshot.pop("project_context_health", None)
     else:
+        if controller.interaction_is_current is not None or "session_id" in params:
+            validation.active(runtime, params)
         snapshot = await lifecycle.status(
             client,
             include_connection_setup_counts=(
@@ -354,19 +373,16 @@ async def child_run_events(client, request_id, params, controller):
     with client.server.controllers.selected(client, params["session_id"]) as selected:
         if selected.runtime.session_id != params["session_id"]:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-        try:
-            await connections.begin_replay_join(
-                client, ReplayScopeId.child(params["run_id"]), selected
-            )
+        connections.invalidate_replay_connection(client, reason="rejoined")
+        pending = connections.begin_replay_join(client, ReplayScopeId.child(params["run_id"]), selected)
+        with connections.guard_replay_join(pending):
+            pending.status = await lifecycle.live_status_baseline(client, selected)
             history, frontier_seq, row = await connections.read_child_run_events(
                 client, params, selected
             )
-            result = connections.finish_replay_join(client, history, frontier_seq, None)
+            result = connections.finish_replay_join(pending, history, frontier_seq, None)
             current = connections.child_runs.current(params["run_id"])
             return {**result, "child": current[0] if current is not None else row, "revision": current[1] if current is not None else 0}
-        except BaseException:
-            connections.invalidate_replay_connection(client, reason="rejoined")
-            raise
 
 
 async def _mutable_store(controller, params):
@@ -408,11 +424,32 @@ async def session_settings(client, request_id, params, controller):
 
 async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
-    model = validation.required_string(params, "model")
-    mode = validation.required_string(params, "approval_mode")
+    authorize_commit = controller.interaction_is_current
+    participant = authorize_commit is not None
+    if participant:
+        if params.keys() - {"session_id", "approval_mode"}:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        model = None
+        mode = validation.required_string(params, "approval_mode")
+    else:
+        model = validation.required_string(params, "model")
+        mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
-    await model_selection.apply_rpc(runtime, model, mode)
-    return settings.settings(runtime, telemetry=settings.telemetry(client))
+    if participant:
+        if mode == "deny":
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set ask or allow")
+        if mode == "allow" and runtime.enforce_approvals:
+            error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
+            raise ProtocolError(error, error.meaning)
+    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    applied = settings.settings(runtime, include_relay_authority=False)
+    if changed:
+        client.server.publish_session_event(
+            controller.control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+        )
+    telemetry = settings.telemetry(client)
+    return applied if telemetry is None else {**applied, "telemetry": telemetry}
 
 
 async def set_compaction(client, request_id, params, controller):
@@ -758,9 +795,14 @@ async def dispatch(
     ):
         with client.server.controllers.observer_view(client) as controller:
             return await handler(client, request_id, params, controller)
-    if policy in {Resolve.NONE, Resolve.SELECTED}:
+    if policy in {Resolve.NONE, Resolve.SELECTED, Resolve.INTERACTION_JOIN}:
         return await handler(client, request_id, params, None)
-    with client.server.controllers.owned(client) as controller:
+    controllers = client.server.controllers
+    if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
+        controllers.require_no_interaction(client)
+    use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
+
+    async def invoke(controller: SessionUse) -> object:
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()
@@ -772,6 +814,12 @@ async def dispatch(
             with controller.control.hold_wake_start():
                 return await handler(client, request_id, params, controller)
         return await handler(client, request_id, params, controller)
+
+    if use is not None:
+        with use as controller:
+            return await invoke(controller)
+    with client.server.controllers.owned(client) as controller:
+        return await invoke(controller)
 
 
 def _require_negotiated(client: object, descriptor: MethodDescriptor | ResourceDescriptor) -> None:

@@ -22,6 +22,10 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.providers.completion as completion_module
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import (
+    seed_completion,
+    seed_completion_once,
+)
 from tests.support.owned import await_or_fail
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
@@ -442,7 +446,7 @@ class _BlockingNotificationBackend(CompletionBackend):
 
 def _notification_app(tmp_path: Path, backend: CompletionBackend) -> TUIApp:
     store = ConversationStore(tmp_path / "sessions")
-    store.append_agent_notification(
+    seed_completion(store,
         "child-1",
         child_session_path="/tmp/child-1",
         description="child",
@@ -742,7 +746,7 @@ async def test_new_wake_after_permanent_failure_dispatches_normally(
     # test-contract: seam notification wake has no public completion future
     app._submissions.wake()
     await _await(stopped)
-    app.loop.store.append_agent_notification(
+    seed_completion(app.loop.store,
         "child-2",
         child_session_path="/tmp/child-2",
         description="child",
@@ -794,6 +798,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         await captured.get()
     entries = resident_entries(app.loop.store)
     assert [entry.type for entry in entries].count("notification_ack") == 0
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 1
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1
@@ -811,6 +819,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
     assert len(backend.calls) == 2
     assert timers[1][0] == 2.0
     assert app.console.file.getvalue().count("provider stopped") == 1
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 2
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1
@@ -824,6 +836,10 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         await provider_task
     # test-contract: seam provider call count proves the successful retry dispatched once
     assert len(backend.calls) == 3
+    assert sum(
+        entry.type == "warning" and entry.data.get("kind") == "wake_start"
+        for entry in resident_entries(app.loop.store)
+    ) == 3
     assert (
         sum(message.role is MessageRole.SYSTEM for message in branch_messages(app.loop.store))
         == 1
@@ -840,7 +856,7 @@ async def test_failed_notification_turn_after_persistence_retries_from_history(
         "notification_ack"
     ) == 1
 
-    app.loop.store.append_agent_notification(
+    seed_completion(app.loop.store,
         "child-2",
         child_session_path="/tmp/child-2",
         description="child",
@@ -1662,8 +1678,8 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue(
     await app._handle_prompt_value(oversized)
     assert app.loop.has_pending_steering
     captured = store.pending_client_steering()
-    assert captured is not None
-    steering_tokens = assembler.estimate_messages(captured.messages)
+    assert captured
+    steering_tokens = assembler.estimate_messages(captured)
     await app.loop.step_delivery.produce(
         pending_delivery_module.PromptInput(
             "agent-send-waits", MessageOrigin.AGENT_SEND, None
@@ -1710,7 +1726,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:1:1",
         child_session_path="/child/one/conversation.jsonl",
         description="first",
@@ -1730,10 +1746,10 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     flow = pending_delivery_module.StepDeliveryFlow(store, context_assembler=assembler)
 
     prepared = await flow.prepare_request(
-        "after_tools", await assembler.assemble(), store.pending_client_steering()
+        "after_tools", await assembler.assemble()
     )
     retry = await flow.prepare_request(
-        "retry", prepared.messages, store.pending_client_steering()
+        "retry", prepared.messages
     )
     assert retry.notification_ids == prepared.notification_ids
     assert retry.prompt_id == prepared.prompt_id
@@ -1747,7 +1763,7 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
         assembler.estimate_messages(retry.messages) <= assembler.estimator_token_budget
     )
 
-    store.append_agent_notification_if_absent(
+    seed_completion_once(store,
         "root:2:1",
         child_session_path="/child/two/conversation.jsonl",
         description="second",
@@ -1757,7 +1773,6 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     publications = await flow.acknowledge_active()
 
     assert prepared.prompt_id == prompt.id
-    assert prepared.steering is not None
     assert len(prepared.notification_ids) == 1
     assert publications.delivered_prompt is not None
     assert publications.delivered_prompt.id == prompt.id

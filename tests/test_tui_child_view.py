@@ -36,6 +36,7 @@ from zeta.core.approval import ApprovalPolicy
 from zeta.core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from zeta.core.commands.custom_commands import CustomCommand
 from zeta.core.hooks import HookManager
+from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import StaleHistorySnapshot
 from zeta.protocol.types import (
@@ -54,6 +55,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui import theme
+from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import RuntimeResult
 
@@ -380,6 +382,41 @@ async def test_running_child_streams_text_in_real_tui(
             await await_or_fail(task, what="live child TUI shutdown")
 
 
+@pytest.mark.parametrize(
+    ("instance_id", "recorded_tail", "registered"),
+    [
+        (":1", "agents/2", True),
+        (None, "agents/1", True),
+        (None, "agents/../agents/1", False),
+        (None, "other/1", False),
+        ("wrong:1", "agents/1", False),
+    ],
+    ids=("run-id", "marker-only", "escape", "wrong-directory", "wrong-root"),
+)
+def test_tui_renders_relocated_child_registration(
+    tmp_path: Path, instance_id: str | None, recorded_tail: str, registered: bool,
+) -> None:
+    original = tmp_path / "original"
+    opened = SessionManager(original).create(provider="codex", model="offline", cwd=tmp_path)
+    with opened.store as root:
+        session_id = root.session_id
+        call = ToolCall("call", "agent", {"prompt": "work", "description": "registered child"})
+        if instance_id == ":1":
+            instance_id = f"{session_id}:1"
+        with ConversationStore(root.session_dir / "agents", session_id="1"):
+            # Registration is visible in the picker before the first lifecycle write.
+            root.register_agent_child(
+                call, child_session_path=str(root.session_dir / recorded_tail), description="registered child",
+                agent_type="general", background=True, child_instance_id=instance_id,
+            )
+    home = original.rename(tmp_path / "relocated")
+    with SessionManager(home).open(session_id).store as store:
+        content = AgentNavigation(store).list_control.create_content(120, 42)
+        rows = ["".join(fragment[1] for fragment in content.get_line(i)) for i in range(content.line_count)]
+        label = "registered child · general" if registered else "child 1 · child"
+        assert any(f"{label} · running" in row for row in rows), rows
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("producer", [
     "hook", "retry", "account", "notification", "thought", "failure",
@@ -404,7 +441,7 @@ async def _run_root_paint_case(
     with ConversationStore(home / "sessions", session_id="root") as store:
         with ConversationStore(store.session_dir / "agents", session_id="1") as child:
             child.start_agent_lifecycle(
-                handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+                model="offline", handle="root:1", started_at="2026-01-01T00:00:00+00:00",
                 depth=1, agent_type="worker", description="worker 1",
             )
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
@@ -706,7 +743,7 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
         for depth, child_id in enumerate(("1", "2"), start=1):
             with ConversationStore(parent / "agents", session_id=child_id) as child:
                 child.start_agent_lifecycle(
-                    handle=f"{parent.name}:{child_id}", started_at="2026-01-01T00:00:00+00:00",
+                    model="offline", handle=f"{parent.name}:{child_id}", started_at="2026-01-01T00:00:00+00:00",
                     depth=depth, agent_type="worker", description=f"worker {child_id}",
                 )
                 child.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"child {child_id}")]))
@@ -1487,14 +1524,19 @@ async def _top_rows_after(app: TUIApp) -> tuple[str, ...]:
     bool(os.environ.get("CI")) and sys.version_info < (3, 14),
     reason="real-TUI sweep runs once in the Python 3.14 PR job",
 )
+@pytest.mark.parametrize("part", ["reentry", "pages"])
 @pytest.mark.asyncio
 async def test_child_keeps_every_top_row_across_park_and_reentry(
-    child_view_fixture: ChildViewHome,
+    child_view_fixture: ChildViewHome, part: str
 ) -> None:
     """ux r5 M7: for every top row from the last row before the tail up past a
     page boundary, and at the top of history, the parked anchor brings back the
     same rows: through show_pages with the source open at every row, and through
-    the real re-entry transition at every 25th row."""
+    the real re-entry transition at every 25th row.
+
+    The two parts divide these checks between two apps, so CI can run them on
+    two workers: ``reentry`` runs every real re-entry and the top of history,
+    ``pages`` runs the show_pages check at every row of the sweep."""
 
     from zeta.tui.agent_card import _anchored_pages
 
@@ -1553,50 +1595,62 @@ async def test_child_keeps_every_top_row_across_park_and_reentry(
                 if after != before:
                     misses.append(f"{where}: before={before!r} after={after!r}")
 
-            async def sweep(*, transition: bool) -> None:
+            async def sweep(*, transition: bool) -> tuple[int, int]:
+                """Return the rows scrolled inside the newest page and past its start."""
+
                 control.bottom()
                 await _top_rows_after(app)
                 newest_page_start = pager.pages[-1].units[0].entry_id
-                past_boundary = 0
+                in_newest_page = past_boundary = 0
                 for step in range(3_000):
                     control.scroll(-1)
                     if not transition or step % 25 == 0:
                         await check(f"line {step + 1} above the tail", transition=transition)
                         if misses:
-                            return
+                            return in_newest_page, past_boundary
                     anchor = control.transcript.durable_scroll_anchor
-                    # Fixture ids sort by seq: go one screen past the newest page.
+                    # Fixture ids sort by seq: go one screen past the newest page. The
+                    # page is the one this part's own entry loaded (941 rows here); the
+                    # unsplit test read the pages its last re-entry left (983 rows).
                     if anchor is not None and anchor[0] < newest_page_start:
                         past_boundary += 1
                         if past_boundary == 40:
-                            return
+                            return in_newest_page, past_boundary
+                    else:
+                        in_newest_page += 1
                 raise AssertionError("child-sweep: the sweep never crossed a page boundary")
 
-            # Every 25th row through the real re-entry transition, then every row
-            # through the page load and paint that the transition ends with.
-            await sweep(transition=True)
-            assert not misses, (
-                f"child-sweep (transition): {len(misses)} of {rows_checked} top rows "
-                "moved:\n- " + "\n- ".join(misses[:8])
-            )
-            await sweep(transition=False)
+            if part == "pages":
+                # Every row through the page load and paint that the transition ends with.
+                in_newest_page, past_boundary = await sweep(transition=False)
+                assert misses or (in_newest_page > 0 and past_boundary >= 40), (
+                    f"child-sweep (pages): checked {in_newest_page} rows in the newest page "
+                    f"and {past_boundary} past its start; expected both sides of it"
+                )
+            else:
+                # Every 25th row through the real re-entry transition.
+                await sweep(transition=True)
+                assert not misses, (
+                    f"child-sweep (transition): {len(misses)} of {rows_checked} top rows "
+                    "moved:\n- " + "\n- ".join(misses[:8])
+                )
 
-            for _load in range(400):
-                if not pager.can_load_older:
-                    break
-                oldest = pager.pages[0].units[0].entry_id
+                for _load in range(400):
+                    if not pager.can_load_older:
+                        break
+                    oldest = pager.pages[0].units[0].entry_id
+                    control.top()
+                    await _top_rows_after(app)
+                    # test-contract: latency the edge load runs on the history worker
+                    await asyncio.sleep(0.05)
+                    await navigation.wait_for_publication()
+                    if pager.pages[0].units[0].entry_id == oldest:
+                        control.scroll(-1)
+                assert not pager.can_load_older, "child-sweep: never reached the top of history"
                 control.top()
-                await _top_rows_after(app)
-                # test-contract: latency the edge load runs on the history worker
-                await asyncio.sleep(0.05)
-                await navigation.wait_for_publication()
-                if pager.pages[0].units[0].entry_id == oldest:
-                    control.scroll(-1)
-            assert not pager.can_load_older, "child-sweep: never reached the top of history"
-            control.top()
-            for step in range(4):
-                await check(f"line {step + 1} of history", transition=step == 0)
-                control.scroll(1)
+                for step in range(4):
+                    await check(f"line {step + 1} of history", transition=step == 0)
+                    control.scroll(1)
         finally:
             app.request_exit()
             await await_or_fail(run_task, what="real child-view TUI shutdown")

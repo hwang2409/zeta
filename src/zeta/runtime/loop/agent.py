@@ -88,7 +88,7 @@ from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
-from ...tools.agent import agent_model_parameter
+from ...tools.agent import AgentModelPolicy, agent_model_policy
 from ...tools.registry import (
     ToolExecutionContext,
     ToolOrigin,
@@ -128,6 +128,7 @@ from .plan_mode_runtime import PlanModeRuntimeMixin
 from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
+from .relay import RelayMixin
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
@@ -143,6 +144,7 @@ class AgentLoop(
     StoreWriteMixin,
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
+    RelayMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
 ):
@@ -245,6 +247,7 @@ class AgentLoop(
         self._children_recovered = False
         self._closed = False
         self._turn_active = False
+        self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
@@ -354,9 +357,10 @@ class AgentLoop(
             if record.running
         )
         return self._background_owner.active_descriptions + process_work
-    def allowed_child_models(self) -> tuple[str, ...] | None:
-        return self.tool_registry.agent_catalog.allowed_model_names(
-            self.configured_model, getattr(self.backend, "model", None),
+    def child_model_policy(self) -> AgentModelPolicy:
+        return agent_model_policy(
+            self.tool_registry.agent_catalog, configured_model=self.configured_model,
+            inherited_model=getattr(self.backend, "model", None),
         )
 
     def _active_tool_schemas(self) -> list[ToolSchema]:
@@ -377,13 +381,9 @@ class AgentLoop(
             for schema in schemas:
                 if schema["name"] != "agent":
                     continue
-                properties = schema.get("parameters", {}).get("properties", {})
-                if "model" in properties:
-                    allowed = self.allowed_child_models()
-                    model = agent_model_parameter(allowed)
-                    if allowed:
-                        model["enum"] = list(allowed)
-                    properties["model"] = model
+                policy = self.child_model_policy()
+                schema["description"] = policy.provider_description
+                schema["parameters"] = policy.provider_parameters
                 break
         return canonical_tool_schemas(schemas)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
@@ -444,6 +444,8 @@ class AgentLoop(
     ) -> None:
         """Set the sink for progress from children that outlive their turn."""
         self._background_event_sink = sink
+        if self.agent_depth == 0:
+            self._background_owner.storage_failure_sink = sink
 
     @property
     def background_children_running(self) -> bool:
@@ -523,6 +525,8 @@ class AgentLoop(
                 if pending:
                     for task in pending:
                         task.cancel()
+                    if (error := self._background_owner.first_storage_failure) is not None:
+                        raise error
                     raise RuntimeError("shutdown delivery admission timed out")
                 for task in done:
                     task.result()
@@ -553,6 +557,7 @@ class AgentLoop(
         if self.agent_depth == 0:
             self._background_owner.set_wake_callback(None)
         try:
+            await self._close_relay()
             await self._drain_transcript_refreshes()
             if cancel_background and self.agent_depth == 0:
                 self.tool_registry.background_tasks.begin_shutdown(
@@ -632,6 +637,7 @@ class AgentLoop(
         if self.memory_reconciler is not None:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
+        await self._activate_relay()
         # Render now; MCP-dependent operations await the background connection.
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
@@ -706,6 +712,7 @@ class AgentLoop(
                 abort_signal=abort_signal,
                 _scope_signal=abort_signal,
                 _host_environment=host_environment,
+                _stream_sink=event_sink,
                 _lifecycle_sink=lifecycle,
                 _lifecycle_payload_sink=lifecycle,
                 _retain_approval_origin=True,
@@ -770,6 +777,7 @@ class AgentLoop(
         user_text: str,
         *,
         origin: MessageOrigin,
+        inbox_delivery: set[str],
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
@@ -782,6 +790,7 @@ class AgentLoop(
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         step_delivery = await self._ensure_step_delivery()
+        cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
         if not reload_child_profile:
@@ -853,6 +862,7 @@ class AgentLoop(
             return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
+        wake_start = None
         redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
         self._turn_provider_retry_records = []
@@ -900,8 +910,16 @@ class AgentLoop(
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")
             if new_request:
+                if turn_number == 1 and cause:
+                    wake_start = await self.store.append_wake_start_async(cause)
                 yield StreamEvent(
-                    StreamEventType.TURN_START, data={"turn": turn_number}
+                    StreamEventType.TURN_START,
+                    data={
+                        "turn": turn_number,
+                        "cause": cause or None,
+                        **({"turn_id": wake_start.id} if wake_start is not None else {}),
+                    },
+                    row_seq=wake_start.seq if turn_number == 1 and wake_start is not None else None,
                 )
             turn_abort_signal = abort_signal or self.tool_registry.abort_signal
             partial_blocks: list[ContentBlock] = []
@@ -989,7 +1007,6 @@ class AgentLoop(
                         # a tool result can announce new tools; give that refresh its capped wait
                         await self._wait_for_pending_mcp_refreshes()
                         active_tools = self._active_tool_schemas()
-                        steering = self.store.pending_client_steering()
                         notification_context = system_message if notification_turn else None
                         self._set_pre_dispatch_step("admitting request")
                         if owner is not None:
@@ -998,7 +1015,7 @@ class AgentLoop(
                             "request admission", "admitting request",
                             partial(
                                 step_delivery.prepare_request,
-                                "after_tools", context_messages, steering, active_tools,
+                                "after_tools" if new_request else "retry", context_messages, active_tools,
                                 notification_context=notification_context,
                             ),
                         )
@@ -1007,7 +1024,6 @@ class AgentLoop(
                         )
                         self._delivery_wake_pending = False
                         context_messages = list(prepared_delivery.messages)
-                        steering = prepared_delivery.steering
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
@@ -1072,8 +1088,7 @@ class AgentLoop(
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
                     provider_stream = observed_completion(
                         completion,
-                        self.store,
-                        steering,
+                        step_delivery.publish_active_steering,
                     )
                     async for event in provider_stream:
                         if event.type in {
@@ -1207,7 +1222,7 @@ class AgentLoop(
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
                     async for publication in self._accepted_delivery_events(
-                        step_delivery
+                        step_delivery, inbox_delivery,
                     ):
                         yield publication
                 if self._can_recover_provider(owner, provider_retry_budget):
@@ -1257,7 +1272,7 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery):
+                async for publication in self._accepted_delivery_events(step_delivery, inbox_delivery):
                     yield publication
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()
@@ -1301,16 +1316,21 @@ class AgentLoop(
                 await self.tool_registry.prepare_tool_calls(assistant_message)
             )
             approval_requests: list[ApprovalAuditRequest] = []
-            for tool_call in calls:
-                if tool_call.id in preparation_errors or not self.plan_mode_allows(tool_call):
-                    continue
-                request = await self.tool_registry.prepare_approval(tool_call)
-                if request is not None:
-                    approval_requests.append(request.audit_record())
-            await self._append_turn_message_with_approvals(
-                durable_message(assistant_message),
-                approval_requests,
-            )
+            try:
+                for tool_call in calls:
+                    if tool_call.id in preparation_errors or not self.plan_mode_allows(tool_call):
+                        continue
+                    request = await self.tool_registry.prepare_approval(tool_call)
+                    if request is not None:
+                        approval_requests.append(request.audit_record())
+                await self._append_turn_message_with_approvals(
+                    durable_message(assistant_message),
+                    approval_requests,
+                )
+            except BaseException:
+                for tool_call in calls:
+                    self.tool_registry.discard_prepared_approval(tool_call.id)
+                raise
             completion.commit()
             provider_retry_budget = None
             provider_budget_prompt_id = None

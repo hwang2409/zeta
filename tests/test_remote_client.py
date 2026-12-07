@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
+import queue
 import re
+import signal
+import sys
 import threading
+from asyncio import unix_events
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,10 +35,16 @@ from zeta.protocol.types import (
     ToolUseContent,
     with_message_origin,
 )
+from zeta.remote import transport as transport_module
 from zeta.remote.client import RemoteSessionClient
 from zeta.remote.discovery import split_target, validate_host
 from zeta.remote.transport import RemoteTransport, TransportItem, remote_bridge_command
-from zeta.remote.wire import BoundedLineDecoder, RemoteWireError, decode_line
+from zeta.remote.wire import (
+    SERVER_CLOSED,
+    BoundedLineDecoder,
+    RemoteWireError,
+    decode_line,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.server import event_contract
 from zeta.server.handlers.history import replay_history
@@ -159,12 +170,36 @@ async def test_every_server_event_frame_decodes_or_is_ignored_never_fatal() -> N
             events.append(event)
     finally:
         await client.detach()
-    assert event == "disconnected", f"a real server frame ended the remote view: {event}"
+    # the server_closing frame names why the link ends; no frame is fatal
+    assert event == SERVER_CLOSED, f"a real server frame ended the remote view: {event}"
     deltas = [item.delta for item in events if item.type is StreamEventType.TOOL_EXECUTION_UPDATE]
     assert deltas == ["chunk"], "tool_output.output must reach the view as the tool delta"
     assert {StreamEventType.TOOL_EXECUTION_START, StreamEventType.TOOL_EXECUTION_END, StreamEventType.MESSAGE_END} <= {
         item.type for item in events
     }
+
+
+@pytest.mark.asyncio
+async def test_fatal_frame_closes_transport_before_consumer_drains() -> None:
+    frame = bytes(FrameCodec().notification(EventDescriptor.ASSISTANT_DELTA, "abc123", delta="hi"))
+    transport = _scripted_transport([frame * 256 + b"not json\n"], exit_after=False)
+    closed = asyncio.Event()
+
+    class ClosingTransport(transport):
+        async def close_async(self) -> None:
+            closed.set()
+
+    client = RemoteSessionClient(Path("/tmp/remote-test"), transport_factory=ClosingTransport)
+    await client.attach("home", "abc123")
+    try:
+        # Let the scheduled transport callbacks and consumer run without reading an event.
+        await asyncio.sleep(0)
+        assert closed.is_set(), "a full consumer queue blocked transport close"
+        while not isinstance(event := await asyncio.wait_for(client.next_event(), 10), str):
+            pass
+        assert event == "fatal: invalid remote frame"
+    finally:
+        await client.detach()
 
 
 @pytest.mark.asyncio
@@ -242,6 +277,22 @@ def _remote_app(tmp_path: Path, transport) -> RemoteViewMixin:
     return app
 
 
+@pytest.mark.asyncio
+async def test_remote_transcript_renders_session_settings_change(tmp_path: Path) -> None:
+    frame = (
+        b'{"jsonrpc":"2.0","method":"event","params":{"event":"session_settings_changed",'
+        b'"session_id":"abc123","data":{"model":"gpt-5.6-luna","approval_mode":"allow"}}}\n'
+    )
+    app = _remote_app(tmp_path, _scripted_transport([frame]))
+    try:
+        assert await app.slash_remote("home:abc123") == ""
+        state = app._remote_view
+        await asyncio.wait_for(app._remote_event_task, 10)
+        assert "session settings changed · approval mode: allow" in state.transcript.render(120)
+    finally:
+        await app.slash_detach("")
+
+
 def _fake_ssh(tmp_path: Path) -> str:
     """An ssh that lists one session on host "good" and fails like a missing key on any other host."""
     fake = tmp_path / "ssh"
@@ -258,6 +309,137 @@ def _fake_ssh(tmp_path: Path) -> str:
 
 
 @pytest.mark.asyncio
+async def test_remote_exit_joins_transport_without_explicit_close(tmp_path: Path) -> None:
+    loop = asyncio.get_running_loop()
+    exited: asyncio.Future[bytes] = loop.create_future()
+
+    def publish(item: TransportItem) -> None:
+        if item.stream == "exit":
+            loop.call_soon_threadsafe(exited.set_result, item.data)
+
+    transport = RemoteTransport("bad", ssh=_fake_ssh(tmp_path), callback=publish)
+    transport.start("list")
+    thread = transport._thread
+    assert thread is not None
+    try:
+        assert await asyncio.wait_for(exited, 10) == b"255"
+        await asyncio.wait_for(asyncio.to_thread(thread.join, 1), 10)
+        assert not thread.is_alive(), "transport thread survived publication of SSH exit"
+    finally:
+        await asyncio.wait_for(transport.close_async(), 10)
+
+
+@pytest.mark.asyncio
+async def test_remote_close_signals_before_reap_and_joins_when_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "trap '' TERM\n"
+        "while IFS= read -r line; do printf '%s %s\\n' \"$$\" \"$line\"; done\n"
+    )
+    fake.chmod(0o755)
+    loop = asyncio.get_running_loop()
+    stdout = asyncio.StreamReader()
+
+    def publish(item: TransportItem) -> None:
+        if item.stream == "stdout":
+            loop.call_soon_threadsafe(stdout.feed_data, item.data)
+
+    events: list[tuple[int, str | signal.Signals]] = []
+    real_killpg, real_waitpid = os.killpg, os.waitpid
+    real_observe = transport_module.observe_child_exit
+
+    def killpg(pgid: int, sig: signal.Signals) -> None:
+        events.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    def observe(pid: int) -> None:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        real_observe(pid)
+        events.append((pid, "observed"))
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        result = real_waitpid(pid, flags)
+        events.append((pid, "reaped"))
+        return result
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    # test-contract: seam record when the shared observer returns, before the transport reaps.
+    monkeypatch.setattr(transport_module, "observe_child_exit", observe)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    transport = RemoteTransport("good", ssh=str(fake), max_queue=1, callback=publish)
+    transport.send(b"before start\n")
+    with pytest.raises(queue.Full):
+        transport.send(b"overflow\n")
+    transport.start("attach")
+    thread = transport._thread
+    assert thread is not None
+    try:
+        pid_bytes, _, first = (await asyncio.wait_for(stdout.readline(), 10)).partition(b" ")
+        assert first == b"before start\n"
+        transport.send(b"after start\n")
+        assert await asyncio.wait_for(stdout.readline(), 10) == pid_bytes + b" after start\n"
+        closing = asyncio.create_task(transport.close_async())
+        loop.call_soon(closing.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, 10)
+        assert not thread.is_alive(), "close propagated cancellation before joining the transport"
+        pid = int(pid_bytes)
+        assert events == [(pid, signal.SIGTERM), (pid, signal.SIGKILL), (pid, "observed"), (pid, "reaped")]
+    finally:
+        await asyncio.wait_for(transport.close_async(), 10)
+
+
+@pytest.mark.parametrize("operation", ["discover", "attach"])
+@pytest.mark.asyncio
+async def test_remote_observer_failure_is_reported_after_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text("#!/bin/sh\nexec cat >/dev/null\n")
+    fake.chmod(0o755)
+    pids: list[int] = []
+    reaps: list[tuple[int, int]] = []
+    real_waitpid = os.waitpid
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        result = real_waitpid(pid, flags)
+        if result[0] == pid:
+            reaps.append(result)
+        return result
+
+    def fail_observation(pid: int) -> None:
+        pids.append(pid)
+        raise OSError(errno.EMFILE, "test observer exhausted file descriptors")
+
+    # test-contract: seam fail the shared observer after the real SSH child is spawned.
+    monkeypatch.setattr(transport_module, "observe_child_exit", fail_observation)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    client = RemoteSessionClient(tmp_path, ssh=str(fake))
+    try:
+        reason = "ssh exit observation failed:.*test observer exhausted file descriptors"
+        if operation == "discover":
+            with pytest.raises(RemoteWireError, match=reason):
+                await asyncio.wait_for(client.discover(("good",)), 10)
+        else:
+            await client.attach("good", "abc123")
+            event = await asyncio.wait_for(client.next_event(), 10)
+            assert isinstance(event, str) and re.search(reason, event) and event.startswith("fatal: "), event
+        (pid,) = pids
+        ((reaped_pid, status),) = reaps
+        assert reaped_pid == pid and os.WIFSIGNALED(status), reaps
+        with pytest.raises(ChildProcessError):
+            real_waitpid(pid, os.WNOHANG)
+    finally:
+        await asyncio.wait_for(client.detach(), 10)
+
+
+@pytest.mark.asyncio
 async def test_ssh_failure_is_reported_not_shown_as_no_sessions(tmp_path: Path) -> None:
     client = RemoteSessionClient(tmp_path, ssh=_fake_ssh(tmp_path))
     with pytest.raises(RemoteWireError, match=r"^ssh to laptop failed: Permission denied \(publickey\)\.$"):
@@ -268,40 +450,60 @@ async def test_ssh_failure_is_reported_not_shown_as_no_sessions(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_ssh_exit_is_reported_when_pipes_close_before_the_reap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # forced order: ssh closes its pipes and exits, but asyncio has not reaped it yet when the
-    # transport signals its group. darwin refuses killpg on an unreaped group (EPERM).
-    signalled = threading.Event()
-    real_killpg = os.killpg
+async def test_remote_close_never_signals_a_reaped_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, select\n"
+        "if os.fork() == 0:\n"
+        "    select.select([0], [], [], 15)  # hold both output pipes until stdin closes\n"
+        "os._exit(0)\n"
+    )
+    fake.chmod(0o755)
+    loop = asyncio.get_running_loop()
+    reaped: asyncio.Future[int] = loop.create_future()
+    release_publication = threading.Event()
+    real_waitpid = os.waitpid
+    signals: list[tuple[int, int]] = []
+
+    def waitpid(pid: int, flags: int) -> tuple[int, int]:
+        result = real_waitpid(pid, flags)
+        if result[0] == pid:
+            loop.call_soon_threadsafe(reaped.set_result, pid)
+        return result
+
+    class ReapingWatcherOS:
+        # Select asyncio's threaded reaping path even on Python with WNOWAIT and
+        # Linux with pidfds. Hold the watcher after real reap but before notification.
+        def __getattr__(self, name: str):
+            if name == "waitid":
+                raise AttributeError(name)
+            return getattr(os, name)
+
+        def waitpid(self, pid: int, flags: int) -> tuple[int, int]:
+            result = waitpid(pid, flags)
+            release_publication.wait(15)
+            return result
 
     def killpg(pgid: int, sig: int) -> None:
-        try:
-            real_killpg(pgid, sig)
-        finally:
-            signalled.set()
+        # Never deliver a test signal to a number whose identity may have changed.
+        signals.append((pgid, sig))
+        release_publication.set()
 
-    def held(real):
-        # hold asyncio's child-watcher thread (waitpid on 3.13, waitid on 3.14+); never block a loop.
-        def wait(*args):
-            if asyncio._get_running_loop() is None:
-                signalled.wait(10)
-            return real(*args)
-        return wait
-
+    monkeypatch.setattr(unix_events, "can_use_pidfd", lambda: False)
+    monkeypatch.setattr(unix_events, "os", ReapingWatcherOS())
+    monkeypatch.setattr(os, "waitpid", waitpid)
     monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(os, "waitpid", held(os.waitpid))
-    if hasattr(os, "waitid"):
-        monkeypatch.setattr(os, "waitid", held(os.waitid))
-    client = RemoteSessionClient(tmp_path, ssh=_fake_ssh(tmp_path))
-    task = asyncio.create_task(client.discover(("bad",)))
+    transport = RemoteTransport("good", ssh=str(fake))
+    transport.start("attach")
     try:
-        done, _ = await asyncio.wait({task}, timeout=10)
-        assert done, "the ssh exit was never reported after its pipes closed"
-        with pytest.raises(RemoteWireError, match=r"^ssh to bad failed: Permission denied \(publickey\)\.$"):
-            task.result()
+        await asyncio.wait_for(reaped, 10)
+        assert not release_publication.is_set(), "cleanup ran before close was requested"
+        await asyncio.wait_for(transport.close_async(), 10)
+        assert signals == [], "cleanup attempted a numeric group signal after real reap"
     finally:
-        task.cancel()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+        release_publication.set()
+        await asyncio.wait_for(transport.close_async(), 10)
 
 
 @pytest.mark.asyncio
@@ -350,6 +552,22 @@ async def test_fatal_link_error_ends_the_remote_view_with_its_reason(tmp_path: P
         assert done, "the remote view kept waiting after a fatal link error"
         assert state.disconnected
         assert "invalid remote frame" in state.transcript.render(120)
+    finally:
+        await app.slash_detach("")
+
+
+@pytest.mark.asyncio
+async def test_remote_host_shutdown_ends_the_view_with_a_closing_notice(tmp_path: Path) -> None:
+    closing = bytes(FrameCodec().notification(
+        EventDescriptor.SERVER_CLOSING, None, data={"reason": "shutdown", "instance_id": "a" * 32}))
+    app = _remote_app(tmp_path, _scripted_transport([closing]))
+    try:
+        assert await app.slash_remote("home:abc123") == ""
+        state, task = app._remote_view, app._remote_event_task
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert done, "the remote view kept waiting after the host shut down"
+        assert state.disconnected
+        assert SERVER_CLOSED in state.transcript.render(120), "the view did not say the remote zeta shut down"
     finally:
         await app.slash_detach("")
 

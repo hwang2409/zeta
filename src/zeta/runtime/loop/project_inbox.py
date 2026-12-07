@@ -10,6 +10,7 @@ from ...agent.pending_delivery import NotificationInput
 from ...project_inbox import (
     SENT_STATUS_EVENT,
     InboxError,
+    InboxMessageSender,
     ProjectInboxScanner,
 )
 from ...project_inbox_sent import SentMessageTracker
@@ -22,7 +23,7 @@ _MAX_SENT_STATUS_LINES = 10
 
 @dataclass(frozen=True, slots=True)
 class _PollResult:
-    message_ids: tuple[str, ...]
+    messages: tuple[InboxMessageSender, ...]
     sent: tuple[dict[str, Any], ...]
 
 
@@ -185,22 +186,30 @@ class ProjectInboxNotificationMixin:
         self, scanner: ProjectInboxScanner, poll: _PollResult
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
-        if not poll.message_ids:
+        completed = self.store.delivery_fold.completed_inbox_message_ids
+        in_flight = self._inbox_delivery_in_flight or ()
+        messages = tuple(
+            message for message in poll.messages
+            if message["message_id"] not in completed and message["message_id"] not in in_flight
+        )
+        if not messages:
             return
+        message_ids = tuple(message["message_id"] for message in messages)
         flow = await self._ensure_step_delivery()
         await flow.produce(
             NotificationInput(
                 "inbox",
                 {
                     "project_id": self.tool_registry.project_id,
-                    "message_ids": list(poll.message_ids),
+                    "message_ids": list(message_ids),
+                    "message_senders": list(messages),
                     "description": "project inbox",
                     "status": "new",
                     "text": NEUTRAL_INBOX_TEXT,
                 },
                 dedupe_key=self.tool_registry.project_id,
                 after_commit=lambda: scanner.inbox.claim_wake(
-                    self.tool_registry.project_id, poll.message_ids
+                    self.tool_registry.project_id, message_ids
                 ),
             )
         )

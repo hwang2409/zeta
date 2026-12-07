@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
 
-from ..core.agent_progress import live_agent_lifecycle, publish_child_started
+from ..core.agent_progress import live_agent_lifecycle
 from ..core.checkpoints import _now
 from ..core.store._async_writes import _EnsureTurnLimitHandoffCommand
 from ..project_inbox_sent.notifications import project_inbox_notification
@@ -111,27 +111,6 @@ def forward_nested_agent_start(child_loop: AgentLoop, event: StreamEvent) -> Non
                 data={"agent_instance_id": child_loop.agent_instance_id},
             )
         )
-
-
-async def append_child_start(
-    store: ConversationStore,
-    run_id: str,
-    parent_run_id: str | None,
-    agent_type: str,
-    description: str,
-    *,
-    accepts_follow_ups: bool,
-) -> None:
-    """Publish a child start only after its immediate parent stores it."""
-    entry = await store.append_child_run_started_async(
-        run_id, parent_run_id, agent_type, description, _now()
-    )
-    publish_child_started(
-        run_id,
-        entry.seq,
-        entry.data,
-        accepts_follow_ups=accepts_follow_ups,
-    )
 
 
 def handoff_path(child_session_path: str | Path) -> str:
@@ -331,7 +310,7 @@ async def finalize_exhausted_child(
     return project_payload(result, child_session_path)
 
 
-def make_publish_child_lifecycle(
+def make_record_child_lifecycle(
     *,
     account_context: Any,
     selected_accounts: dict[str, object],
@@ -341,8 +320,9 @@ def make_publish_child_lifecycle(
     preset: Any,
     description: str,
     child_cwd: str,
+    model: str,
 ) -> Callable[[], None]:
-    def publish_child_lifecycle() -> None:
+    def record_child_lifecycle() -> None:
         account_store = getattr(account_context, "store", None)
         protected_accounts = {
             provider: account
@@ -355,11 +335,13 @@ def make_publish_child_lifecycle(
             else nullcontext()
         )
         with guard:
-            child_store.start_agent_lifecycle(
+            child_store.record_agent_lifecycle_start(
                 handle=child_instance_id,
                 started_at=_now(),
                 depth=child_depth,
                 agent_type=preset.name,
+                harness=preset.harness,
+                model=model,
                 description=description,
                 cwd=child_cwd,
                 selected_accounts={
@@ -369,7 +351,7 @@ def make_publish_child_lifecycle(
                 or None,
             )
 
-    return publish_child_lifecycle
+    return record_child_lifecycle
 
 
 _PROGRESS_SAVE_SECONDS = 10.0

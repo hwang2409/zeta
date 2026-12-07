@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
@@ -60,13 +61,31 @@ def _mtimes(root: Path) -> dict[str, int]:
 
 
 async def _await_setup_reapers(server) -> None:
-    """Wait (bounded) for the runtime-owned cleanup of canceled session setups."""
+    """Wait for the runtime-owned cleanup of canceled session setups.
+
+    The reaper finishes only after the real compose (fsync-bound) and store
+    close, so this is a hang guard, not a wall-clock budget."""
     reapers = list(server.controllers.attached().runtime._setup_reapers)
     assert reapers, "a canceled setup must be handed to a reaper"
-    await asyncio.wait_for(asyncio.gather(*reapers), 2)
+    await await_or_fail(asyncio.gather(*reapers), what="canceled setup reapers")
 
 
-def _hold_registry_lock(
+# The await_or_fail hang-guard length. A test thread blocked on a gate waits
+# at most this long, so a failing test never leaves a thread blocked beyond it.
+_HANG_GUARD_S = 10
+
+
+async def _thread_event(event: threading.Event, what: str) -> None:
+    """Wait for an event that a worker thread sets, under the hang guard.
+
+    The thread side covers real I/O and pool scheduling, so this is a hang
+    guard, not a wall-clock budget. The waiting thread has the same bound."""
+    assert await await_or_fail(
+        asyncio.to_thread(event.wait, _HANG_GUARD_S), what=what
+    ), f"{what} did not happen within {_HANG_GUARD_S} s"
+
+
+async def _hold_registry_lock(
     path: Path,
 ) -> tuple[threading.Event, threading.Event, threading.Thread]:
     acquired = threading.Event()
@@ -77,14 +96,14 @@ def _hold_registry_lock(
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             acquired.set()
-            release.wait(2)
+            release.wait(_HANG_GUARD_S)
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
     thread = threading.Thread(target=hold)
     thread.start()
-    assert acquired.wait(2)
+    await _thread_event(acquired, "registry lock holder")
     return acquired, release, thread
 
 
@@ -180,7 +199,7 @@ async def test_session_project_preparation_does_not_block_ping(
             request = {"session_id": first.session_id}
         else:
             request = {}
-        _acquired, release, holder = _hold_registry_lock(
+        _acquired, release, holder = await _hold_registry_lock(
             server.home / "projects" / ".lock"
         )
         operation = asyncio.create_task(
@@ -230,7 +249,7 @@ async def test_serve_resume_cancel_closes_store_after_preparation_finishes(
         preparation_active.add(ident)
         preparation_started.set()
         try:
-            assert preparation_release.wait(2)
+            assert preparation_release.wait(_HANG_GUARD_S)
             return original_prepare(opened_session, session_cwd)
         finally:
             preparation_active.discard(ident)
@@ -242,13 +261,13 @@ async def test_serve_resume_cancel_closes_store_after_preparation_finishes(
         client._dispatch(2, "resume", {"session_id": first.session_id})
     )
     try:
-        assert await asyncio.to_thread(preparation_started.wait, 2)
+        await _thread_event(preparation_started, "resume preparation start")
         operation.cancel()
         preparation_release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(operation, 10)
         await _await_setup_reapers(server)
-        assert await asyncio.to_thread(preparation_done.wait, 2)
+        await _thread_event(preparation_done, "resume preparation end")
         assert opened and opened[0]._closed
         assert not preparation_active
     finally:
@@ -296,7 +315,7 @@ async def test_serve_resume_cancel_reaper_waits_for_composition_before_closing_s
         client._dispatch(2, "resume", {"session_id": first.session_id})
     )
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         assert opened
         original_close = opened[0].close
 
@@ -337,7 +356,7 @@ async def test_serve_create_cancel_reaps_after_compose_finishes(
     def tracked_compose(**kwargs):
         nonlocal close_count
         compose_started.set()
-        assert compose_release.wait(2)
+        assert compose_release.wait(_HANG_GUARD_S)
         composition = original_compose(**kwargs)
         original_close = composition.opened.store.close
 
@@ -355,7 +374,7 @@ async def test_serve_create_cancel_reaps_after_compose_finishes(
     server.controllers.attached().runtime._compose = tracked_compose
     operation = asyncio.create_task(client._dispatch(2, "new_session", {}))
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         operation.cancel()
         compose_release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -408,7 +427,7 @@ async def test_serve_resume_cancel_reaper_closes_store_after_compose(
 
     def tracked_compose(**kwargs):
         compose_started.set()
-        assert compose_release.wait(2)
+        assert compose_release.wait(_HANG_GUARD_S)
         composition = original_compose(**kwargs)
         worker_saw_closed.append(composition.opened.store._closed)
         return composition
@@ -419,7 +438,7 @@ async def test_serve_resume_cancel_reaper_closes_store_after_compose(
         client._dispatch(2, "resume", {"session_id": first.session_id})
     )
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         operation.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(operation, 2)
@@ -427,7 +446,7 @@ async def test_serve_resume_cancel_reaper_closes_store_after_compose(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert opened and opened[0]._closed
         assert close_count == 1
         assert worker_saw_closed == [False]
@@ -456,7 +475,7 @@ async def test_serve_create_cancel_reaper_closes_store_after_compose(
     def tracked_compose(**kwargs):
         nonlocal close_count
         compose_started.set()
-        assert compose_release.wait(2)
+        assert compose_release.wait(_HANG_GUARD_S)
         composition = original_compose(**kwargs)
         original_close = composition.opened.store.close
 
@@ -473,7 +492,7 @@ async def test_serve_create_cancel_reaper_closes_store_after_compose(
     server.controllers.attached().runtime._compose = tracked_compose
     operation = asyncio.create_task(client._dispatch(2, "new_session", {}))
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         operation.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(operation, 2)
@@ -481,7 +500,7 @@ async def test_serve_create_cancel_reaper_closes_store_after_compose(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert compositions and compositions[0].opened.store._closed
         assert close_count == 1
         assert worker_saw_closed == [False]
@@ -513,7 +532,7 @@ async def test_serve_repeated_cancel_still_hands_setup_to_reaper(
 
     def tracked_compose(**kwargs):
         compose_started.set()
-        assert compose_release.wait(5)
+        assert compose_release.wait(_HANG_GUARD_S)
         composition = original_compose(**kwargs)
         compositions.append(composition)
         return composition
@@ -521,7 +540,7 @@ async def test_serve_repeated_cancel_still_hands_setup_to_reaper(
     server.controllers.attached().runtime._compose = tracked_compose
     operation = asyncio.create_task(client._dispatch(2, method, params))
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         operation.cancel()
         for _ in range(5):
             await asyncio.sleep(0)
@@ -532,7 +551,7 @@ async def test_serve_repeated_cancel_still_hands_setup_to_reaper(
         assert len(server.controllers.attached().runtime._setup_reapers) == 1
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
         compose_release.set()
-        await asyncio.wait_for(reaper, 2)
+        await await_or_fail(reaper, what="canceled setup reaper")
         assert len(compositions) == 1
         assert compositions[0].opened.store._closed
     finally:
@@ -553,37 +572,38 @@ async def test_serve_shutdown_reports_blocked_setup_reaper(
     assert client is not None
     compose_started = threading.Event()
     compose_release = threading.Event()
-    compositions: list[object] = []
+    stores: list[object] = []
     close_count = 0
     original_compose = server.controllers.attached().runtime._compose
 
     def tracked_compose(**kwargs):
         nonlocal close_count
-        compose_started.set()
-        assert compose_release.wait(10)
-        composition = original_compose(**kwargs)
-        original_close = composition.opened.store.close
+        store = kwargs["opened"].store
+        original_close = store.close
 
         def tracked_close():
             nonlocal close_count
             close_count += 1
             return original_close()
 
-        composition.opened.store.close = tracked_close
-        compositions.append(composition)
-        return composition
+        store.close = tracked_close
+        stores.append(store)
+        compose_started.set()
+        assert compose_release.wait(_HANG_GUARD_S)
+        # The frozen root refuses this late setup; its store must still close once.
+        return original_compose(**kwargs)
 
     server.controllers.attached().runtime._compose = tracked_compose
     operation = asyncio.create_task(
         client._dispatch(2, "resume", {"session_id": first.session_id})
     )
     try:
-        assert await asyncio.to_thread(compose_started.wait, 2)
+        await _thread_event(compose_started, "compose start")
         operation.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(operation, 2)
         assert not compose_release.is_set()
-        await asyncio.wait_for(server.close(), 2)
+        await await_or_fail(server.close(), what="server close")
         assert any(
             "abandoned session setup task(s) still running at shutdown"
             in record.message
@@ -591,8 +611,8 @@ async def test_serve_shutdown_reports_blocked_setup_reaper(
         )
         compose_release.set()
         reaper = next(iter(server.controllers.attached().runtime._setup_reapers))
-        await asyncio.wait_for(reaper, 2)
-        assert compositions and compositions[0].opened.store._closed
+        await await_or_fail(reaper, what="canceled setup reaper")
+        assert stores and stores[0]._closed
         assert close_count == 1
         assert server.controllers.attached().runtime.state is None
     finally:
@@ -611,7 +631,7 @@ async def test_serve_project_instructions_does_not_block_loop_tick(
     await asyncio.to_thread(registry.create_project, "launch", "git", root)
     await server.controllers.attached().runtime.create_session()
     try:
-        _acquired, release, holder = _hold_registry_lock(
+        _acquired, release, holder = await _hold_registry_lock(
             server.home / "projects" / ".lock"
         )
         operation = asyncio.create_task(
@@ -661,19 +681,19 @@ async def test_serve_blocking_git_does_not_block_ping(
     reader, writer = await _connect(server)
     release = None
     holder = None
+    registry_release = threading.Event()
     try:
         await _hello(reader, writer, ["ping"])
         event_loop_thread = threading.get_ident()
         if method == "slash_run":
             registry_started = threading.Event()
-            registry_release = threading.Event()
             registry_thread: list[int] = []
             original_build_registry = slash_commands.build_registry
 
             def blocking_build_registry(runtime):
                 registry_thread.append(threading.get_ident())
                 registry_started.set()
-                registry_release.wait(1)
+                registry_release.wait(_HANG_GUARD_S)
                 return original_build_registry(runtime)
 
             monkeypatch.setattr(
@@ -681,7 +701,7 @@ async def test_serve_blocking_git_does_not_block_ping(
             )
         client = next(iter(server.connections.clients()), None)
         assert client is not None
-        _acquired, release, holder = _hold_registry_lock(
+        _acquired, release, holder = await _hold_registry_lock(
             server.home / "projects" / ".lock"
         )
         params = (
@@ -697,9 +717,14 @@ async def test_serve_blocking_git_does_not_block_ping(
             "slash_run": "slash_run",
         }[method]
         operation = asyncio.create_task(client._dispatch(2, request_method, params))
-        await asyncio.to_thread(_wait_for_path, git_started, 1)
         if method == "slash_run":
-            assert await asyncio.to_thread(registry_started.wait, 1)
+            # git does not start while the registry build is blocked
+            await _thread_event(registry_started, "slash registry build start")
+        else:
+            assert await await_or_fail(
+                asyncio.to_thread(_wait_for_path, git_started, _HANG_GUARD_S),
+                what="fake git start",
+            )
         assert not operation.done()
         ping = asyncio.create_task(client._dispatch(3, "ping", {}))
         assert await asyncio.wait_for(ping, 0.25) == {"pong": True}
@@ -708,10 +733,12 @@ async def test_serve_blocking_git_does_not_block_ping(
             registry_release.set()
         release.set()
         holder.join(2)
-        await asyncio.wait_for(operation, 8)
+        await await_or_fail(operation, what=f"{method} after git release")
         if method == "slash_run":
             assert registry_thread and registry_thread[0] != event_loop_thread
     finally:
+        git_release.touch()
+        registry_release.set()
         if release is not None:
             release.set()
         if holder is not None:
@@ -731,11 +758,11 @@ async def test_serve_shutdown_with_registry_reader_held_exits_bounded(
     )
     reader, writer = await _connect(server)
     await _hello(reader, writer, ["projects"])
-    _acquired, release, holder = _hold_registry_lock(server.home / "projects" / ".lock")
+    _acquired, release, holder = await _hold_registry_lock(server.home / "projects" / ".lock")
     request = asyncio.create_task(_request(reader, writer, 2, "list_projects"))
     try:
         await asyncio.sleep(0.05)
-        await asyncio.wait_for(server.close(), 2)
+        await await_or_fail(server.close(), what="server close")
         assert holder.is_alive()
     finally:
         release.set()
@@ -1527,7 +1554,10 @@ async def test_malformed_inbox_fuzz_corpus_is_isolated(tmp_path: Path) -> None:
     scanner = ProjectInboxScanner(
         registry, project.project_id, sessions_root=server.home / "sessions"
     )
-    assert set(await asyncio.to_thread(scanner.scan) or ()) == valid_ids
+    scanned = await asyncio.to_thread(scanner.scan)
+    assert {row["message_id"]: row["sender"] for row in scanned or ()} == {
+        row["id"]: row["from"] for row in listed["new"]
+    }
     for index in range(256):
         assert await asyncio.to_thread(inbox.claim, project.project_id, f"{index + 1024:032x}", "e" * 32) is None
 

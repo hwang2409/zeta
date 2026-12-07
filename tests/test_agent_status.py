@@ -131,6 +131,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
     foreground_child = foreground_status["structuredContent"]["children"][0]
     assert foreground_child["handle"] == foreground_handle
     assert foreground_child["state"] == "completed"
+    assert "terminal_error" not in foreground_child
     assert foreground_child["final_result"] == foreground_result.content
     assert foreground_child["final_result"].startswith("foreground done")
     assert foreground_child["turns_used"] == 1
@@ -309,14 +310,14 @@ async def test_parent_ownership_survives_lifecycle_start_crash(
     )
     store = ConversationStore(tmp_path)
 
-    def crash_before_lifecycle(*args: object, **kwargs: object) -> None:
+    def crash_recording_lifecycle(*args: object, **kwargs: object) -> None:
         del args, kwargs
         raise RuntimeError("lifecycle start crashed")
 
     monkeypatch.setattr(
         ConversationStore,
-        "start_agent_lifecycle",
-        crash_before_lifecycle,
+        "record_agent_lifecycle_start",
+        crash_recording_lifecycle,
     )
     loop = AgentLoop(
         FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()
@@ -441,7 +442,7 @@ def _new_finished_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -466,7 +467,7 @@ def _new_live_child(
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     child.start_agent_lifecycle(
-        handle=handle,
+        model="offline", handle=handle,
         started_at=f"2026-09-04T10:00:{index:02d}+00:00",
         depth=1,
         agent_type="general",
@@ -713,7 +714,7 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
 def test_terminal_lifecycle_write_is_immutable_after_resume(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path, session_id="child")
     child.start_agent_lifecycle(
-        handle="parent:1",
+        model="offline", handle="parent:1",
         started_at="2026-09-04T10:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1584,3 +1585,47 @@ async def test_seeded_garbage_keeps_all_children_accounted_for(tmp_path: Path) -
     )
     assert first_finished_omitted == len(expected["finished"])
     assert len(seen) + (first_finished_omitted or 0) == len(all_handles)
+
+
+@pytest.mark.asyncio
+async def test_last_progress_moves_on_progress_round_trips_and_old_records_report_unknown(
+    tmp_path: Path,
+) -> None:
+    with ConversationStore(tmp_path) as store:
+        child, handle = _new_live_child(store, 1)
+        old_child, old_handle = _new_live_child(store, 2)
+        with child, old_child:
+            _persist_finished_receipt(store, child, "agent-1", handle)
+            _persist_finished_receipt(store, old_child, "agent-2", old_handle)
+            started = "2026-09-04T10:00:01+00:00"
+            assert child.agent_lifecycle()["last_progress_at"] == started
+            child.update_agent_lifecycle(current_step="turn 1: rate-limited until 10:05")
+            assert child.agent_lifecycle()["last_progress_at"] == started, "step text alone is not progress"
+            child.persist_child_activity(state=None, turns=1)
+            turn_end = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))["last_progress_at"]
+            assert datetime.fromisoformat(turn_end) > datetime.fromisoformat(started)
+            remove_live_agent_lifecycle(child.agent_lifecycle_path)
+            with ConversationStore(store.session_dir / "agents", session_id="1") as reopened:
+                assert reopened.agent_lifecycle()["last_progress_at"] == turn_end
+            child.transition_agent_suspension(reason="normal_exit")
+            stamp = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))["last_progress_at"]
+
+            old_child.transition_agent_suspension(reason="normal_exit")
+            record = json.loads(old_child.agent_lifecycle_path.read_text(encoding="utf-8"))
+            del record["last_progress_at"]
+            old_child.agent_lifecycle_path.write_text(json.dumps(record), encoding="utf-8")
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        try:
+            result = await _status(loop)
+            items = {item["handle"]: item for item in result["structuredContent"]["children"]}
+            text = result["content"][0]["text"]
+            assert items[handle]["last_progress_at"] == stamp
+            assert isinstance(items[handle]["seconds_since_progress"], float)
+            assert items[handle]["seconds_since_progress"] >= 0
+            assert items[old_handle]["last_progress_at"] is None
+            assert items[old_handle]["seconds_since_progress"] is None, "an old record is unknown, not zero"
+            assert f"child {old_handle}: state: suspended" in text
+            assert "last_progress: unknown; " in text
+            assert f"last_progress: {items[handle]['seconds_since_progress']:.1f}s ago; " in text
+        finally:
+            await loop.close()

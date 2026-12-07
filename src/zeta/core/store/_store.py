@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import fcntl  # noqa: F401 - re-exported by the compatibility store facade
-import json  # noqa: F401 - re-exported by the compatibility store facade
+import json
 import math  # noqa: F401 - re-exported by the compatibility store facade
 import os
 import threading
@@ -70,6 +70,7 @@ from ..transcript_recovery import (
     RepairTarget,
     repair_target_for_session_dir,
 )
+from ..transcript_recovery.stream import TranscriptObservation
 from ._approval_display import ApprovalAuditRequest, normalize_approval_requests
 from ._approval_history import ApprovalHistoryStoreMixin
 from ._async_writes import AsyncDurableWritesMixin, _AppendMessageCommand
@@ -94,7 +95,7 @@ from ._pending_prompts import (
     PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
     PendingPromptStoreMixin,
 )
-from ._row_history import RecentRowsMixin, TurnHistoryMixin
+from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     ResidentRows,
@@ -111,6 +112,7 @@ from ._validation import (
     MAX_AGENT_NOTIFICATION_TEXT,  # noqa: F401 - re-exported by store facade
     NOTIFICATION_KINDS,
     TASK_EXITED_NOTIFICATION_KIND,  # noqa: F401 - re-exported by store facade
+    _ValidatedAgentNotification,
 )
 
 
@@ -154,12 +156,14 @@ class ConversationStore(
         _owner_surface: session_execution.OwnerSurface = "tui",
         _recovery_owner: bool = False,
         _mutation_target: bool = False,
+        _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
         _initialization_authority: AbstractContextManager[object] | None = None,
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
+        _transcript_observation: TranscriptObservation | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
         # Descendant lifecycle lookups reuse this absolute root without querying cwd.
@@ -193,8 +197,15 @@ class ConversationStore(
                 raise ValueError("observer snapshots must be read-only")
             self._read_only = _read_only
             self._observer_snapshot = _observer_snapshot
+            self._transcript_observation = _transcript_observation
+            if _transcript_observation is not None and (
+                not _read_only or _observer_snapshot or _history_index is not None
+            ):
+                raise ValueError("transcript observation requires a fresh read-only store")
             self._must_exist = _must_exist
             self._mutation_target = _mutation_target
+            # A durable writer posts lifecycle progress as the resident store it writes for (weak: no cycle).
+            self._resident = _resident
             self._repair_explicit = _repair_explicit
             self._repair_target = _repair_target or repair_target_for_session_dir(
                 self.session_dir, self.session_id
@@ -224,6 +235,10 @@ class ConversationStore(
             self.state_path = self.session_dir / "session_state.json"
             self._history_index = _history_index
             self._history_index_owner = _history_index is None
+            # One background sidecar rebuild per owner store; close settles it.
+            self._history_rebuild: threading.Thread | None = None
+            self._history_rebuild_lock = threading.Lock()
+            self._history_rebuild_open = self._history_index_owner
             self.agent_lifecycle_path = self.session_dir / "agent_lifecycle.json"
             self.lock_path = self.session_dir / ".lock"
             self.cwd = str(cwd or Path.cwd())
@@ -264,7 +279,12 @@ class ConversationStore(
                     lambda: self._reset_generation,
                 )
                 if _read_only:
-                    if _observer_snapshot:
+                    if _transcript_observation is not None:
+                        directory = os.fstat(self.directory_fd)
+                        if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
+                            raise ConversationIntegrityError("session directory changed during observation")
+                        self._load_full()
+                    elif _observer_snapshot:
                         self._sync_observer_snapshot()
                     else:
                         self._load()
@@ -735,14 +755,20 @@ class ConversationStore(
     def _append_row_unlocked(
         self,
         entry_type: str,
-        data: dict[str, Any],
+        data: dict[str, Any] | _ValidatedAgentNotification,
         parent_id: str | None = None,
         *,
         deadline: float | None = None,
         copy_data: bool = True,
     ) -> ConversationEntry:
         self._assert_owner_thread()
-        self._validate_notification_write(entry_type, data)
+        validated_notice = isinstance(data, _ValidatedAgentNotification)
+        if isinstance(data, _ValidatedAgentNotification):
+            assert entry_type == "notification"
+            data = json.loads(data.payload)
+            copy_data = False
+        else:
+            self._validate_notification_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
@@ -763,7 +789,7 @@ class ConversationStore(
         )
         # Reject with the same payload and relation validators used while loading
         # before any authoritative bytes reach disk.
-        validated_payload = self._validate_entry_payload(entry)
+        validated_payload = None if validated_notice else self._validate_entry_payload(entry)
         validated_message = (
             validated_payload if isinstance(validated_payload, Message) else None
         )
@@ -1207,8 +1233,23 @@ class ConversationStore(
         """Return the active leaf sequence without materializing the branch."""
         return self._resident_rows.rows[-1].seq if self._resident_rows.rows else 0
 
+    def dispatch_progress_sequence(self) -> int:
+        """Return the head sequence excluding trailing turn-start receipts."""
+        rows = self._resident_rows
+        ref = rows.rows[-1] if rows.rows else None
+        while (
+            ref is not None and ref.type == "warning"
+            and ref.facts == (WAKE_START,)
+        ):
+            ref = rows.row_by_id(ref.parent_id) if ref.parent_id else None
+        return ref.seq if ref is not None else 0
+
     def branch_refs(self):
         return self._resident_rows.branch_refs()
+
+    def active_branch_length(self) -> int:
+        """Return the active branch length without materializing the branch."""
+        return self._resident_rows.branch_length()
 
     def context_refs(self):
         return self._resident_rows.context_refs()
@@ -1216,8 +1257,8 @@ class ConversationStore(
     def context_source_seqs(self):
         return self._resident_rows.context_source_seqs()
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._resident_rows.legacy_pinned_source_seq(marker_id)
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        return self._resident_rows.pinned_source_seq(marker)
 
     def last_message_ref(self):
         return self._resident_rows.last_message_ref()
@@ -1263,6 +1304,8 @@ class ConversationStore(
         return self._resident_rows.resident_refs()
 
     def entry(self, ref):
+        if self._transcript_observation is not None:
+            return self._transcript_observation.entries[ref.seq + 1]
         return self._resident_rows.entry(ref)
 
     def transcript_rows(self, refs) -> TranscriptRows:

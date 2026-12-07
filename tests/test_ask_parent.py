@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from io import StringIO
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.pending_delivery import StepDeliveryFlow
@@ -43,6 +42,7 @@ def _setup(tmp_path: Path):
         parent_store=parent,
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = getattr(owner, "conversation_channel", None)
     if channel is not None:
         channel.register_loop(handle)
@@ -220,24 +220,19 @@ async def test_child_finish_and_cancel_withdraw_pending_questions(
                 question=f"Question before {reason}?",
                 options=None,
             )
+            assert channel.has_pending_question(handle)
+            assert (handle, reason) in parent.delivery_fold.question_cards
             assert await channel.close_questions(handle, reason=reason) == 1
+            assert not channel.has_pending_question(handle)
+            assert (handle, reason) not in parent.delivery_fold.question_cards
 
         pending = parent.agent_notifications()
         assert [entry.data["kind"] for entry in pending] == [
             "child_question_withdrawn",
             "child_question_withdrawn",
         ]
-        rendered = []
         for entry in pending:
-            output = StringIO()
-            Console(file=output, width=80, color_system=None).print(
-                render_event(
-                    StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)
-                )
-            )
-            rendered.append(output.getvalue())
-        assert all("worker :1" in output for output in rendered)
-        assert all("child :1" not in output for output in rendered)
+            assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)) is None
         assert [entry.data["text"] for entry in pending] == [
             "question withdrawn: child finished",
             "question withdrawn: child canceled",
@@ -356,6 +351,7 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
         ),
     )
 
+    bind_notice_owner(owner, grandchild, "root:1:1")
     await channel.publish_question(
         child_instance_id="root:1:1",
         question_id="direct",
@@ -405,6 +401,7 @@ def _setup_without_loop(tmp_path: Path):
         description="worker",
         active_store=child,
     )
+    bind_notice_owner(owner, child, handle)
     channel = owner.conversation_channel
     channel.register_delivery_flow(
         None,

@@ -1,0 +1,1288 @@
+{
+  "catalog": "zeta-codex-responses-request-catalog-r10",
+  "source": {
+    "repository": "openai/codex",
+    "commit": "3d86e43b075adeba2193ec5c22ac92f55afd82e6",
+    "release": "0.172.0"
+  },
+  "policy": "closed exact-key grammar for the fixed ordinary and tool-follow-up request paths; unknown keys, Other labels, thread-spawn metadata, and every parent projection reject",
+  "request": {
+    "required": [
+      "model",
+      "stream",
+      "input",
+      "tool_choice",
+      "parallel_tool_calls",
+      "reasoning",
+      "store",
+      "include",
+      "client_metadata"
+    ],
+    "optional": [
+      "tools",
+      "stream_options",
+      "prompt_cache_key",
+      "prompt_cache_options",
+      "text"
+    ],
+    "fields": {
+      "model": {
+        "type": "string",
+        "rule": "canonical codex:<account>/<remote-model>; replace only with its catalog-accepted remote model"
+      },
+      "stream": {
+        "const": true
+      },
+      "tool_choice": {
+        "const": "auto"
+      },
+      "parallel_tool_calls": {
+        "type": "boolean"
+      },
+      "store": {
+        "const": false
+      },
+      "reasoning": {
+        "type": "object",
+        "required": [
+
+        ],
+        "optional": [
+          "effort",
+          "summary",
+          "context"
+        ],
+        "fields": {
+          "effort": {
+            "enum": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra",
+              "persistent"
+            ]
+          },
+          "summary": {
+            "enum": [
+              "none",
+              "auto",
+              "concise",
+              "detailed"
+            ]
+          },
+          "context": {
+            "enum": [
+              "auto",
+              "current_turn",
+              "all_turns"
+            ]
+          }
+        }
+      },
+      "include": {
+        "type": "array",
+        "items": {
+          "enum": [
+            "reasoning.encrypted_content",
+            "output.encrypted_content"
+          ]
+        },
+        "unique": true
+      },
+      "stream_options": {
+        "type": "object",
+        "required": [
+          "reasoning_summary_delivery"
+        ],
+        "optional": [
+
+        ],
+        "fields": {
+          "reasoning_summary_delivery": {
+            "const": "sequential_cutoff"
+          }
+        }
+      },
+      "prompt_cache_key": {
+        "leaf": "identifier"
+      },
+      "prompt_cache_options": {
+        "type": "object",
+        "required": [
+          "ttl"
+        ],
+        "optional": [
+
+        ],
+        "fields": {
+          "ttl": {
+            "enum": [
+              "30m",
+              "12h"
+            ]
+          }
+        }
+      },
+      "text": {
+        "type": "object",
+        "required": [
+
+        ],
+        "optional": [
+          "verbosity",
+          "format"
+        ],
+        "fields": {
+          "verbosity": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "format": {
+            "type": "object",
+            "required": [
+              "type",
+              "strict",
+              "schema",
+              "name"
+            ],
+            "optional": [
+
+            ],
+            "fields": {
+              "type": {
+                "const": "json_schema"
+              },
+              "strict": {
+                "type": "boolean"
+              },
+              "schema": {
+                "leaf": "json_schema"
+              },
+              "name": {
+                "leaf": "identifier"
+              }
+            }
+          }
+        }
+      },
+      "input": {
+        "type": "array",
+        "items": {
+          "union": "input_item"
+        }
+      },
+      "tools": {
+        "type": "array",
+        "items": {
+          "union": "tool"
+        }
+      },
+      "client_metadata": {
+        "union": "client_metadata"
+      }
+    },
+    "explicitly_rejected_top_level": [
+      "service_tier",
+      "access_programs",
+      "request_country",
+      "generate",
+      "previous_response_id"
+    ]
+  },
+  "unions": {
+    "input_item": {
+      "discriminator": "type",
+      "variants": {
+        "message": {
+          "role_variants": {
+            "developer": {
+              "required": [
+                "type",
+                "role",
+                "content"
+              ],
+              "optional": [
+                "id"
+              ],
+              "content_types": [
+                "input_text"
+              ],
+              "fields": {
+                "id": {
+                  "leaf": "identifier"
+                }
+              }
+            },
+            "user": {
+              "required": [
+                "type",
+                "role",
+                "content"
+              ],
+              "optional": [
+                "id",
+                "internal_chat_message_metadata_passthrough"
+              ],
+              "content_types": [
+                "input_text",
+                "input_image"
+              ],
+              "fields": {
+                "id": {
+                  "leaf": "identifier"
+                },
+                "internal_chat_message_metadata_passthrough": {
+                  "type": "object",
+                  "required": [
+                    "turn_id",
+                    "create_time"
+                  ],
+                  "optional": [
+
+                  ],
+                  "fields": {
+                    "turn_id": {
+                      "leaf": "identifier"
+                    },
+                    "create_time": {
+                      "type": "number",
+                      "rule": "finite non-negative fractional Unix seconds"
+                    }
+                  },
+                  "additional_properties": false
+                }
+              }
+            },
+            "assistant": {
+              "required": [
+                "type",
+                "role",
+                "content"
+              ],
+              "optional": [
+                "encrypted_content",
+                "status",
+                "id",
+                "phase"
+              ],
+              "content_types": [
+                "output_text"
+              ],
+              "fields": {
+                "status": {
+                  "enum": [
+                    "in_progress",
+                    "completed",
+                    "incomplete"
+                  ]
+                },
+                "phase": {
+                  "enum": [
+                    "commentary",
+                    "partial_answer",
+                    "final_answer"
+                  ]
+                },
+                "encrypted_content": {
+                  "leaf": "encrypted_content"
+                },
+                "id": {
+                  "leaf": "identifier"
+                }
+              }
+            }
+          },
+          "common": {
+            "type": {
+              "const": "message"
+            },
+            "role": {
+              "enum": [
+                "developer",
+                "user",
+                "assistant"
+              ]
+            },
+            "content": {
+              "type": "array",
+              "items": {
+                "union": "message_content"
+              }
+            }
+          },
+          "explicitly_rejected": [
+            "internal_chat_message_metadata_passthrough on developer or assistant messages in this fixed-profile catalog"
+          ]
+        },
+        "reasoning": {
+          "required": [
+            "type",
+            "summary",
+            "encrypted_content"
+          ],
+          "optional": [
+            "id",
+            "content"
+          ],
+          "fields": {
+            "type": {
+              "const": "reasoning"
+            },
+            "id": {
+              "leaf": "identifier"
+            },
+            "summary": {
+              "type": "array",
+              "items": {
+                "union": "reasoning_summary"
+              }
+            },
+            "content": {
+              "type": "array",
+              "items": {
+                "union": "reasoning_content"
+              }
+            },
+            "encrypted_content": {
+              "one_of": [
+                {
+                  "leaf": "encrypted_content"
+                },
+                {
+                  "const": null
+                }
+              ]
+            }
+          },
+          "explicitly_rejected": [
+            "internal_chat_message_metadata_passthrough"
+          ]
+        },
+        "function_call": {
+          "required": [
+            "type",
+            "name",
+            "arguments",
+            "call_id"
+          ],
+          "optional": [
+            "encrypted_content",
+            "status",
+            "id",
+            "namespace",
+            "encrypted_function_args"
+          ],
+          "fields": {
+            "type": {
+              "const": "function_call"
+            },
+            "encrypted_content": {
+              "leaf": "encrypted_content"
+            },
+            "status": {
+              "enum": [
+                "in_progress",
+                "completed",
+                "incomplete"
+              ]
+            },
+            "id": {
+              "leaf": "identifier"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "namespace": {
+              "leaf": "identifier"
+            },
+            "arguments": {
+              "leaf": "function_arguments"
+            },
+            "encrypted_function_args": {
+              "type": "array",
+              "items": {
+                "leaf": "encrypted_content"
+              }
+            },
+            "call_id": {
+              "leaf": "identifier"
+            }
+          },
+          "explicitly_rejected": [
+            "internal_chat_message_metadata_passthrough"
+          ]
+        },
+        "function_call_output": {
+          "required": [
+            "type",
+            "output"
+          ],
+          "optional": [
+            "id",
+            "call_id",
+            "name",
+            "namespace"
+          ],
+          "fields": {
+            "type": {
+              "const": "function_call_output"
+            },
+            "id": {
+              "leaf": "identifier"
+            },
+            "call_id": {
+              "leaf": "identifier"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "namespace": {
+              "leaf": "identifier"
+            },
+            "output": {
+              "one_of": [
+                {
+                  "leaf": "custom_input_output"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "union": "tool_output_content"
+                  }
+                }
+              ]
+            }
+          },
+          "explicitly_rejected": [
+            "internal_chat_message_metadata_passthrough"
+          ]
+        },
+        "custom_tool_call": {
+          "required": [
+            "type",
+            "call_id",
+            "name",
+            "input"
+          ],
+          "optional": [
+            "encrypted_content",
+            "status",
+            "id",
+            "namespace"
+          ],
+          "fields": {
+            "type": {
+              "const": "custom_tool_call"
+            },
+            "encrypted_content": {
+              "leaf": "encrypted_content"
+            },
+            "status": {
+              "enum": [
+                "in_progress",
+                "completed",
+                "incomplete"
+              ]
+            },
+            "id": {
+              "leaf": "identifier"
+            },
+            "call_id": {
+              "leaf": "identifier"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "namespace": {
+              "leaf": "identifier"
+            },
+            "input": {
+              "leaf": "custom_input_output"
+            }
+          },
+          "explicitly_rejected": [
+            "internal_chat_message_metadata_passthrough"
+          ]
+        },
+        "custom_tool_call_output": {
+          "required": [
+            "type",
+            "call_id",
+            "output"
+          ],
+          "optional": [
+            "id",
+            "name",
+            "internal_chat_message_metadata_passthrough"
+          ],
+          "fields": {
+            "type": {
+              "const": "custom_tool_call_output"
+            },
+            "id": {
+              "leaf": "identifier"
+            },
+            "call_id": {
+              "leaf": "identifier"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "output": {
+              "one_of": [
+                {
+                  "leaf": "custom_input_output"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "union": "tool_output_content"
+                  }
+                }
+              ]
+            },
+            "internal_chat_message_metadata_passthrough": {
+              "type": "object",
+              "required": [
+                "turn_id",
+                "create_time"
+              ],
+              "optional": [
+
+              ],
+              "fields": {
+                "turn_id": {
+                  "leaf": "identifier"
+                },
+                "create_time": {
+                  "type": "number",
+                  "rule": "finite non-negative fractional Unix seconds"
+                }
+              },
+              "additional_properties": false
+            }
+          },
+          "explicitly_rejected": [
+
+          ]
+        }
+      }
+    },
+    "message_content": {
+      "discriminator": "type",
+      "variants": {
+        "input_text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "input_text"
+            },
+            "text": {
+              "leaf": "text"
+            }
+          }
+        },
+        "input_image": {
+          "required": [
+            "type"
+          ],
+          "optional": [
+            "image_url",
+            "file_id",
+            "detail"
+          ],
+          "exactly_one": [
+            "image_url",
+            "file_id"
+          ],
+          "fields": {
+            "type": {
+              "const": "input_image"
+            },
+            "image_url": {
+              "leaf": "image_url"
+            },
+            "file_id": {
+              "leaf": "file_id"
+            },
+            "detail": {
+              "enum": [
+                "auto",
+                "low",
+                "high",
+                "original"
+              ]
+            }
+          }
+        },
+        "output_text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+            "annotations",
+            "logprobs"
+          ],
+          "fields": {
+            "type": {
+              "const": "output_text"
+            },
+            "text": {
+              "leaf": "text"
+            },
+            "annotations": {
+              "const": [
+
+              ]
+            },
+            "logprobs": {
+              "const": [
+
+              ]
+            }
+          }
+        }
+      }
+    },
+    "reasoning_summary": {
+      "discriminator": "type",
+      "variants": {
+        "summary_text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "summary_text"
+            },
+            "text": {
+              "leaf": "text"
+            }
+          }
+        }
+      }
+    },
+    "reasoning_content": {
+      "discriminator": "type",
+      "variants": {
+        "reasoning_text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "reasoning_text"
+            },
+            "text": {
+              "leaf": "text"
+            }
+          }
+        },
+        "text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "text"
+            },
+            "text": {
+              "leaf": "text"
+            }
+          }
+        }
+      }
+    },
+    "tool_output_content": {
+      "discriminator": "type",
+      "variants": {
+        "input_text": {
+          "required": [
+            "type",
+            "text"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "input_text"
+            },
+            "text": {
+              "leaf": "text"
+            }
+          }
+        },
+        "input_image": {
+          "required": [
+            "type"
+          ],
+          "optional": [
+            "image_url",
+            "file_id",
+            "detail"
+          ],
+          "exactly_one": [
+            "image_url",
+            "file_id"
+          ],
+          "fields": {
+            "type": {
+              "const": "input_image"
+            },
+            "image_url": {
+              "leaf": "image_url"
+            },
+            "file_id": {
+              "leaf": "file_id"
+            },
+            "detail": {
+              "enum": [
+                "auto",
+                "low",
+                "high",
+                "original"
+              ]
+            }
+          }
+        },
+        "input_audio": {
+          "required": [
+            "type"
+          ],
+          "optional": [
+            "audio_url",
+            "file_id"
+          ],
+          "exactly_one": [
+            "audio_url",
+            "file_id"
+          ],
+          "fields": {
+            "type": {
+              "const": "input_audio"
+            },
+            "audio_url": {
+              "leaf": "audio_url"
+            },
+            "file_id": {
+              "leaf": "file_id"
+            }
+          }
+        },
+        "encrypted_content": {
+          "required": [
+            "type",
+            "encrypted_content"
+          ],
+          "optional": [
+
+          ],
+          "fields": {
+            "type": {
+              "const": "encrypted_content"
+            },
+            "encrypted_content": {
+              "leaf": "encrypted_content"
+            }
+          }
+        }
+      }
+    },
+    "tool": {
+      "discriminator": "type",
+      "variants": {
+        "function": {
+          "required": [
+            "type",
+            "name",
+            "description",
+            "strict",
+            "parameters"
+          ],
+          "optional": [
+            "defer_loading"
+          ],
+          "fields": {
+            "type": {
+              "const": "function"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "description": {
+              "leaf": "text"
+            },
+            "strict": {
+              "type": "boolean"
+            },
+            "defer_loading": {
+              "type": "boolean"
+            },
+            "parameters": {
+              "leaf": "json_schema"
+            }
+          }
+        },
+        "custom": {
+          "required": [
+            "type",
+            "name",
+            "description",
+            "format"
+          ],
+          "optional": [
+            "defer_loading"
+          ],
+          "fields": {
+            "type": {
+              "const": "custom"
+            },
+            "name": {
+              "leaf": "identifier"
+            },
+            "description": {
+              "leaf": "text"
+            },
+            "defer_loading": {
+              "type": "boolean"
+            },
+            "format": {
+              "type": "object",
+              "required": [
+                "type",
+                "syntax",
+                "definition"
+              ],
+              "optional": [
+
+              ],
+              "fields": {
+                "type": {
+                  "const": "grammar"
+                },
+                "syntax": {
+                  "const": "lark"
+                },
+                "definition": {
+                  "leaf": "lark_definition"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "client_metadata": {
+      "type": "object",
+      "required": [
+        "x-codex-installation-id",
+        "session_id",
+        "thread_id",
+        "x-codex-window-id",
+        "x-codex-turn-metadata"
+      ],
+      "optional": [
+        "turn_id",
+        "x-openai-subagent"
+      ],
+      "fields": {
+        "x-codex-installation-id": {
+          "leaf": "identifier"
+        },
+        "session_id": {
+          "leaf": "identifier"
+        },
+        "thread_id": {
+          "leaf": "identifier"
+        },
+        "x-codex-window-id": {
+          "leaf": "identifier"
+        },
+        "turn_id": {
+          "leaf": "identifier"
+        },
+        "x-openai-subagent": {
+          "enum": [
+            "review",
+            "compact",
+            "memory_consolidation",
+            "guardian"
+          ]
+        },
+        "x-codex-turn-metadata": {
+          "encoding": "ASCII JSON string",
+          "parsed_union": "turn_metadata"
+        }
+      },
+      "conditions": [
+        "x-codex-parent-thread-id, parent_turn_id, and root_turn_id are forbidden for every x-openai-subagent value and when x-openai-subagent is absent",
+        "x-openai-subagent admits only review, compact, memory_consolidation, and guardian; collab_spawn, SubAgentSource::Other labels, and every value outside this finite enum reject"
+      ],
+      "explicitly_rejected": [
+        "x-codex-parent-thread-id",
+        "parent_turn_id",
+        "root_turn_id"
+      ]
+    },
+    "turn_metadata": {
+      "type": "object",
+      "required": [
+        "installation_id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "window_id",
+        "request_kind"
+      ],
+      "optional": [
+        "guardian_recorded_items",
+        "agent_name",
+        "window_number",
+        "context_window_id",
+        "history_initialization",
+        "forked_from_thread_id",
+        "forked_from_ordinal_exclusive",
+        "subagent_kind",
+        "thread_source",
+        "turn_trigger",
+        "sandbox",
+        "sandbox_mode",
+        "auto_review_enabled",
+        "node_repl_auto_review_required",
+        "node_repl_disabled",
+        "workspaces",
+        "turn_started_at_unix_ms",
+        "history_ingest_requested",
+        "analytics_enabled",
+        "compaction",
+        "model",
+        "reasoning_effort"
+      ],
+      "fields": {
+        "guardian_recorded_items": {
+          "const": true
+        },
+        "installation_id": {
+          "leaf": "identifier"
+        },
+        "session_id": {
+          "leaf": "identifier"
+        },
+        "thread_id": {
+          "leaf": "identifier"
+        },
+        "agent_name": {
+          "leaf": "agent_name"
+        },
+        "turn_id": {
+          "leaf": "identifier"
+        },
+        "window_id": {
+          "leaf": "identifier"
+        },
+        "window_number": {
+          "integer": {
+            "min": 0,
+            "max": "u64"
+          }
+        },
+        "context_window_id": {
+          "leaf": "identifier"
+        },
+        "request_kind": {
+          "enum": [
+            "turn",
+            "compaction"
+          ]
+        },
+        "history_initialization": {
+          "enum": [
+            "new",
+            "cleared",
+            "cold_resume",
+            "warm_fork",
+            "cold_fork",
+            "supplied_history"
+          ]
+        },
+        "forked_from_thread_id": {
+          "leaf": "identifier"
+        },
+        "forked_from_ordinal_exclusive": {
+          "integer": {
+            "min": 0,
+            "max": "u64"
+          }
+        },
+        "subagent_kind": {
+          "enum": [
+            "review",
+            "compact",
+            "memory_consolidation"
+          ]
+        },
+        "thread_source": {
+          "enum": [
+            "user",
+            "subagent",
+            "guardian_review",
+            "memory_consolidation"
+          ]
+        },
+        "turn_trigger": {
+          "leaf": "turn_trigger"
+        },
+        "sandbox": {
+          "enum": [
+            "none",
+            "external",
+            "seatbelt",
+            "seccomp",
+            "windows_sandbox",
+            "windows_mxc",
+            "windows_elevated"
+          ]
+        },
+        "sandbox_mode": {
+          "enum": [
+            "danger-full-access",
+            "external-sandbox",
+            "read-only",
+            "workspace-write"
+          ]
+        },
+        "auto_review_enabled": {
+          "type": "boolean"
+        },
+        "node_repl_auto_review_required": {
+          "type": "boolean"
+        },
+        "node_repl_disabled": {
+          "type": "boolean"
+        },
+        "workspaces": {
+          "type": "map",
+          "key_leaf": "workspace_path",
+          "value_union": "workspace"
+        },
+        "turn_started_at_unix_ms": {
+          "integer": {
+            "min": 0,
+            "max": "i64"
+          }
+        },
+        "history_ingest_requested": {
+          "type": "boolean"
+        },
+        "analytics_enabled": {
+          "type": "boolean"
+        },
+        "compaction": {
+          "union": "compaction"
+        },
+        "model": {
+          "rule": "must equal request remote-model after canonical model resolution"
+        },
+        "reasoning_effort": {
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ]
+        }
+      },
+      "conditions": [
+        "compaction is required iff request_kind is compaction and forbidden iff request_kind is turn",
+        "parent_thread_id, parent_turn_id, root_turn_id, subagent_kind=thread_spawn, and thread_source=subagent are forbidden for every x-openai-subagent value and when x-openai-subagent is absent"
+      ],
+      "explicitly_rejected": [
+        "tool_namespaces_info",
+        "all flattened configured/app-server extra metadata keys",
+        "parent_thread_id",
+        "parent_turn_id",
+        "root_turn_id",
+        "thread_spawn"
+      ]
+    },
+    "workspace": {
+      "type": "object",
+      "required": [
+
+      ],
+      "optional": [
+        "associated_remote_urls",
+        "latest_git_commit_hash",
+        "has_changes"
+      ],
+      "fields": {
+        "associated_remote_urls": {
+          "type": "map",
+          "key_leaf": "remote_name",
+          "value_leaf": "sanitized_remote_url"
+        },
+        "latest_git_commit_hash": {
+          "leaf": "git_hash"
+        },
+        "has_changes": {
+          "type": "boolean"
+        }
+      }
+    },
+    "compaction": {
+      "type": "object",
+      "required": [
+        "trigger",
+        "reason",
+        "implementation",
+        "phase",
+        "strategy"
+      ],
+      "optional": [
+
+      ],
+      "fields": {
+        "trigger": {
+          "enum": [
+            "manual",
+            "auto"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "user_requested",
+            "context_limit",
+            "model_downshift",
+            "comp_hash_changed"
+          ]
+        },
+        "implementation": {
+          "enum": [
+            "responses",
+            "responses_compaction_v2"
+          ]
+        },
+        "phase": {
+          "enum": [
+            "standalone_turn",
+            "pre_turn",
+            "mid_turn",
+            "post_turn"
+          ]
+        },
+        "strategy": {
+          "const": "memento"
+        }
+      }
+    }
+  },
+  "rejected_input_variants": [
+    "additional_tools",
+    "agent_message",
+    "local_shell_call",
+    "tool_search_call",
+    "tool_search_output",
+    "shell_call",
+    "shell_call_output",
+    "web_search_call",
+    "image_generation_call",
+    "mcp_tool_call",
+    "mcp_tool_call_output",
+    "configuration_update"
+  ],
+  "rejected_tool_variants": "every tool type except function and custom grammar",
+  "forwarding": {
+    "representation": "validated original UTF-8 request bytes",
+    "parse": "one span-recording strict JSON parse; reject duplicate object keys, invalid UTF-8, invalid escapes, non-finite numbers, trailing data, and any catalog violation; require exactly one top-level model member",
+    "rewrite": "replace only the complete original byte span of the unique top-level model JSON string token with the ASCII bytes for \"gpt-5.6-luna\" after canonical route validation",
+    "serialize": "no reserialization; concatenate original prefix bytes, replacement token bytes, and original suffix bytes",
+    "identity": "every byte outside the replaced model token is identical, including whitespace, key order, escape spelling, and number spelling; semantic identity alone is not the contract",
+    "transport": "the account-bound raw Responses transport receives the rewritten bytes and content type application/json"
+  },
+  "fixed_launch_profile": {
+    "transport": "http_responses",
+    "model_catalog": {
+      "slug": "codex:<account>/gpt-5.6-luna",
+      "apply_patch_tool_type": "freeform",
+      "supports_parallel_tool_calls": true,
+      "default_reasoning_level": "medium",
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "use_responses_lite": false,
+      "multi_agent_version": "disabled"
+    },
+    "features": {
+      "content_item_kinds": false,
+      "multi_agent_v2": false
+    },
+    "rule": "installed from the separately hashed copied model catalog and private config; multi_agent_version=disabled plus fixed features.multi_agent_v2=false selects MultiAgentVersion::Disabled; any other model, provider, catalog, metadata shape, or transport rejects before account, refresh, or transport",
+    "provider_id": "zeta-loopback",
+    "provider_name": "OpenAI",
+    "provider_base_url": "http://127.0.0.1:<selected-port>/v1",
+    "provider_auth": "private-config experimental_bearer_token; requires_openai_auth=false",
+    "model_catalog_template": "subscription-proxy-codex-r10-model-catalog.json",
+    "model_catalog_template_sha256": "ae6b7b70b2de8c1156b7ff8055758f0af14e65dac64ad65ca22cca3b7e0e1455"
+  },
+  "child_launch": {
+    "user_argv_grammar": "[--cd DIR|-C DIR] [--no-alt-screen] [-- [PROMPT] | [PROMPT]], with the two options in either order before the optional prompt, each at most once; an explicit -- is allowed only immediately before exactly one prompt and ends option/subcommand recognition; one prompt is one argv element; an undelimited first positional equal to a Codex subcommand rejects",
+    "workspace": "--cd/-C is the only workspace option; DIR must be nonempty, absolute after canonicalization, an existing directory, and contain no NUL; --add-dir, --worktree, and --image/-i reject",
+    "canonical_child_argv": [
+      "<absolute-codex-executable>",
+      "--strict-config",
+      "--no-daemon",
+      "[--cd <canonical-absolute-dir>]",
+      "[--no-alt-screen]",
+      "[-- <prompt>]"
+    ],
+    "version_probe_argv": [
+      "<absolute-codex-executable>",
+      "--version"
+    ],
+    "version_probe_result": {
+      "exit_code": 0,
+      "stdout_utf8_exact": "codex-cli 0.172.0\\n",
+      "stderr_utf8_exact": ""
+    },
+    "version_probe_limits": {
+      "timeout_seconds": 2,
+      "stdout_max_bytes": 4096,
+      "stderr_max_bytes": 4096,
+      "timeout_cleanup": "terminate; wait 1 second; kill if alive; reap; fail startup"
+    },
+    "environment": "both probe and child use the same scrubbed proxy-child environment and private CODEX_HOME; no inherited vendor, zeta, token, key, secret, TMUX, or prior CODEX_HOME value",
+    "all_other_tokens": "reject before private listener/account startup; this includes every other option, alias, feature/config/model/provider/auth/remote/local override, every subcommand and alias, and --codex-run-as-sandbox-launcher",
+    "prompt_separator": "canonical child argv always inserts -- before PROMPT; therefore -- review is serialized as -- review and review is parsed by pinned clap as PROMPT, while undelimited review rejects as a subcommand"
+  }
+}

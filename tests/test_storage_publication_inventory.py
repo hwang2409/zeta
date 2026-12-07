@@ -41,6 +41,8 @@ _DURABILITY_CALLBACKS = {
     ("remote_sync/project_publish.py", "_publish_payloads", "atomic_publish_file"),
     ("remote_sync/project_publish.py", "_publish_side_files", "atomic_publish_file"),
     ("runtime/loop/persistence.py", "_persist", "write_json_file"),
+    # Derived-index side file, rebuildable like the index it sits beside.
+    ("transcript_search/index.py", "_write_dirty", "write_json_file"),
 }
 
 # Raw replace/rename sites are classified so a newly named direct writer cannot
@@ -59,6 +61,8 @@ _RAW_PUBLICATION = {
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
     ("core/session_files.py", "bump_generation", "os.replace"),
+    # disposable derived sidecar: a rebuild installs its staged copy whole
+    ("core/store/_history_index.py", "_rebuild", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "os.replace"),
@@ -66,7 +70,11 @@ _RAW_PUBLICATION = {
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
+    # Redacted transient process status, visible only under the active lease.
+    ("subscription_proxy/status.py", "_publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
+    # Standalone enrollment secret, not session or project stored-format state.
+    ("relay/credential.py", "_publish", "os.replace"),
     ("mcp/management.py", "_atomic_json", "os.replace"),
     ("mcp/oauth_store.py", "_publish_locked", "os.replace"),
     ("mcp/stderr_log.py", "_rotate", "os.replace"),
@@ -81,7 +89,7 @@ _RAW_PUBLICATION = {
     ("remote_sync/project_publish.py", "atomic_publish_file", "os.replace"),
     ("accounts/publication.py", "atomic_publish", "os.replace"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "os.replace"),
-    ("transcript_search/index.py", "_publish", "os.replace"),
+    ("transcript_search/index.py", "_replacement_database", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
@@ -90,10 +98,17 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
+    # Stale unpublished credential temps only; the canonical file is untouched.
+    ("accounts/publication.py", "discard_credential_temps", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
+    ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
+    # Bounded cleanup of inactive process-status files, not stored session data.
+    ("subscription_proxy/status.py", "_remove", "unlink"),
+    # Removes only the unpublished temporary secret.
+    ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
     ("core/checkpoints/workspace.py", "_materialise_tree", "unlink"),
     ("core/checkpoints/workspace.py", "_prune_stale_entries", "unlink"),
@@ -101,7 +116,7 @@ _RAW_DELETION = {
     ("core/checkpoints/workspace.py", "_write_current_shadow_commit", "unlink"),
     ("core/checkpoints/workspace.py", "reset_corruption", "unlink"),
     ("core/project_context.py", "_load_home_identity", "unlink"),
-    ("core/session.py", "_reconcile_project_link_gated", "unlink"),
+    ("core/session.py", "_reconcile_project_link", "unlink"),
     ("core/session_files.py", "copy_session_tree", "unlink"),
     ("core/session_files.py", "unlink_session_file", "unlink"),
     ("core/session_files.py", "write_session_file", "unlink"),
@@ -139,7 +154,7 @@ _RAW_DELETION = {
     ("remote_sync/project_publish.py", "_remove_incoming", "unlink"),
     ("remote_sync/project_publish.py", "atomic_publish_file", "unlink"),
     ("runtime/loop/persistence.py", "_unlink", "unlink"),
-    ("server/server.py", "_unlink_if_owned", "unlink"),
+    ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
     ("storage_format.py", "_publish_manifest", "unlink"),
@@ -149,6 +164,7 @@ _RAW_DELETION = {
     ("tools/_atomic_replace.py", "atomic_replace", "unlink"),
     ("tools/_shared/background_output_archive.py", "_remove_generated_log", "unlink"),
     ("tools/_shared/tool_process_record.py", "remove", "unlink"),
+    ("tools/_shared/tool_process_record.py", "clear_external_record", "unlink"),
     ("tools/_shared/tool_process_record.py", "sweep", "unlink"),
     ("attention_forks.py", "remove_attention_source_links", "unlink"),
     ("attention_replies.py", "stage", "unlink"),
@@ -160,7 +176,7 @@ _RAW_DELETION = {
     ("tools/_spill.py", "_try_unlink", "unlink"),
     ("tools/_spill.py", "_unlink_if_safe", "unlink"),
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
-    ("transcript_search/index.py", "_temporary_database", "unlink"),
+    ("transcript_search/index.py", "_replacement_database", "unlink"),
     ("transcript_search/index.py", "_clear_building_path", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file

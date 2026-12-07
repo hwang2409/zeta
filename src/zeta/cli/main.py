@@ -10,14 +10,22 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
+from ..providers.google_unavailable import (
+    GOOGLE_LOGIN_HELP,
+    GOOGLE_LOGIN_LABEL,
+    GoogleIntegrationUnavailable,
+    require_login_available,
+)
 from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
@@ -26,12 +34,13 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from .relay import add_relay_parser
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
     import httpx
 
-    from ..accounts import AccountCredentials, AccountId, AccountStore
+    from ..accounts import AccountId, AccountStore
     from ..oauth import OAuthTokens
 
 
@@ -104,7 +113,8 @@ class _ArgumentParser(argparse.ArgumentParser):
             token = argv[index]
             if token == "--" or not token.startswith("-"):
                 break
-            option, has_value = token.split("=", 1) if "=" in token else (token, False)
+            option, equals, _ = token.partition("=")
+            has_value = bool(equals)
             action = option_actions.get(option)
             if action is None:
                 break
@@ -139,7 +149,12 @@ class _ArgumentParser(argparse.ArgumentParser):
         if separator is not None:
             server_command = argv[separator + 1 :]
             del argv[separator:]
-        parsed = super().parse_args(argv, namespace)
+        parsed, extras = super().parse_known_args(argv, namespace)
+        if extras:
+            if getattr(parsed, "command", None) == "decisions":
+                # A misquoted --question can leave private text in argv extras.
+                self.error("unexpected arguments for decisions; see zeta decisions --help")
+            self.error(f"unrecognized arguments: {' '.join(extras)}")
         if server_command is not None:
             parsed.server_command = server_command
         return parsed
@@ -305,17 +320,27 @@ def build_parser() -> argparse.ArgumentParser:
     bridge_parser.set_defaults(_hidden=True)
     bridge_parser.add_argument("bridge_action", choices=("list", "attach"))
     bridge_parser.add_argument("descriptor", nargs="?")
-    login_parser = commands.add_parser("login", help="log in to an OAuth provider")
+    proxy = commands.add_parser(
+        "subscription-proxy", help="run the local subscription proxy",
+        epilog="Codex: zeta subscription-proxy codex --account codex:<name> -- [USER_ARGS]",
+    )
+    proxy.add_argument("--port", type=int, default=0, metavar="PORT")
+
+    login_parser = commands.add_parser(
+        "login", help="log in to an OAuth provider",
+        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
+    )
     login_parser.add_argument(
         "provider",
-        choices=("anthropic", "codex"),
+        choices=("anthropic", "codex", "google"),
         nargs="?",
         default="anthropic",
     )
     login_parser.add_argument("--account")
     login_parser.add_argument("--replace", action="store_true")
     accounts_parser = commands.add_parser(
-        "accounts", help="manage subscription accounts"
+        "accounts", help="manage subscription accounts",
+        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
     )
     accounts_parser.add_argument(
         "action",
@@ -329,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh", dest="status_refresh", action="store_true"
     )
     accounts_parser.add_argument("--replace", action="store_true")
+    from .decisions import add_subcommand as _add_decisions_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -336,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_session_subcommand(commands)
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
+    _add_decisions_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -383,7 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser = commands.add_parser(
         "serve", help="serve zeta to a local controller and observers"
     )
-    serve_parser.add_argument("--socket", dest="socket_path", help="Unix socket path")
+    serve_parser.add_argument(
+        "--socket", dest="socket_path", help="Unix socket path protected by a private owner-only directory"
+    )
     serve_parser.add_argument(
         "--port", type=int,
         help="listen on localhost TCP instead of a Unix socket; token in $ZETA_HOME/run/serve.tcp.<port>.json",
@@ -459,6 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="run trusted global command hooks in restricted served sessions",
     )
     add_remote_parser(commands)
+    add_relay_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -516,12 +546,16 @@ def _handle_login(args: argparse.Namespace) -> int:
     from ..accounts.login import login_failure_message
 
     try:
+        require_login_available(args.provider)
         handle = _run_login(args.provider, _login_label(args), args.replace)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
     except StorageFormatError:
         raise
+    except GoogleIntegrationUnavailable as exc:
+        print(GOOGLE_LOGIN_LABEL, str(exc), sep="\n", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
@@ -595,7 +629,7 @@ def _refresh_failure(exc: RuntimeError) -> dict[str, object]:
 
 
 async def _read_safe_account_status(
-    credentials: AccountCredentials,
+    read: Callable[..., OAuthTokens | None],
 ) -> tuple[OAuthTokens | None, dict[str, object]]:
     from ..accounts import AccountCredentialLockTimeoutError, AccountError
     from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS as default_refresh_timeout
@@ -605,7 +639,7 @@ async def _read_safe_account_status(
     )
     try:
         tokens = await asyncio.to_thread(
-            credentials.read, lock_timeout=refresh_timeout
+            read, lock_timeout=refresh_timeout
         )
     except AccountCredentialLockTimeoutError:
         return None, {
@@ -650,9 +684,23 @@ async def _account_status(
     default: AccountId | None,
     *,
     refresh: bool,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
 ) -> tuple[dict[str, object], bool]:
     from ..providers.factory import credential_store as default_credential_store
+
+    if account.provider == "google":
+        status = {"provider": "google", "account": label, "is_default": default == account}
+        try:
+            if refresh:
+                require_login_available(account.provider)
+        except GoogleIntegrationUnavailable as exc:
+            return {
+                **status, "logged_in": None, "access_token_expires_at": None,
+                "error": str(exc), "retryable": False,
+                "refresh": {"ok": False, "code": "google_integration_unavailable", "retryable": False},
+            }, False
+        tokens, safe = await _read_safe_account_status(partial(store.read_credentials, account))
+        return {**status, **safe}, tokens is not None
 
     credentials = (globals().get("credential_store") or default_credential_store)(
         "claude" if account.provider == "anthropic" else account.provider,
@@ -660,7 +708,7 @@ async def _account_status(
         account=account,
     )
     assert credentials is not None
-    tokens, safe_status = await _read_safe_account_status(credentials)
+    tokens, safe_status = await _read_safe_account_status(credentials.read)
     status: dict[str, object] = {
         "provider": account.provider,
         "account": label,
@@ -689,12 +737,13 @@ async def _account_status(
         }
     else:
         try:
+            assert client is not None
             await credentials.refresh_existing_token(client)
         except RuntimeError as exc:
             result = _refresh_failure(exc)
         else:
             result = {"ok": True, "code": None, "retryable": None}
-            _, refreshed_status = await _read_safe_account_status(credentials)
+            _, refreshed_status = await _read_safe_account_status(credentials.read)
             status.update(refreshed_status)
             if refreshed_status["logged_in"] is not True:
                 status["refresh"] = result
@@ -753,7 +802,12 @@ async def _account_statuses(
     all_ok = bool(accounts) and not pending_providers
     import httpx as httpx_module
 
-    async with (globals().get("httpx") or httpx_module).AsyncClient() as client:
+    async with AsyncExitStack() as stack:
+        client = None
+        if refresh and any(item.account.provider != "google" for item in accounts):
+            client = await stack.enter_async_context(
+                (globals().get("httpx") or httpx_module).AsyncClient()
+            )
         for item in accounts:
             status, ok = await _account_status(
                 store,
@@ -828,8 +882,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         return 0
     if args.action == "status":
         provider = args.account
-        if provider not in {None, "anthropic", "codex"}:
-            raise AccountError("status provider must be anthropic or codex")
+        if provider not in {None, "anthropic", "codex", "google"}:
+            raise AccountError("status provider must be anthropic, codex, or google")
         statuses, all_ok = asyncio.run(
             _account_statuses(store, provider, refresh=args.status_refresh)
         )
@@ -843,8 +897,8 @@ def _handle_accounts(args: argparse.Namespace) -> int:
     from ..accounts import AccountError, AccountStore
 
     if args.action == "login":
-        if args.account not in {"anthropic", "codex"}:
-            print("login requires anthropic or codex", file=sys.stderr)
+        if args.account not in {"anthropic", "codex", "google"}:
+            print("login requires anthropic, codex, or google", file=sys.stderr)
             return 1
         return _handle_login(
             argparse.Namespace(
@@ -854,11 +908,13 @@ def _handle_accounts(args: argparse.Namespace) -> int:
             )
         )
     try:
+        if args.action == "status" and args.status_refresh:
+            require_login_available(args.account)
         store = AccountStore(account_home(env_home()))
         if args.action != "status":
             store.migrate()
         return _run_accounts_action(store, args)
-    except (AccountError, ValueError) as exc:
+    except (AccountError, GoogleIntegrationUnavailable, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
@@ -1089,7 +1145,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         fork_args.continue_session = False
         fork_args.prompt = None
         fork_args.no_session = False
-        return create_app(fork_args)
+        return create_app(fork_args, account_homes=app._account_homes)
 
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
@@ -1100,8 +1156,14 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
 def _main(argv: list[str] | None = None) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
+    if original_argv[:2] == ["subscription-proxy", "codex"]:
+        from ..subscription_proxy.codex_command import run_codex
+
+        return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    if args.command == "relay":
+        return args.relay_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 
@@ -1110,10 +1172,18 @@ def _main(argv: list[str] | None = None) -> int:
             session_id=args.descriptor,
             list_mode=args.bridge_action == "list",
         )
+    if args.command == "subscription-proxy":
+        from ..subscription_proxy.runtime import run_foreground
+
+        return asyncio.run(run_foreground(args.port))
     if args.command == "login":
         return _handle_login(args)
     if args.command == "accounts":
         return _handle_accounts(args)
+    if args.command == "decisions":
+        from .decisions import run
+
+        return run(args)
     if args.command == "mcp":
         from ..core.project_context import discover_repo_root
         from ..mcp.management import MCPManagementError, MCPManagementService

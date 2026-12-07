@@ -35,6 +35,7 @@ class ObserverHost:
         project_dir: Path | None = None,
         repo_root: Path | None = None,
         runtime: ServerRuntime | None = None,
+        cli_yolo: bool | None = None,
         publisher: ForegroundEventPublisher,
         name: str = "",
         cwd: str = "",
@@ -46,6 +47,7 @@ class ObserverHost:
         self.telemetry = telemetry
         self.session_id = session_id
         self.runtime = runtime
+        self._cli_yolo = cli_yolo
         self._runtime_args = (opened, loop, policy, project_dir, repo_root)
         self.publisher = publisher
         self.name, self.provider, self.model = name, provider, model
@@ -69,13 +71,23 @@ class ObserverHost:
                 policy=policy,
                 project_dir=project_dir,
                 repo_root=repo_root,
+                cli_yolo=self._cli_yolo,
             )
         return create_observer_socket(self.socket)
 
     async def start(self) -> None:
         if self._started:
             return
-        observer_socket, socket_identity = await asyncio.to_thread(self._prepare)
+        prepared = asyncio.ensure_future(asyncio.to_thread(self._prepare))
+        try:
+            observer_socket, socket_identity = await asyncio.shield(prepared)
+        except asyncio.CancelledError:
+            # A cancel cannot stop the worker thread: release the socket it binds.
+            with contextlib.suppress(Exception):
+                observer_socket, socket_identity = await prepared
+                observer_socket.close()
+                await asyncio.to_thread(unlink_observer_socket, self.socket, socket_identity)
+            raise
         self._socket_identity = socket_identity
         server: ZetaServer | None = None
         try:
@@ -98,7 +110,18 @@ class ObserverHost:
             raise
         self._server = server
         self._started = True
-        await asyncio.to_thread(publish, self.home, Descriptor(str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model))
+        descriptor = Descriptor(
+            str(self.socket), self.session_id, os.getpid(), self.name, self.cwd, self.provider, self.model,
+            server.instance_id,
+        )
+        published = asyncio.ensure_future(asyncio.to_thread(publish, self.home, descriptor))
+        try:
+            await asyncio.shield(published)
+        except asyncio.CancelledError:
+            # Let the write land before close() removes it, so no descriptor outlives close.
+            with contextlib.suppress(Exception):
+                await published
+            raise
 
     async def start_or_close(self) -> str | None:
         """Start, or close whatever started and return the reason; the endpoint is optional."""

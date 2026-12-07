@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import copy
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
+from ...protocol.terminal_error import TerminalError
+from ..agent_progress import remove_live_agent_lifecycle
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import (
     CommittedDelta,
@@ -23,6 +26,7 @@ from ..checkpoints.mutation import (
     execute_mutation,
 )
 from ._pending_prompts import PendingPromptWriterReloadedError
+from ._validation import _ValidatedAgentNotification
 
 if TYPE_CHECKING:
     from ..checkpoints import ConversationEntry
@@ -161,27 +165,57 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DeliverClientSteeringCommand(_StoreMutationCommand):
-    batch: Any
+    claim: Any
+    require_active: Callable[[], None]
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> None:
-        store._deliver_client_steering(self.batch)
+        store._deliver_client_steering(self.claim, self.require_active)
+
+    def after_persisted(self) -> None:
+        self.consume()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _DropClientSteeringCommand(_StoreMutationCommand):
     queued: tuple[Any, ...]
     reason: Any
+    consume: Callable[[], None]
 
     def apply(self, store: Any) -> Any:
-        return store._drop_client_steering(self.queued, self.reason)
+        with store._append_lock():
+            return store._drop_client_steering_unlocked(self.queued, self.reason)
+
+    def after_persisted(self) -> None:
+        self.consume()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendWakeStartCommand(_StoreMutationCommand):
+    data: dict[str, Any]
+
+    def apply(self, store: Any) -> Any:
+        return store._append_row("warning", self.data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
+    inbox_message_ids: tuple[str, ...]
 
     def apply(self, store: Any) -> None:
-        store._append_row("turn_end", self.data)
+        if not self.inbox_message_ids:
+            store._append_row("turn_end", self.data)
+            return
+        store.append_many([
+            ("warning", {
+                "kind": "turn_inbox_delivery",
+                "message": "inbox delivery completed by this turn",
+                "turn_id": self.data["turn_id"],
+                "message_ids": list(self.inbox_message_ids),
+            }),
+            ("turn_end", self.data),
+        ])
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -228,6 +262,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     notification_selector: Any
     notification_context: Any
     ignore_prompts: bool = False
+    prefer_question_answer: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._stage_delivery_request(
@@ -236,6 +271,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
             self.notification_selector,
             self.notification_context,
             self.ignore_prompts,
+            self.prefer_question_answer,
         )
 
 
@@ -363,6 +399,15 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _CheckpointExternalChildCommand(_StoreMutationCommand):
+    run_id: str
+    checkpoint: dict[str, Any]
+
+    def apply(self, store: Any) -> None:
+        store.checkpoint_external_child(self.run_id, self.checkpoint)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _SelectChildAccountsCommand(_StoreMutationCommand):
     run_id: str
     pins: dict[str, str]
@@ -476,16 +521,19 @@ class _CloseChildApprovalHistoryCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _AppendChildRecoveredCommand(_StoreMutationCommand):
-    run_id: str
-    episode: int
-    path: str
-    description: str
+class _AppendAgentNotificationIfAbsentCommand(_StoreMutationCommand):
+    data: _ValidatedAgentNotification
 
-    suspension: dict | None = None
+    def apply(self, store: ConversationStore) -> tuple[ConversationEntry, bool]:
+        return store._append_validated_agent_notification_if_absent(self.data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendChildRecoveredCommand(_StoreMutationCommand):
+    data: dict[str, Any]
 
     def apply(self, store: Any) -> Any:
-        return store.append_child_recovered(self.run_id, self.episode, path=self.path, description=self.description, suspension=self.suspension)
+        return store.append_child_recovered(self.data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -520,6 +568,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
     killed_task_ids_truncated: bool | None
     canonical_receipt: bool
     current_step: str | None = None
+    terminal_error: TerminalError | None = None
 
     def apply(self, store: Any) -> None:
         store.finish_agent_lifecycle(
@@ -531,6 +580,7 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
             killed_task_ids_truncated=self.killed_task_ids_truncated,
             canonical_receipt=self.canonical_receipt,
             current_step=self.current_step,
+            terminal_error=self.terminal_error,
         )
 
 
@@ -811,8 +861,17 @@ class AsyncDurableWritesMixin:
 
     def _install_patch_fields(self: ConversationStore, delta: CommittedDelta[Any]) -> None:
         for field, value in delta._resident_patch.values.items():
-            if getattr(self, field) == delta._resident_patch.expected[field]:
+            current = getattr(self, field)
+            if current == delta._resident_patch.expected[field]:
                 setattr(self, field, _copy_patch_value(field, value))
+            elif (
+                field == "_agent_lifecycle" and value is not None and value.get("finished_at") is not None
+                and (current or {}).get("finished_at") is None
+            ):
+                # A terminal lifecycle is final: live progress that raced its commit
+                # must not hide it from child_ended or leave a live row behind.
+                setattr(self, field, _copy_patch_value(field, value))
+                remove_live_agent_lifecycle(self.agent_lifecycle_path)
 
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
@@ -1106,32 +1165,37 @@ class AsyncDurableWritesMixin:
         self: ConversationStore, command: _StoreMutationCommand
     ) -> Any:
         async with self._async_write_lock:
-            command = replace(
-                command,
-                baseline_count=len(self._resident_rows.rows),
-                baseline_digest=self._entry_prefix_digest,
-                baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
-            )
-            resident_generation = self.conversation_generation
-            try:
-                delta = await self._commit_async_unlocked(command, resident_generation)
-            except ConversationGenerationConflict:
-                if command.accept_external_generation:
-                    raise
-                if self.conversation_generation != resident_generation:
-                    command = replace(
-                        command,
-                        baseline_count=len(self._resident_rows.rows),
-                        baseline_digest=self._entry_prefix_digest,
-                        baseline_patch=_snapshot_patch_fields(
-                            self, command.patch_fields
-                        ),
-                    )
-                delta = await self._commit_async_unlocked(
-                    replace(command, accept_external_generation=True),
-                    self.conversation_generation,
+            return await self._commit_storage_command_unlocked(command)
+
+    async def _commit_storage_command_unlocked(
+        self: ConversationStore, command: _StoreMutationCommand
+    ) -> Any:
+        command = replace(
+            command,
+            baseline_count=len(self._resident_rows.rows),
+            baseline_digest=self._entry_prefix_digest,
+            baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
+        )
+        resident_generation = self.conversation_generation
+        try:
+            delta = await self._commit_async_unlocked(command, resident_generation)
+        except ConversationGenerationConflict:
+            if command.accept_external_generation:
+                raise
+            if self.conversation_generation != resident_generation:
+                command = replace(
+                    command,
+                    baseline_count=len(self._resident_rows.rows),
+                    baseline_digest=self._entry_prefix_digest,
+                    baseline_patch=_snapshot_patch_fields(
+                        self, command.patch_fields
+                    ),
                 )
-            return delta.result
+            delta = await self._commit_async_unlocked(
+                replace(command, accept_external_generation=True),
+                self.conversation_generation,
+            )
+        return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
         await self._commit_storage_command(
@@ -1158,6 +1222,7 @@ class AsyncDurableWritesMixin:
         notification_context: Any,
         *,
         ignore_prompts: bool = False,
+        prefer_question_answer: bool = False,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1166,6 +1231,7 @@ class AsyncDurableWritesMixin:
                 notification_selector=notification_selector,
                 notification_context=notification_context,
                 ignore_prompts=ignore_prompts,
+                prefer_question_answer=prefer_question_answer,
             )
         )
 
@@ -1319,6 +1385,7 @@ class AsyncDurableWritesMixin:
             _storage_lease=self._storage_lease,
             _execution_lease=self.execution_lease,
             _mutation_target=True,
+            _resident=weakref.ref(self),
             _history_index=self._history_index,
         )
 

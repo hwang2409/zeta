@@ -1551,6 +1551,28 @@ def test_ci_events_are_supported_by_quality_lint_base_selection(
     assert failures == [], results
 
 
+def test_macos_ci_queues_main_pushes_without_pr_supersession() -> None:
+    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    pr = yaml.safe_load(Path(".github/workflows/ci-macos-label.yml").read_text())
+
+    for job in ("macos-shards", "macos"):
+        assert "concurrency" not in main["jobs"][job]
+        assert "concurrency" not in pr["jobs"][job]
+    # Main pushes group by commit SHA, so no main commit waits behind or replaces another.
+    assert "github.event_name == 'push' && github.sha" in main["concurrency"]["group"]
+    concurrency = pr["concurrency"]
+    assert "format('ci-macos-pr-{0}', github.event.pull_request.number)" in concurrency["group"]
+    assert concurrency["cancel-in-progress"] is True
+
+
+def test_main_macos_shards_keep_runner_selected_python() -> None:
+    main = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    steps = main["jobs"]["macos-shards"]["steps"]
+    pytest_step = next(s for s in steps if s.get("uses") == "./.github/workflows/pytest")
+    # Main macOS is the only CI run on the runner's newest CPython; a pin hides it.
+    assert "python-version" not in pytest_step["with"]
+
+
 def test_ci_runs_quality_lint_for_pull_requests_and_main_pushes() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text()
     step = workflow.split("- name: Reject new low-signal test patterns", 1)[1]

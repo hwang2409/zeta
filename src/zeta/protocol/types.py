@@ -19,6 +19,8 @@ from typing import (
     runtime_checkable,
 )
 
+from ..core.http_privacy import UpstreamResponse
+
 if TYPE_CHECKING:
     from ..providers.completion import CompletionControl, CompletionRun
     from ..runtime._async_close import CloseFailureReporter, CloseOutcome
@@ -273,6 +275,24 @@ class ToolBlobResourceBlock(TypedDict):
 
 ToolResourceBlock = ToolTextResourceBlock | ToolBlobResourceBlock
 ToolContentBlock = ToolTextBlock | ToolImageBlock | ToolResourceBlock
+
+
+def _validate_json_value(value: object) -> None:
+    if value is None or type(value) in {str, int, bool, float}:
+        if type(value) is float and not math.isfinite(value):
+            raise ValueError("floating point values must be finite")
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_json_value(item)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("object keys must be strings")
+            _validate_json_value(item)
+        return
+    raise ValueError("must contain JSON values")
 
 
 def validate_tool_content_block(
@@ -715,6 +735,10 @@ class Message:
         )
 
 
+def bounded_child_harness(value: object) -> str | None:
+    return "agy" if type(value) is str and value == "agy" else None
+
+
 def harness_notice(
     label: str,
     text: str,
@@ -843,6 +867,7 @@ class StreamEventType(StrEnum):
     TOOL_EXECUTION_END = "tool_execution_end"
     AGENT_NOTIFICATION = "agent_notification"
     CONFIG_CHANGED = "config_changed"
+    SESSION_SETTINGS_CHANGED = "session_settings_changed"
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
@@ -859,6 +884,7 @@ class ErrorInfo:
     status_code: int | None = None
     provider_error: bool = False
     retryable: bool = field(default=False, compare=False, repr=False)
+    local_connection_failure: bool = field(default=False, compare=False, repr=False)
 
     @property
     def provider_auth_failure(self) -> bool:
@@ -894,8 +920,12 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
     # seq of the committed history row this event presents; serve-internal, never sent
     row_seq: int | None = None
+    # Consumed inbox messages on AGENT_END, for the served turn finalizer.
+    inbox_message_ids: tuple[str, ...] = ()
     # Live-only projection from the credential adapter, never persisted.
     auth_account: dict[str, str] | None = None
+    # Internal completion metadata, never persisted or presented as a session event.
+    upstream_response: UpstreamResponse | None = field(default=None, compare=False, repr=False)
 
     @property
     def kind(self) -> StreamEventType:

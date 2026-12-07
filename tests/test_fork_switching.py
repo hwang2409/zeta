@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +12,8 @@ from prompt_toolkit.document import Document
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
+from zeta.accounts.home import AccountHomes
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import TextContent, ToolCall
@@ -25,6 +29,7 @@ from zeta.tui.fork_session import (
 from zeta.tui.paste_runtime import PasteRuntime
 from zeta.tui.runtime_close import RuntimeCloseMixin
 from zeta.tui.slash_handlers.fork_view import ForkContext, ForkViewMixin
+from zeta.tui.transcript import TranscriptWidget
 
 # -- request_open_fork / request_return_to_main keep the main turn alive -----
 
@@ -637,13 +642,9 @@ def test_replaced_approval_handle_renders_new_card(
     assert set(app._approval_units) == {"approval-2"}
 
 
-def test_tui_close_failure_still_runs_later_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import asyncio
-
-    cleaned: list[str] = []
-
+def _closing_app(
+    monkeypatch: pytest.MonkeyPatch, cleaned: list[str], fail_finder: Callable[[], Awaitable[None]],
+) -> RuntimeCloseMixin:
     class ClosingApp(RuntimeCloseMixin):
         def _cancel_background_invalidation(self) -> None:
             cleaned.append("background invalidation")
@@ -668,10 +669,6 @@ def test_tui_close_failure_still_runs_later_cleanup(
         def set_mcp_prompt_refresh(self, value: object) -> None:
             cleaned.append("prompt refresh")
 
-    async def fail_finder() -> None:
-        cleaned.append("finder")
-        raise RuntimeError("finder close failed")
-
     async def async_cleanup(name: str) -> None:
         cleaned.append(name)
 
@@ -692,6 +689,7 @@ def test_tui_close_failure_still_runs_later_cleanup(
     app._on_session_close = flush_recency
     app._active_session = app._draft_session = app._session = object()
     app._history = None
+    app._transcript = TranscriptWidget()
     app.stop_decisions_poll = lambda: async_cleanup("poll")
     app._close_finder_workers = fail_finder
     app._close_approval_labels = lambda: async_cleanup("approval labels")
@@ -709,7 +707,19 @@ def test_tui_close_failure_still_runs_later_cleanup(
         detach=lambda: cleaned.append("draft"),
         shutdown_pending=lambda: async_cleanup("draft flush"),
     )
+    return app
 
+
+def test_tui_close_failure_still_runs_later_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleaned: list[str] = []
+
+    async def fail_finder() -> None:
+        cleaned.append("finder")
+        raise RuntimeError("finder close failed")
+
+    app = _closing_app(monkeypatch, cleaned, fail_finder)
     with pytest.raises(RuntimeError, match="finder close failed"):
         asyncio.run(app.close())
 
@@ -722,3 +732,51 @@ def test_tui_close_failure_still_runs_later_cleanup(
     assert "approval labels" in cleaned
     assert cleaned.index("navigation close") < cleaned.index("navigation unbind")
     assert cleaned.index("navigation unbind") < cleaned.index("wizard")
+
+
+def test_tui_close_failure_with_only_a_cancelled_waiter_is_reported_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R7: the TUI root close reports a failure no waiter received, once; homes close once."""
+    error = RuntimeError("finder close failed")
+    cleaned: list[str] = []
+
+    async def scenario() -> tuple[str, int, int]:
+        entered, release, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def fail_finder() -> None:
+            entered.set()
+            await await_or_fail(release.wait(), what="release the failing close step")
+            raise error
+
+        app = _closing_app(monkeypatch, cleaned, fail_finder)
+        homes = AccountHomes()
+        home_closes: list[None] = []
+        close_homes = homes.close
+
+        async def counted_close() -> None:
+            home_closes.append(None)
+            await close_homes()
+
+        # test-contract: seam count the one homes close the TUI root owns.
+        monkeypatch.setattr(homes, "close", counted_close)
+        app._account_homes = homes
+        # the last close step: the root close task ends right after it
+        app._restore_closed_history = ended.set
+        waiter = asyncio.create_task(app.close())
+        await await_or_fail(entered.wait(), what="close step entered")
+        waiter.cancel()
+        try:
+            await await_or_fail(waiter, what="cancelled waiter")
+            outcome = "returned"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+        release.set()
+        await await_or_fail(ended.wait(), what="root close finished")
+        await asyncio.sleep(0)  # the task's done callbacks run before this resumes
+        await app.close()  # a repeat close after the failure is a no-op
+        reports = [r for r in caplog.records if r.exc_info is not None and r.exc_info[1] is error]
+        return outcome, len(reports), len(home_closes)
+
+    caplog.set_level(logging.ERROR)
+    assert asyncio.run(scenario()) == ("cancelled", 1, 1)

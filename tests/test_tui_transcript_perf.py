@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import gc
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -25,6 +27,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
+from zeta.agent.child_stream import ChildStream, live_child_text
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -227,6 +230,202 @@ def test_repaints_do_not_rescan_terminal_agent_sessions(
         assert not navigation.list_visible
 
     assert metadata.call_count == 0
+
+
+def _start_background_card(presenter: TranscriptPresenter, handle: str) -> ToolCall:
+    call = ToolCall(f"agent-{handle}", "agent", {"prompt": "inspect", "description": handle})
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False
+    )
+    return call
+
+
+def _attach_background_card(
+    presenter: TranscriptPresenter, call: ToolCall, child: ConversationStore
+) -> None:
+    presenter.handle_tool_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "started", structured_content={
+                    "status": "running", "child_session_path": str(child.session_dir),
+                },
+            ),
+        ),
+        aborted=False,
+    )
+
+
+def _commit_child_turn(child: ConversationStore, stream: ChildStream, tail: str) -> None:
+    tool = ToolCall("read-1", "read", {"path": "example"})
+    message = Message(MessageRole.ASSISTANT, [TextContent(tail), ToolUseContent(tool)])
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=tail))
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=tool))
+    stream.observe(StreamEvent(StreamEventType.MESSAGE_END, message=message))
+    assert not live_child_text(child.session_dir)
+    child.append_message(message)
+    child.append_message(Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(tool.id, "read")))
+    stream.observe(StreamEvent(StreamEventType.TURN_END, message=message))
+    stream.observe(StreamEvent(StreamEventType.TURN_START, data={"turn": 2}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_first", [True, False], ids=["path-first", "turn-first"])
+async def test_idle_parent_renders_committed_child_tail(tmp_path: Path, path_first: bool) -> None:
+    transcript, presenter = _streaming_transcript()
+    tail = "first-use native child tail"
+    painted = asyncio.Event()
+    ready = asyncio.Event()
+
+    def invalidate() -> None:
+        painted.set()
+        if tail in Text.from_ansi(transcript.render(100)).plain:
+            ready.set()
+
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with ConversationStore(tmp_path / "agents", session_id="1") as child:
+        stream = ChildStream(str(child.session_dir), "parent:1")
+        try:
+            call = _start_background_card(presenter, "1")
+            if path_first:
+                _attach_background_card(presenter, call, child)
+                # Let the initial empty read finish before committing the first turn.
+                try:
+                    await asyncio.wait_for(painted.wait(), 10)
+                except TimeoutError:
+                    pass  # On base there is no initial read; still assert the final render.
+            _commit_child_turn(child, stream, tail)
+            if not path_first:
+                # Let the child notification reach the presenter before attaching the path.
+                await asyncio.wait_for(painted.wait(), 10)
+                _attach_background_card(presenter, call, child)
+            try:
+                await asyncio.wait_for(ready.wait(), 10)
+            except TimeoutError:
+                pass  # Assert the visible failure, not a missing wake-up.
+            rendered = Text.from_ansi(transcript.render(100)).plain
+            assert tail in rendered, rendered
+            assert "child transcript unavailable" not in rendered
+        finally:
+            stream.close()
+            stop()
+            transcript.clear()
+
+
+@pytest.mark.asyncio
+async def test_idle_parent_renders_committed_tail_after_reopening_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript, presenter = _streaming_transcript()
+    tail = "child tail committed while collapsed"
+    drained = asyncio.Event()
+    refresh = transcript._refresh_child_tails  # test-contract: seam observe when the queue drains
+    ready = asyncio.Event()
+
+    async def observe_drain() -> None:
+        await refresh()
+        drained.set()
+
+    def invalidate() -> None:
+        if tail in Text.from_ansi(transcript.render(100)).plain:
+            ready.set()
+
+    # test-contract: seam signal after the collapsed commit request has been consumed.
+    monkeypatch.setattr(transcript, "_refresh_child_tails", observe_drain)
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with ConversationStore(tmp_path / "agents", session_id="1") as child:
+        stream = ChildStream(str(child.session_dir), "parent:1")
+        try:
+            _attach_background_card(presenter, _start_background_card(presenter, "1"), child)
+            await asyncio.wait_for(drained.wait(), 10)
+            assert "child transcript unavailable" in Text.from_ansi(transcript.render(100)).plain
+            assert transcript.toggle_latest_agent()
+            assert "child transcript unavailable" not in Text.from_ansi(transcript.render(100)).plain
+
+            drained.clear()
+            _commit_child_turn(child, stream, tail)
+            # The queued commit is handled while the card is still collapsed.
+            await asyncio.wait_for(drained.wait(), 10)
+            assert transcript.toggle_latest_agent()
+            try:
+                await asyncio.wait_for(ready.wait(), 10)
+            except TimeoutError:
+                pass  # Report the visible failure on a head that never requests a read.
+            rendered = Text.from_ansi(transcript.render(100)).plain
+            assert tail in rendered, rendered
+            assert "child transcript unavailable" not in rendered
+        finally:
+            stream.close()
+            stop()
+            transcript.clear()
+
+
+@pytest.mark.asyncio
+async def test_child_tail_reads_are_isolated_and_drop_disposed_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript, presenter = _streaming_transcript()
+    real_to_thread = asyncio.to_thread
+    reads: asyncio.Queue[tuple[list[Path], asyncio.Event]] = asyncio.Queue()
+    gates: list[asyncio.Event] = []
+    tasks: set[asyncio.Task[object]] = set()
+    rendered = ""
+
+    async def hold_snapshot(func, /, *args, **kwargs):
+        result = await real_to_thread(func, *args, **kwargs)
+        if func is agent_sync_module.refresh_agent_transcripts:
+            gate = asyncio.Event()
+            gates.append(gate)
+            task = asyncio.current_task()
+            assert task is not None
+            tasks.add(task)
+            reads.put_nowait(([source.path for source, _ in args[0]], gate))
+            await asyncio.wait_for(gate.wait(), 10)
+        return result
+
+    def invalidate() -> None:
+        nonlocal rendered
+        rendered = Text.from_ansi(transcript.render(100)).plain
+
+    monkeypatch.setattr(asyncio, "to_thread", hold_snapshot)
+    stop = presenter.watch_child_activity("parent", invalidate)
+    with (
+        ConversationStore(tmp_path / "agents", session_id="1") as first,
+        ConversationStore(tmp_path / "agents", session_id="2") as second,
+    ):
+        first_stream = ChildStream(str(first.session_dir), "parent:1")
+        second_stream = ChildStream(str(second.session_dir), "parent:2")
+        try:
+            _attach_background_card(presenter, _start_background_card(presenter, "1"), first)
+            _attach_background_card(presenter, _start_background_card(presenter, "2"), second)
+            paths, attached = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [first.session_dir, second.session_dir]
+            attached.set()
+
+            _commit_child_turn(first, first_stream, "first durable tail")
+            paths, first_read = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [first.session_dir]
+            _commit_child_turn(second, second_stream, "second durable tail")
+            first_read.set()
+            paths, second_read = await asyncio.wait_for(reads.get(), 10)
+            assert paths == [second.session_dir]
+            assert "first durable tail" in rendered
+            assert "second durable tail" not in rendered
+
+            transcript.clear()
+            rendered = ""  # A late publication would call invalidate and replace this.
+            second_read.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            assert rendered == ""
+        finally:
+            first_stream.close()
+            second_stream.close()
+            stop()
+            transcript.clear()
+            for gate in gates:
+                gate.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
 
 @pytest.mark.asyncio
@@ -1398,6 +1597,9 @@ def test_streaming_text_restyles_cached_lines_after_palette_switch() -> None:
         (["\x1b[", "31mred"], ["", "red"]),
         (["\x1b]0;", "secret", "\x07visible"], ["", "", "visible"]),
         (["*", "*bold", "**"], ["", "", "bold"]),
+        (["inspect 京都", " and report"], ["inspect 京都", "inspect 京都 and report"]),
+        (["_", "_bold", "__"], ["", "", "bold"]),
+        (["`", "literal **", "`"], ["", "", "`literal **`"]),
     ],
 )
 def test_streaming_thinking_holds_incomplete_constructs(
@@ -1470,14 +1672,12 @@ def test_long_stream_page_up_visits_every_stream_line() -> None:
     assert visible == {f"stream-{index}" for index in range(30)}
 
 
-@pytest.mark.asyncio
-async def test_agent_completion_before_first_refresh_publishes_final_tail(
-    tmp_path: Path,
-) -> None:
+def _finish_agent_with_final_tail(tmp_path: Path) -> TranscriptWidget:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("final child answer")])
     )
+    child.close()
     transcript = TranscriptWidget()
     call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "short"})
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -1501,8 +1701,103 @@ async def test_agent_completion_before_first_refresh_publishes_final_tail(
         ),
     )
     transcript.finish_tool(call.id, render_module.render_event(end), end)
-    await asyncio.sleep(0.05)
+    return transcript
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["publish", "clear", "close-error"])
+async def test_widget_owns_final_tail_until_source_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    gate_ref = None
+    closed = []
+    source = None
+    errors = []
+    previous_handler = loop.get_exception_handler()
+    real_to_thread = asyncio.to_thread
+    close_error = TypeError("test final-tail close failure")
+
+    async def controlled_to_thread(func, /, *args, **kwargs):
+        nonlocal gate_ref, source
+        if getattr(func, "__name__", "") == "refresh" and kwargs.get("recursive"):
+            source = func.__self__
+            gate = loop.create_future()
+            gate_ref = weakref.ref(gate)
+            started.set()
+            def expire() -> None:
+                pending = gate_ref()
+                if pending is not None:
+                    pending.cancel()
+
+            deadline = loop.call_later(10, expire)
+            try:
+                await gate  # test-contract: seam use the weak deadline above so it cannot root the task
+            finally:
+                deadline.cancel()
+            return await real_to_thread(func, *args, **kwargs)
+        result = await real_to_thread(func, *args, **kwargs)
+        if getattr(func, "__name__", "") == "close":
+            closed.append(func.__self__)
+            if outcome == "close-error":
+                raise close_error
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", controlled_to_thread)
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    transcript = _finish_agent_with_final_tail(tmp_path)
+    draining = None
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        gc.collect()
+        assert gate_ref is not None and gate_ref() is not None, (
+            "the live widget lost its suspended final-tail refresh and source close"
+        )
+        assert len(transcript._final_tail_tasks) == 1
+        if outcome == "clear":
+            transcript.clear()
+        revision = transcript._revision
+        drain_started = asyncio.Event()
+
+        async def drain_widget() -> None:
+            drain_started.set()
+            await transcript.drain_final_tails()
+
+        draining = asyncio.create_task(drain_widget())
+        await asyncio.wait_for(drain_started.wait(), 10)
+        assert not draining.done()
+        gate_ref().set_result(None)
+        await asyncio.wait_for(draining, 10)
+        assert not transcript._final_tail_tasks
+        assert len(closed) == 1
+        text = Text.from_ansi(transcript.render(100)).plain
+        assert text.count("final child answer") == (1 if outcome == "publish" else 0)
+        assert transcript._revision == revision + (outcome == "publish")
+        assert [context["exception"] for context in errors] == (
+            [close_error] if outcome == "close-error" else []
+        )
+    finally:
+        gate = gate_ref() if gate_ref is not None else None
+        if gate is not None and not gate.done():
+            gate.set_result(None)
+        try:
+            if draining is not None:
+                await asyncio.wait_for(draining, 10)
+            elif gate is not None:
+                await asyncio.wait_for(transcript.drain_final_tails(), 10)
+        finally:
+            if source is not None and not closed:
+                await real_to_thread(source.close)
+            loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_agent_completion_before_first_refresh_publishes_final_tail(
+    tmp_path: Path,
+) -> None:
+    transcript = _finish_agent_with_final_tail(tmp_path)
+    await asyncio.wait_for(transcript.drain_final_tails(), 10)
     assert "final child answer" in Text.from_ansi(transcript.render(100)).plain
     assert "child transcript unavailable" not in Text.from_ansi(
         transcript.render(100)
@@ -1658,7 +1953,7 @@ def test_finished_limited_agent_source_keeps_final_tail(tmp_path: Path) -> None:
     child = ConversationStore(tmp_path / "agents", session_id="1")
     child.append_message(Message(MessageRole.ASSISTANT, [TextContent("final tail")]))
     child.start_agent_lifecycle(
-        handle="1",
+        model="offline", handle="1",
         started_at="2026-01-01T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -1725,7 +2020,7 @@ def test_idle_nested_agent_stores_keep_directory_fds_bounded(
     stores.append(parent)
     try:
         parent.start_agent_lifecycle(
-            handle="parent",
+            model="offline", handle="parent",
             started_at="2026-01-01T00:00:00+00:00",
             depth=1,
             agent_type="general",
@@ -1736,7 +2031,7 @@ def test_idle_nested_agent_stores_keep_directory_fds_bounded(
                 stores[-1].session_dir / "agents", session_id=str(index)
             )
             child.start_agent_lifecycle(
-                handle=str(index),
+                model="offline", handle=str(index),
                 started_at="2026-01-01T00:00:00+00:00",
                 depth=index + 2,
                 agent_type="general",
@@ -1766,7 +2061,7 @@ def test_agent_refresh_surfaces_hardlinked_file_after_snapshot(tmp_path: Path) -
     os.link(linked, conversation)
 
     try:
-        with pytest.raises(SessionError, match="regular, unshared file"):
+        with pytest.raises(SessionError, match="conversation.jsonl has link count 2"):
             source.refresh(recursive=True)
     finally:
         source.close()

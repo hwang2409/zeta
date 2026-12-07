@@ -4,11 +4,14 @@ import asyncio
 import json
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from tests.support.server_client import read, request
 from zeta.server import ZetaServer
+from zeta.server.connections import MAX_CONNECTIONS
 
 
 @pytest.mark.asyncio
@@ -86,3 +89,62 @@ async def test_tcp_listeners_in_same_home_publish_independent_tokens(tmp_path: P
     finally:
         await first.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_tcp_sockets_do_not_hold_admitted_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    # Far above every wait below, so only eviction and shutdown can close a stalled socket.
+    server.hello_timeout = 60
+    sockets: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+    closing: asyncio.Task[None] | None = None
+    try:
+        await server.start()
+        assert server.port is not None
+        token = json.loads((tmp_path / "run" / f"serve.tcp.{server.port}.json").read_text())["token"]
+        discovery = server._tcp_discovery
+        assert discovery is not None
+        pending = 0
+        all_pending = asyncio.Event()
+        handshake = discovery.handshake
+
+        async def counted(client: Any, timeout: float) -> dict[str, Any] | None:
+            nonlocal pending
+            pending += 1
+            if pending == MAX_CONNECTIONS:
+                all_pending.set()
+            return await handshake(client, timeout)
+
+        monkeypatch.setattr(discovery, "handshake", counted)
+        for _ in range(MAX_CONNECTIONS):
+            sockets.append(await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10))
+        await await_or_fail(all_pending.wait(), what="stalled sockets reached the handshake")
+
+        valid = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", server.port), 10)
+        sockets.append(valid)
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.0", "token": token}}
+        try:
+            valid[1].write(json.dumps(hello).encode() + b"\n")
+            await valid[1].drain()
+            line = await asyncio.wait_for(valid[0].readline(), 10)
+        except ConnectionResetError:
+            line = b""  # a refused socket can reset instead of EOF
+        assert line, "a valid TCP hello was refused while unauthenticated sockets held capacity"
+        assert "result" in json.loads(line)
+        assert len(server.connections.clients()) == 1, "an unauthenticated TCP socket entered the registry"
+        assert await asyncio.wait_for(sockets[0][0].read(), 10) == b"", "the oldest pending socket stayed open"
+
+        # Close finishes only after every handler ends, so check the sockets first: a stuck handshake fails here.
+        closing = asyncio.create_task(server.close())
+        # read() returns only at EOF, so finishing proves shutdown closed every socket.
+        remaining = await asyncio.wait_for(asyncio.gather(*(reader.read() for reader, _ in sockets[1:])), 10)
+        assert remaining[:-1] == [b""] * (MAX_CONNECTIONS - 1), "shutdown left a pending handshake open"
+        await await_or_fail(closing, what="server close after every socket closed")
+    finally:
+        for _, writer in sockets:
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(*(writer.wait_closed() for _, writer in sockets), return_exceptions=True), 10)
+        # The client sockets are closed, so pending handshakes read EOF and close cannot stall.
+        await asyncio.wait_for(closing or server.close(), 10)

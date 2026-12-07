@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,6 +30,7 @@ from .cards.agent import AgentCard
 from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
+    _unavailable_notification,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -336,6 +338,8 @@ def format_thought(duration: float | None = None) -> Text:
 def _strip_thought_emphasis(value: str) -> str:
     """Remove paired emphasis markers while preserving backticked spans."""
 
+    if "**" not in value and "__" not in value:
+        return value
     marker_positions: dict[str, list[tuple[int, int]]] = {"**": [], "__": []}
     index = 0
     while index < len(value):
@@ -402,6 +406,8 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
 def _incomplete_control_start(value: str) -> int | None:
     """Find a trailing terminal control that needs more streamed input."""
 
+    if "\x1b" not in value:
+        return None
     index = 0
     while index < len(value):
         if value[index] != "\x1b":
@@ -436,6 +442,8 @@ def _incomplete_control_start(value: str) -> int | None:
 def _incomplete_emphasis_start(value: str) -> int | None:
     """Find markup whose eventual pair would change Codex thought rendering."""
 
+    if "*" not in value and "_" not in value and "`" not in value:
+        return None
     positions: dict[str, list[int]] = {"**": [], "__": []}
     candidates: list[int] = []
     index = 0
@@ -515,11 +523,12 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
-    StreamEventType.AGENT_NOTIFICATION,
+    StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
     StreamEventType.AGENT_NOTIFICATION,
@@ -548,14 +557,21 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
 STREAM_EVENTS_HIDDEN = frozenset()
 
 
-def render_agent_notification(
+class NotificationDisposition(Enum):
+    SUPPRESSED = auto()
+
+
+def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
-) -> RenderableType | None:
-    """Render durable notifications unless a tool card or prior TUI owns them."""
+) -> RenderableType | NotificationDisposition | None:
+    """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
+    if kind == "harness_notice":
+        text = event.data.get("text")
+        return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -587,31 +603,22 @@ def render_agent_notification(
         if type(note) is str and note:
             message += f" · {note}"
         return Text(message, style=style, overflow="ellipsis", no_wrap=True)
-    readable_completion = (
-        kind == "agent_completion"
-        and event.data.get("background_owner") != "background_macro"
-        and (
-            isinstance(event.data.get("child_instance_id"), str)
-            or isinstance(event.data.get("summary"), str)
-            or isinstance(event.data.get("verdict"), str)
-        )
-    )
-    if (
-        kind in {"child_question", "child_idle", "child_hold", "child_question_withdrawn", "child_recovered", "child_suspended"}
-        or readable_completion
-    ):
-        rendered = render_agent_notification_message(event, identity_index)
-        if rendered is not None:
-            return rendered
-        return Text("background agent notification unavailable", style=theme.ERROR)
+    if kind != "agent_completion" or event.data.get("background_owner") != "background_macro":
+        if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
+            return NotificationDisposition.SUPPRESSED
+        if event.data.get("display_only") is True and kind in (
+            "agent_completion", "child_question", "child_idle", "child_hold"
+        ):
+            return NotificationDisposition.SUPPRESSED
+        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+
     description = event.data.get("description")
-    status = event.data.get("status")
-    if type(description) is not str or type(status) is not str or not description:
-        return Text("background agent notification unavailable", style=theme.ERROR)
+    if type(description) is not str or not description:
+        return _unavailable_notification()
     try:
         state, state_conflict = _notification_state(event.data)
     except (TypeError, ValueError):
-        return Text("background agent notification unavailable", style=theme.ERROR)
+        return _unavailable_notification()
 
     stats_parts = _notification_stats(event.data)
     status_parts = [state, *stats_parts]
@@ -649,6 +656,14 @@ def render_agent_notification(
     )
 
 
+def render_agent_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None = None,
+) -> RenderableType | None:
+    projected = project_agent_notification(event, identity_index)
+    return None if projected is NotificationDisposition.SUPPRESSED else projected
+
+
 def render_event(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -681,6 +696,11 @@ def render_event(
         return None
     if event.type is StreamEventType.AGENT_NOTIFICATION:
         return render_agent_notification(event, identity_index)
+    if event.type is StreamEventType.SESSION_SETTINGS_CHANGED:
+        mode = event.data.get("approval_mode")
+        if mode in ("ask", "allow", "deny"):
+            return Text(f"session settings changed · approval mode: {mode}", style=theme.NOTICE)
+        return None
     if event.type is StreamEventType.CONFIG_CHANGED:
         message = event.data.get("message")
         if not isinstance(message, str) or not message:
@@ -770,7 +790,17 @@ def render_event(
     }:
         return None
     if event.type is StreamEventType.TURN_START:
-        return None
+        cause = event.data.get("cause")
+        if event.data.get("turn") != 1 or not cause:
+            return None
+        labels = []
+        for wake in cause:
+            if wake["kind"] == "project_inbox" and wake.get("messages"):
+                senders = dict.fromkeys(item["sender"]["project"] for item in wake["messages"])
+                labels.append("project inbox: " + ", ".join(senders))
+            else:
+                labels.append(wake["kind"].replace("_", " "))
+        return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
     if event.type is StreamEventType.MESSAGE_UPDATE:
         if isinstance(event.content, ThinkingContent):
             return render_thought(event.content.text, _duration(event.data))

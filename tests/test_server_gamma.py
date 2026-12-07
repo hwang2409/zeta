@@ -21,8 +21,10 @@ from PIL import Image
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.live_home import files_containing
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.serve_contract import SCHEMA_BUNDLE, check_schema
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import (
     TIMEOUT,
@@ -41,7 +43,6 @@ from zeta.providers.codex_payload import build_responses_payload
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers import send_images, settings
-from zeta.server.protocol import FEATURES as SERVER_FEATURES
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -1139,6 +1140,34 @@ async def test_send_images_emits_user_message_with_attachment_summary(
 
 
 @pytest.mark.asyncio
+async def test_send_images_echo_has_readable_history_attachment(tmp_path: Path) -> None:
+    backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
+    server = _server(tmp_path, backend, _launch(tmp_path))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, ["user_message_event", "session_history_fidelity", "content_read"])
+        session_id = (await _request(reader, writer, 2, "new_session", {}))[-1]["result"]["session"]["session_id"]
+        image = {"name": "shot.png", "mime_type": "image/png", "data": base64.b64encode(PNG).decode()}
+        reply = await _request(
+            reader, writer, 3, "send_images",
+            {"session_id": session_id, "text": "look", "images": [image]},
+        )
+        assert reply[-1]["result"]["accepted"] is True
+        (attachment,) = (await _event(reader, "user_message"))["attachments"]
+        assert "handle" in attachment, "live image attachment lacks its content_read handle"
+        result = (await _request(reader, writer, 4, "content_read", {"handle": attachment["handle"]}))[-1]["result"]
+        assert base64.b64decode(result["data"]) == PNG
+        history = (await _request(reader, writer, 5, "session_history", {"session_id": session_id}))[-1]["result"]
+        (history_attachment,) = [
+            block for row in history["messages"] if row["role"] == "user"
+            for block in row["content"] if block["type"] == "attachment"
+        ]
+        assert attachment == history_attachment
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_model_switch_keeps_image_before_prompt_in_provider_request(
     tmp_path: Path,
 ) -> None:
@@ -1255,24 +1284,10 @@ async def test_extensions_report_missing_session_id_as_invalid_params(
 # Finding 5: documented SessionMetadata matches the serializer.
 
 
-def _schema_fields(name: str) -> tuple[set[str], set[str]]:
-    protocol = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text(
-        encoding="utf-8"
-    )
-    block = re.search(
-        rf"^{name} = \{{\n(.*?)\n\}}$", protocol, re.MULTILINE | re.DOTALL
-    )
-    assert block is not None, f"{name} schema block is missing"
-    sections = dict(
-        re.findall(r"(required|optional): \{(.*?)\}", block.group(1), re.DOTALL)
-    )
-    required = set(re.findall(r"(\w+):", sections.get("required", "")))
-    optional = set(re.findall(r"(\w+):", sections.get("optional", "")))
-    return required, optional
-
-
 def test_documented_session_metadata_matches_the_serializer() -> None:
-    required, optional = _schema_fields("SessionMetadata")
+    schema = SCHEMA_BUNDLE["$defs"]["SessionMetadata"]
+    required = set(schema["required"])
+    optional = set(schema["properties"]) - required
     common = {
         "session_id": "a" * 32,
         "provider": "codex",
@@ -1282,12 +1297,22 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
         "compaction_budget": 1000,
     }
     plain = SessionMetadata.new(**common).to_dict()
-    layered = SessionMetadata.new(
-        **common, tool_allow=("read",), tool_allow_layers=(("read",), ("read", "bash"))
+    project = SessionMetadata.new(
+        **common,
+        project_id="project_1",
+        tool_allow=("read",),
+        tool_allow_layers=(("read",), ("read", "bash")),
     ).to_dict()
+    address = "my-machine/project_1/agent"
+    joined = SessionMetadata.from_dict(
+        {**project, "relay_address": address}, path=Path("meta.json")
+    ).to_dict()
+    assert joined["relay_address"] == address
+    for value in (plain, project, joined):
+        check_schema(value, "/$defs/SessionMetadata")
     assert required == set(plain)
-    assert set(layered) - set(plain) <= optional
-    assert optional == (set(layered) - set(plain)) | {
+    assert set(joined) - set(plain) <= optional
+    assert optional == (set(joined) - set(plain)) | {
         "first_message_preview", "in_use", "owner_pid", "resident", "in_scope"
     }
 
@@ -1400,24 +1425,6 @@ async def test_ping_answers_before_a_session_and_during_a_turn(tmp_path: Path) -
         await _event(reader, "agent_end")
     finally:
         await close_serve(server, writer)
-
-
-def _documented_features() -> list[str]:
-    doc = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text()
-    table = doc.split("| feature | effect |", 1)[1].split("\n\n", 1)[0]
-    rows = [line for line in table.splitlines() if line.startswith("| `")]
-    families = doc.split("\n## resource families\n", 1)[1]
-    families = re.split(r"^## ", families, maxsplit=1, flags=re.MULTILINE)[0]
-    headings = re.findall(r"^### .+ \(`([^`\n]+)` feature\)$", families, re.MULTILINE)
-    return [row.split("`", 2)[1] for row in rows] + headings
-
-
-def test_every_advertised_feature_is_documented_and_every_documented_one_exists() -> (
-    None
-):
-    # A feature name is a promise to clients: advertise only what works, and
-    # document everything advertised.
-    assert sorted(_documented_features()) == sorted(SERVER_FEATURES)
 
 
 @pytest.mark.asyncio
@@ -1627,9 +1634,11 @@ async def test_session_host_commands_do_not_persist_or_reach_children(
             {"session_id": session_id},
         )
         captured.append(server.controllers.attached().runtime.metadata.to_dict())
-        captured.append(
-            await asyncio.to_thread(server.controllers.attached().runtime.manager.export, session_id)
+        exported = io.StringIO()
+        await asyncio.to_thread(
+            server.controllers.attached().runtime.manager.export, session_id, exported
         )
+        captured.append(exported.getvalue())
 
         snapshots = server.controllers.attached().runtime.loop.tool_registry.background_tasks.snapshot()
         assert snapshots
@@ -1742,7 +1751,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             )
         )
         await asyncio.wait_for(started.wait(), TIMEOUT)
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-a",
             child_session_path="/wake-a",
             description="child",
@@ -1780,7 +1789,7 @@ async def test_session_host_commands_wake_during_same_session_resume_uses_one_tu
             for block in message.content
         )
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "wake-b",
             child_session_path="/wake-b",
             description="child",
@@ -2034,7 +2043,7 @@ async def test_session_host_commands_notification_after_release_has_no_binding(
             raise AssertionError("controller was not released")
         assert server.controllers.attached().control._active_host_commands is None
 
-        server.controllers.attached().runtime.opened.store.append_agent_notification(
+        seed_completion(server.controllers.attached().runtime.opened.store,
             "released-wake",
             child_session_path="/released-wake",
             description="child",

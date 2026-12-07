@@ -15,6 +15,7 @@ from rich.console import Console
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.test_agent import (
@@ -31,6 +32,7 @@ from zeta.core.store import ConversationStore
 from zeta.mcp import MCPPrompt, MCPPromptArgument
 from zeta.memory.reconciler import Transcript, prepare_request
 from zeta.model_input import ModelInputEnvelope
+from zeta.project_inbox import InboxMessageSender
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     Message,
@@ -621,15 +623,15 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
             session_id = None
 
             @staticmethod
-            def scan() -> tuple[str, ...]:
-                return ("message",)
+            def scan() -> tuple[InboxMessageSender, ...]:
+                return ({"message_id": "message", "sender": {"project": "sender", "session": "1"}},)
 
             @staticmethod
             def scan_sent() -> tuple[dict[str, object], ...]:
                 return ()
 
             @staticmethod
-            def poll() -> tuple[tuple[str, ...], tuple[dict[str, object], ...]]:
+            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...]]:
                 return Scanner.scan(), Scanner.scan_sent()
 
         loop._inbox_scanner = Scanner()
@@ -783,7 +785,7 @@ def test_empty_turn_nudge_is_not_labeled_user() -> None:
 
 
 def test_agent_completion_notification_is_not_labeled_user(tmp_path: Path) -> None:
-    entry = ConversationStore(tmp_path).append_agent_notification(
+    entry = seed_completion(ConversationStore(tmp_path),
         "child",
         child_session_path="/tmp/child",
         description="review",

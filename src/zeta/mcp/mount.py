@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..core.abort import AbortSignal
 from ..protocol.types import StructuredToolResult
+from ..runtime.cleanup import CloseOnce
 from ..telemetry import Telemetry
 from ..tools.registry import ToolRegistry
 from . import connection as mcp_connection
@@ -43,6 +44,10 @@ from .server_actor import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _report_close_failure(error: BaseException) -> None:
+    logger.error("MCP mount close failed", exc_info=(type(error), error, error.__traceback__))
 
 
 class _ActorResourceClient:
@@ -154,7 +159,7 @@ class MCPMount:
         self._schema_refresh: Callable[[MCPMount], None] | None = None
         self._prompt_refresh: Callable[[MCPMount], None] | None = None
         self._closed = False
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: CloseOnce | None = None
 
     async def call_tool(
         self,
@@ -517,11 +522,11 @@ class MCPMount:
                 actors = tuple(self._actors.values())
                 actors += tuple(self._removed_actors)
                 removal_tasks = tuple(self._removal_tasks)
-                self._close_task = asyncio.create_task(
-                    _close_actors(actors, removal_tasks)
+                self._close_task = CloseOnce(
+                    _close_actors(actors, removal_tasks), _report_close_failure
                 )
             close_task = self._close_task
-        await asyncio.shield(close_task)
+        await close_task.wait(finish_before_cancel=False)
 
     def set_schema_refresh(self, callback: Callable[[MCPMount], None]) -> None:
         """Bind the owner of provider tool schemas after initial setup."""

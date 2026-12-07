@@ -132,10 +132,12 @@ _PICKER_COMMANDS = frozenset({"/model", "/accounts", "/remote"})
 
 
 def _status_card_lines(
-    status: SlashStatus | None, width: int | None = None
+    status: SlashStatus | None, width: int | None = None, *, process: str | None = None,
 ) -> list[overlay.FragmentLine]:
     # None: the card is open while its status is built.
     formatted = ["loading…"] if status is None else _format_status(status).splitlines()
+    if process is not None:
+        formatted.insert(0, process)
     body = (
         [[overlay.value(line)] for line in formatted]
         if width is None
@@ -197,6 +199,8 @@ class TUIApp(
         session: PromptSession[str] | None = None,
         draft_path: str | Path | None = None,
         approval_policy: ApprovalPolicy | None = None,
+        cli_yolo: bool | None = None,
+        enforce_approvals: bool = False,
         context_files: Sequence[str] = (),
         on_model_change: Callable[[str], Awaitable[SessionMetadata]] | None = None,
         vim_mode: bool = True,
@@ -220,17 +224,24 @@ class TUIApp(
         observer_host: Any | None = None,
         telemetry: Telemetry | None = None,
         otel_endpoint: str | None = None,
+        codex_proxy_configured: bool = False,
         voice_engine: str = DEFAULT_VOICE_ENGINE,
         voice_model: str = DEFAULT_VOICE_MODEL,
     ) -> None:
         app = weakref.proxy(self)
         self.loop = loop
+        self._cli_yolo = cli_yolo
+        self._enforce_approvals = enforce_approvals
         self.foreground_event_publisher = (
             foreground_event_publisher or ForegroundEventPublisher()
         )
         self.observer_host = observer_host
+        self._observer_start: asyncio.Task[None] | None = None
         self.telemetry = telemetry or Telemetry.disabled()
         self._otel_endpoint = otel_endpoint
+        self._codex_proxy_configured = codex_proxy_configured
+        self._proxy_process_status = None
+        self._status_values = None
         self._workspace_snapshot_cap = workspace_snapshot_cap
         self.loop.tool_registry.background_tasks.set_notice_sink(
             lambda message: app._handle_background_notice(message)
@@ -1205,9 +1216,11 @@ class TUIApp(
         self._invalidate_prompt()
 
     def _set_status_card(self, status: SlashStatus | None) -> None:
+        self._status_values = status
+        process = self._proxy_status_text()
         self._status_card.set_lines(
-            _status_card_lines(status),
-            line_factory=lambda width: _status_card_lines(status, width),
+            _status_card_lines(status, process=process),
+            line_factory=lambda width: _status_card_lines(status, width, process=process),
         )
         self._invalidate_prompt()
 
@@ -1249,18 +1262,21 @@ class TUIApp(
             self._transcript.append(renderable)
             if not self._rendering_history:
                 entry_id = self.loop.store.active_branch_head_id()
+                # The head is the newest branch row; a notice follows it.
+                position = self.loop.store.active_branch_length()
                 if entry_id is None or entry_id == self._root_pager.endpoint_id:
                     self._live_sequence += 1
                     entry_id = f"live:{self._live_sequence}"
                     unit_ordinal = 0
                 else:
+                    position -= 1
                     if entry_id != self._live_entry_id:
                         self._live_entry_id = entry_id
                         self._live_unit_ordinal = 0
                     unit_ordinal = self._live_unit_ordinal
                     self._live_unit_ordinal += 1
                 self._root_pager.append_live(
-                    entry_id, renderable, unit_ordinal=unit_ordinal
+                    entry_id, renderable, position=position, unit_ordinal=unit_ordinal
                 )
 
     def _print(self, renderable: RenderableType | None) -> None:

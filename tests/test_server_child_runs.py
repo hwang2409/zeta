@@ -1,19 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
+from zeta.acp.session import NEON_CHOICES
 from zeta.core.agent_progress import live_agent_lifecycle, publish_live_agent_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    ASSISTANT_RESPONSE_SYNTHETIC,
+    MESSAGE_ORIGIN_METADATA,
     Message,
+    MessageOrigin,
     MessageRole,
+    StreamEvent,
+    StreamEventType,
     TextContent,
     ToolCall,
     ToolResult,
@@ -62,7 +70,7 @@ def _finished_child(
 ) -> ConversationStore:
     child = ConversationStore(path, session_id=local_id)
     child.start_agent_lifecycle(
-        handle=run_id,
+        model="offline", handle=run_id,
         started_at="2026-11-08T00:00:00+00:00",
         depth=depth,
         agent_type="general",
@@ -96,6 +104,35 @@ def _finished_child(
         )
     )
     return child
+
+
+@pytest.mark.parametrize(
+    ("run_id", "recorded_path", "expected"),
+    [
+        ("top:1", "sessions/top/agents/1", "agents/1"),
+        ("top:1", "old/sessions/top/agents/1", "agents/1"),
+        ("wrong:1", "sessions/top/agents/1", None),
+        ("top:../1", "sessions/top/agents/1", None),
+    ],
+    ids=("direct", "stale", "wrong-root", "escape"),
+)
+def test_child_receipt_paths_follow_run_identity(tmp_path, run_id, recorded_path, expected):
+    from zeta.core.child_runs import active_agent_receipts
+
+    with ConversationStore(tmp_path / "sessions", session_id="top") as root:
+        for call_id in ("first", "duplicate"):
+            call = ToolCall(call_id, "agent", {"prompt": "work", "description": "work"})
+            root.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            root.append_message(Message(
+                MessageRole.TOOL_RESULT, [TextContent("done")],
+                tool_result=ToolResult(call_id, "done", structured_content={
+                    "child_instance_id": run_id,
+                    "child_session_path": str(tmp_path / recorded_path),
+                }),
+            ))
+        assert active_agent_receipts(root) == (
+            {run_id: root.session_dir / expected} if expected is not None else {}
+        )
 
 
 def test_child_run_rows_keep_top_level_and_parent_identity(tmp_path: Path) -> None:
@@ -137,7 +174,7 @@ def test_child_run_tool_count_is_cumulative_across_follow_up_segments(
     root = ConversationStore(tmp_path / "sessions", session_id="top")
     child = ConversationStore(root.session_dir / "agents", session_id="1")
     child.start_agent_lifecycle(
-        handle="top:1",
+        model="offline", handle="top:1",
         started_at="2026-11-08T00:00:00+00:00",
         depth=1,
         agent_type="general",
@@ -331,11 +368,13 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         }
         assert hello["result"]["capabilities"]["features"] == ["child_runs"]
         assert observed["result"].keys() == listed["result"].keys()
+        # both ages are measured at read time, so they differ between two reads
+        AGE_KEYS = {"elapsed_seconds", "seconds_since_progress"}
         assert [
-            {key: value for key, value in row.items() if key != "elapsed_seconds"}
+            {key: value for key, value in row.items() if key not in AGE_KEYS}
             for row in observed["result"]["runs"]
         ] == [
-            {key: value for key, value in row.items() if key != "elapsed_seconds"}
+            {key: value for key, value in row.items() if key not in AGE_KEYS}
             for row in listed["result"]["runs"]
         ]
         assert observer_sent["error"] == {
@@ -350,6 +389,7 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         assert before["accepts_follow_ups"] is True
         assert before.get("accepts_send") is True, before
         assert "handle" not in before
+        assert (before["execution_kind"], before["harness"]) == ("native", None)
         assert before.get("account_status") == account_status, "child_run_list must expose the held account"
 
         assert sent["result"] == {"accepted": True, "run_id": run_id}
@@ -381,8 +421,7 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
 @pytest.mark.asyncio
 async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: Path) -> None:
     from zeta.agent.child_run_owner import ChildRunTransitionOwner
-    from zeta.agent.turn_limit import append_child_start
-    from zeta.core.agent_progress import post_child_progress
+    from zeta.core.agent_progress import post_child_progress, publish_child_started
     from zeta.protocol.types import StreamEvent, StreamEventType
 
     server = ZetaServer(
@@ -420,14 +459,15 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
 
         def seed_child():
             with ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease) as child:
-                child.start_agent_lifecycle(handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="work")
+                child.start_agent_lifecycle(model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1, agent_type="general", description="work")
                 if getattr(child, "provider_recovery_enabled", False):
                     child.transition_agent_suspension(provider_retry=retry)
                 else:
                     child.transition_agent_suspension(reason="normal_exit")
-                return str(child.session_dir)
+                return str(child.session_dir), child.agent_lifecycle()
 
-        path = await asyncio.to_thread(seed_child)
+        path, lifecycle = await asyncio.to_thread(seed_child)
+        assert lifecycle is not None
         from zeta.core.store._async_writes import (
             _AppendChildRecoveredCommand,
             _RegisterAgentChildCommand,
@@ -438,7 +478,10 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
             child_session_path=path, child_instance_id=run_id, description="work", background=True,
             agent_type="general", accepts_follow_ups=False, explicit_finish=False, turns_used=0,
         ))
-        await append_child_start(root, run_id, None, "general", "work", accepts_follow_ups=False)
+        entry = await root.append_child_run_started_async(
+            run_id, None, "general", "work", "2026-11-08T00:00:00+00:00"
+        )
+        publish_child_started(run_id, entry.seq, entry.data, lifecycle=lifecycle, accepts_follow_ups=False)
         peers = [(observer, "running"), (client, "suspended")]
         for peer, expected in peers:
             listed = await peer.request("list", "child_run_list", {"session_id": session_id})
@@ -472,10 +515,10 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
             check_row(progress["child"], expected)
         for kind in ("child_suspended", "child_recovered"):
             suspension = {"code": "server_error", "text": "suspended: provider unavailable, retrying", "next_retry_at": next_at}
-            notice, _ = await root._commit_storage_command(_AppendChildRecoveredCommand(
-                run_id=run_id, episode=1, path=path, description="work",
-                suspension=suspension if kind == "child_suspended" else None,
-            ))
+            data = {**notification_payloads()[kind], "child_instance_id": run_id,
+                    "logical_id": f"{kind.replace('_', '-')}:{run_id}:1", "child_session_path": path,
+                    **(suspension if kind == "child_suspended" else {})}
+            notice, _ = await root._commit_storage_command(_AppendChildRecoveredCommand(data=data))
             await control.control._event(StreamEvent(StreamEventType.AGENT_NOTIFICATION,
                 data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
             ), session_id=session_id, background=True)
@@ -519,6 +562,8 @@ async def _send_agrees_with_row(
 
 
 class _GatedChild:
+    model = "offline"
+
     def __init__(self) -> None:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
@@ -531,6 +576,49 @@ class _GatedChild:
             FakeBackend([ScriptedTurn([TextContent("done")])]), messages, tool_schemas
         ):
             yield event
+
+
+@pytest.mark.asyncio
+async def test_child_run_spawn_reports_busy_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
+
+    class LockedCredentials:
+        def read(self):
+            raise AccountCredentialLockTimeoutError(AccountId("codex", "private-name"))
+
+    monkeypatch.setattr("zeta.agent.child_context.credential_store", lambda *a, **kw: LockedCredentials())
+    parent = FakeBackend([])
+    child = FakeBackend([ScriptedTurn([TextContent("done")])])
+    monkeypatch.setattr("zeta.agent.child_context.build_backend", lambda provider, model, **kw: (child, model))
+    home = tmp_path / "home"
+    (home / "agents").mkdir(parents=True)
+    (home / "agents" / "alternate.md").write_text(
+        "---\nname: alternate\ndescription: inspect\nmodel: gpt-5.6-luna\n---\nInspect.\n"
+    )
+    server = ZetaServer(
+        provider="codex", home=home, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (parent, model or "offline"),
+    )
+    client = await _start_client(server)
+    try:
+        await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["child_runs", "child_run_control_v1"],
+        })
+        created = await client.request("new", "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        response = await client.request("spawn", "child_run_spawn", {
+            "session_id": session_id, "agent_type": "alternate", "task": "inspect",
+        })
+        assert "error" in response, "serve admitted a child with busy credentials"
+        error = response["error"]
+        assert error["code"] == -32004
+        assert error["data"] == {"code": "operation_busy", "reason": "operation_busy"}
+        assert "private-name" not in error["message"]
+        assert not server.controllers.attached().runtime.loop.store.agent_children()
+        assert child.calls == []
+    finally:
+        await client.close()
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -653,7 +741,7 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
         with ConversationStore(root_dir, session_id=session_id, cwd=tmp_path) as store:
             with ConversationStore(store.session_dir / "agents", session_id="1") as child:
                 child.start_agent_lifecycle(
-                    handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
                     agent_type="general", description="saved work",
                 )
                 path = child.session_dir
@@ -691,6 +779,449 @@ async def test_accepts_send_is_false_for_restart_suspended_run_with_blocked_reco
         assert blocked.value["state"] == "suspended"
         assert blocked.value["recovery_blocked"] == "saved model or account is unavailable"
         await _send_agrees_with_row(client, session_id, run_id, False, "restart-blocked")
+        [row] = (await client.request("blocked-list", "child_run_list", {"session_id": session_id}))["result"]["runs"]
+        projected = second.connections.child_runs.current(run_id)
+        assert projected is not None and row["accepts_follow_ups"] is True, (row, projected)
+        assert projected[0]["accepts_follow_ups"] is True, f"the blocked recovery row must match child_run_list: {projected}"
     finally:
         await client.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "lock_only", "checkpoint_only", "both", "corrupt_lock",
+])
+async def test_external_restart_reports_unproven_once_without_launch(tmp_path, monkeypatch, case):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from zeta.core.session import SessionManager
+    from zeta.storage_format import ACCEPTED_KEY_SETS
+    from zeta.tools._shared import _external_identity, tool_process_record
+    from zeta.tui.render import render_agent_notification
+
+    home = tmp_path / "home"
+
+    pid = 1234
+
+    def seed():
+        opened = SessionManager(home).create(provider="codex", model="offline", cwd=tmp_path)
+        with opened.store as root:
+            run_id = f"{root.session_id}:1"
+            with ConversationStore(root.session_dir / "agents", session_id="1") as child:
+                child.start_agent_lifecycle(
+                    model="gemini-4-neon-high", harness="agy", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    agent_type="external-review", description="old external run",
+                )
+                path = child.session_dir
+                permission = ToolCall("pending-permission", "external_operation", {"title": "Offline probe"})
+                child.append_message_with_approval_requests(
+                    Message(MessageRole.ASSISTANT, [ToolUseContent(permission)],
+                            metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC}),
+                    [(permission.id, permission, {"action": None}, {})],
+                )
+                child.append_many([("child_question_state", {
+                    "question_id": "pending-question", "question": "Pick?", "options": [],
+                    "state": "pending", "held_at_turn_limit": False, "ancestor_target_ids": [],
+                })])
+            process = {"run_id": run_id, "harness": "agy", "pid": pid, "pgid": pid, "sid": pid, "birth": [10]}
+            record = path / "external-process.lock"
+            raw = b"{corrupt" if case == "corrupt_lock" else json.dumps(process).encode()
+            if case != "checkpoint_only":
+                record.write_bytes(raw)
+            saved = {"harness": "agy", "process": None if case == "lock_only" else process,
+                     "cwd": str(tmp_path), "depth": 1, "description": "old external run"}
+            saved.update({k: v for k, v in {"session_id": "fake-recovery", "prompt_seq": 0,
+                                            "prompt_state": None, "effective_max_turns": None}.items()
+                          if k in ACCEPTED_KEY_SETS["external_child_resume"]})
+            root.register_agent_child(
+                ToolCall("external", "agent", {"preset": "external-review"}),
+                child_session_path=str(path), child_instance_id=run_id,
+                description="old external run", background=True, agent_type="external-review",
+                accepts_follow_ups=True, turns_used=0,
+                resume=saved,
+            )
+            return root.session_id, run_id, record, raw
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("recovery attempted a PID query, signal, or replacement launch")
+
+    # test-contract: seam recovery has no process authority, even for matching descriptors
+    monkeypatch.setattr(_external_identity, "identity", forbidden)
+    monkeypatch.setattr(tool_process_record.os, "killpg", forbidden)
+    monkeypatch.setattr(tool_process_record.os, "kill", forbidden)
+    # test-contract: seam recovery must never start a replacement external launch
+    monkeypatch.setattr(tool_process_record.ExternalLaunch, "__enter__", forbidden)
+    session_id, run_id, record, raw = await asyncio.to_thread(seed)
+    backend = FakeBackend([])
+    server = ZetaServer(
+        home=home, cwd=tmp_path, socket_path=short_socket_path(tmp_path), provider="codex",
+        backend_factory=lambda *_: (backend, "offline"),
+    )
+    client = await _start_client(server)
+    try:
+        await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["child_runs"]})
+        resumed = await client.request("resume", "resume", {"session_id": session_id})
+        assert "result" in resumed, resumed
+        reply = await client.request("list", "child_run_list", {"session_id": session_id})
+        row, = reply["result"]["runs"]
+        assert (row["execution_kind"], row["harness"]) == ("external", "agy")
+        assert (row["run_id"], row["status"], row["accepts_send"]) == (run_id, "failed", False)
+        history = await client.request("history", "session_history", {"session_id": session_id})
+        notices = [row["notification"] for row in history["result"]["messages"]
+                   if row.get("notification", {}).get("child_instance_id") == run_id]
+        notice, = notices
+        assert notice["text"].startswith("state_unavailable: external_tree_unproven:")
+        assert notice.get("harness") == "agy"
+        if case == "checkpoint_only":
+            assert not record.exists()
+        else:
+            assert record.read_bytes() == raw
+        assert not (tmp_path / "wire.jsonl").exists()
+        output = StringIO()
+        Console(file=output, width=180, color_system=None).print(render_agent_notification(
+            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice),
+        ))
+        assert "reason: state_unavailable: external_tree_unproven:" in output.getvalue()
+        child_log = home / "sessions" / session_id / "agents" / "1" / "conversation.jsonl"
+        rows = [json.loads(line) for line in child_log.read_text().splitlines()]
+        resolution, = [row["data"] for row in rows if row["type"] == "approval_resolution"]
+        assert resolution["request_id"] == "pending-permission"
+        assert resolution["decision"] == "abort"
+        assert [row["data"]["state"] for row in rows if row["type"] == "child_question_state"] == [
+            "pending", "withdrawn",
+        ]
+    finally:
+        await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["resume", "load", "invalid"])
+async def test_external_restart_restores_context_without_replay(tmp_path, scenario):
+    import sys
+
+    from zeta.core.session import SessionManager
+    from zeta.storage_format import ACCEPTED_KEY_SETS
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+
+    def seed():
+        with manager.create(provider="codex", model="offline", cwd=tmp_path).store as root:
+            run_id = f"{root.session_id}:1"
+            with ConversationStore(root.session_dir / "agents", session_id="1") as child:
+                child.start_agent_lifecycle(
+                    model="gemini-4-neon-high", harness="agy", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    agent_type="external-review", description="Offline recovery",
+                )
+                for role, text in [(MessageRole.USER, "durable prompt"), (MessageRole.ASSISTANT, "durable answer"),
+                                   (MessageRole.USER, "interrupted prompt")]:
+                    child.append_message(Message(role, [TextContent(text)], metadata=(
+                        {MESSAGE_ORIGIN_METADATA: MessageOrigin.AGENT_PROMPT.value} if role == MessageRole.USER else {}
+                    )))
+                path = child.session_dir
+            saved = {"harness": "agy", "process": None, "cwd": str(tmp_path),
+                     "depth": 1, "description": "Offline recovery"}
+            # Use the exact writer shape on both revisions so the old behavior is reachable.
+            saved.update({k: v for k, v in {"session_id": "fake-recovery", "prompt_seq": 2,
+                                            "prompt_state": "pending", "effective_max_turns": None}.items()
+                          if k in ACCEPTED_KEY_SETS["external_child_resume"]})
+            root.register_agent_child(
+                ToolCall("external", "agent", {"preset": "external-review"}),
+                child_session_path=str(path), child_instance_id=run_id, description="Offline recovery",
+                background=True, agent_type="external-review", accepts_follow_ups=True, turns_used=1, resume=saved,
+            )
+            return root.session_id, run_id, path
+
+    session_id, run_id, path = await asyncio.to_thread(seed)
+    (home / "acp.json").write_text(json.dumps({"agents": {
+        "agy": {"command": sys.executable, "args": [str(fixture), f"recover-{scenario}"]},
+    }}))
+    transcript = path / "conversation.jsonl"
+    before = transcript.read_bytes()
+    backend = FakeBackend([])
+    server = ZetaServer(home=home, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
+                        provider="codex", backend_factory=lambda *_: (backend, "offline"))
+    client = None
+    try:
+        client = await _start_client(server)
+        await client.request("hello", "hello", {"protocol_version": "1.2", "features": ["child_runs"]})
+        scope = {"session_id": session_id}
+        resumed = await client.request("resume", "resume", scope)
+        assert "result" in resumed, resumed
+        wire = tmp_path / "wire.jsonl"
+        assert wire.exists(), "a clean process checkpoint must permit external session restore"
+        assert transcript.read_bytes() == before, "replay and interruption settlement must not rewrite history"
+        frames = [frame for line in wire.read_text().splitlines() if (frame := json.loads(line).get("frame"))]
+        if scenario != "invalid":
+            assert [frame["params"]["value"] for frame in frames[2:]] == list(NEON_CHOICES["gemini-4-neon-high"])
+        assert [frame["method"] for frame in frames] == [
+            "initialize", "session/resume" if scenario == "resume" else "session/load",
+            *([] if scenario == "invalid" else ["session/set_config_option"] * 2),
+        ], "never resend the pending prompt"
+        listed = await client.request("list", "child_run_list", scope)
+        row, = listed["result"]["runs"]
+        assert (row["execution_kind"], row["harness"]) == ("external", "agy")
+        if scenario == "invalid":
+            assert row["status"] == "failed"
+            history = await client.request("history", "session_history", scope)
+            assert "external_session_nonrecoverable" in json.dumps(history["result"])
+            return
+        history = await client.request("recovery-history", "session_history", scope)
+        recovered, = [message["notification"] for message in history["result"]["messages"]
+                      if message.get("notification", {}).get("kind") == "child_recovered"]
+        assert (recovered["child_instance_id"], recovered["harness"]) == (run_id, "agy")
+        assert row["accepts_send"] is True
+        saved = json.loads((path.parent.parent / "session_state.json").read_text())["agent_children"][run_id]["resume"]
+        assert (saved["prompt_seq"], saved["prompt_state"]) == (2, "interrupted")
+        sent = await client.request("send", "child_run_send", {**scope, "run_id": run_id, "text": "new instruction"})
+        assert "result" in sent, sent
+        async with asyncio.timeout(5):
+            while b"first live answer" not in transcript.read_bytes():
+                await asyncio.sleep(0.01)  # test-contract: latency poll for the durable live reply
+        after = transcript.read_bytes()
+        assert after.startswith(before)
+        assert after.count(b"first live answer") == 1
+        assert after.count(b"interrupted prompt") == 1
+        frames = [frame for line in wire.read_text().splitlines() if (frame := json.loads(line).get("frame"))]
+        prompt, = [frame for frame in frames if frame["method"] == "session/prompt"]
+        assert prompt["params"]["prompt"] == [{"type": "text", "text": "new instruction"}]
+    finally:
+        if client is not None:
+            await client.close()
+        await server.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "harness", "boundary", "failure"), [
+    *((kind, "agy", None, None) for kind in (
+        "suspended", "recovered", "idle", "note", "hold", "withdrawn", "completed", "canceled", "error", "turn_limit",
+    )),
+    ("completed", None, None, None), ("historical", None, None, None),
+    ("restart", "agy", None, None),
+    ("recovered", "agy", "commit", "cancel"),
+    ("recovered", "agy", "commit", "error"),
+    ("recovered", "agy", "after_commit", "cancel"),
+    ("recovered", "agy", "live", "error"),
+    ("completed", "agy", "commit", "cancel"),
+    ("completed", "agy", "commit", "error"),
+    ("completed", "agy", "ended", "error"),
+    ("nested", "agy", "mirror", "cancel"),
+    ("nested", "agy", "mirror", "error"),
+    ("nested", "agy", "commit", "cancel"),
+    ("nested", "agy", "commit", "error"),
+    ("withdrawn", "agy", "fact", "cancel"),
+    ("withdrawn", "agy", "commit", "cancel"),
+    ("withdrawn", "agy", "target", "cancel"),
+])
+async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, harness, boundary, failure):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from zeta.agent import conversation_channel
+    from zeta.agent.child_run_owner import ChildRunTransitionOwner
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.agent.receipt import build_agent_receipt
+    from zeta.agent.turn_limit import build_turn_limit_result
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.tui.render import render_event
+
+    server = ZetaServer(
+        provider="codex", home=tmp_path / "home", cwd=tmp_path,
+        socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda *_: (FakeBackend([ScriptedTurn([TextContent("acknowledged")]) for _ in range(3)]), "offline"),
+    )
+    client = await _start_client(server)
+    child = parent = None
+    try:
+        await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["child_runs", "child_recovery", "session_replay_seq"],
+        })
+        created = await client.request("new", "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        scope = {"session_id": session_id}
+        joined = await client.request("subscribe", "session_history_and_subscribe", scope)
+        assert "result" in joined, joined
+        loop = server.controllers.attached().runtime.loop
+        root = loop.store
+        tree = loop._background_owner
+        channel = tree.conversation_channel
+        run_id = f"{session_id}:1"
+
+        def seed():
+            child = ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
+            child.start_agent_lifecycle(
+                model="gemini-4-neon-high" if ("agy" if scenario == "historical" else harness) == "agy" else "offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                agent_type="general", description="work", harness="agy" if scenario == "historical" else harness,
+            )
+            return child
+
+        child = await asyncio.to_thread(seed)
+        if scenario == "restart":
+            await asyncio.to_thread(child.close)
+            child = await asyncio.to_thread(ConversationStore, root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
+        if scenario == "nested":
+            parent = await asyncio.to_thread(ConversationStore, root.session_dir / "agents", session_id="2", _storage_lease=root._storage_lease)
+            channel.register_delivery_flow("parent", StepDeliveryFlow(parent))
+            channel.register_loop("parent")
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(None)
+            tree.register(run_id, lambda: None, done, parent_store=parent, parent_instance_id="parent")
+
+        async def publish(action):
+            if boundary is None:
+                await action()
+                return
+            parked = asyncio.Event()
+
+            async def cut():
+                if failure == "error":
+                    raise OSError("publication interrupted")
+                parked.set()
+                # test-contract: latency wait until the caller cancels at this write.
+                await await_or_fail(asyncio.Event().wait(), what="cancel lifecycle publication")
+
+            with monkeypatch.context() as faults:
+                async def intercept(original, *args, **kwargs):
+                    if boundary == "after_commit":
+                        await original(*args, **kwargs)
+                    await cut()
+
+                if boundary in {"live", "ended"}:
+                    def fail(*args, **kwargs):
+                        raise OSError("publication interrupted")
+
+                    if boundary == "live":
+                        # test-contract: seam fail the synchronous live publish after the durable write.
+                        faults.setattr(loop, "_publish_background_event", fail)
+                    else:
+                        # test-contract: seam fail child_ended after the parent receipt commits.
+                        faults.setattr(conversation_channel, "publish_child_ended", fail)
+                elif boundary in {"fact", "target"}:
+                    original = owner.write_questions
+                    async def question_write(*rows):
+                        if bool(rows[0]["ancestor_target_ids"]) == (boundary == "target"):
+                            await cut()
+                        await original(*rows)
+                    faults.setattr(owner, "write_questions", question_write)
+                else:
+                    target = parent if parent is not None and boundary == "commit" else root
+                    method = "_commit_storage_command" if scenario == "recovered" else "commit_delivery_input"
+                    from functools import partial
+
+                    faults.setattr(target, method, partial(intercept, getattr(target, method)))
+                if failure == "error":
+                    with pytest.raises(OSError, match="publication interrupted"):
+                        await action()
+                else:
+                    task = asyncio.create_task(action())
+                    try:
+                        await await_or_fail(parked.wait(), what="park lifecycle publication")
+                    finally:
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await await_or_fail(task, what="cancel lifecycle publication")
+            for store in (root, parent):
+                if store is not None:
+                    assert all(row.data["harness"] == "agy" for row in store.agent_notifications(pending_only=False))
+            await action()
+        owner = ChildRunTransitionOwner(child, "agent-call", background=True)
+        owner._tree = tree
+        owner.run_id = run_id
+        # test-contract: seam supply the live transition owner without executing a child prompt.
+        monkeypatch.setattr(tree, "run_transition", {run_id: owner}.get)
+        path = str(child.session_dir)
+        args = {"child_instance_id": run_id, "child_session_path": path, "description": "work"}
+
+        async def check(kind, *, live=True):
+            [notice] = [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind]
+            assert notice.data.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
+            assert ("harness" in notice.data) == (harness is not None)
+            history = await client.request("history", "session_history", scope)
+            [data] = [row["notification"] for row in history["result"]["messages"] if row.get("id") == notice.id]
+            assert data.get("harness") == harness
+            if live:
+                wire = "sub_agent_receipt" if kind == "agent_completion" else kind
+                frame = await await_or_fail(client.event(wire), what=f"live {kind}")
+                assert frame["data"]["notification_id"] == notice.id
+                assert frame["data"].get("harness") == data.get("harness")
+            card = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data))
+            if data.get("display_only") or kind in {"child_suspended", "child_recovered", "child_question_withdrawn"}:
+                assert card is None
+            else:
+                assert card is not None
+                output = StringIO()
+                Console(file=output, width=120, color_system=None).print(card)
+                assert "unavailable" not in output.getvalue()
+                assert ("(agy)" in output.getvalue()) == (harness == "agy")
+            return notice
+
+        kind = f"child_{scenario}"
+        if scenario in {"suspended", "recovered", "restart"}:
+            if scenario == "restart":
+                kind = "child_recovered"
+            suspension = {"code": "server_error", "text": "provider unavailable"} if scenario == "suspended" else None
+            await publish(lambda: owner.publish_suspension_notice(loop, "work", 1, suspension))
+            first = await check(kind, live=boundary not in {"live", "after_commit"})
+            await owner.publish_suspension_notice(loop, "duplicate", 1, suspension)
+            assert root.agent_notifications(pending_only=False)[-1].id == first.id
+            assert root.agent_notifications(pending_only=False)[-1].data == first.data
+            if scenario != "restart":
+                return
+            kind = "agent_completion"
+        if scenario == "idle":
+            await channel.publish_idle(**args, text="idle")
+        elif scenario == "note":
+            kind = "child_idle"
+            await channel.publish_note(child_instance_id=run_id, child_session_path=path, note="still working")
+        elif scenario == "hold":
+            await channel.publish_hold(**args, hold={"provider": "codex", "until": 1800000000, "retry_after": 30}, account=None)
+        elif scenario == "withdrawn":
+            kind = "child_question_withdrawn"
+            await publish(lambda: channel.publish_question(child_instance_id=run_id, question_id="question1", question="Continue?", options=None))
+            first = await check("child_question")
+            await channel.publish_question(child_instance_id=run_id, question_id="question1", question="Duplicate?", options=None)
+            assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == "child_question"] == [first]
+            await owner.withdraw_questions()
+            loop.notify_background_persisted()
+        elif scenario == "historical":
+            kind = "child_recovered"
+            data = {**notification_payloads()[kind], "child_instance_id": run_id, "child_session_path": path,
+                    "logical_id": f"child-recovered:{run_id}:1"}
+            from zeta.core.store._async_writes import _AppendChildRecoveredCommand
+
+            await root._commit_storage_command(_AppendChildRecoveredCommand(data=data))
+            before = await asyncio.to_thread(root.path.read_bytes)
+            await check(kind, live=False)
+            assert await asyncio.to_thread(root.path.read_bytes) == before
+            return
+        else:
+            kind = "agent_completion"
+            text = "done"
+            if scenario == "turn_limit":
+                receipt = build_agent_receipt("completed", text, {"turns_used": 1, "elapsed": 0.1, "tool_calls": 0})
+                text = build_turn_limit_result(receipt["content"][0]["text"], path)
+            facts = dict(
+                **args, marker_key="agent-call", status=scenario if scenario in {"canceled", "error"} else "completed",
+                stats=None, killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
+            )
+            await publish(lambda: channel.publish_completion(**facts, text=text))
+            first = await check(kind, live=parent is None)
+            await channel.publish_completion(**facts, text="duplicate")
+            assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
+            if parent is not None:
+                [receipt] = parent.agent_notifications(pending_only=False)
+                assert {**receipt.data, "display_only": True} == first.data
+            return
+        await check(kind)
+    finally:
+        if parent is not None:
+            await asyncio.to_thread(parent.close)
+        if child is not None:
+            await asyncio.to_thread(child.close)
+        await client.close()
+        await server.close()

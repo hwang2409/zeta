@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
 
+MCP_TOOL_SEPARATOR = "__"
 _GLOB_CHARACTERS = frozenset("*?[")
 
 
@@ -77,7 +78,7 @@ def validate_tool_patterns(
         return None
     if isinstance(value, (str, bytes)):
         raise TypeError(f"{field} must be a list of patterns")
-    patterns: list[str] = []
+    patterns: dict[str, None] = {}
     for item in value:
         if type(item) is not str or not item.strip():
             raise ValueError(f"{field} must contain nonempty strings")
@@ -85,8 +86,7 @@ def validate_tool_patterns(
         if "," in pattern:
             raise ValueError(f"{field} patterns must not contain commas")
         normalized = str(parse_tool_selector(pattern))
-        if normalized not in patterns:
-            patterns.append(normalized)
+        patterns[normalized] = None
     return tuple(patterns)
 
 
@@ -199,7 +199,7 @@ class ToolPolicy:
     def allows_mcp_server(self, server: str) -> bool:
         """Return whether a server namespace can contain an allowed tool."""
 
-        prefix = f"{server}__"
+        prefix = f"{server}{MCP_TOOL_SEPARATOR}"
         layers = tuple(tuple(_selectors(layer)) for layer in self.allow_layers)
         if not all(
             any(
@@ -276,6 +276,6 @@ def _pattern_may_match_namespace(pattern: str, prefix: str) -> bool:
     if first_glob < 0:
         return pattern.startswith(prefix)
     fixed_prefix = pattern[:first_glob]
-    if "__" not in fixed_prefix:
+    if MCP_TOOL_SEPARATOR not in fixed_prefix:
         return True
     return prefix.startswith(fixed_prefix) or fixed_prefix.startswith(prefix)

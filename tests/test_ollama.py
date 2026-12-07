@@ -1104,6 +1104,110 @@ async def test_server_provider_switch_resolves_ollama_endpoint_centrally(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frontend", ["tui", "serve"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_ollama_model_recovery_keeps_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tcp_http_server, frontend: str, cancel: bool
+) -> None:
+    from zeta.cli.main import build_parser
+    from zeta.tui.bootstrap import create_app
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ZETA_OLLAMA_BASE_URL", tcp_http_server.url)
+    start_model, target = "qwen3:4b", "local:recovery"
+    release_response = asyncio.Event()
+
+    async def stalled_response(writer, server):
+        await asyncio.wait_for(release_response.wait(), timeout=10)
+        await _show_response({"model_info": {"qwen2.context_length": 65_536}})(writer, server)
+
+    successful_probe = _show_response({"model_info": {"qwen2.context_length": 65_536}})
+    tcp_http_server.scripts = [successful_probe, stalled_response, successful_probe]
+
+    if frontend == "tui":
+        monkeypatch.setattr("zeta.tui.app.build_backend", build_interactive_backend)
+        args = build_parser().parse_args(["--provider", "ollama", "--model", start_model])
+        app = await asyncio.to_thread(create_app, args)
+        loop = app.loop
+        close = app.close
+    else:
+        # A serve model switch needs a fallback model from Claude or Codex.
+        start_model = "gpt-5.6-luna"
+        runtime = ServerRuntime(home, cwd=tmp_path, provider="codex")
+        await runtime.create_session(provider="codex", model=start_model)
+        loop = runtime.loop
+        close = runtime.close
+    context = loop.account_context
+    manager = context.manager
+    original = loop.backend
+    original_budget = loop.context_assembler.token_budget
+    recovery = None
+    try:
+        real_read = manager._read
+        real_write = manager._write_unlocked
+        wrote_model = False
+
+        def write_and_lose_confirmation(metadata, *, directory_fd):
+            nonlocal wrote_model
+            real_write(metadata, directory_fd=directory_fd)
+            wrote_model = metadata.model == target
+
+        def fail_commit_reread(*args, **kwargs):
+            if wrote_model:
+                raise OSError("lost commit confirmation")
+            return real_read(*args, **kwargs)
+
+        with monkeypatch.context() as commit_fault:
+            # test-contract: seam lose the commit confirmation after a real metadata write
+            commit_fault.setattr(manager, "_write_unlocked", write_and_lose_confirmation)
+            # test-contract: seam fail only the authoritative reread in the switch
+            commit_fault.setattr(manager, "_read", fail_commit_reread)
+            if frontend == "tui":
+                assert (await app.slash_model(target)).startswith("model unchanged:")
+            else:
+                with pytest.raises(OSError, match="session settings were not persisted"):
+                    await model_selection.apply(runtime, target, "ask")
+
+        assert tcp_http_server.calls == 1
+        assert context.account_state_unknown
+        assert manager.read_metadata(context.metadata.session_id).model == target
+        assert loop.backend is original
+
+        recovery = asyncio.create_task(context.ensure_account_state(loop))
+        await asyncio.wait_for(tcp_http_server.second_request_received.wait(), timeout=10)
+        assert loop.backend is original, "recovery blocked the event loop until the Ollama timeout"
+        assert context.metadata.model == start_model
+        assert loop.context_assembler.token_budget == original_budget
+        assert [json.loads(body) for body in tcp_http_server.request_bodies] == [{"model": target}] * 2
+
+        if cancel:
+            recovery.cancel()
+            await asyncio.sleep(0)
+            release_response.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(recovery, timeout=10)
+            assert loop.backend is original
+            assert context.metadata.model == start_model
+            assert context.account_state_unknown
+            await asyncio.wait_for(context.ensure_account_state(loop), timeout=10)
+        else:
+            await asyncio.wait_for(recovery, timeout=10)
+
+        assert loop.backend is not original
+        assert loop.backend.model == context.metadata.model == target
+        expected = 65_536 if cancel else 8_192
+        assert loop.backend.token_budget == loop.context_assembler.token_budget == expected
+        assert not context.account_state_unknown
+    finally:
+        release_response.set()
+        if recovery is not None:
+            await asyncio.wait_for(asyncio.gather(recovery, return_exceptions=True), timeout=10)
+        await close()
+
+
+@pytest.mark.asyncio
 async def test_server_ollama_create_and_switch_budgets_match_everywhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

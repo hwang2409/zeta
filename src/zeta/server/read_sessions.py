@@ -149,13 +149,14 @@ def _parse(method, params, collection, detail):
 
 
 def read_session_page(
-    home, method, params, fits, active, *, collection=None, detail=False, scope=None, registry=None, in_scope=False,
+    home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
 ):
-    """``scope`` and ``registry`` are required for a ``session_id`` select. ``in_scope``: the
-    session list adds that flag to each row, from ``scope`` (None: unresolved, unknown)."""
+    """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
     collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
-    if not sessions and select is not None and scope is None:
+    by_id = not sessions and select is not None
+    scope = read_scope() if read_scope is not None and (in_scope or by_id) else None
+    if by_id and scope is None:
         raise ValueError("a session_id select needs the read scope")
     total = 1000 if detail else None
     room = page_room(start, limit, total)

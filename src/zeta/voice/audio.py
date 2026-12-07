@@ -5,39 +5,24 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
-import json
 import os
 import shutil
 import signal
 import stat
 import struct
-import subprocess
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from ..core.process_env import subprocess_env
 from ..core.thread_call import run_owned_thread_call
 from .process import OwnedProcess
 
 MAX_PCM_BYTES = 3_840_000  # 120 s of 16 kHz mono s16le; the writer stops storing past it
 CAPTURE_NAME = "capture.wav"
-PID_NAME = "ffmpeg.json"
-_PID_PARTIAL = ".ffmpeg.json.partial"
 LOCK_NAME = "lock"
-_KNOWN_NAMES = (CAPTURE_NAME, PID_NAME, _PID_PARTIAL, LOCK_NAME)
+_KNOWN_NAMES = (CAPTURE_NAME, LOCK_NAME)
 _STOP_GRACE = 3.0
-_RECORDED_NAMES = ("ffmpeg", "sh")  # sh only before its exec into ffmpeg
-# The shell publishes its own pid and start time, then execs ffmpeg in place.
-# exec keeps both, so the record exists before ffmpeg can open the device.
-# $1 is the runtime directory and the rest is the ffmpeg argv; nothing is interpolated.
-_LAUNCH = (
-    "set -e; umask 077; t=$(LC_ALL=C ps -o lstart= -p $$); "
-    f"printf '{{\"pid\": %d, \"start\": \"%s\"}}' $$ \"$t\" > \"$1/{_PID_PARTIAL}\"; "
-    f"mv \"$1/{_PID_PARTIAL}\" \"$1/{PID_NAME}\"; shift; exec \"$@\""
-)
 
 
 class AudioSource(Protocol):
@@ -47,20 +32,10 @@ class AudioSource(Protocol):
 
 
 class MicrophoneSource:
-    """Capture avfoundation audio; ffmpeg streams PCM to a pipe we own.
-
-    The reader thread writes the private 0600 wav, so if zeta dies while frames
-    flow, ffmpeg gets EPIPE/SIGPIPE on its next write and exits. Accepted
-    residual: if zeta is SIGKILLed while the device gives no frames (for example
-    a pending TCC prompt), an idle ffmpeg that captured nothing stays until the
-    next voice start, whose stale cleanup ends it through the pid record. The
-    launch shell writes that record before it execs ffmpeg, so no ffmpeg runs
-    without one.
-    """
+    """Stream ffmpeg PCM into a private wav; control EOF stops capture on zeta death."""
 
     def __init__(self) -> None:
         self._process: OwnedProcess | None = None
-        self._writer: WavWriter | None = None
 
     async def start(self, path: Path) -> None:
         ffmpeg = await asyncio.to_thread(shutil.which, "ffmpeg")
@@ -73,25 +48,25 @@ class MicrophoneSource:
             WavWriter.close,
             close_is_thread_safe=True,
         )
-        self._writer = writer
         fixture = os.environ.get("ZETA_VOICE_INPUT_FILE")
         source = ["-re", "-i", fixture] if fixture else ["-f", "avfoundation", "-i", ":0"]
-        argv = ["/bin/sh", "-c", _LAUNCH, "sh", str(path.parent), ffmpeg, "-hide_banner", "-loglevel", "error", *source]
+        argv = [ffmpeg, "-hide_banner", "-loglevel", "error", *source]
         # -t 125 caps media time (120 s accepted plus margin); it is not a wall clock
         argv += ["-t", "125", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
         try:
-            self._process = await OwnedProcess.spawn(argv, stdout_sink=writer)
+            process = await OwnedProcess.spawn(argv, stdout_sink=writer, capture=True)
         except OSError:
             await asyncio.to_thread(writer.close)
             raise
+        self._process = process
         await ready
         if not writer.received:
             await self.close()
-            raise RuntimeError("voice capture ended before audio arrived: " + self._error())
+            raise RuntimeError("voice capture ended before audio arrived: " + self._error(process))
 
-    def _error(self) -> str:
-        process = self._process
-        tail = bytes(process.stderr).decode(errors="replace").strip() if process else ""
+    @staticmethod
+    def _error(process: OwnedProcess) -> str:
+        tail = bytes(process.stderr).decode(errors="replace").strip()
         return tail[-300:] or "no microphone input"
 
     async def stop(self) -> None:
@@ -99,17 +74,14 @@ class MicrophoneSource:
         if process is None:
             return
         code = await process.request_stop(b"q", _STOP_GRACE)
-        if code not in (0, 255, -signal.SIGTERM):
-            raise RuntimeError(f"ffmpeg failed ({code}): {self._error()}")
+        if code not in (0, 255, 128 + signal.SIGTERM):
+            raise RuntimeError(f"ffmpeg failed ({code}): {self._error(process)}")
         await self.close()
 
     async def close(self) -> None:
         process, self._process = self._process, None
         if process is not None:
             await process.kill()
-        if self._writer is not None:
-            await asyncio.to_thread(remove_file, self._writer.path.parent / PID_NAME)
-            self._writer = None
 
 
 def _resolve(future: asyncio.Future[None]) -> None:
@@ -178,27 +150,6 @@ def validate_wav(path: Path) -> None:
         raise ValueError("no speech was captured")
 
 
-def process_identity(pid: int) -> str | None:
-    """Start time and executable of a live pid, or None when it is gone."""
-    try:
-        result = subprocess.run(
-            ["ps", "-o", "lstart=,comm=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5, check=False, env=subprocess_env({"LC_ALL": "C"}),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return " ".join(result.stdout.split()) or None
-
-
-def is_recorded_process(pid: int, start: str) -> bool:
-    """True while pid has the recorded start time and runs ffmpeg (or its launch shell)."""
-    start = " ".join(start.split())
-    identity = process_identity(pid)
-    if not start or identity is None or not identity.startswith(start + " "):
-        return False
-    return os.path.basename(identity[len(start) + 1 :]) in _RECORDED_NAMES
-
-
 def claim_directory(root: Path) -> tuple[Path, int]:
     """Create and lock this runtime's private directory after stale cleanup."""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -238,7 +189,6 @@ def sweep_stale(root: Path) -> None:
                 continue  # a live runtime owns it
             raise
         try:
-            _end_recorded_process(directory / PID_NAME)
             for name in _KNOWN_NAMES:
                 remove_file(directory / name)
             try:
@@ -247,29 +197,6 @@ def sweep_stale(root: Path) -> None:
                 pass  # unknown entries stay untouched
         finally:
             os.close(fd)
-
-
-def _end_recorded_process(record: Path) -> None:
-    try:
-        fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as stream:
-            data = json.load(stream)
-        pid, start = int(data["pid"]), str(data["start"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return
-    # signal only the same process: start time and executable must still match
-    if not is_recorded_process(pid, start):
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            return
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if not is_recorded_process(pid, start):
-                return
-            time.sleep(0.05)  # not our child, so there is no wait() to block on
 
 
 def remove_file(path: Path) -> None:

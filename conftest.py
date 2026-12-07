@@ -8,6 +8,8 @@ from collections.abc import Generator
 import pytest
 from rich.console import Console
 
+pytest_plugins = ("tests.support.home_guard", "tests.support.pytest_shard")
+
 
 @pytest.fixture(autouse=True)
 def stable_terminal_defaults(

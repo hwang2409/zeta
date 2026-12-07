@@ -17,8 +17,6 @@ from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import TypeVar
 
-from zeta.tools._shared.background_spawn import _group_exists
-
 _READY_TOKEN = b"ZETA_TEST_READY\n"
 _T = TypeVar("_T")
 
@@ -287,6 +285,14 @@ def _close_owned_process(process: Process) -> None:
     except ValueError as error:
         if str(error) != "process object is closed":
             raise
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def kill_group_if_present(pgid: int) -> None:

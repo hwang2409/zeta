@@ -1,0 +1,106 @@
+"""One generation-fenced raw Responses exchange for a bound proxy account."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from http import HTTPStatus
+
+import httpx
+
+from ..accounts import AccountError
+from ..accounts.store import AccountCredentialLockTimeoutError, AccountCredentials
+from ..codex import CodexAuthError
+from ..core.http_privacy import UpstreamResponse, response_from_error
+from ..providers.transport import (
+    CodexResponseRejected,
+    CodexResponsesTransport,
+    HTTPClientLease,
+)
+from .errors import Reason, record_failure
+from .responses import InvalidResponses, validated_sse
+
+_ERRORS = {
+    "invalid_request": (400, "Invalid Responses request."),
+    "local_auth": (401, "Local authentication failed."),
+    "account_auth": (401, "Codex account authentication failed."),
+    "account_not_found": (404, "Codex account was not found."),
+    "profile_mismatch": (409, "Codex account profile does not match."),
+    "request_too_large": (413, "Responses request is too large."),
+    "busy": (429, "Subscription proxy is busy."),
+    "local_failure": (500, "Subscription proxy failed."),
+    "bad_upstream": (502, "Codex response was invalid."),
+    "upstream_unavailable": (503, "Codex service is unavailable."),
+    "upstream_timeout": (504, "Codex request timed out."),
+}
+_UPSTREAM = {
+    400: "invalid_request", 401: "account_auth", 403: "account_auth", 408: "upstream_timeout",
+    409: "profile_mismatch", 429: "busy", 500: "upstream_unavailable", 502: "upstream_unavailable",
+    503: "upstream_unavailable", 504: "upstream_timeout",
+}
+
+
+async def send_error(writer: asyncio.StreamWriter, code: str) -> None:
+    status, text = _ERRORS[code]
+    body = f'{{"error":{{"code":"{code}","message":"{text}"}}}}\n'.encode("ascii")
+    headers = (
+        f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii")
+    writer.write(headers + body)
+    async with asyncio.timeout(5):
+        await writer.drain()
+
+
+class CodexWire:
+    def __init__(self, credentials: AccountCredentials, *, _client: httpx.AsyncClient | None = None) -> None:
+        self._credentials = credentials
+        self._lease = HTTPClientLease(_client, timeout=httpx.Timeout(60, connect=10), trust_env=False)
+
+    async def close_after_network(self) -> None:
+        await self._lease.close_after_network()
+
+    async def exchange(self, payload: bytes, writer: asyncio.StreamWriter, closing: Callable[[], bool]) -> None:
+        committed = False
+
+        async def consume(response: httpx.Response) -> None:
+            nonlocal committed
+            committed = True
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+            async for frame in validated_sse(response.aiter_bytes()):
+                for offset in range(0, len(frame), 128 * 1024):
+                    writer.write(frame[offset : offset + 128 * 1024])
+                    async with asyncio.timeout(5):
+                        await writer.drain()
+
+        try:
+            async with self._lease.borrow("codex response") as client:
+                status = await CodexResponsesTransport.passthrough(
+                    client, self._credentials, self._lease.borrow("codex refresh"), payload, consume, closing,
+                )
+            if status is None:
+                return
+            code = _UPSTREAM[status]
+            response_facts = UpstreamResponse(status)
+            reason = None
+        except Exception as exc:  # noqa: BLE001 - no secret-bearing errors cross the wire.
+            response_facts = response_from_error(exc)
+            reason = None
+            if isinstance(exc, AccountCredentialLockTimeoutError):
+                code, reason = "busy", Reason.BACKEND
+            elif isinstance(exc, (AccountError, CodexAuthError)):
+                code, reason = "account_auth", Reason.BACKEND
+            elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                code = "upstream_timeout"
+            elif isinstance(exc, httpx.ConnectError):
+                code = "upstream_unavailable"
+            elif isinstance(exc, (InvalidResponses, CodexResponseRejected)):
+                code, reason = "bad_upstream", Reason.STREAM_PARSE
+            elif isinstance(exc, httpx.HTTPError):
+                code = "bad_upstream"
+            else:
+                code, reason = "local_failure", Reason.INTERNAL
+            if response_facts is not None and not 200 <= response_facts.status < 300:
+                reason = None  # the provider answered with a failure status
+        record_failure(response_facts, reason=reason)
+        if not committed and not closing() and not writer.is_closing():
+            await send_error(writer, code)

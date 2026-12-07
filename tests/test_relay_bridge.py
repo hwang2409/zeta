@@ -1,0 +1,575 @@
+"""Observe inbox durability and task ownership across the relay wire seam."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.test_project_inbox import _projects
+from zeta.project_inbox import InboxError, ProjectInbox
+from zeta.relay.bridge import (
+    RelayBridge,
+    RelayNotEnrolled,
+    _lease_outcome,
+    _lease_step,
+    _LeaseState,
+)
+from zeta.relay.client import RelayError, exchange_enrollment
+from zeta.relay.credential import save_credential
+
+_SESSION = "b" * 32
+_NOW = datetime.fromisoformat("2026-01-01T00:00:00Z")
+
+
+class _Clock:
+    def __init__(self):
+        self.waiters = defaultdict(asyncio.Queue)
+        self.renew_stopped = asyncio.Event()
+
+    async def sleep(self, seconds):
+        gate = asyncio.Event()
+        self.waiters[seconds].put_nowait(gate)
+        try:
+            # test-contract: seam the bridge owns cancellation of its injected sleep
+            await gate.wait()
+        finally:
+            if seconds == 30:
+                self.renew_stopped.set()
+
+    async def pending(self, seconds):
+        return await asyncio.wait_for(self.waiters[seconds].get(), 10)
+
+    async def release(self, seconds):
+        (await self.pending(seconds)).set()
+
+
+class _Wire(httpx.MockTransport):
+    def __init__(self):
+        self.time = 0
+        self.fake = FakeRelay(lambda: self.time)
+        self.calls = Counter()
+        self.events = defaultdict(asyncio.Queue)
+        self.faults = defaultdict(list)
+        self.closed = asyncio.Event()
+        super().__init__(self.handle)
+
+    async def handle(self, request):
+        route = request.url.path.rsplit("/", 1)[-1]
+        self.calls[route] += 1
+        data = json.loads(request.content) if request.content else {}
+        try:
+            if self.faults[route]:
+                response = await self.faults[route].pop(0)(request)
+            else:
+                response = await self.fake.handle(request)
+            return response
+        finally:
+            self.events[route].put_nowait(data)
+
+    async def next(self, route):
+        return await asyncio.wait_for(self.events[route].get(), 10)
+
+    async def aclose(self):
+        self.closed.set()
+        await super().aclose()
+
+
+class _Inbox(ProjectInbox):
+    def __init__(self, registry, home):
+        super().__init__(registry, sessions_root=home / "sessions")
+        self.before_publish = lambda _: None
+        self.results = []
+
+    def publish_relay_information(self, record, **recipient):
+        self.before_publish(record)
+        outcome = super().publish_relay_information(record, **recipient)
+        self.results.append(outcome)
+        return outcome
+
+
+class _Harness:
+    def __init__(self, home, registry, project):
+        self.home = home
+        self.clock = _Clock()
+        self.wire = _Wire()
+        self.inbox = _Inbox(registry, home)
+        self.owner_loop = asyncio.get_running_loop()
+        self.wakes = asyncio.Queue()
+        self.tasks = []
+        self.notices = []
+        self.clock_offset = timedelta()
+        self.project = project
+        self.address = f"runner/{project}/receiver"
+        self.bridge = self.make_bridge(home)
+
+    def make_bridge(self, home, session=_SESSION):
+        return RelayBridge(
+            home, self.inbox, project_id=self.project, session_id=session,
+            notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
+            notice=self.notices.append, now=lambda: _NOW + timedelta(seconds=self.wire.time) + self.clock_offset, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
+        )
+
+    def start_task(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.append(task)
+        return task
+
+    async def join(self):
+        assert await self.bridge.join("receiver") == self.address
+        await self.wire.next("join")
+        await self.wire.next("stream")
+
+    async def send(self):
+        return await self.bridge.send(self.address, "info", "relay delivery", "hello")
+
+    async def records(self):
+        return (await asyncio.wait_for(asyncio.to_thread(self.inbox.read, self.project), 10))["new"]
+
+
+@pytest_asyncio.fixture
+async def harness(tmp_path):
+    home, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    h = _Harness(home, registry, project.project_id)
+    try:
+        await _enroll(h, home)
+        yield h
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(registry._storage_lease.close)
+
+
+async def _enroll(h, home):
+    fake = h.wire.fake
+    credential = await exchange_enrollment(ORIGIN, "runner", fake.issue_token(), transport=fake.transport)
+    await asyncio.to_thread(save_credential, home, credential)
+
+
+async def _lease_and_busy_inbox(h):
+    release = threading.Event()
+    entered = asyncio.Event()
+
+    def block(_):
+        h.owner_loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10), "import gate did not open"
+
+    h.inbox.before_publish = block
+    try:
+        await h.send()
+        await asyncio.wait_for(entered.wait(), 10)
+        await h.clock.release(30)
+        await h.wire.next("renew")
+        assert h.wire.calls["ack"] == 0
+        assert await h.records() == []
+    finally:
+        release.set()
+    assert await h.wire.next("ack") == {"cursor": 1}
+    assert await asyncio.wait_for(h.wakes.get(), 10)
+    assert h.inbox.results == ["imported"]
+
+
+async def _held_handshake(h):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(request):
+        entered.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return await h.wire.fake.handle(request)
+
+    h.wire.faults["stream"].append(hold)
+    try:
+        assert await h.bridge.join("receiver") == h.address
+        await asyncio.wait_for(entered.wait(), 10)
+        assert h.bridge.status()["state"] == "joining", "live before HTTP 200"
+    finally:
+        release.set()
+    await h.wire.next("stream")
+    assert h.bridge.status()["state"] == "live"
+
+
+async def _renew_failure(h, past_deadline):
+    async def fail(_):
+        raise httpx.ReadTimeout("renew response lost")
+
+    h.wire.faults["renew"].append(fail)
+    h.wire.time = 30
+    await h.clock.release(30)
+    await h.wire.next("renew")
+    assert h.bridge.status()["state"] == "reconnecting", "failed renewal still reports live"
+    gate = await h.clock.pending(1)
+    if past_deadline:
+        h.wire.faults["renew"].append(fail)
+        h.wire.time = 89
+        gate.set()
+        await h.wire.next("renew")
+        # The second backoff would be two seconds, but the lease has one left.
+        gate = await h.clock.pending(0.5)
+        h.wire.time = 90
+        gate.set()
+        await h.wire.next("join")
+        h.wire.fake.tick()  # Wake the fake stream so it observes the lease deadline.
+        await h.clock.release(1)
+        await h.wire.next("stream")
+        assert h.notices == ["rejoined"]
+        assert h.wire.calls["renew"] == 3  # Includes validation on the replacement.
+    else:
+        h.wire.time = 31
+        gate.set()
+        await h.wire.next("renew")
+        h.wire.time = 91  # Past the original deadline, inside the renewed lease.
+        assert (await h.bridge.addresses()).items == (h.address,)
+        assert h.wire.calls["join"] == 1 and h.notices == []
+    assert h.bridge.status() == {"state": "live", "address": h.address, "last_error": None}
+
+
+async def _renew_crosses_deadline(h):
+    async def fail(_):
+        h.wire.time = 90
+        raise httpx.ReadTimeout("renew failed at expiry")
+
+    h.wire.faults["renew"].append(fail)
+    h.wire.time = 30
+    await h.clock.release(30)
+    await h.wire.next("renew")
+    assert h.wire.calls["join"] == 2, "lease expired during renew without immediate rejoin"
+    assert h.notices == ["rejoined"]
+
+
+async def _conflict(h):
+    def reject(record):
+        h.inbox.before_publish = lambda _: None
+        conflict = dict(record, body="conflicting immutable content")
+        h.inbox.publish_relay_information(conflict, recipient_project=h.project, recipient_session=_SESSION)
+
+    h.inbox.before_publish = reject
+    first = await h.send()
+    await h.send()
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    await h.clock.pending(2)
+    assert h.wire.calls["ack"] == 0
+    assert [r["id"] for r in await h.records()] == [first["id"]]
+    status = h.bridge.status()
+    assert status["state"] == "reconnecting"
+    assert status["last_error"] == "cannot import a message into the inbox"
+    assert h.notices == ["import_degraded"]
+
+
+async def _notice_after_recovery(h):
+    def reject(_):
+        raise InboxError("temporary import failure")
+
+    h.inbox.before_publish = reject
+    await h.send()
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    gate = await h.clock.pending(2)
+    assert h.notices == ["import_degraded"]
+    h.inbox.before_publish = lambda _: None
+    gate.set()
+    assert await h.wire.next("ack") == {"cursor": 1}
+    h.inbox.before_publish = reject
+    await h.send()
+    await h.clock.pending(1)
+    assert h.notices == ["import_degraded", "import_degraded"]
+
+async def _reconnect(h):
+    await h.clock.pending(30)  # Keep renewal parked, separate from capped reconnects.
+    h.wire.fake.inject_frame(b"event: unexpected\n\n")
+    for delay in (1, 2, 4, 8, 16, 30, 30):
+        await h.clock.release(delay)
+        await h.wire.next("stream")
+        assert h.bridge.status()["state"] == "live"
+        h.wire.fake.close_stream()
+    await h.clock.pending(30)
+    assert h.bridge.status()["state"] == "reconnecting"
+
+
+async def _lost_ack(h):
+    async def drop(_):
+        assert h.inbox.results == ["imported"]
+        raise httpx.ReadError("ack not delivered")
+
+    h.wire.faults["ack"].append(drop)
+    sent = await h.send()
+    assert await h.wire.next("ack") == {"cursor": 1}
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    assert await h.wire.next("ack") == {"cursor": 1}
+    assert h.inbox.results == ["imported", "duplicate"]
+    assert [r["id"] for r in await h.records()] == [sent["id"]]
+    assert h.wakes.qsize() == 1
+
+
+async def _expired(h):
+    h.wire.fake.pause_streams()
+    await h.send()
+    h.wire.time += 1
+    live = await h.send()
+    h.clock_offset = timedelta(days=1, seconds=-1)
+    h.wire.fake.resume_streams()
+    assert await h.wire.next("ack") == {"cursor": 1}
+    assert await h.wire.next("ack") == {"cursor": 2}
+    assert [r["id"] for r in await h.records()] == [live["id"]]
+
+
+async def _unauthorized(_):
+    return httpx.Response(401)
+
+
+async def _rejoin_then_revoke(h, route):
+    h.wire.faults[route].extend((_unauthorized, _unauthorized))
+    if route == "send":
+        with pytest.raises(RelayError, match="401"):
+            await h.send()
+    elif route == "ack":
+        await h.send()
+    elif route == "renew":
+        await h.clock.release(30)
+        await h.wire.next("renew")
+    else:
+        h.wire.fake.close_stream()
+        await h.clock.release(1)
+    await asyncio.wait_for(h.wire.closed.wait(), 10)
+    assert h.wire.calls["join"] == 2
+    assert h.wire.calls[route] == (3 if route == "stream" else 2)
+    assert h.wire.calls["leave"] == 0
+    assert h.notices == ["rejoined", "revoked"]
+    status = h.bridge.status()
+    assert status["state"] == "degraded" and "authorization" in status["last_error"]
+    with pytest.raises(RuntimeError, match="authorization"):
+        await h.send()
+
+
+async def _send_retry(h):
+    async def lost_response(request):
+        assert (await h.wire.fake.handle(request)).status_code == 201
+        raise httpx.ReadError("send response lost")
+
+    async def busy(_):
+        return httpx.Response(503, json={"code": "busy"})
+
+    for fault, retried in ((lost_response, True), (busy, False)):
+        h.wire.faults["send"].append(fault)
+        result = await h.send()
+        first = await h.wire.next("send")
+        second = await h.wire.next("send")
+        assert first == second and first["id"] == result["id"]
+        assert result["retried"] is retried
+
+
+async def _close_drains(h):
+    entered, stream_closed = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+
+    async def record_close(request):
+        response = await h.wire.fake.handle(request)
+        close_stream = response.stream.aclose
+
+        async def close():
+            await close_stream()
+            stream_closed.set()
+
+        response.stream.aclose = close
+        return response
+
+    h.wire.faults["stream"].append(record_close)
+    h.wire.fake.close_stream()
+    await h.clock.release(1)
+    await h.wire.next("stream")
+
+    def block(_):
+        h.owner_loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10), "import gate did not open"
+
+    h.inbox.before_publish = block
+    sent = await h.send()
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        await h.clock.pending(30)
+        h.tasks[0].cancel()
+        await asyncio.wait_for(h.clock.renew_stopped.wait(), 10)
+        # The owner must not leave or close the client until the worker returns.
+        assert not h.tasks[0].done()
+        assert h.wire.calls["ack"] == h.wire.calls["leave"] == 0
+    finally:
+        release.set()
+    await asyncio.wait_for(h.bridge.aclose(), 10)
+    await asyncio.wait_for(stream_closed.wait(), 10)
+    assert all(task.done() for task in h.tasks)
+    assert h.wire.closed.is_set() and h.bridge.status()["state"] == "closed"
+    assert h.wire.calls["leave"] == 1 and h.wire.calls["ack"] == 0
+    assert [r["id"] for r in await h.records()] == [sent["id"]]
+    replay = h.make_bridge(h.home)
+    try:
+        await replay.join("receiver")
+        assert await h.wire.next("ack") == {"cursor": 1}
+        assert h.inbox.results == ["imported", "duplicate"]
+    finally:
+        await replay.aclose()
+
+
+async def _not_enrolled(h):
+    missing = h.make_bridge(h.home / "not-enrolled")
+    try:
+        with pytest.raises(RelayNotEnrolled) as error:
+            await missing.join("receiver")
+        assert str(error.value) == "this machine is not enrolled; henry runs `zeta relay enroll ...`"
+        assert missing.status()["state"] == "off"
+        assert h.wire.calls["join"] == 0
+    finally:
+        await missing.aclose()
+
+
+async def _join_conflict(h):
+    assert await h.bridge.join("receiver") == h.address
+    assert h.wire.calls["join"] == 1
+    with pytest.raises(RuntimeError, match="leave"):
+        await h.bridge.join("other")
+    other = h.make_bridge(h.home, session="a" * 32)
+    try:
+        with pytest.raises(RelayError, match="409.*address_in_use"):
+            await other.join("receiver")
+    finally:
+        await other.aclose()
+    await h.bridge.leave()
+    assert h.bridge.status()["state"] == "off"
+    assert await h.bridge.join("other") != h.address
+
+
+@pytest.mark.parametrize("steps", [
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (60, "sleep", 1, None),
+        (59, "renew", 0, "failed"),
+        (59, "sleep", 2, None),
+        (57, "renew", 0, "ok"),
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (1, "sleep", 0.5, None),
+    ], id="retry-then-renewed"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (0, "rejoin", 0, "failed"),
+        (0, "sleep", 1, None),
+        (-1, "rejoin", 0, "failed"),
+        (-1, "sleep", 2, None),
+        (-3, "rejoin", 0, "failed"),
+        (-3, "sleep", 4, None),
+        (-7, "rejoin", 0, "failed"),
+        (-7, "sleep", 5, None),
+        (-12, "rejoin", 0, "ok"),
+        (90, "validate", 0, "ok"),
+        (20, "sleep", 10, None),
+    ], id="expired-then-rejoined"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "unauthorized"),
+        (60, "rejoin", 0, "ok"),
+        (90, "validate", 0, "unauthorized"),
+        (90, "revoke", 0, None),
+    ], id="replacement-unauthorized"),
+    pytest.param([
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "unauthorized"),
+        (60, "rejoin", 0, "ok"),
+        (90, "validate", 0, "failed"),
+        (90, "sleep", 1, "replaced"),
+        (90, "sleep", 30, None),
+        (60, "renew", 0, "failed"),
+        (60, "sleep", 1, None),
+    ], id="external-replacement-resets-validation-and-backoff"),
+])
+def test_lease_transitions(steps):
+    state = _LeaseState()
+    for remaining, expected_op, expected_delay, outcome in steps:
+        op, delay, state = _lease_step(state, remaining)
+        assert (op, delay) == (expected_op, expected_delay)
+        if outcome == "replaced":
+            state = _lease_outcome(state, "replaced", None)
+        elif outcome is not None:
+            state = _lease_outcome(state, op, outcome)
+
+
+@pytest.mark.parametrize("scenario,args", [
+    pytest.param(_held_handshake, (), id="held-handshake"),
+    pytest.param(_renew_failure, (False,), id="renew-recovers"),
+    pytest.param(_renew_failure, (True,), id="lease-deadline"),
+    pytest.param(_renew_crosses_deadline, (), id="renew-crosses-deadline"),
+    pytest.param(_lease_and_busy_inbox, (), id="lease-and-wake"),
+    pytest.param(_conflict, (), id="conflict"),
+    pytest.param(_reconnect, (), id="backoff"),
+    pytest.param(_lost_ack, (), id="ack-replay"),
+    pytest.param(_notice_after_recovery, (), id="notices-reset"),
+    pytest.param(_not_enrolled, (), id="not-enrolled"),
+    pytest.param(_expired, (), id="expired"),
+    pytest.param(_send_retry, (), id="send-retry"),
+    pytest.param(_close_drains, (), id="close-drains"),
+    pytest.param(_join_conflict, (), id="join-conflict"),
+    *[pytest.param(_rejoin_then_revoke, (route,), id=f"{route}-401") for route in ("send", "ack", "renew", "stream")],
+])
+@pytest.mark.asyncio
+async def test_bridge(harness, scenario, args):
+    if scenario not in (_not_enrolled, _held_handshake):
+        await harness.join()
+    await scenario(harness, *args)
+
+
+@pytest.mark.asyncio
+async def test_restore_retries_with_one_owner(harness):
+    h = harness
+
+    async def unavailable(_):
+        return httpx.Response(503, json={"error": "busy"})
+
+    h.wire.faults["join"].append(unavailable)
+    await asyncio.wait_for(h.bridge.restore(h.address), 10)
+    assert h.bridge.status()["state"] == "reconnecting"
+    assert h.wire.calls["join"] == 1
+    await asyncio.wait_for(h.bridge.restore(h.address), 10)
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    assert h.bridge.status()["state"] == "live"
+    assert h.wire.calls["join"] == 2
+    assert len(h.tasks) == 1
+    assert len(h.wire.fake._active_streams(h.address)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["join", "leave"])
+async def test_cancelled_relay_action_drains_intent_save(harness, action):
+    h = harness
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    saved = h.address if action == "leave" else None
+    if action == "leave":
+        await h.join()
+
+    async def save(address):
+        nonlocal saved
+        entered.set()
+        await asyncio.wait_for(release.wait(), 10)
+        saved = address
+
+    h.bridge._save_address = save
+    task = asyncio.create_task(h.bridge.leave() if action == "leave" else h.bridge.join("receiver"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert len(h.wire.fake._active_streams(h.address)) == (action == "leave")
+        task.cancel()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+    assert saved == (None if action == "leave" else h.address)
+    assert h.bridge.status()["address"] == saved
+    assert not h.wire.fake._active_streams(h.address)
+    assert h.wire.calls["leave"] == 1

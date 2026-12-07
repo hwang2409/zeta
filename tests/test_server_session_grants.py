@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import logging
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -18,7 +19,7 @@ from websockets.asyncio.client import connect
 import zeta.agent.pending_delivery as pending_delivery_module
 from tests.support import server_client
 from tests.support.branch_reads import branch_entries
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import _buffer, approve_and_collect_grant, read
@@ -50,7 +51,7 @@ FEATURES = ["session_grants"]
 PRECEDENCE = ["deny", "ask", "allow", "default"]
 
 
-class _DelegatedBackend:
+class _DelegatedBackend(OfflineBackend):
     def __init__(self) -> None:
         self.child_one_ready = asyncio.Event()
         self.release_child_one = asyncio.Event()
@@ -1248,13 +1249,24 @@ async def test_terminal_watchdog_failure_is_retrieved(
     monkeypatch.setattr(approval_lifecycle.asyncio, "wait_for", fail_wait)
     # test-contract: seam force the real terminal watchdog release to fail
     monkeypatch.setattr(lifecycle, "_release_terminal", fail_release)
-    await lifecycle.wait_for_approval_settlement(0.1)
-    assert any(
-        record.message == "approval settlement task failed"
-        and record.approval_key == key
-        and record.kind == "terminal watchdog"
-        for record in caplog.records
-    )
+    logged = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def observe(record: logging.LogRecord) -> bool:
+        if (
+            record.getMessage() == "approval settlement task failed"
+            and record.approval_key == key
+            and record.kind == "terminal watchdog"
+        ):
+            loop.call_soon_threadsafe(logged.set)
+        return True
+
+    caplog.handler.addFilter(observe)
+    try:
+        await lifecycle.wait_for_approval_settlement(0.1)
+        await await_or_fail(logged.wait(), what="terminal watchdog traceback")
+    finally:
+        caplog.handler.removeFilter(observe)
     assert not lifecycle._settlement_tasks
 
 

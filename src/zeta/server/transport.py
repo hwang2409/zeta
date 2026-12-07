@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import hmac
 import json
@@ -11,6 +12,7 @@ import logging
 import os
 import secrets
 import signal
+import socket
 import stat
 import sys
 import time
@@ -18,7 +20,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -27,17 +29,118 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
+from .._unix_permissions import prepare_socket_directory
 from ..core.thread_call import run_owned_thread_call
-from ..locking import open_created
+from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
-from .protocol import MAX_FRAME_BYTES
+from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
-    from .server import ZetaServer
+    from .server import ZetaServer, _Client
 
 _UPGRADE_TIMEOUT = 5
 _LOGGER = logging.getLogger("zeta.server.websocket")
 _LOGGER.disabled = True
+
+
+class ServerAlreadyListeningError(RuntimeError):
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"a server is already listening on {path}")
+
+
+class _UnixSocketListener:
+    def __init__(
+        self,
+        path: Path,
+        server: asyncio.AbstractServer,
+        lock_fd: int,
+        identity: tuple[int, int],
+    ) -> None:
+        self.path = path
+        self.server = server
+        self._lock_fd = lock_fd
+        self._identity = identity
+
+    @classmethod
+    async def start(
+        cls,
+        path: Path,
+        accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    ) -> _UnixSocketListener:
+        await asyncio.to_thread(prepare_socket_directory, path.parent)
+        # async-blocking: one local lock-file open at serve startup, moved unchanged from server.py
+        lock_fd = os.open(
+            f"{path}.lock",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            try:
+                with socket_lock():
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ServerAlreadyListeningError(path) from exc
+            cls._prepare_path(path)
+            unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            identity: tuple[int, int] | None = None
+            try:
+                unix_socket.bind(str(path))
+                # async-blocking: one lstat of the socket just bound, moved unchanged from server.py
+                socket_stat = path.lstat()
+                identity = (socket_stat.st_dev, socket_stat.st_ino)
+                os.chmod(path, 0o600)
+                server = await asyncio.start_unix_server(
+                    accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
+                )
+                return cls(path, server, lock_fd, identity)
+            except BaseException:
+                unix_socket.close()
+                if identity is not None:
+                    cls._unlink_if_owned(path, identity)
+                raise
+        except BaseException:
+            os.close(lock_fd)
+            raise
+
+    async def close(self) -> None:
+        try:
+            self.server.close()
+            await self.server.wait_closed()
+            self._unlink_if_owned(self.path, self._identity)
+        finally:
+            os.close(self._lock_fd)
+
+    @classmethod
+    def _prepare_path(cls, path: Path) -> None:
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(path_stat.st_mode):
+            raise RuntimeError(f"refusing to replace non-socket path: {path}")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.2)
+            probe.connect(str(path))
+        except OSError as exc:
+            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
+                raise RuntimeError(f"could not inspect socket: {path}") from exc
+        else:
+            raise ServerAlreadyListeningError(path)
+        finally:
+            probe.close()
+        cls._unlink_if_owned(path, (path_stat.st_dev, path_stat.st_ino))
+
+    @staticmethod
+    def _unlink_if_owned(path: Path, identity: tuple[int, int]) -> None:
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return
+        if (path_stat.st_dev, path_stat.st_ino) == identity:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
 
 
 def validate_origins(origins: Sequence[str]) -> tuple[str, ...]:
@@ -92,14 +195,63 @@ def _parse_subprotocol_auth(
     return ("bearer", bearers[0])
 
 
-class TcpDiscovery:
-    """Own the per-port lock and publish the token for a bound TCP listener."""
+# TCP sockets that have not sent a valid token; a new one past the cap closes the oldest.
+MAX_TCP_HANDSHAKES = 32
 
-    def __init__(self, home: Path, port: int) -> None:
+
+class TcpDiscovery:
+    """Own the per-port lock, publish the token, and hold sockets until they present it."""
+
+    def __init__(self, home: Path, port: int, instance_id: str, warn: Callable[[str], None]) -> None:
         self._path = home / "run" / f"serve.tcp.{port}.json"
         self._port = port
+        self._instance_id = instance_id
         self._lock_fd: int | None = None
         self.token: str | None = None
+        self._warn = warn
+        # Unauthenticated clients, oldest first; none of them holds a registry slot.
+        self._handshakes: dict[_Client, None] = {}
+        self._admitting = True
+
+    def stop_admission(self) -> None:
+        """Close every pending handshake and refuse new ones."""
+        self._admitting = False
+        for client in self._handshakes:
+            client.writer.close()
+
+    async def handshake(self, client: _Client, timeout: float) -> dict[str, Any] | None:
+        """Return the client's first frame if it is a hello with this token; else close it."""
+        if not self._admitting:
+            client.writer.close()
+            return None
+        if len(self._handshakes) >= MAX_TCP_HANDSHAKES:
+            oldest = next(iter(self._handshakes))
+            del self._handshakes[oldest]
+            self._warn("closing serve connection: pending TCP handshake limit reached")
+            oldest.writer.close()
+        self._handshakes[client] = None
+        try:
+            return await self._authenticate(client, timeout)
+        finally:
+            self._handshakes.pop(client, None)
+
+    async def _authenticate(self, client: _Client, timeout: float) -> dict[str, Any] | None:
+        line = await client.read_frame_before(timeout, "hello")
+        if not line or client.writer.is_closing():  # closing: evicted or stopped after the read finished
+            await client.refuse(None)
+            return None
+        try:
+            request = client.codec.parse_request(line)
+        except ProtocolError:
+            request = None
+        if request is not None and request["method"] == "hello" and token_matches(
+            request["params"].pop("token", None), self.token
+        ):
+            return request
+        await client.refuse(
+            ProtocolError(ErrorDescriptor.AUTHENTICATION_REQUIRED, "missing or invalid TCP serve token")
+        )
+        return None
 
     async def start(self, server: asyncio.Server) -> None:
         self._lock_fd = await run_owned_thread_call(
@@ -112,7 +264,7 @@ class TcpDiscovery:
         await await_joined_offload(
             write_connection_file,
             self._path,
-            payload={"port": self._port, "token": self.token, "pid": os.getpid()},
+            payload={"port": self._port, "token": self.token, "pid": os.getpid(), "instance_id": self._instance_id},
             transport="TCP",
         )
 
@@ -140,6 +292,7 @@ class WebSocketServer:
         lock_path: Path,
         secure_parent: bool,
         accept: Callable[[object, object], Awaitable[None]],
+        instance_id: str,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("ws_port must be between 0 and 65535")
@@ -149,6 +302,7 @@ class WebSocketServer:
         self.lock_path = lock_path
         self.secure_parent = secure_parent
         self.accept = accept
+        self.instance_id = instance_id
         self.token: str | None = None
         self.controller_token: str | None = None
         self.observer_token: str | None = None
@@ -190,6 +344,7 @@ class WebSocketServer:
                 "controller_token": self.controller_token,
                 "observer_token": self.observer_token,
                 "pid": os.getpid(),
+                "instance_id": self.instance_id,
                 "origins": list(self.origins),
                 "ws_auth": ["subprotocol", "query"],
             },

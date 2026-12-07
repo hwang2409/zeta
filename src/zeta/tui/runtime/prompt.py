@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import weakref
 
 from prompt_toolkit import PromptSession
@@ -11,6 +12,7 @@ from rich.text import Text
 
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
+from ...subscription_proxy.status import read_process_status
 from .. import theme
 from ..cards.picker_card import PickerCardControl
 from ..composer import FullScreenPromptSession
@@ -25,6 +27,24 @@ from ..loop_errors import (
 
 class PromptRuntimeMixin:
     """Own prompt input, full-screen layout, and app lifecycle."""
+
+    def _proxy_status_text(self) -> str | None:
+        snapshot = self._proxy_process_status
+        now = time.monotonic_ns()
+        return snapshot.display(now) if snapshot is not None and snapshot.deadline_ns > now else None
+
+    async def _watch_proxy_status(self) -> None:
+        home = self._zeta_home or env_home()
+        previous = None
+        while True:
+            self._proxy_process_status = await asyncio.to_thread(read_process_status, home)
+            current = self._proxy_status_text()
+            if current != previous:
+                if self.status_card_active:
+                    self._set_status_card(self._status_values)
+                self._invalidate_prompt()
+                previous = current
+            await asyncio.sleep(1)
 
     async def _read_prompt(self, session: PromptSession[str]) -> str | None:
         app = weakref.proxy(self)
@@ -119,6 +139,11 @@ class PromptRuntimeMixin:
             )
             self._restart_idle_buffers.add(id(buffer))
 
+    async def _start_observer(self) -> None:
+        if error := await self.observer_host.start_or_close():
+            self.observer_host = None  # optional endpoint: never stops the TUI or a fork
+            self._handle_background_notice(f"remote observer unavailable: {error}")
+
     async def run(
         self,
         session: PromptSession[str] | None = None,
@@ -136,6 +161,7 @@ class PromptRuntimeMixin:
         self._exit_requested = False
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
+        proxy_status = asyncio.create_task(self._watch_proxy_status())
         watchdog = start_tui_stall_watchdog(
             asyncio.get_running_loop(),
             zeta_home=self._zeta_home or env_home(),
@@ -148,10 +174,12 @@ class PromptRuntimeMixin:
                 )
             if not resume_ui:
                 self._begin_startup_replay()
-            observer_host = getattr(self, "observer_host", None)
-            if observer_host is not None and (error := await observer_host.start_or_close()):
-                self.observer_host = None  # optional endpoint: never stops the TUI or a fork
-                self._handle_background_notice(f"remote observer unavailable: {error}")
+            if (
+                getattr(self, "observer_host", None) is not None
+                and getattr(self, "_observer_start", None) is None
+            ):
+                # Optional endpoint: it starts beside first paint; close() cancels it.
+                self._observer_start = asyncio.create_task(self._start_observer())
             self.loop.set_mcp_notice_sink(self._handle_background_notice)
             session = session or self._session or self._make_session()
             self._active_session = session
@@ -224,6 +252,7 @@ class PromptRuntimeMixin:
                     if self._active_task is not None and not self._active_task.done():
                         self._active_task.cancel()
                         await asyncio.gather(self._active_task, return_exceptions=True)
+                    await self._cancel_observer_start()
                     if isinstance(session, FullScreenPromptSession):
                         self._release_ui_ownership()
                         self._detach_ui_notice_sinks()
@@ -239,6 +268,8 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
+            proxy_status.cancel()
+            await asyncio.gather(proxy_status, return_exceptions=True)
             if watchdog is not None:
                 await watchdog.close()
             if not self._suspending_for_fork:

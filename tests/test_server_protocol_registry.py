@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.login import isolated_logins
-from tests.support.serve_contract import ServeContract
+from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
 from zeta.server.handlers.projects import ProjectRequests
@@ -48,28 +48,6 @@ def _section(document: str, heading: str, next_heading: str) -> str:
     return document.split(heading, 1)[1].split(next_heading, 1)[0]
 
 
-def _documented_errors(document: str) -> set[tuple[str, int, str | None, str]]:
-    section = _section(document, "Error descriptors are:", "## normative wire schema")
-    pattern = re.compile(
-        r"^\| `([a-z0-9_]+)` \| `(-\d+)` \| (?:`([a-z0-9_]+)`|none) \| ([^|]+?) \|$",
-        re.MULTILINE,
-    )
-    return {
-        (name, int(code), data_code or None, meaning)
-        for name, code, data_code, meaning in pattern.findall(section)
-    }
-
-
-def _documented_events(document: str) -> set[str]:
-    section = _section(document, "Event fields are:", "The `retry` data")
-    names: set[str] = set()
-    for row in section.splitlines():
-        if row.startswith("| `"):
-            event_cell = row.split("|", 2)[1].split(" (feature", 1)[0]
-            names.update(re.findall(r"`([a-z][a-z0-9_]*)`", event_cell))
-    return names
-
-
 def _documented_slash_result_kinds(document: str) -> set[str]:
     section = _section(
         document,
@@ -86,18 +64,6 @@ def _documented_slash_error_codes(document: str) -> set[str]:
         "The shared slash registry",
     )
     return set(re.findall(r"^\| `([a-z_]+)` \|", section, re.MULTILINE))
-
-
-def test_method_registry_matches_documented_table() -> None:
-    document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    section = _section(document, "## method table", "## common JSON-RPC shapes")
-    rows = re.compile(r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$", re.MULTILINE)
-    legacy = rows.findall(section)
-    families = rows.findall(_section(document, "## resource families", "## errors"))
-    expected = [(item.wire, item.since or "1.0", item.feature or "none", item.access.value) for item in served_methods()]
-    assert legacy == expected[:len(legacy)]
-    assert sorted(legacy + families) == sorted(expected), "document each resource method in its own family section"
-
 
 
 # Each key is either a legacy method or feature:method for a resource method.
@@ -124,6 +90,7 @@ _EXPECTED_OWNERSHIP = {
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
+    Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
     Resolve.SELECTED: """
         session_tree session_history session_history_and_subscribe
         child_run_history child_run_events path_complete child_run_list
@@ -144,9 +111,23 @@ _EXPECTED_OWNERSHIP = {
         telemetry_trace telemetry_overview telemetry_models telemetry_tools
         telemetry_errors telemetry_series telemetry_agent_tree
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
-        mcp_management_v1:mcp_auth_status
+        mcp_management_v1:mcp_auth_status process_status_v1:process_status
     """,
 }
+
+
+def test_only_the_interaction_join_can_select_an_exact_controller_write_target() -> None:
+    from dataclasses import replace
+
+    from zeta.server.handlers.registry import _valid_resolve_policy
+
+    joins = [item for item in served_methods() if item.wire == "session_interaction_join"]
+    [join] = joins
+    assert _valid_resolve_policy(join, Resolve.INTERACTION_JOIN)
+    assert not _valid_resolve_policy(join, Resolve.OWNED)
+    unrelated = replace(join, wire="other_controller_write")
+    assert not _valid_resolve_policy(unrelated, Resolve.INTERACTION_JOIN)
+    assert _valid_resolve_policy(unrelated, Resolve.OWNED)
 
 
 def test_request_ownership_is_exhaustive() -> None:
@@ -209,9 +190,10 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
-        "expected_revision": f"sha256:{_REVISION}", "changes": {"telemetry": {"enabled": True}},
+        "expected_revision": f"sha256:{_REVISION}", "changes": [{"key": "telemetry.enabled", "value": True}],
     }),
     "agent_run_catalog": ("zeta.server.handlers.resources._agent_run_catalog.read_page", {}),
     "child_run_spawn": ("zeta.agent.runner.spawn_child", {
@@ -255,6 +237,7 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
+    "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
         "project_id": "test-project", "revision": _REVISION,
@@ -280,6 +263,11 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     async def run_read(_client, call, _controller, *, fence):
         return await run_blocking(call)
 
+    async def refresh_home_settings():
+        from zeta.config import home_settings
+
+        return await run_blocking(lambda: home_settings.get(tmp_path))
+
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
@@ -289,6 +277,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
     )
@@ -445,6 +434,7 @@ async def test_every_observer_request_has_transport_parity(
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
+            "relay_authority": "information",
         }
         ping = await observer.request("observer-ping", "ping")
         assert ping["result"] == {"pong": True}
@@ -484,15 +474,9 @@ async def test_every_observer_request_has_transport_parity(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["unix", "websocket"])
 async def test_real_method_conformance_matrix(transport: str, tmp_path: Path) -> None:
-    document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    section = _section(document, "## method table", "## common JSON-RPC shapes")
     table = [
-        (name, since, feature, access)
-        for name, since, feature, access in re.findall(
-            r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|$",
-            section,
-            re.MULTILINE,
-        )
+        (item.wire, item.since or "1.0", item.feature or "none", item.access.value)
+        for item in served_methods()
     ]
     for version, features in (
         ("1.0", []),
@@ -568,6 +552,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "memory",
         "model",
         "project",
+        "relay-authority",
         "retention",
         "status",
         "vim",
@@ -579,6 +564,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     )
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
+    assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -588,26 +574,8 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
 
 
 
-def test_protocol_registry_matches_documented_errors_and_events() -> None:
+def test_protocol_registry_matches_documented_slash_kinds_and_codes() -> None:
     document = PROTOCOL_DOC.read_text(encoding="utf-8")
-    documented_errors = _documented_errors(document)
-    registered_errors = {
-        (
-            descriptor.name.lower(),
-            descriptor.code,
-            descriptor.data_code,
-            descriptor.meaning,
-        )
-        for descriptor in ErrorDescriptor
-    }
-    assert documented_errors == registered_errors, (
-        "add exactly one descriptor in src/zeta/server/protocol.py and one matching "
-        "error row in docs/serve-protocol.md"
-    )
-    assert _documented_events(document) == {event.value for event in EventDescriptor}, (
-        "add exactly one event in src/zeta/server/protocol.py and one matching event row "
-        "in docs/serve-protocol.md"
-    )
     assert _documented_slash_result_kinds(document) == {
         kind.value for kind in SlashResultKindDescriptor
     }, "register and document each slash_run result kind"
@@ -1252,6 +1220,12 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 STRUCTURED_ERROR_FIXTURES = (
     (
+        ErrorDescriptor.APPROVAL_MODE_ENFORCED,
+        "approval_mode is fixed by enforce_approvals",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"approval_mode is fixed by enforce_approvals","data":{"code":"approval_mode_enforced"}}}\n',
+    ),
+    (
         ErrorDescriptor.SESSION_CONTROLLED,
         "the requested session is controlled by another client; the connection stays open",
         {
@@ -1259,6 +1233,12 @@ STRUCTURED_ERROR_FIXTURES = (
             "holder": {"client_version": "1.4", "connected_for_ms": 12000},
         },
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32014,"message":"the requested session is controlled by another client; the connection stays open","data":{"code":"session_controlled","session_id":"s1","holder":{"client_version":"1.4","connected_for_ms":12000}}}}\n',
+    ),
+    (
+        ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT,
+        "unattached connection idle deadline expired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"unattached connection idle deadline expired","data":{"code":"unattached_idle_timeout"}}}\n',
     ),
     (
         ErrorDescriptor.STALE_EVENT_SEQUENCE,
@@ -1534,6 +1514,7 @@ def test_structured_error_frames_match_pinned_bytes() -> None:
     }
     for descriptor, message, fields, origin_main_frame in STRUCTURED_ERROR_FIXTURES:
         assert codec.error_response(7, descriptor, message, fields) == origin_main_frame
+        validate_frame(json.loads(origin_main_frame))
 
 
 def test_registered_protocol_values_match_pinned_bytes() -> None:
@@ -1636,14 +1617,14 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
 
     extra = {} if telemetry is None else {"telemetry": telemetry}
     assert [json.loads(reply)["result"] for reply in raw] == [
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False, "relay_authority": "information"},
         {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "relay_authority": "information"},
     ]
     if not negotiated:
-        # the exact bytes the pre-otel server sent, whether or not telemetry is configured
+        # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
-            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
+            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
         ]

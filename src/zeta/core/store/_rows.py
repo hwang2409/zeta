@@ -231,6 +231,8 @@ def row_facts(entry: ConversationEntry) -> object | None:
             entry.data.get("created_at"),
             entry.data.get("todo_dismissed", False),
         )
+    if entry.type == "warning":
+        return (entry.data.get("kind"),)
     if entry.type == "notification":
         data = entry.data
         return tuple(data.get(key) for key in ("kind", "task_id", "child_instance_id", "display_only"))
@@ -290,7 +292,6 @@ class ResidentRows:
         self._context_refs: list[RowRef] = []
         self._context_required: set[int] = set()
         self._context_source_seqs: set[int] = set()
-        self._legacy_pinned_source_seqs: dict[str, int] = {}
         self.payloads: dict[int, ConversationEntry] = {}
         self._payload_sizes: dict[int, int] = {}
         self._pinned: set[int] = set()
@@ -463,7 +464,6 @@ class ResidentRows:
         rows._branch_refs = list(self._branch_refs)
         rows._context_refs = list(self._context_refs)
         rows._context_source_seqs = set(self._context_source_seqs)
-        rows._legacy_pinned_source_seqs = dict(self._legacy_pinned_source_seqs)
         rows.payloads = dict(self.payloads)
         rows._payload_sizes = dict(self._payload_sizes)
         rows._pinned = set(self._pinned)
@@ -510,6 +510,9 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
+    def branch_length(self) -> int:
+        return len(self._branch_refs)
+
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)
 
@@ -532,50 +535,30 @@ class ResidentRows:
     def context_source_seqs(self) -> set[int]:
         return self._context_source_seqs
 
-    def legacy_pinned_source_seq(self, marker_id: str) -> int | None:
-        return self._legacy_pinned_source_seqs.get(marker_id)
-
     @staticmethod
     def _compaction_values(ref: RowRef) -> tuple[object, object, object, object]:
         return ref.facts if isinstance(ref.facts, tuple) and len(ref.facts) == 4 else (None,) * 4
 
-    def _resolve_legacy_pinned_sources(self, live_markers: Sequence[RowRef]) -> None:
-        live_marker_ids = {ref.id for ref in live_markers}
-        self._legacy_pinned_source_seqs = {
-            marker_id: seq
-            for marker_id, seq in self._legacy_pinned_source_seqs.items()
-            if marker_id in live_marker_ids
-        }
-        for marker in live_markers:
-            if marker.id in self._legacy_pinned_source_seqs:
-                continue
-            payload = self.payloads.get(marker.seq)
-            start, end, _, _ = self._compaction_values(marker)
-            pinned = None if payload is None else payload.data.get("pinned_message")
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not isinstance(pinned, dict)
-                or type(pinned.get("source_seq")) is int
-            ):
-                continue
-            try:
-                projection = without_client_delivery_marker(Message.from_dict(pinned))
-            except (KeyError, TypeError, ValueError):
-                continue
-            digest = _message_projection_digest(projection.to_dict())
-            match = next(
-                (
-                    ref.seq
-                    for ref in reversed(self._branch_refs)
-                    if start <= ref.seq <= end
-                    and isinstance(ref.facts, MessageFacts)
-                    and ref.facts.projection_digest == digest
-                ),
-                None,
-            )
-            if match is not None:
-                self._legacy_pinned_source_seqs[marker.id] = match
+    def pinned_source_seq(self, marker: ConversationEntry) -> int | None:
+        # Covered message payloads may not be resident when projecting a marker.
+        pinned = marker.data.get("pinned_message")
+        if not isinstance(pinned, dict):
+            return None
+        try:
+            projection = without_client_delivery_marker(Message.from_dict(pinned))
+        except (KeyError, TypeError, ValueError):
+            return None
+        stored_seq = projection.metadata.pop("source_seq", None)
+        digest = _message_projection_digest(projection.to_dict())
+        start, end = marker.data["source_seq_start"], marker.data["source_seq_end"]
+        matches = (
+            ref.seq
+            for ref in self._branch_refs
+            if start <= ref.seq <= end
+            and isinstance(ref.facts, MessageFacts)
+            and ref.facts.projection_digest == digest
+        )
+        return max(matches, key=lambda seq: (seq == stored_seq, seq), default=None)
 
     def _required_payloads(self) -> set[int]:
         required: set[int] = set()
@@ -600,7 +583,6 @@ class ResidentRows:
             )
         }
         live_markers = [ref for ref in markers if ref.id not in replaced]
-        self._resolve_legacy_pinned_sources(live_markers)
         required.update(ref.seq for ref in live_markers)
         coverage_end = max(
             (

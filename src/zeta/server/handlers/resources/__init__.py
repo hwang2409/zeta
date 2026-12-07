@@ -5,9 +5,11 @@ from . import (
     agent_catalog,
     child_control,
     home_settings,
+    interaction,
     library,
     library_writes,
     mcp_management,
+    process_status,
     project_init,
     project_writes,
     session_read,
@@ -24,4 +26,6 @@ FAMILIES = (
     session_read,
     project_writes,
     project_init,
+    interaction,
+    process_status,
 )

@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.serve_contract import ServeContract
+from tests.support.raw_frames import without_instance_id
+from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.server.protocol import EventDescriptor, FrameCodec
 
 PIN = Path(__file__).parent / "fixtures" / "serve_wire_pin.jsonl"
@@ -30,6 +31,7 @@ def test_session_retention_event_codec_pin() -> None:
     frame = FrameCodec().notification(EventDescriptor.SESSION_RETENTION, "session", data=projection)
     assert frame is not None
     assert frame.decode() == row["frame"]
+    validate_frame(json.loads(frame))
 
 
 def _w4_delta(raw: str, method: str) -> str:
@@ -73,7 +75,11 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
         case = pin["case"]
         role, _hello, version, raw_features = case.split(" ", 3)
         features = ast.literal_eval(raw_features)
-        hello_contract = await ServeContract.start(tmp_path / f"hello-{index}", "unix")
+        root = tmp_path / f"hello-{index}"
+        home = root / "home"
+        home.mkdir(parents=True)
+        (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
+        hello_contract = await ServeContract.start(root, "unix")
         try:
             client = await hello_contract.connect(role)  # type: ignore[arg-type]
             actual = await client.request_raw(
@@ -85,7 +91,7 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
                     **({"role": "observer"} if role == "observer" else {}),
                 },
             )
-            assert actual == pin["response"]
+            assert without_instance_id(actual) == pin["response"]
         finally:
             await hello_contract.close()
 
@@ -120,3 +126,28 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
                 assert actual == _w4_delta(pin["response"], pin["method"])
         finally:
             await contract.close()
+
+
+@pytest.mark.asyncio
+async def test_interaction_requires_controller_credential_on_websocket(tmp_path: Path) -> None:
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        features = ["multi_controller", "session_replay_seq", "shared_session_interaction"]
+        observer = await contract.connect("observer")
+        assert await observer.request_raw("hello", "hello", {
+            "protocol_version": "1.1", "features": features, "role": "controller",
+        }) == (
+            '{"jsonrpc":"2.0","id":"hello","error":{"code":-32602,'
+            '"message":"credential permits observer role only"}}'
+        )
+        legacy = await contract.connect()
+        result = await legacy.request("hello", "hello", {"protocol_version": "1.0", "features": features})
+        assert result["result"]["protocol_version"] == "1.0"
+        assert "features" not in result["result"]["capabilities"]
+        assert "session_interaction_join" not in result["result"]["capabilities"]["requests"]
+        assert await legacy.request_raw("join", "session_interaction_join", {"session_id": "unknown"}) == (
+            '{"jsonrpc":"2.0","id":"join","error":{"code":-32601,'
+            '"message":"session_interaction_join requires protocol 1.1"}}'
+        )
+    finally:
+        await contract.close()

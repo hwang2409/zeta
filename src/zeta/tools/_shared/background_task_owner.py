@@ -10,10 +10,10 @@ from dataclasses import replace
 from enum import Enum, auto
 from typing import IO, TYPE_CHECKING, Literal
 
+from ...core.process.shell import ToolProcess
 from ...core.thread_call import run_must_complete_thread_call
 from . import process_output
 from .background_log_writer import _OrderedLogWriter
-from .background_spawn import _group_exists, _signal_group
 from .background_task_types import (
     BackgroundTaskKillOutcome,
     BackgroundTaskNotice,
@@ -60,7 +60,7 @@ class _BackgroundTaskOwner:
         registry: BackgroundTaskRegistry,
         record: _BackgroundRecord,
         *,
-        process: asyncio.subprocess.Process | None = None,
+        process: ToolProcess | None = None,
         log_handle: IO[bytes] | None = None,
     ) -> None:
         self.registry = registry
@@ -112,13 +112,22 @@ class _BackgroundTaskOwner:
         reader = asyncio.create_task(read_output())
         archive_error: BaseException | None = None
 
+        def record_process_error(error: OSError) -> None:
+            _set_terminal_note(self.record, f"background process wait failed: {error}", _NOTE_PRIORITY_CAUSE)
+
         async def finish() -> None:
             nonlocal archive_error
+            if cancelled:
+                try:
+                    await process.stop(0)
+                except OSError as error:
+                    if process.returncode is None:
+                        raise
+                    record_process_error(error)
             if not reader.done():
                 reader.cancel()
             # test-contract: durability every exit joins the output reader and process
             await asyncio.gather(reader, return_exceptions=True)
-            await process.wait()
             await self.registry._close_stdin(self.record)
             if writer is not None:
                 await writer.close()
@@ -162,11 +171,12 @@ class _BackgroundTaskOwner:
                 if not drain_finished.done():
                     drain_finished.cancel()
                 await asyncio.gather(drain_finished, return_exceptions=True)
-            while self.kill_cause is None and _group_exists(process.pid):
-                await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             cancelled = True
-            _signal_group(process, signal.SIGKILL)
+        except OSError as error:
+            if process.returncode is None:
+                raise
+            record_process_error(error)
         finally:
             cleanup = asyncio.create_task(finish())
             while True:
@@ -175,7 +185,6 @@ class _BackgroundTaskOwner:
                     break
                 except asyncio.CancelledError:
                     cancelled = True
-                    _signal_group(process, signal.SIGKILL)
                     if cleanup.cancelled():
                         cleanup = asyncio.create_task(finish())
 
@@ -283,7 +292,7 @@ class _BackgroundTaskOwner:
         cause: str,
         phase: Literal["task_kill", "session_shutdown"],
         tui_presented: bool,
-    ) -> tuple[asyncio.subprocess.Process | None, bool]:
+    ) -> tuple[ToolProcess | None, bool]:
         async with self.registry._transition_lock:
             process = self.process
             if (
@@ -335,7 +344,16 @@ class _BackgroundTaskOwner:
             cause, phase, tui_presented
         )
         if claimant and process is not None:
-            await self.registry._terminate_owned([process])
+            # A reaped leader or an escaped descendant may leave the output pipe open.
+            try:
+                await self.registry._terminate_owned([process])
+            finally:
+                if process.returncode is not None and not self._output_done.is_set():
+                    try:
+                        async with asyncio.timeout(self.registry.term_grace):
+                            await self._output_done.wait()
+                    except TimeoutError:
+                        self.finish_close_output_drain()
         # test-contract: durability kill returns the committed terminal outcome
         await self.wait()
         killed = (
@@ -352,7 +370,7 @@ class _BackgroundTaskOwner:
 
     async def finish_for_close(
         self, cause: str
-    ) -> asyncio.subprocess.Process | None:
+    ) -> ToolProcess | None:
         process, _ = await self._claim_termination(
             cause, self.registry._shutdown_phase, False
         )

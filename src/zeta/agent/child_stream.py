@@ -1,4 +1,4 @@
-"""Process-local assistant output that has not reached child history yet."""
+"""Process-local child output and durable transcript notifications."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from ..protocol.types import StreamEvent, StreamEventType, TextContent
 _MAX_TEXT = 16_384
 _text: dict[Path, str] = {}
 _sinks: list[Callable[[str, StreamEvent, str], None]] = []
+_commit_sinks: list[Callable[[str, Path], None]] = []
 
 
 def live_child_text(path: Path) -> str:
@@ -24,6 +25,19 @@ def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Cal
     def unsubscribe() -> None:
         if sink in _sinks:
             _sinks.remove(sink)
+
+    return unsubscribe
+
+
+def subscribe_child_transcript_commits(
+    sink: Callable[[str, Path], None],
+) -> Callable[[], None]:
+    """Notify readers when a child turn's input or reply has reached durable history."""
+    _commit_sinks.append(sink)
+
+    def unsubscribe() -> None:
+        if sink in _commit_sinks:
+            _commit_sinks.remove(sink)
 
     return unsubscribe
 
@@ -50,6 +64,11 @@ class ChildStream:
         elif kind in {StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET}:
             if _text.pop(self._path, None) is None:
                 return
+        elif kind in {StreamEventType.TURN_START, StreamEventType.TURN_END}:
+            # A turn starts after its prompt is durable, so the tail can show it before the reply.
+            for committed in tuple(_commit_sinks):
+                committed(run_id, self._path)
+            return
         else:
             return
         for sink in tuple(_sinks):

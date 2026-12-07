@@ -15,7 +15,6 @@ from tests.support.replay_transport import (
 )
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType
-from zeta.server.connections import EVENT_FEATURES
 from zeta.server.protocol import EventDescriptor
 
 
@@ -23,13 +22,14 @@ from zeta.server.protocol import EventDescriptor
     ("unix", "source"), ("websocket", "source"),
     ("unix", "pause"), ("websocket", "pause"),
     ("unix", "owner-and-subscriber"), ("unix", "global"),
+    ("unix", "settings"), ("websocket", "settings"),
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert set(EVENT_FEATURES) == set(EventDescriptor) and len(EVENT_FEATURES) == 47
-    assert Counter(route.destination for route in EVENT_FEATURES.values()) == {
-        "session": 44, "connection": 2, "global": 1,
+    assert len(EventDescriptor) == 49
+    assert Counter(event.destination for event in EventDescriptor) == {
+        "session": 45, "connection": 2, "global": 2,
     }
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
@@ -90,13 +90,22 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
             (_, first_record), (_, second_record) = pairs
             if case == "pause":
                 server.connections.release(pairs[0][0])
-            target, record = (first, first_record) if case == "owner-and-subscriber" else (second, second_record)
+            owner_subscribed = case in {"owner-and-subscriber", "settings"}
+            target, record = (first, first_record) if owner_subscribed else (second, second_record)
             session_id = record.runtime.session_id
-            if case == "owner-and-subscriber":
+            if owner_subscribed:
                 joined = await target.request(3, "session_history_and_subscribe", {"session_id": session_id})
                 assert "result" in joined, joined
-            await record.control._event(StreamEvent(StreamEventType.CONFIG_CHANGED, data={}), session_id=session_id)
-            name = "config_changed"
+            if case == "settings":
+                server.publish_session_event(
+                    record.control.event_source(session_id),
+                    EventDescriptor.SESSION_SETTINGS_CHANGED,
+                    data={"model": record.runtime.metadata.model, "approval_mode": "allow"},
+                )
+                name = "session_settings_changed"
+            else:
+                await record.control._event(StreamEvent(StreamEventType.CONFIG_CHANGED, data={}), session_id=session_id)
+                name = "config_changed"
             expected = [[session_id], []] if target is first else [[], [session_id]]
         # A response drains prior output on that connection. No timeout proves absence.
         for index, client in enumerate(clients):

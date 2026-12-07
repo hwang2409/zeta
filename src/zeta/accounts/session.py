@@ -19,6 +19,7 @@ from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
+from .home import AccountHome
 from .status import AccountStatus, account_status, spawn_hold_refusal
 from .store import AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
@@ -44,6 +45,10 @@ def api_key_mode(provider: str) -> bool:
     )
 
 
+class ModelSwitchUnauthorized(AccountError):
+    """The caller no longer has authority to commit a model/settings change."""
+
+
 @dataclass(frozen=True, slots=True)
 class AccountListSnapshot:
     displays: tuple[AccountDisplay, ...]
@@ -59,6 +64,7 @@ class _PreparedAccountState:
     switch_sequences: dict[str, int]
     active_provider: str | None
     backend_state: Any
+    authorize_commit: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +81,7 @@ class SessionAccountContext:
     manager: SessionManager | None
     metadata: SessionMetadata
     _pins: dict[str, AccountId] = field(default_factory=dict)
+    account_runtime: AccountHome | None = None
     _frozen: bool = False
     _active_provider: str | None = None
     _switch_sequences: dict[str, int] = field(default_factory=dict)
@@ -95,6 +102,7 @@ class SessionAccountContext:
         metadata: SessionMetadata,
         *,
         validate: bool = True,
+        account_runtime: AccountHome | None = None,
     ) -> SessionAccountContext:
         path = Path(home)
         pins = {
@@ -103,10 +111,11 @@ class SessionAccountContext:
         }
         context = cls(
             path,
-            AccountStore(account_home(path)),
+            account_runtime.store if account_runtime else AccountStore(account_home(path)),
             manager,
             metadata,
             pins,
+            account_runtime=account_runtime,
             _active_provider=account_provider(metadata.provider),
             _switch_sequences=dict(metadata.account_switch_sequences),
         )
@@ -210,6 +219,8 @@ class SessionAccountContext:
         canonical = account_provider(provider)
         if canonical is not None and not api_key_mode(provider):
             self.resolve(provider)
+            if self.account_runtime is not None:
+                result["account_runtime"] = self.account_runtime
             if (account := self._pins.get(canonical)) is not None:
                 result["account"] = account
         return result
@@ -288,6 +299,7 @@ class SessionAccountContext:
             None,
             self.metadata,
             child_pins,
+            account_runtime=self.account_runtime,
             _frozen=True,
             _active_provider=canonical,
             _switch_sequences=dict(self._switch_sequences),
@@ -298,6 +310,7 @@ class SessionAccountContext:
         canonical = account_provider(provider)
         context = SessionAccountContext(
             self.home, self.store, None, self.metadata,
+            account_runtime=self.account_runtime,
             _frozen=True, _active_provider=canonical,
         )
         if canonical is not None and canonical in pins:
@@ -364,12 +377,15 @@ class SessionAccountContext:
         *,
         prepare: Callable[[SessionMetadata], SessionMetadata],
         build_backend: Callable[[SessionMetadata], Any],
+        authorize_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
+        """Switch settings; authorize_commit, if supplied, runs under the metadata lock off-loop."""
         return await self._switch(
             loop,
             prepare=prepare,
             build_backend=build_backend,
             active_provider=None,
+            authorize_model_commit=authorize_commit,
         )
 
     async def _switch(
@@ -380,6 +396,7 @@ class SessionAccountContext:
         build_backend: Callable[[SessionMetadata], Any],
         active_provider: str | None,
         authorize_commit: Callable[[], bool] | None = None,
+        authorize_model_commit: Callable[[], bool] | None = None,
     ) -> SessionMetadata:
         async with self._switch_lock:
             if self._account_state_unknown:
@@ -398,6 +415,8 @@ class SessionAccountContext:
                 if backend is not loop.backend and is_owned_completion_backend(backend):
                     await loop.close_backend(backend, stage="replacement_failure")
                 raise asyncio.CancelledError
+            if authorize_model_commit is not None:
+                new = replace(new, authorize_commit=authorize_model_commit)
             return await self._commit_and_apply(loop, new, build_backend)
 
     async def _commit_and_apply(
@@ -420,8 +439,11 @@ class SessionAccountContext:
 
         def commit(
             directory_fd: int,
-        ) -> tuple[SessionMetadata, Callable[[], Any], Any]:
-            metadata = self._commit_locked(new, directory_fd)
+        ) -> tuple[SessionMetadata | None, Callable[[], Any], Any]:
+            try:
+                metadata = self._commit_locked(new, directory_fd)
+            except ModelSwitchUnauthorized:
+                return None, lambda: discard, discard
             if metadata is None:
                 return new.previous_metadata, mark_unknown, discard
             if self._metadata_equal(metadata, new.metadata):
@@ -431,13 +453,16 @@ class SessionAccountContext:
                 return metadata, mark_unknown, discard
             return metadata, lambda: discard, discard
 
-        return await self._run_locked_apply(
+        metadata = await self._run_locked_apply(
             loop,
             build_backend,
             commit,
             pins=new.pins,
             discard_backend=discard,
         )
+        if metadata is None:
+            raise ModelSwitchUnauthorized
+        return metadata
 
     def _mark_unknown(self, build_backend: Callable[[SessionMetadata], Any]) -> None:
         self._account_state_unknown = True
@@ -509,7 +534,11 @@ class SessionAccountContext:
         execution_lease = self.metadata._execution_lease
         current = self.manager._read(session_id, directory_fd=directory_fd)
         current._execution_lease = execution_lease
-        if not self._metadata_equal(current, state.previous_metadata):
+        matches = self._metadata_equal(current, state.previous_metadata)
+        # Authorize at commit, after waiting for storage and before writing anything.
+        if state.authorize_commit is not None and not state.authorize_commit():
+            raise ModelSwitchUnauthorized
+        if not matches:
             return current
         # Recency refreshes write ``updated_at`` without touching this copy;
         # keep the newer disk value so the switch never moves recency back.
@@ -693,19 +722,22 @@ class SessionAccountContext:
 
         def recover(
             directory_fd: int,
-        ) -> tuple[None, Callable[[], None], None]:
+        ) -> tuple[None, Callable[[], Any], Any]:
             assert self.manager is not None
             metadata = self.manager._read(
                 previous.session_id, directory_fd=directory_fd
             )
-
-            def apply() -> None:
-                state = self._prepare_from_metadata(
-                    loop, previous, metadata, build_backend, None
-                )
-                self._apply(loop, state)
-
-            return None, apply, None
+            # Backend preparation may probe Ollama; only publication belongs on the loop.
+            state = self._prepare_from_metadata(
+                loop, previous, metadata, build_backend, None
+            )
+            backend = getattr(state.backend_state, "backend", state.backend_state)
+            discard = (
+                backend
+                if backend is not loop.backend and is_owned_completion_backend(backend)
+                else None
+            )
+            return None, lambda: self._apply(loop, state), discard
 
         await self._run_locked_apply(loop, build_backend, recover)
 

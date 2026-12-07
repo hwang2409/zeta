@@ -14,10 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.processes import kill_group_if_present
+from tests.support.processes import _group_exists, kill_group_if_present
 from zeta.tools._shared import background_spawn
 from zeta.tools._shared import process as process_module
-from zeta.tools._shared.background_spawn import _group_exists
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice, TaskExitInput
 from zeta.tools._shared.process import BackgroundTaskRegistry
 
@@ -240,12 +239,12 @@ async def test_terminal_notice_follows_durable_record(
 async def test_shutdown_joins_inflight_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str | None,
 ) -> None:
-    registry = BackgroundTaskRegistry(term_grace=5 if interruption == "cleanup" else 0.03)
+    registry = BackgroundTaskRegistry(term_grace=0.03)
     spawn_ready = asyncio.Event()
     release_spawn = asyncio.Event()
     shutdown_started = asyncio.Event()
-    term_sent = asyncio.Event()
-    release_wait = asyncio.Event()
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
     spawned: list[asyncio.subprocess.Process] = []
     use_fd = interruption == "spawn"
     spawn = (
@@ -287,17 +286,16 @@ async def test_shutdown_joins_inflight_start(
         async with asyncio.timeout(5):
             await spawn_ready.wait()
             process = spawned[0]
-            original_wait = process.wait
+            original_stop = process.stop
 
-            async def paused_wait():
-                if interruption == "cleanup" and not term_sent.is_set():
-                    term_sent.set()
-                    await release_wait.wait()
-                    # Trigger escalation without depending on a wall-clock race.
-                    raise TimeoutError
-                return await original_wait()
+            async def paused_stop(grace):
+                if interruption == "cleanup" and not stop_entered.is_set():
+                    stop_entered.set()
+                    await asyncio.wait_for(release_stop.wait(), 10)
+                await original_stop(grace)
 
-            monkeypatch.setattr(process, "wait", paused_wait)
+            # test-contract: seam the in-flight rejection cleanup before it signals.
+            monkeypatch.setattr(process, "stop", paused_stop)
             closing = asyncio.create_task(registry.close())
             await shutdown_started.wait()
             if interruption == "spawn":
@@ -305,7 +303,7 @@ async def test_shutdown_joins_inflight_start(
                 await asyncio.sleep(0)
             release_spawn.set()
             if interruption == "cleanup":
-                await term_sent.wait()
+                await stop_entered.wait()
                 starting.cancel()
                 closing.cancel()
                 await asyncio.sleep(0)
@@ -315,7 +313,7 @@ async def test_shutdown_joins_inflight_start(
                 assert not closing.done()
                 assert registry._directory_fd is not None
                 assert _group_exists(process.pid)
-                release_wait.set()
+                release_stop.set()
             result, close_result = await asyncio.gather(
                 starting, closing, return_exceptions=True,
             )
@@ -343,7 +341,7 @@ async def test_shutdown_joins_inflight_start(
                     os.fstat(cwd_fd)
     finally:
         release_spawn.set()
-        release_wait.set()
+        release_stop.set()
         for process in spawned:
             kill_group_if_present(process.pid)
         starting.cancel()

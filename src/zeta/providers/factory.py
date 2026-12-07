@@ -13,12 +13,11 @@ import os
 from pathlib import Path
 
 from ..accounts import (
-    AccountCredentialLockTimeoutError,
     AccountCredentials,
     AccountId,
     AccountStore,
 )
-from ..codex import CodexCredentialDriver
+from ..accounts.home import AccountHome
 from ..config.settings import load_settings
 from ..core.session import account_home, env_home
 from ..core.slash import context_window
@@ -29,7 +28,6 @@ from .anthropic import (
     AnthropicAuthError,
     AnthropicBackend,
     AnthropicCredential,
-    AnthropicCredentialDriver,
 )
 from .codex import DEFAULT_CODEX_MODEL, CodexBackend
 from .completion import MAX_STALL_RETRIES, TRANSPORT_IDLE_SECONDS
@@ -54,27 +52,22 @@ def credential_store(
     *,
     home: str | Path | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> AccountCredentials | None:
     """Return the account credential adapter, or None for credential-free providers."""
 
+    from .google_unavailable import require_login_available
+
+    require_login_available(provider)
     if provider not in {"claude", "codex"}:
         return None
-    auth_home = account_home(home)
-    registry = AccountStore(auth_home)
-    canonical = "anthropic" if provider == "claude" else provider
-    if account is not None and account.provider != canonical:
-        raise ValueError("account provider does not match")
-    selected = account or registry.resolve_account(provider)
-    driver = (
-        AnthropicCredentialDriver()
-        if provider == "claude"
-        else CodexCredentialDriver()
-    )
-    return AccountCredentials(registry, selected, driver)
+    if account_runtime is None:
+        account_runtime = AccountHome(AccountStore(account_home(home)))
+    return account_runtime.credentials(provider, account)
 
 
 def _anthropic_credential(
-    runtime_home: Path, account: AccountId | None = None
+    runtime_home: Path, account: AccountId | None, account_runtime: AccountHome | None
 ) -> AnthropicCredential:
     """Pick Claude's credential source, defaulting to subscription OAuth.
 
@@ -84,7 +77,9 @@ def _anthropic_credential(
     """
 
     if os.environ.get(API_KEY_OPT_IN_VAR) != "1":
-        credential = credential_store("claude", home=runtime_home, account=account)
+        credential = credential_store(
+            "claude", home=runtime_home, account=account, account_runtime=account_runtime
+        )
         assert credential is not None
         return credential
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -102,13 +97,14 @@ def child_credential_error(
 ) -> str | None:
     if store is None:
         return None
-    try:
-        tokens = store.read() or store.bootstrap()
-    except AccountCredentialLockTimeoutError:
-        return None
+    tokens = store.read() or store.bootstrap()
     if tokens is None:
         return f"agent error: not logged in to {provider}; run zeta login --provider {provider}"
     return None
+
+
+def load_anthropic_oauth_compat(home: Path) -> bool:
+    return load_settings(home=home).settings.anthropic_oauth_compat is True
 
 
 def build_backend(
@@ -122,9 +118,24 @@ def build_backend(
     ollama_base_url: str | None = None,
     token_budget: int | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
+    max_output_tokens: int | None = None,
+    thinking_budget: int | None = None,
+    registered_account_only: bool = False,
+    oauth_compat_setting: bool | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
+    from .google_unavailable import require_login_available
+
+    require_login_available(provider)
+    if provider != "claude" and (
+        max_output_tokens is not None or thinking_budget is not None or registered_account_only
+        or oauth_compat_setting is not None
+    ):
+        raise ValueError("Claude-only backend options")
+    if registered_account_only and (account is None or account_runtime is None or require_credentials):
+        raise ValueError("an explicit registered account runtime is required")
     runtime_home = Path(home) if home is not None else env_home()
     stall_kwargs = {
         "stall_seconds": (
@@ -135,22 +146,31 @@ def build_backend(
         ),
     }
     if provider == "claude":
-        credential = _anthropic_credential(runtime_home, account)
+        credential = (
+            credential_store("claude", account=account, account_runtime=account_runtime)
+            if registered_account_only
+            else _anthropic_credential(runtime_home, account, account_runtime)
+        )
+        assert credential is not None
         selected_model = model or DEFAULT_CLAUDE_MODEL
         if require_credentials:
             _require_credentials(credential)
-        oauth_compat_setting = (
-            load_settings(home=runtime_home).settings.anthropic_oauth_compat is True
-        )
+        if oauth_compat_setting is None:
+            oauth_compat_setting = load_anthropic_oauth_compat(runtime_home)
         return AnthropicBackend(
             model=selected_model,
+            max_tokens=max_output_tokens,
+            thinking_budget=thinking_budget,
+            registered_account_only=registered_account_only,
             token_store=credential,
             diagnostics_path=runtime_home / "logs" / "stream-diagnostics.jsonl",
             oauth_compat_setting=oauth_compat_setting,
             **stall_kwargs,
         ), selected_model
     if provider == "codex":
-        credential = credential_store("codex", home=runtime_home, account=account)
+        credential = credential_store(
+            "codex", home=runtime_home, account=account, account_runtime=account_runtime
+        )
         assert credential is not None
         if require_credentials:
             _require_credentials(credential)

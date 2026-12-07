@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import pwd
+import sys
 import uuid
 import weakref
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Mapping
+from typing import IO, Mapping
 
 from ..skills import SkillCatalog
 from ..storage_format import advance, mapping_mutations, open_writer, release_later
@@ -101,7 +102,12 @@ class SessionPreview:
 def env_home() -> Path:
     """Return zeta's home, honoring the test and local override."""
 
-    return Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
+    value = os.environ.get("ZETA_HOME")
+    if "pytest" in sys.modules and (not value or not os.environ.get("ZETA_TEST_LIVE_HOME")):
+        raise RuntimeError("pytest must set an isolated ZETA_HOME before resolving zeta home")
+    if value is not None:
+        return Path(value)
+    return Path.home() / ".zeta"
 
 
 def login_home() -> Path:
@@ -500,10 +506,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     f"session {session_id} cwd does not match its metadata"
                 )
             metadata._execution_lease = store.execution_lease
-            if metadata.project_id is not None and self.project_registry is not None:
-                self._reconcile_project_link(
-                    session_id, _reference_authority=reference_authority
-                )
+            self._reconcile_project_link(
+                session_id, _reference_authority=reference_authority
+            )
+            if metadata.project_id is not None:
                 self._reconcile_child_links(
                     session_id, _reference_authority=reference_authority
                 )
@@ -568,7 +574,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     result,
                     resident_memory_commit=resident_memory_commit,
                 )
-            return result
+            from .transcript_recovery.runtime import child_repair_notice
+
+            return replace(result, child_notice=child_repair_notice(store, result))
         finally:
             store.close()
 
@@ -658,70 +666,29 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self,
         session_id: str,
         *,
-        _reference_authority: SessionReferenceAuthority | None = None,
+        _reference_authority: SessionReferenceAuthority,
     ) -> None:
-        publication = (
-            nullcontext(_reference_authority)
-            if _reference_authority is not None
-            else reference_publication(
-                self.home,
-                self._storage_lease,
-                referenced_ids=(session_id,),
-            )
-        )
-        with publication as authority:
-            assert authority is not None
-            self._reconcile_project_link_gated(session_id, authority)
-
-    def _reconcile_project_link_gated(
-        self, session_id: str, authority: SessionReferenceAuthority
-    ) -> None:
+        """Replay an existing root-link intent under write authority."""
         registry = self.project_registry
         if registry is None:
             return
         try:
             while True:
-                with (
-                    session_directory(self.sessions_dir, session_id) as (
-                        _,
-                        directory_fd,
-                    ),
-                    project_links_lock(directory_fd),
+                # Intent writes are atomic. Recheck under the link lock once
+                # the project locks are held, before publishing either row.
+                with session_directory(self.sessions_dir, session_id) as (
+                    _, directory_fd
                 ):
                     try:
-                        value = json.loads(
-                            read_session_file(
-                                directory_fd, "project_link_pending.json"
-                            )
+                        pending = json.loads(
+                            read_session_file(directory_fd, "project_link_pending.json")
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        value = None
-                    if valid_pending_link(value):
-                        pending = value
-                    else:
-                        metadata = self._read(session_id, directory_fd=directory_fd)
-                        if metadata.project_id is None:
-                            return
-                        pending = {
-                            "project_id": metadata.project_id,
-                            "previous_project_id": None,
-                            "role": metadata.project_role or "session",
-                            "parent_session_id": metadata.parent_session_id,
-                            "transcript_path": str(self.sessions_dir / session_id),
-                        }
-                        write_session_file(
-                            directory_fd,
-                            "project_link_pending.json",
-                            json.dumps(pending, sort_keys=True).encode("utf-8"),
-                        )
+                    except FileNotFoundError:
+                        return
+                if not valid_pending_link(pending):
+                    return
 
-                authority.validate(
+                _reference_authority.validate(
                     tuple(
                         value
                         for value in (session_id, pending.get("parent_session_id"))
@@ -747,15 +714,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                                 directory_fd, "project_link_pending.json"
                             )
                         )
-                    except (
-                        FileNotFoundError,
-                        json.JSONDecodeError,
-                        UnicodeDecodeError,
-                        OSError,
-                        SessionError,
-                    ):
-                        continue
-                    if current != pending or not valid_pending_link(current):
+                    except FileNotFoundError:
+                        return
+                    if current != pending:
                         continue
                     fd_by_project = {
                         value: project_fd
@@ -793,6 +754,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             ProjectRegistryError,
             OSError,
             SessionError,
+            RecursionError,
             TypeError,
             ValueError,
         ) as exc:
@@ -818,10 +780,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
 
     def list_sessions(self) -> list[SessionMetadata]:
-        sessions = self.list_sessions_read_only()
-        for metadata in sessions:
-            self._reconcile_project_link(metadata.session_id)
-        return sessions
+        return self.list_sessions_read_only()
 
     def list_sessions_read_only(self) -> list[SessionMetadata]:
         return list_session_metadata_read_only(self.sessions_dir)
@@ -834,7 +793,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         if limit <= 0:
             return []
         if sessions is None:
-            sessions = self.list_sessions()
+            sessions = self.list_sessions_read_only()
         previews: list[SessionPreview] = []
         for metadata in sessions[:limit]:
             try:
@@ -867,7 +826,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     def find_most_recent(self, *, cwd: str | Path | None = None) -> SessionMetadata:
         resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-        matches = [item for item in self.list_sessions() if item.cwd == resolved_cwd]
+        matches = [
+            item for item in self.list_sessions_read_only() if item.cwd == resolved_cwd
+        ]
         if not matches:
             raise SessionError(f"no prior zeta session found in {resolved_cwd}")
         return matches[0]
@@ -878,6 +839,22 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             lambda item: self._touch(item),
             execution_lease=metadata._execution_lease,
         )
+        self._copy_metadata(metadata, current)
+
+    def set_relay_address(self, metadata: SessionMetadata, address: str | None) -> None:
+        def update(item: SessionMetadata) -> SessionMetadata:
+            item.relay_address = address
+            return item
+
+        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
+        self._copy_metadata(metadata, current)
+
+    def set_relay_authority(self, metadata: SessionMetadata, authority: str) -> None:
+        def update(item: SessionMetadata) -> SessionMetadata:
+            item.relay_authority = authority
+            return item
+
+        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
 
     def refresh_recency(
@@ -1084,8 +1061,13 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             )
         return matches[0]
 
-    def delete(self, session_id: str) -> None:
-        """Remove a session directory and its contents."""
+    def delete(self, session_id: str) -> str | None:
+        """Remove a session directory; return a link or index repair warning.
+
+        Removing the directory is the commit point: a later project-link or
+        index cleanup failure is returned, not raised, so callers never retry
+        a done delete.
+        """
 
         import shutil
 
@@ -1114,22 +1096,41 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     shutil.rmtree(full_id, dir_fd=root_fd)
                 finally:
                     os.close(lock_fd)
-            if project_id is not None and self.project_registry is not None:
-                delete_indexed_session(self.project_registry.root, project_id, full_id)
         except SessionInUseError:
             raise
         except (OSError, SessionError) as exc:
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
+        if project_id is None or self.project_registry is None:
+            return None
+        warnings = []
+        try:
+            self.project_registry.remove_session_links(
+                (project_id,), (full_id,), charge=lambda: None
+            )
+        except (OSError, ProjectRegistryError) as exc:
+            warnings.append(
+                f"project {project_id} still links deleted session {full_id} "
+                f"({exc}); transcript search skips it"
+            )
+        index_repair = delete_indexed_session(
+            self.project_registry.root, project_id, full_id
+        )
+        if index_repair is not None:
+            warnings.append(index_repair)
+        return "; ".join(warnings) or None
 
-    def export(self, session_id: str) -> str:
-        """Return the session as portable JSONL (metadata header + entries)."""
+    def export(self, session_id: str, sink: IO[str]) -> None:
+        """Write the session to ``sink`` as portable JSONL (metadata header + entries).
+
+        Rows stream one at a time; a malformed row raises after earlier rows were written.
+        """
 
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
         header = {"type": "session_export", "metadata": metadata.to_dict()}
-        lines = [json.dumps(header, separators=(",", ":"), sort_keys=True)]
+        sink.write(json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n")
         try:
             with (
                 session_directory(self.sessions_dir, full_id) as (_, directory_fd),
@@ -1141,7 +1142,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 for line in handle:
                     if line.strip():
                         row = load_session_json(line)
-                        lines.append(json.dumps(row, separators=(",", ":")))
+                        sink.write(json.dumps(row, separators=(",", ":")) + "\n")
         except (ConversationIntegrityError, OSError) as exc:
             try:
                 ConversationStore(
@@ -1162,7 +1163,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             except (ConversationIntegrityError, OSError):
                 pass
             raise SessionError(f"session {full_id} could not be exported") from exc
-        return "\n".join(lines) + "\n"
 
     @staticmethod
     def _touch(metadata: SessionMetadata) -> SessionMetadata:
@@ -1249,7 +1249,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         SessionMetadata.from_dict(
             value, path=self.sessions_dir / metadata.session_id / "meta.json"
         )
-        delete = () if "tool_allow_layers" in value else ("tool_allow_layers",)
+        delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
         self._storage_lease.publish_json(
             directory_fd,
             "meta.json",

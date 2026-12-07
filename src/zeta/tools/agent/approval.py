@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...core.approval import (
     ApprovalAbortPolicy,
@@ -14,21 +14,15 @@ from ...core.approval import (
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalRequest,
-    ApprovedCwdExecution,
     ApprovedExecution,
-    ApprovedPathExecution,
-    _poll_approval_resolution,
 )
 from ...core.store import ConversationStore
-from ...protocol.types import (
-    ASSISTANT_RESPONSE_SYNTHETIC,
-    Message,
-    MessageRole,
-    ToolCall,
-    ToolUseContent,
-)
+from ...protocol.types import ToolCall
 from .._shared.sandbox import resolve_shell_cwd
 from ..registry import AbortSignal
+
+if TYPE_CHECKING:
+    from ...agent.child_run_owner import ChildRunTransitionOwner
 
 
 class ChildApprovalPolicy(ApprovalAbortPolicy):
@@ -54,21 +48,12 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         self.parent_cwd = Path(
             os.path.abspath(os.fspath(parent_cwd or self.child_cwd))
         )
-        self._execution_bindings: dict[str, ApprovedExecution] = {}
-        # Object facts captured before a manual request is persisted/displayed.
-        # Membership is significant: ``None`` records a failed capture and must
-        # never be replaced by a later view of the filesystem.
-        self._pending_bindings: dict[str, ApprovedExecution | None] = {}
-        self._denial_reasons: dict[str, str] = {}
+        self.root = parent.root if isinstance(parent, ChildApprovalPolicy) else parent
+        self.rule_cwd = (parent.rule_cwd if isinstance(parent, ChildApprovalPolicy)
+                         else os.fspath(self.parent_cwd))
 
     def bind_store(self, store: ConversationStore) -> None:
         del store
-
-    async def acquire_approval_slot(self) -> bool:
-        return await self.parent.acquire_approval_slot()
-
-    def release_approval_slot(self) -> None:
-        self.parent.release_approval_slot()
 
     def register_delegated(
         self,
@@ -107,61 +92,17 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
     def notices(self) -> tuple[str, ...]:
         return self.parent.notices
 
-    def decide_for_child(
-        self,
-        capability: ApprovalCapability,
-        *,
-        parent_cwd: str | os.PathLike[str],
-        child_cwd: str | os.PathLike[str],
-    ) -> ApprovalDecision:
-        del parent_cwd
-        return self.parent.decide_for_child(
-            capability, parent_cwd=self.parent_cwd, child_cwd=child_cwd
-        )
-
-    def decide_for_child_with_binding(
-        self,
-        capability: ApprovalCapability,
-        *,
-        parent_cwd: str | os.PathLike[str],
-        child_cwd: str | os.PathLike[str],
-    ) -> tuple[ApprovalDecision, ApprovedExecution | None]:
-        del parent_cwd
-        return self.parent.decide_for_child_with_binding(
-            capability, parent_cwd=self.parent_cwd, child_cwd=child_cwd
-        )
-
-    def capture_child_binding(
-        self,
-        capability: ApprovalCapability,
-        *,
-        child_cwd: str | os.PathLike[str],
-    ) -> tuple[ApprovedExecution | None, bool]:
-        return self.parent.capture_child_binding(capability, child_cwd=child_cwd)
-
-    def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
-        effective_cwd = self._effective_cwd(capability.tool, capability.arguments)
-        decision, _binding = self._decide_with_binding(capability, effective_cwd)
-        return decision
-
-    def _decide_with_binding(
-        self,
-        capability: ApprovalCapability,
-        effective_cwd: str | os.PathLike[str],
-    ) -> tuple[ApprovalDecision, ApprovedExecution | None]:
-        return self.parent.decide_for_child_with_binding(
-            capability,
-            parent_cwd=self.parent_cwd,
-            child_cwd=effective_cwd,
-        )
-
-    def consume_execution_binding(
-        self, execution_token: str
-    ) -> ApprovedExecution | None:
-        return self._execution_bindings.pop(execution_token, None)
+    def consume_execution_binding(self, execution_token: str) -> ApprovedExecution | None:
+        return self.root.consume_execution_binding(execution_token)
 
     def cleanup_execution_binding(self, execution_token: str) -> None:
-        self._execution_bindings.pop(execution_token, None)
+        self.root.cleanup_execution_binding(execution_token)
+
+    def discard_authorization(self, request_id: str) -> None:
+        self.root.discard_authorization((self.child_instance_id, request_id))
+
+    def close_authorizations(self) -> None:
+        self.root.close_authorizations(self.child_instance_id)
 
     def _effective_cwd(
         self, tool_name: str, arguments: Mapping[str, object]
@@ -177,234 +118,89 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
-    async def _evaluate_new_request(
-        self,
-        tool_call: ToolCall,
-        capability: ApprovalCapability,
-    ) -> tuple[ApprovalDecision, ApprovedExecution | None]:
-        effective_cwd = self._effective_cwd(capability.tool, capability.arguments)
-        if not self._binding_required(capability):
-            return self._decide_with_binding(capability, effective_cwd)
-
-        capture_cwd = (
-            None if tool_call.id in self._pending_bindings
-            else self._effective_cwd(tool_call.name, tool_call.arguments)
+    async def matches_explicit_deny(self, capability: ApprovalCapability) -> bool:
+        return await self.root.matches_explicit_deny(
+            capability, delegated_cwd=(self.rule_cwd, lambda: os.fspath(
+                self._effective_cwd(capability.tool, capability.arguments)
+            )),
         )
-
-        def evaluate() -> tuple[ApprovalDecision, ApprovedExecution | None, bool]:
-            decision, binding = self._decide_with_binding(capability, effective_cwd)
-            if decision is ApprovalDecision.ASK and capture_cwd is not None:
-                binding, captured = self.capture_child_binding(
-                    capability, child_cwd=capture_cwd
-                )
-                return decision, binding, captured
-            return decision, binding, False
-
-        decision, binding, captured = await asyncio.to_thread(evaluate)
-        if captured and self.child_store.approval_state_now(tool_call.id) is None:
-            # Never replace an earlier capture, including a failed one.
-            self._pending_bindings.setdefault(tool_call.id, binding)
-        return decision, binding
-
-    def _request(
-        self,
-        tool_call: ToolCall,
-        capability: ApprovalCapability,
-    ) -> ApprovalRequest | None:
-        """Format a request exclusively from its captured execution binding."""
-        binding = self._pending_bindings.get(tool_call.id)
-        binding_required = self._binding_required(capability)
-        if binding_required and binding is None:
-            return None
-        effective_cwd = binding.cwd if isinstance(binding, ApprovedCwdExecution) else None
-        resolved_path = (
-            binding.target if isinstance(binding, ApprovedPathExecution) else None
-        )
-        return ApprovalRequest(
-            tool_call.id,
-            tool_call,
-            label=f"{self.description}: {tool_call.name}",
-            effective_cwd=effective_cwd,
-            resolved_path=resolved_path,
-            action=capability.action,
-        )
-
-    def _binding_required(
-        self,
-        capability: ApprovalCapability | None,
-    ) -> bool:
-        return str(capability.binding) != "none"
-
-    def _deny_unavailable_binding(self, tool_call: ToolCall) -> ApprovalDecision:
-        self._pending_bindings.pop(tool_call.id, None)
-        self._denial_reasons[tool_call.id] = (
-            "approval binding unavailable; submit a new tool request"
-        )
-        self.child_store.resolve_approval(tool_call.id, ApprovalDecision.DENY.value)
-        return ApprovalDecision.DENY
 
     async def prepare(
-        self,
-        tool_call: ToolCall,
-        *,
-        capability: ApprovalCapability,
+        self, tool_call: ToolCall, *, capability: ApprovalCapability,
     ) -> ApprovalRequest | None:
-        state = await self.child_store.approval_state(tool_call.id)
-        if state is not None:
-            if state[0] != tool_call:
-                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
-            return None
-        decision, _ = await self._evaluate_new_request(tool_call, capability)
-        state = self.child_store.approval_state_now(tool_call.id)
-        if state is not None:
-            if state[0] != tool_call:
-                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
-            return None
-        if decision is not ApprovalDecision.ASK:
-            return None
-        request = self._request(tool_call, capability)
-        if request is None:
-            self._deny_unavailable_binding(tool_call)
-        return request
+        return await self.root.prepare_request(
+            self.child_store, tool_call, capability, key=(self.child_instance_id, tool_call.id),
+            rule_cwd=self.rule_cwd,
+            target_cwd=lambda: os.fspath(self._effective_cwd(capability.tool, capability.arguments)),
+            label=f"{self.description}: {tool_call.name}",
+        )
 
     async def durable_decision(self, request_id: str) -> str | None:
         state = await self.child_store.approval_state(request_id)
         return None if state is None else state[1]
 
     def denial_reason(self, request_id: str) -> str | None:
-        return self._denial_reasons.pop(request_id, None)
+        return self.root.denial_reason((self.child_instance_id, request_id))
 
     async def authorize(
-        self,
-        tool_call: ToolCall,
-        abort_signal: AbortSignal,
-        *,
-        execution_token: str | None = None,
-        capability: ApprovalCapability,
-        on_pending: Callable[[], None] | None = None,
+        self, tool_call: ToolCall, abort_signal: AbortSignal, *,
+        persist_request: bool = True, execution_token: str | None = None,
+        capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
+        on_resolved: Callable[[], None] | None = None,
     ) -> ApprovalDecision | None:
-        state = self.child_store.approval_state_now(tool_call.id)
-        decision, binding = ApprovalDecision.ASK, None
-        if state is None:
-            decision, binding = await self._evaluate_new_request(tool_call, capability)
-            state = self.child_store.approval_state_now(tool_call.id)
-        if state is not None:
-            if state[0] != tool_call:
-                raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
-            if state[1] == ApprovalDecision.ALLOW.value:
-                return self._consume_allow_binding(
-                    tool_call, execution_token, capability
-                )
-            if state[1] == ApprovalDecision.DENY.value:
-                self._pending_bindings.pop(tool_call.id, None)
-                return ApprovalDecision.DENY
-            if state[1] == "abort":
-                self._pending_bindings.pop(tool_call.id, None)
-                # An aborted delegated approval means this turn is being torn
-                # down (subtree cleanup or turn cancel). Abort the turn signal
-                # so the loop stops instead of dispatching another turn while
-                # the durable cancellation confirmation is still in flight.
-                abort_signal.abort()
-                return None
-        else:
-            if decision is not ApprovalDecision.ASK:
-                if (
-                    decision is ApprovalDecision.ALLOW
-                    and binding is not None
-                    and execution_token is not None
-                ):
-                    self._execution_bindings[execution_token] = binding
-                return decision
-            # Direct callers that did not run prepare() still capture before the
-            # request becomes durable or visible.  Existing durable requests are
-            # deliberately never reconstructed here (not even after restart).
-            request = self._request(tool_call, capability)
-            if request is None:
-                return self._deny_unavailable_binding(tool_call)
-            display = request.audit_display()
-            self.child_store.append_message_with_approval_requests(
-                Message(
-                    MessageRole.ASSISTANT,
-                    [ToolUseContent(tool_call)],
-                    metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC},
-                ),
-                [
-                    (
-                        tool_call.id,
-                        tool_call,
-                        request.audit_facts(),
-                        display,
-                    )
-                ],
-            )
-
-        request = self._request(tool_call, capability)
-        if request is None:
-            return self._deny_unavailable_binding(tool_call)
-        self.parent.register_delegated(
-            request,
-            self.child_store,
-            child_instance_id=self.child_instance_id,
+        del persist_request  # Delegated requests always use the child store.
+        return await self.root.authorize_request(
+            self.child_store, tool_call, capability, abort_signal,
+            key=(self.child_instance_id, tool_call.id), rule_cwd=self.rule_cwd,
+            target_cwd=lambda: os.fspath(self._effective_cwd(capability.tool, capability.arguments)),
+            persist_request=True, execution_token=execution_token, on_pending=on_pending,
+            on_resolved=on_resolved, label=f"{self.description}: {tool_call.name}",
+            abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
+            abort_child=lambda: abort_signal.abort(),
         )
 
-        if on_pending is not None:
-            on_pending()
-
-        async def current() -> tuple[bool, ApprovalDecision | None]:
-            state = await self.child_store.approval_state(tool_call.id)
-            if state is None or state[1] is None:
-                if self.child_store.closed:
-                    # A closed child store can never resolve this delegated
-                    # approval (the parent's abort is published live-only, never
-                    # written to the torn-down store), so stop polling and let
-                    # the turn finish, as main did when the closed read raised.
-                    return True, None
-                return False, None
-            if state[1] == ApprovalDecision.ALLOW.value:
-                return True, self._consume_allow_binding(
-                    tool_call, execution_token, capability
-                )
-            self._pending_bindings.pop(tool_call.id, None)
-            if state[1] == "abort":
-                # See authorize(): stop this turn once the delegated approval is
-                # aborted, before a settled approval can resume a new turn.
-                abort_signal.abort()
-                return True, None
-            return True, ApprovalDecision.DENY
-
-        return await _poll_approval_resolution(
-            abort_signal,
-            current=current,
-            abort_or_winner=lambda: self._resolve_abort_or_winner(
-                tool_call.id,
-                execution_token=execution_token,
-                capability=capability,
-            ),
+    async def _request_external_approval(
+        self, operation: dict[str, Any], abort_signal: AbortSignal,
+        publish: Callable[[str, ToolCall], None],
+        owner: ChildRunTransitionOwner,
+    ) -> ApprovalDecision | None:
+        identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
+        request_id = uuid.uuid4().hex
+        request = ApprovalRequest(
+            request_id, ToolCall(request_id, "external_operation", operation),
+            label=f"{self.description}: {operation['title']}",
+            child_instance_id=self.child_instance_id, capability_resolved=False,
+            harness=identity.get("harness"),
         )
 
-    def _consume_allow_binding(
-        self,
-        tool_call: ToolCall,
-        execution_token: str | None,
-        capability: ApprovalCapability,
-    ) -> ApprovalDecision:
-        """Consume the pre-approval object fact and bind it to this execution."""
-        binding_required = self._binding_required(capability)
-        captured = tool_call.id in self._pending_bindings
-        binding = self._pending_bindings.pop(tool_call.id, None)
-        if binding_required and (not captured or binding is None):
-            # A restart, lost in-memory request, or failed initial capture cannot
-            # safely bind this execution to the object shown to the reviewer.
-            self._denial_reasons[tool_call.id] = (
-                "approval binding unavailable; submit a new tool request"
+        async def settle_abort() -> ApprovalDecision | None:
+            admitted = self._request_serve_abort(request_id)
+            if admitted is not None:
+                resolution = await admitted
+            else:
+                await self.child_store._to_thread_store(lambda: self.child_store.resolve_approval(
+                    request_id, "abort", reason="child_cleanup",
+                ))
+                resolution = self.child_store.approval_resolution_now(request_id)
+            return _approval_decision(resolution["decision"] if resolution is not None else None)
+
+        started = False
+
+        def pending() -> None:
+            nonlocal started
+            started = True
+            publish("approval_start", request.tool_call)
+
+        try:
+            return await self.root._request_delegated_decision(
+                self.child_store, request, abort_signal, settle_abort, pending,
             )
-            return ApprovalDecision.DENY
-        if binding is not None and execution_token is not None:
-            self._execution_bindings[execution_token] = binding
-        return ApprovalDecision.ALLOW
+        finally:
+            if started:
+                publish("approval_end", request.tool_call)
 
     def abort(self, request_id: str) -> bool:
-        self._pending_bindings.pop(request_id, None)
+        self.root.discard_authorization((self.child_instance_id, request_id))
         return self.child_store.resolve_approval(request_id, "abort", reason="child_cleanup")
 
     def _request_serve_abort(
@@ -433,7 +229,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         # Resolve first.  If ALLOW won concurrently, the pending binding still
         # belongs to that approval and must be transferred to this execution.
         if self._request_serve_abort(request_id) is not None:
-            self._pending_bindings.pop(request_id, None)
+            self.root.discard_authorization((self.child_instance_id, request_id))
             return None
         self.child_store.resolve_approval(
             request_id, "abort", reason="child_cleanup"
@@ -446,42 +242,28 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         if decision is ApprovalDecision.ALLOW and state is not None:
             if execution_token is None:
                 return ApprovalDecision.ALLOW
-            return self._consume_allow_binding(
-                state[0], execution_token, capability
-            )
-        self._pending_bindings.pop(request_id, None)
+            return self.root.finish_approval((self.child_instance_id, request_id), capability, execution_token)
+        self.root.discard_authorization((self.child_instance_id, request_id))
         return decision
 
     async def _resolve_abort_or_winner(
         self,
         request_id: str,
         *,
-        execution_token: str | None,
         capability: ApprovalCapability,
     ) -> ApprovalDecision | None:
         admitted = self._request_serve_abort(request_id)
         if admitted is None:
             return await self.abort_or_winner(
                 request_id,
-                execution_token=execution_token,
                 capability=capability,
             )
-        resolution = await asyncio.shield(admitted)
-        state = await self.child_store.approval_state(request_id)
-        decision = _approval_decision(
-            resolution["decision"] if resolution is not None else None
-        )
-        if decision is ApprovalDecision.ALLOW and state is not None:
-            if execution_token is None:
-                return decision
-            return self._consume_allow_binding(state[0], execution_token, capability)
-        self._pending_bindings.pop(request_id, None)
-        return decision
+        # the serve gate is cancel-safe: a cancelled child leaves the abort running
+        resolution = await admitted
+        return _approval_decision(resolution["decision"] if resolution is not None else None)
 
     async def cleanup(self) -> None:
-        self._execution_bindings.clear()
-        self._pending_bindings.clear()
-        self._denial_reasons.clear()
+        self.close_authorizations()
         cleanup = self.parent.cleanup_delegated(self.child_instance_id)
         if cleanup is not None:
             await cleanup

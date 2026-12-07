@@ -210,6 +210,15 @@ def _no_leaked_reservation(server: ZetaServer) -> None:
             )
 
 
+@pytest.mark.asyncio
+async def test_replay_server_uses_its_home_as_launch_cwd(tmp_path: Path) -> None:
+    server = replay_server(tmp_path, "unix", lambda *_: (GatedBackend([]), "offline"))
+    try:
+        assert server.controllers.attached().runtime.cwd == tmp_path.resolve()
+    finally:
+        await await_or_fail(server.close(), what="close replay server")
+
+
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
 @pytest.mark.parametrize("name", tuple(ROWS))
 @pytest.mark.asyncio
@@ -390,8 +399,9 @@ async def test_resume_resident_does_not_reserve_shared_sessionless_record(
     original: Callable[..., Any] = ServeControl.controller_claimed
 
     async def held_claim(self: ServeControl, *args: Any, **kwargs: Any) -> Any:
-        entered.set()
-        await await_or_fail(release.wait(), what="release the claim")
+        if self.runtime.opened is not None and self.runtime.session_id == resident:
+            entered.set()
+            await await_or_fail(release.wait(), what="release the claim")
         return await original(self, *args, **kwargs)
 
     try:

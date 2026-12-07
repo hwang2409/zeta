@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
@@ -16,6 +18,7 @@ from ..core.store._async_writes import (
     _ReserveQuestionSettlementCommand,
 )
 from ..core.store._child_runs import child_run_segments
+from ..protocol.terminal_error import TerminalError
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.recovery_probe import recovery_account
 from ..providers.recovery_schedule import RecoverySchedule
@@ -77,6 +80,7 @@ class ChildRunTransitionOwner:
         self._provider_activation_requested = False
         self._retry_window: dict[str, str] = {}
         self._retry_schedule: RecoverySchedule | None = None
+        self._provider_retry_stopped = False
         self._provider_ready: asyncio.Event | None = None
         self._close_admission: Callable[[], None] | None = None
         self._setup_task: asyncio.Task | None = None
@@ -133,10 +137,10 @@ class ChildRunTransitionOwner:
         self._owned_work = owned_work
         self._delivering_prompt_id = delivering_prompt_id
 
-    async def start(self, initialize: Callable[[], None]) -> None:
+    async def start(self, initialize: Callable[[], Awaitable[None]]) -> None:
         async with self._lock:
             if self._winner is None:
-                await self._store._to_thread_store(initialize)
+                await initialize()
 
     @property
     def history_store(self) -> ConversationStore:
@@ -146,6 +150,20 @@ class ChildRunTransitionOwner:
     @property
     def recoverable(self) -> bool:
         return self._background and self._store.child_recovery_enabled
+
+    def lifecycle_notice(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Snapshot execution identity before publishing a notice for this run."""
+        if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind", "model"} & data.keys():
+            raise ValueError("invalid child lifecycle notice identity")
+        identity = resolve_recorded_child_model(self._store.agent_lifecycle() or {})
+        return {
+            **data,
+            **({"harness": identity.harness} if identity.harness is not None else {}),
+            **({"model": identity.model} if data.get("kind") == "agent_completion" and identity.model is not None else {}),
+        }
+
+    def lifecycle(self) -> dict[str, Any] | None:
+        return self._store.agent_lifecycle()
 
     @property
     def durable_questions(self) -> bool:
@@ -224,10 +242,15 @@ class ChildRunTransitionOwner:
     async def publish_suspension_notice(self, parent: AgentLoop, description: str, episode: int, suspension=None) -> None:
         from ..core.store._async_writes import _AppendChildRecoveredCommand
 
-        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(
-            run_id=self.run_id, episode=episode, path=str(self._store.session_dir),
-            description=description, suspension=suspension,
-        ))
+        kind = "child_suspended" if suspension is not None else "child_recovered"
+        data = self.lifecycle_notice({
+            "kind": kind, "origin": "notification",
+            "logical_id": f"{kind.replace('_', '-')}:{self.run_id}:{episode}",
+            "child_instance_id": self.run_id, "episode": episode,
+            "child_session_path": str(self._store.session_dir), "description": description[:4096],
+            "text": "child recovered", "display_only": True, **(suspension or {}),
+        })
+        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
             parent._publish_background_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
@@ -243,11 +266,13 @@ class ChildRunTransitionOwner:
 
         self._retry_schedule = schedule
         next_at = min(datetime.fromisoformat(schedule.probe_at), datetime.fromisoformat(self._retry_window["retry_deadline_at"]))
-        return await self._store._commit_storage_command(_ChildSuspensionCommand(provider_retry={
+        state = await self._store._commit_storage_command(_ChildSuspensionCommand(provider_retry={
             **self._retry_window, "retry_state": "stopped" if stopped else "retrying",
             "retry_probe_at": schedule.probe_at, "retry_step": schedule.step,
             **({} if stopped else {"next_retry_at": next_at.isoformat()}),
         }))
+        self._provider_retry_stopped = stopped
+        return state
 
     async def provider_suspend(self, code: str, elapsed: float) -> None:
         self._provider_phase = "provider_suspending"
@@ -280,13 +305,18 @@ class ChildRunTransitionOwner:
             self._provider_activation_requested = False
             if activate_now:
                 await self._activate_provider(episode)
-            elif not stopped:
-                self._subscribe_provider(episode, deadline, schedule)
+            else:
+                self._subscribe_provider(episode)
         await ready.wait()
         if self._provider_stopping():
             raise asyncio.CancelledError
 
-    def _subscribe_provider(self, episode: int, deadline: str, schedule: RecoverySchedule) -> None:
+    def _subscribe_provider(self, episode: int) -> None:
+        if self._provider_retry_stopped:
+            return  # A send can still activate a child after automatic retry stops.
+        schedule = self._retry_schedule
+        assert schedule is not None
+
         async def activate(next_schedule):
             await self.provider_probe_result(episode, "probe_success", next_schedule)
 
@@ -294,7 +324,8 @@ class ChildRunTransitionOwner:
             await self.provider_probe_result(episode, "deadline" if stop else "probe_failure", next_schedule)
 
         self._recovery.subscribe(
-            self._provider_account, self.run_id, self._provider_backend, deadline=deadline,
+            self._provider_account, self.run_id, self._provider_backend,
+            deadline=self._retry_window["retry_deadline_at"],
             schedule=schedule, activate=activate, update=update,
         )
 
@@ -319,10 +350,12 @@ class ChildRunTransitionOwner:
             schedule = self._retry_schedule
             assert schedule is not None
             committed = await self._commit_activation(self._provider_parent, self._provider_description, episode, schedule)
-            if not committed or self._provider_stopping():
-                return
-            self._recovery.replaying(self._provider_account, self.run_id)
-            self._provider_phase = "running"
+            if not self._provider_stopping():
+                if not committed:
+                    self._subscribe_provider(episode)
+                    return
+                self._recovery.replaying(self._provider_account, self.run_id)
+                self._provider_phase = "running"
             assert self._provider_ready is not None
             self._provider_ready.set()
         finally:
@@ -365,6 +398,19 @@ class ChildRunTransitionOwner:
                 return False
             self.question_settlement = True
             return True
+
+    async def _ask_external_parent(self, question: str) -> None:
+        assert self._tree is not None and self.durable_questions
+        await self._tree.conversation_channel.publish_question(
+            child_instance_id=self.run_id, question_id=uuid.uuid4().hex,
+            question=question, options=None,
+        )
+        self.finish_waits_for_answer = True
+
+    async def _withdraw_external_questions(self) -> None:
+        async with self._lock:
+            if self.pending_questions():
+                await self.withdraw_questions()
 
     async def withdraw_questions(self) -> None:
         await self.write_questions(*({**q, "state": "withdrawn"} for q in self.pending_questions()))
@@ -561,6 +607,7 @@ class ChildRunTransitionOwner:
 
     async def complete_foreground(
         self, state: str, text: str, turns_used: int, *, canonical: bool = False,
+        terminal_error: TerminalError | None = None,
     ) -> None:
         async with self._lock:
             if self._winner == "cancel" or self.suspending:
@@ -570,6 +617,7 @@ class ChildRunTransitionOwner:
                     state=state, final_result=text, turns_used=turns_used,
                     killed_task_ids=None, killed_task_count=None,
                     killed_task_ids_truncated=None, canonical_receipt=canonical, current_step=state,
+                    terminal_error=terminal_error,
                 ))
                 self._winner = "complete"
 

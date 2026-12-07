@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from rich.text import Text
 
 from ..accounts import AccountId, AccountStore, account_provider
+from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import ResolvedConfig, SettingsError
 from ..config.settings import resolve as resolve_settings
 from ..core.project_context import (
@@ -201,6 +202,7 @@ def build_backend(
     ollama_base_url: str | None = None,
     token_budget: int | None = None,
     account: AccountId | None = None,
+    account_runtime: AccountHome | None = None,
 ) -> tuple[CompletionBackend, str]:
     """Build the selected network provider."""
 
@@ -214,6 +216,7 @@ def build_backend(
         ollama_base_url=ollama_base_url,
         token_budget=token_budget,
         account=account,
+        account_runtime=account_runtime,
     )
 
 
@@ -231,7 +234,9 @@ def format_picker_row(index: int, preview: SessionPreview) -> str:
     return f"{index}. {age}  {preview.session_id[:8]}{label}{usage}  {text}"
 
 
-def create_app(args: argparse.Namespace) -> TUIApp:
+def create_app(
+    args: argparse.Namespace, *, account_homes: AccountHomes | None = None
+) -> TUIApp:
     home = env_home()
     account_warnings = AccountStore(account_home(home)).migrate()
     ephemeral = bool(getattr(args, "no_session", False))
@@ -243,7 +248,7 @@ def create_app(args: argparse.Namespace) -> TUIApp:
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, home, ephemeral_root, cleanup, account_warnings
+                args, home, ephemeral_root, cleanup, account_warnings, account_homes
             )
             cleanup.pop_all()
             return app
@@ -261,6 +266,7 @@ def _create_app_with_root(
     ephemeral_root: Path | None,
     cleanup: ExitStack,
     account_warnings: Sequence[str] = (),
+    account_homes: AccountHomes | None = None,
 ) -> TUIApp:
     # Resolve monkey-patch surface at call time so tests that patch
     # ``zeta.tui.app.<name>`` continue to intercept these lookups.
@@ -333,13 +339,14 @@ def _create_app_with_root(
     repo_root = discovery.primary_root or discovery.cwd
     settings_root = invocation_cwd if explicit_resume else repo_root
     project_dir = settings_root / ".zeta"
+    cli_yolo = getattr(args, "yolo", None)
     try:
         loaded_settings = _app.load_settings(home=home, project_dir=project_dir)
         config: ResolvedConfig = resolve_settings(
             loaded_settings.settings,
             cli_provider=getattr(args, "provider", None),
             cli_model=getattr(args, "model", None),
-            cli_yolo=getattr(args, "yolo", None),
+            cli_yolo=cli_yolo,
             cli_token_budget=getattr(args, "token_budget", None),
             cli_tools=getattr(args, "tools", None),
             cli_disallowed_tools=getattr(args, "disallowed_tools", None),
@@ -536,6 +543,7 @@ def _create_app_with_root(
                 stall_retries=config.stream_stall_retries,
                 token_budget=current.compaction_budget,
                 account=account,
+                account_runtime=context.account_runtime,
             )
             return backend
 
@@ -594,6 +602,7 @@ def _create_app_with_root(
         model=model,
         project_context=project_context,
         backend_builder=_app.build_backend,
+        account_homes=account_homes,
         opened=opened,
         on_completion_success=completion_success,
         on_plan_mode_change=plan_mode_changed,
@@ -665,6 +674,7 @@ def _create_app_with_root(
             policy=approval_policy,
             project_dir=project_dir,
             repo_root=repo_root,
+            cli_yolo=cli_yolo,
             publisher=foreground_event_publisher,
             name=metadata.name,
             cwd=str(metadata.cwd),
@@ -677,6 +687,8 @@ def _create_app_with_root(
         provider=provider,
         model=selected_model,
         zeta_home=home,
+        cli_yolo=cli_yolo,
+        enforce_approvals=config.enforce_approvals,
         verbose=args.verbose,
         approval_policy=approval_policy,
         context_files=[str(path) for path in project_context.files],
@@ -701,9 +713,12 @@ def _create_app_with_root(
         observer_host=observer_host,
         telemetry=telemetry,
         otel_endpoint=config.otel_endpoint,
+        codex_proxy_configured=config.codex_proxy_configured,
         voice_engine=config.voice_engine,
         voice_model=config.voice_model,
     )
+    if account_homes is None:
+        app._account_homes = composition.account_homes
     if composition.memory_reconciler is not None:
         composition.memory_reconciler.notice = app._print_system
     subscribe_tui_update_notice(app)

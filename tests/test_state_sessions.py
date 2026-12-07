@@ -56,7 +56,7 @@ async def seed(home, cwd, case):
                 ToolCall(f"call-{run_id}", "agent", {}), child_session_path=str(child.session_dir),
                 child_instance_id=run_id, description=MARKER, background=background,
             )
-            child.start_agent_lifecycle(handle=run_id, started_at=START, depth=2 if i else 1,
+            child.start_agent_lifecycle(model="offline", handle=run_id, started_at=START, depth=2 if i else 1,
                                         agent_type="general", description=MARKER)
             if i == 0 and case == "finished_background_agent":
                 child.finish_agent_lifecycle("completed", final_result=MARKER, finished_at=START)
@@ -253,7 +253,7 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
     def statuses():
         listed = read_session_page(home, protocol.MethodDescriptor.STATE_SESSIONS, {}, lambda _: True, {})
         detail = read_session_page(home, protocol.MethodDescriptor.STATE_SESSION, {"session_id": sid, "collection": "agents"},
-                                   lambda _: True, {}, detail=True, scope=ReadScope(None), registry=registry)
+                                   lambda _: True, {}, detail=True, read_scope=lambda: ReadScope(None), registry=registry)
         return [row["status"] for row in listed["items"]], detail["session"]["status"]
 
     holder = subprocess.Popen(
