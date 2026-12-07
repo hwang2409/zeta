@@ -93,6 +93,63 @@ async def test_shutdown_joins_marker_registration_before_suspending(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_failed_child_suspend_still_joins_the_child_before_its_store_closes(tmp_path, monkeypatch):
+    from zeta.core.session_files import SessionError
+    from zeta.core.store._async_writes import _ExplicitFinishReportCommand
+
+    running = asyncio.Event()
+    release = asyncio.Event()
+
+    async def consume(child, prompt, **kwargs):
+        running.set()
+        await await_or_fail(release.wait(), what="child runs until shutdown")
+
+    monkeypatch.setattr(runner, "consume_child", consume)
+    monkeypatch.setattr(runner, "consume_run", consume)
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        store.bind_owner_thread()
+        loop = _loop(store)
+        preset = AgentPreset(name="explicit-test", preamble="", selection_guidance="test only", tool_names=None,
+                             accepts_follow_ups=True, explicit_finish=True)
+        loop.tool_registry.agent_catalog = AgentCatalog((preset,))
+        loop.explicit_finish = True
+        watcher = None
+        try:
+            run_id = await await_or_fail(runner.spawn_child(loop, agent_type=preset.name, task="work", cwd=None), what="spawn child")
+            await await_or_fail(running.wait(), what="child running")
+            owner = loop._background_owner
+            child_store = owner._runs[run_id]._store
+            watcher = owner._watchers[run_id]
+            commit = child_store._commit_storage_command
+            failed = []
+
+            async def fail_suspend_read(command):
+                if isinstance(command, _ExplicitFinishReportCommand) and not failed:
+                    failed.append(command)
+                    raise SessionError("session file must be a regular, unshared file: conversation.jsonl")
+                return await commit(command)
+
+            # test-contract: seam the store read that shutdown suspension needs fails.
+            monkeypatch.setattr(child_store, "_commit_storage_command", fail_suspend_read)
+            # Base closed the child store under the running child and timed out its delivery.
+            with pytest.raises((SessionError, RuntimeError)) as closing:
+                await await_or_fail(loop.close(), what="close session")
+            joined = watcher.done()
+            release.set()
+            outcome, = await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+            assert outcome is None, f"child outcome failed after session close: {outcome!r}"
+            assert joined, "close released the child store with the child still running"
+            assert failed, "suspension did not read the explicit finish state"
+            assert isinstance(closing.value, SessionError), closing.value
+            assert store.agent_completion_notifications_by_child()[run_id].data["status"] == "canceled"
+        finally:
+            release.set()
+            if watcher is not None:
+                await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), 10)
+            await await_or_fail(loop.close(), what="retry close after the failed suspension")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["before-notice", "after-notice"])
 async def test_recovery_preserves_activated_episode_across_notice_interruption(tmp_path, monkeypatch, boundary):
     from zeta.core.store._async_writes import _AppendChildRecoveredCommand
