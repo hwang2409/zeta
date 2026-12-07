@@ -3765,3 +3765,42 @@ async def test_close_children_skips_a_sibling_that_finished_during_the_join(
             asyncio.gather(*watchers, return_exceptions=True), what="watcher cleanup"
         )
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_close_children_joins_registered_watchers_before_a_stuck_registration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # test-contract: seam shorten the 5 s shutdown bound so the stuck registration times out fast
+    monkeypatch.setattr("zeta.agent.background_owner._CHILD_REGISTRATION_SHUTDOWN_TIMEOUT", 0.05)
+    store = ConversationStore(tmp_path)
+    store.bind_owner_thread()
+    owner = BackgroundAgentOwner(store)
+    assert owner._child_recovery_enabled
+    canceled = asyncio.Event()
+    commit = asyncio.Event()
+
+    async def watch() -> None:
+        await asyncio.wait_for(canceled.wait(), 10)
+        owner.unregister("a")
+
+    async def stuck_registration() -> None:
+        await asyncio.wait_for(commit.wait(), 10)
+
+    watcher = asyncio.create_task(watch())
+    registration = None
+    try:
+        owner.register("a", canceled.set, watcher)
+        registration = owner.register_child_setup(stuck_registration)  # type: ignore[arg-type]
+        with pytest.raises(TimeoutError, match="child registration did not settle"):
+            await await_or_fail(owner.close_children(), what="close children")
+        assert watcher.done(), "close raised before it joined a registered watcher"
+        assert not owner.running
+    finally:
+        canceled.set()
+        commit.set()
+        pending = [watcher] if registration is None else [watcher, registration]
+        await await_or_fail(
+            asyncio.gather(*pending, return_exceptions=True), what="cleanup"
+        )
+        store.close()

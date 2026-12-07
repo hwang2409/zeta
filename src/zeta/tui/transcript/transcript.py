@@ -188,7 +188,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         *,
         max_lines: int | None = None,
     ) -> None:
-        self._units: list[_TranscriptUnit | None] = []
+        self._units: list[_TranscriptUnit] = []
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
@@ -333,12 +333,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         adopted = tuple(self._append_unit(value) for value in units)
         return adopted
 
-    def remove_units(self, units: Sequence[_TranscriptUnit]) -> None:
-        """Remove a page in one caller-visible operation."""
-
-        for unit in tuple(units):
-            self.remove(unit)
-
     def replace(
         self, unit: _TranscriptUnit, renderable: RenderableType
     ) -> _TranscriptUnit:
@@ -383,6 +377,10 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
 
     def append_blank(self) -> None:
         self._append_unit(None)
+
+    def release_card_sources(self) -> None:
+        for unit in self._card_units.values():
+            unit.card.release_transcript_source()
 
     def clear(self) -> None:
         """Remove all rendered transcript units and release child sources."""

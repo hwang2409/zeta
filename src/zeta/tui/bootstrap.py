@@ -159,10 +159,8 @@ def background_notice(
     else:
         message = notice.message if not isinstance(notice, str) else notice
     if message is not None:
-        app._root_notices.publish(
-            Text(message, style=_theme.DIM), blank_before=None, notice=True
-        )
         try:
+            app._print_notice(Text(message, style=_theme.DIM), blank_before=None)
             app._invalidate_background_prompt()
         except (ValueError, BrokenPipeError, OSError):
             pass
@@ -182,7 +180,6 @@ def surface_shutdown_notifications(app: Any, pending_before: set[str]) -> None:
             continue
         data = dict(entry.data)
         try:
-            # Shutdown is not a live root view: print past any open child view.
             app._print_unit(
                 render_event(
                     StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)

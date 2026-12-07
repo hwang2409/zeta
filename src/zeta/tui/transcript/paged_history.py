@@ -8,11 +8,12 @@ from collections import deque
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 from ...core.store._history_index import StaleHistorySnapshot
 
 logger = logging.getLogger(__name__)
+_ReadResult = TypeVar("_ReadResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +121,7 @@ class PagedTranscriptHistory:
         self._anchor: tuple[str, int, int] | None = None
         self._reveal_target: str | None = None
         self._loads: dict[
-            tuple[int, str | None, str, str | None], asyncio.Task[TUIHistoryPage]
+            tuple[int, str | None, str, str | None], asyncio.Task[Any]
         ] = {}
         self._live_sequence = 0
         # Printed notices the store never holds, with the stored row each follows,
@@ -188,7 +189,7 @@ class PagedTranscriptHistory:
     def set_anchor(self, entry_id: str, unit_ordinal: int, text_offset: int) -> None:
         self._anchor = (entry_id, unit_ordinal, text_offset)
 
-    def cancel_pending(self) -> tuple[asyncio.Task[TUIHistoryPage], ...]:
+    def cancel_pending(self) -> tuple[asyncio.Task[Any], ...]:
         """Cancel reads without dropping the active resident pages."""
 
         self.generation += 1
@@ -428,21 +429,13 @@ class PagedTranscriptHistory:
                 try:
                     page = await task
                 finally:
-                    self._loads.pop(key, None)
+                    if self._loads.get(key) is task:
+                        del self._loads[key]
             except StaleHistorySnapshot:
                 if generation != self.generation or source is not self.source:
                     return TUIHistoryPage(())
-                anchor = self._anchor
-                self.reset()
-                self._anchor = anchor
-                page = (
-                    await source.reveal(anchor[0])
-                    if anchor is not None
-                    else await source.page()
-                )
-                self.adopt(page)
-                return page
-            if generation != self.generation:
+                return await self._recover_stale(source)
+            if generation != self.generation or source is not self.source:
                 return TUIHistoryPage(())
             if edge != self._edge(direction):
                 # The edge moved while this page loaded, so it no longer
@@ -455,6 +448,19 @@ class PagedTranscriptHistory:
                 self._unread_tail -= unread
             return page
         return await task
+
+    async def _recover_stale(self, source: TUIHistorySource) -> TUIHistoryPage:
+        anchor = self._anchor
+        self.reset()
+        self._anchor = anchor
+        generation = self.generation
+        page = await self._read(
+            ("recover", None), source.reveal(anchor[0]) if anchor else source.page()
+        )
+        if generation != self.generation or source is not self.source:
+            return TUIHistoryPage(())
+        self.adopt(page)
+        return page
 
     def _live_units_removed(
         self, durable_units: set[tuple[str, int]]
@@ -575,8 +581,8 @@ class PagedTranscriptHistory:
         generation = self.generation
         if entry_id is None:
             # Keep the scrolled window live until a tail restore can publish.
-            page = await self._read(("tail",), source.page())
-            if not page.segments or generation != self.generation:
+            page = await self._read(("tail", None), source.page())
+            if not page.segments or generation != self.generation or source is not self.source:
                 return TUIHistoryPage(())
             self.reset(endpoint_id=self.endpoint_id)
             self.adopt(page)
@@ -591,6 +597,7 @@ class PagedTranscriptHistory:
         while (
             pages
             and generation == self.generation
+            and source is self.source
             and pages[-1].newer is not None
             and sum(len(read.segments) for read in pages) < self.max_pages
             and sum(len(read.units) for read in pages[1:]) < self.max_segment_rows
@@ -602,7 +609,7 @@ class PagedTranscriptHistory:
             if not newer.segments:
                 break
             pages.append(newer)
-        if not pages or generation != self.generation:
+        if not pages or generation != self.generation or source is not self.source:
             # A later reveal or reset owns the view now.
             return TUIHistoryPage(())
         self._segments.clear()
@@ -611,8 +618,8 @@ class PagedTranscriptHistory:
         return page
 
     async def _read(
-        self, what: tuple[str, str], read: Coroutine[Any, Any, TUIHistoryPage]
-    ) -> TUIHistoryPage:
+        self, what: tuple[str, str | None], read: Coroutine[Any, Any, _ReadResult]
+    ) -> _ReadResult:
         """Run one source read as a task that a reset cancels."""
 
         key = (self.generation, self.endpoint_id, *what)
@@ -630,10 +637,14 @@ class PagedTranscriptHistory:
         source = self.source
         if source is None:
             return None
-        target = await source.adjacent_visible_user(entry_id, direction=direction)
-        if target is not None:
-            await self.reveal(target)
-        return target
+        generation = self.generation
+        target = await self._read(
+            (f"user:{direction}", entry_id),
+            source.adjacent_visible_user(entry_id, direction=direction),
+        )
+        if generation != self.generation or source is not self.source or target is None:
+            return None
+        return target if (await self.reveal(target)).segments else None
 
     async def search(self, query: str) -> tuple[HistorySearchResult, ...]:
         source = self.source
