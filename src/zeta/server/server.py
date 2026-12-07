@@ -1,13 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-import errno
-import fcntl
 import logging
-import os
 import socket
-import stat
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -21,7 +18,6 @@ from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
-from ..locking import socket_lock
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -56,6 +52,7 @@ from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
     CHILD_RUN_EVENTS_PREREQUISITES,
+    CONTROL_METHODS,
     FEATURES,
     MAX_FRAME_BYTES,
     ErrorDescriptor,
@@ -79,7 +76,7 @@ from .session_controllers import (
 )
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
-from .transport import TcpDiscovery, WebSocketServer
+from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
 from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
@@ -109,103 +106,6 @@ async def _drain_released_leases() -> None:
             await asyncio.to_thread(drain_releases)
         except Exception:  # a failed drain must not stop serve
             logger.exception("draining released leases failed")
-
-
-class ServerAlreadyListeningError(RuntimeError):
-    def __init__(self, path: Path) -> None:
-        super().__init__(f"a server is already listening on {path}")
-
-
-class _UnixSocketListener:
-    def __init__(
-        self,
-        path: Path,
-        server: asyncio.AbstractServer,
-        lock_fd: int,
-        identity: tuple[int, int],
-    ) -> None:
-        self.path = path
-        self.server = server
-        self._lock_fd = lock_fd
-        self._identity = identity
-
-    @classmethod
-    async def start(
-        cls,
-        path: Path,
-        accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
-    ) -> _UnixSocketListener:
-        await asyncio.to_thread(prepare_socket_directory, path.parent)
-        lock_fd = os.open(
-            f"{path}.lock",
-            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
-            0o600,
-        )
-        try:
-            try:
-                with socket_lock():
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ServerAlreadyListeningError(path) from exc
-            cls._prepare_path(path)
-            unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            identity: tuple[int, int] | None = None
-            try:
-                unix_socket.bind(str(path))
-                socket_stat = path.lstat()
-                identity = (socket_stat.st_dev, socket_stat.st_ino)
-                os.chmod(path, 0o600)
-                server = await asyncio.start_unix_server(
-                    accept, sock=unix_socket, limit=MAX_FRAME_BYTES + 1
-                )
-                return cls(path, server, lock_fd, identity)
-            except BaseException:
-                unix_socket.close()
-                if identity is not None:
-                    cls._unlink_if_owned(path, identity)
-                raise
-        except BaseException:
-            os.close(lock_fd)
-            raise
-
-    async def close(self) -> None:
-        try:
-            self.server.close()
-            await self.server.wait_closed()
-            self._unlink_if_owned(self.path, self._identity)
-        finally:
-            os.close(self._lock_fd)
-
-    @classmethod
-    def _prepare_path(cls, path: Path) -> None:
-        try:
-            path_stat = path.lstat()
-        except FileNotFoundError:
-            return
-        if not stat.S_ISSOCK(path_stat.st_mode):
-            raise RuntimeError(f"refusing to replace non-socket path: {path}")
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.settimeout(0.2)
-            probe.connect(str(path))
-        except OSError as exc:
-            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
-                raise RuntimeError(f"could not inspect socket: {path}") from exc
-        else:
-            raise ServerAlreadyListeningError(path)
-        finally:
-            probe.close()
-        cls._unlink_if_owned(path, (path_stat.st_dev, path_stat.st_ino))
-
-    @staticmethod
-    def _unlink_if_owned(path: Path, identity: tuple[int, int]) -> None:
-        try:
-            path_stat = path.lstat()
-        except FileNotFoundError:
-            return
-        if (path_stat.st_dev, path_stat.st_ino) == identity:
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
 
 
 class ZetaServer:
@@ -649,9 +549,7 @@ class ZetaServer:
                 if not task.cancelled():
                     await attempt(task)
 
-        handlers = tuple(
-            client._run_task for client in clients if client._run_task is not None
-        )
+        handlers = tuple(task for client in clients for task in (client._run_task, *client._control) if task)
         releases = tuple(asyncio.create_task(client.release_controller()) for client in clients)
         logins = tuple(asyncio.create_task(client.logins.close()) for client in clients)
         await drain(logins)
@@ -783,6 +681,9 @@ class _Client:
         self._request: tuple[str, str | int, float] | None = None
         self._run_task: asyncio.Task[object] | None = None
         self._chunk_read: asyncio.Task[bytes] | None = None
+        # read while an ordinary request runs: running control-lane tasks, and the rest in wire order
+        self._control: set[asyncio.Task[bool]] = set()
+        self._pending: collections.deque[tuple[dict[str, Any] | ProtocolError, int]] = collections.deque()
         self._peer = capture_peer_identity(reader, writer)
         self._connected_at = time.monotonic()
         self._last_frame_at = self._connected_at
@@ -805,23 +706,25 @@ class _Client:
                 hello = None
                 if request is None:
                     break
+                self._request = (request["method"], request["id"], time.monotonic())
                 handling = asyncio.create_task(self._handle(request))
                 self._run_task = handling
                 if await self._run_request(handling):
                     await self._handle_loss(handling)
                     self._transport_failed = True
                     break
-                self._run_task = None
+                self._run_task = self._request = None
                 if not self.handshaken and not handling.result():
                     break
         finally:
             # a cancel of the connection task (server teardown) must also stop an
             # in-flight handler; the EOF-loss path already awaited it to done.
             handler = self._run_task
-            if not self.connections.frozen and handler is not None and not handler.done():
-                handler.cancel()
-                with contextlib.suppress(BaseException):
-                    await handler
+            for task in (handler, *self._control) if not self.connections.frozen else ():
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
             self._cancel_pending_read()
             if not self.connections.frozen:
                 await self.close(graceful=not self._transport_failed)
@@ -829,6 +732,12 @@ class _Client:
     async def _next_request(self) -> dict[str, Any] | None:
         """Read and parse the next request; None ends the connection."""
         while not self.connections.frozen and not (self._local_close and "multi_controller" in self.features):
+            if self._pending:
+                request = self._pending.popleft()[0]
+                if isinstance(request, dict):
+                    return request
+                await self._write(self.codec.error_response(request.request_id, request.descriptor, request.message, request.data))
+                continue
             if self.handshaken:
                 line = await self._read_frame()
             elif (line := await self.read_first_frame(self.server.hello_timeout)) is None:
@@ -850,19 +759,23 @@ class _Client:
         return None
 
     async def _run_request(self, handling: asyncio.Task[bool]) -> bool:
-        """Run one request to completion while reading the socket ahead.
+        """Run one ordinary request, and the control requests read meanwhile, to
+        completion while reading the socket ahead.
 
-        Dispatch stays serial: the next request is not parsed until this one
-        ends. Only the socket read runs concurrently so a peer that closes mid
-        request is seen at once. Return ``True`` if the peer closed (EOF).
+        Ordinary requests stay serial in wire order and never overtake an
+        earlier control request; a control-lane request read meanwhile starts at
+        once (``_take_ahead``). A peer that closes mid request is seen at once.
+        Return ``True`` if the peer closed (EOF).
         """
-        while not handling.done():
-            if len(self._read_buffer) > MAX_FRAME_BYTES:
-                # read-ahead bound reached (one max frame); wait for the handler.
-                await asyncio.wait({handling})
+        while not handling.done() or self._control:
+            self._take_ahead()
+            running = set(self._control) if handling.done() else {handling, *self._control}
+            if len(self._read_buffer) + sum(size for _, size in self._pending) > MAX_FRAME_BYTES:
+                # read-ahead bound reached (one max frame); wait for the handlers.
+                await asyncio.wait(running)
                 break
             chunk = self._ensure_chunk_read()
-            await asyncio.wait({handling, chunk}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({*running, chunk}, return_when=asyncio.FIRST_COMPLETED)
             if chunk.done():
                 self._chunk_read = None
                 data = chunk.result()
@@ -872,10 +785,31 @@ class _Client:
         await handling
         return False
 
+    def _take_ahead(self) -> None:
+        """Start each control-lane request read while an ordinary one (not hello) runs;
+        queue the rest in wire order. An oversized line is left to the serial reader."""
+        stopped = self.connections.frozen or self._local_close  # shutdown owns the tasks started before
+        if stopped or not self.handshaken or self._request is None or self._request[0] == "hello":
+            return
+        while 0 < (end := self._read_buffer.find(b"\n") + 1) <= MAX_FRAME_BYTES:
+            line = bytes(self._read_buffer[:end])
+            del self._read_buffer[:end]
+            self._last_frame_at = time.monotonic()
+            try:
+                request: dict[str, Any] | ProtocolError = self.codec.parse_request(line)
+            except ProtocolError as exc:
+                request = exc
+            if isinstance(request, dict) and request["method"] in CONTROL_METHODS:
+                task = asyncio.create_task(self._handle(request))
+                self._control.add(task)
+                task.add_done_callback(self._control.discard)
+            else:
+                self._pending.append((request, end))
+
     async def _handle_loss(self, handling: asyncio.Task[bool]) -> None:
         """Peer EOF while a request runs: start no new request, hold the slot
-        until the handler ends, and cancel it only once another controller
-        contends for the slot."""
+        until the handler and the control requests sent before EOF end, and
+        cancel them only once another controller contends for the slot."""
         if self.connections.frozen:
             return
         if self._local_close:
@@ -889,33 +823,35 @@ class _Client:
             # Discovery can be pending before start returns its launch URL.
             await self.server._mcp_auth.close_connection(self._mcp_auth_connection)
         contended = self.connections.mark_lost(self)
+        # a control request sent before EOF keeps its effect; none starts after EOF
+        held = asyncio.gather(handling, *self._control, return_exceptions=True)
         if contended is None:
             with contextlib.suppress(BaseException):
-                await handling
+                await held
             return
         contended_wait = asyncio.create_task(contended.wait())
         try:
             await asyncio.wait(
-                {handling, contended_wait}, return_when=asyncio.FIRST_COMPLETED
+                {held, contended_wait}, return_when=asyncio.FIRST_COMPLETED
             )
-            if not handling.done():
+            if not held.done():
                 # a controller hello is waiting: drain briefly so a handler that
                 # is about to finish keeps its side effects, then cancel.
                 await asyncio.wait(
-                    {handling}, timeout=self.server.lost_request_contended_drain
+                    {held}, timeout=self.server.lost_request_contended_drain
                 )
-                if not self.connections.frozen and not handling.done():
-                    handling.cancel()
-                    await self._await_handler_held(handling)
+                if not self.connections.frozen and not held.done():
+                    held.cancel()
+                    await self._await_handler_held(held)
         finally:
             contended_wait.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await contended_wait
         with contextlib.suppress(BaseException):
-            await handling
+            await held
         self._release_dead_connection()
 
-    async def _await_handler_held(self, handling: asyncio.Task[bool]) -> None:
+    async def _await_handler_held(self, handling: asyncio.Future[Any]) -> None:
         """Hold the slot until the cancelled handler ends; dump the stuck holder
         at each cancel-bound interval so a swallowed cancel stays visible."""
         while True:
@@ -940,7 +876,6 @@ class _Client:
     ) -> bool:
         retry_hello = False
         request_id = request["id"]
-        self._request = (request["method"], request_id, time.monotonic())
         await self.connections.wait_until_settled(self)
         try:
             with self._traced(request):
@@ -956,12 +891,12 @@ class _Client:
                 # Don't promote the output queue to ready on a refused hello.
                 retry_hello = await self._write_physical(frame)
             else:
-                await self._reply_error(settlement, frame)
+                await self._reply_error(request, settlement, frame)
                 if not self.handshaken:
                     self.connections.release(self)
         except Exception as exc:  # noqa: BLE001 - keep the socket alive
             frame, unexpected = request_error_frame(self.codec, request_id, exc)
-            await self._reply_error(settlement, frame, internal=exc if unexpected else None)
+            await self._reply_error(request, settlement, frame, internal=exc if unexpected else None)
         else:
             if request["method"] in {"session_history_and_subscribe", "session_interaction_join", "child_run_events"}:
                 def baseline_builder(result):
@@ -987,16 +922,15 @@ class _Client:
                 else:
                     for control in self.server.controls():
                         await control.controller_ready(reconnect=True)
-        self._request = None
         return retry_hello
 
     async def _reply_error(
-        self, settlement: RequestSettlement, frame: _Frame, *, internal: Exception | None = None,
+        self, request: dict[str, Any], settlement: RequestSettlement, frame: _Frame,
+        *, internal: Exception | None = None,
     ) -> None:
         if not await self._write(frame):
             return
-        assert self._request is not None
-        method, request_id, _ = self._request
+        method, request_id = request["method"], request["id"]
         message = "serve request failed: %s id=%r"
         if (failure := settlement.failure) is not None:
             assert failure.request_disposition is not None
