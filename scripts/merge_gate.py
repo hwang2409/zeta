@@ -26,7 +26,12 @@ with a completed one (`macos_covered_by`); only a completed success is green. A
 red macOS names every PR in its range (from the last commit with its own macOS
 result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR is
-green on macOS itself. Every other check is the commit's own result.
+green on macOS itself. Every other check is the commit's own result, unless
+its workflow (`CI`, or `CI py3.12` for `pytest (ubuntu-latest)`) never ran jobs
+on the commit: no run 20 min after it landed, or every run ended
+startup_failure, completed with no jobs, or sat queued with no jobs over 20 min.
+Then the nearest later first-parent main commit with those checks all green
+covers them (`checks_covered_by`); a red or missing later result never covers.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
@@ -70,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import itertools
 import json
@@ -92,6 +98,9 @@ NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted ru
 # Main-push-only aggregate (ci-py312.yml) of the Python 3.12 shards (ZETA-70).
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
+MAIN_PY312_WORKFLOW = "CI py3.12"  # runs MAIN_PY312_CHECK; every other required check comes from MAIN_WORKFLOW
+MAIN_WORKFLOW = "CI"
+NO_RUN_SECONDS = 20 * 60  # a main commit's workflow with no run, or no jobs, this long never gives a result
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
@@ -515,19 +524,95 @@ def later_main(gate: Gate, sha: str) -> list[str]:
     return out.split()[:MAIN_WALK] if not code and not on_main else []
 
 
-def macos_result(gate: Gate, sha: str, runs: dict[str, dict], reran: bool) -> tuple[str, dict | None, str]:
-    """The commit whose macOS check settles sha, its check, and its macos_verdict: sha while it has a macOS run
-    (a shard or the aggregate), else the nearest later main commit with one; cancelled or "no result" never covers."""
+def first_result(gate: Gate, sha: str, runs: dict[str, dict], verdict) -> tuple[str, dict[str, dict], str]:
+    """The first of sha and its later first-parent main commits, nearest first, that verdict(commit, its check runs)
+    gives a result for (not None): that commit, its check runs, and the result; (sha, {}, "wait") when none has."""
     gate.fetch()
     candidates = itertools.chain([(sha, runs)], ((later, gate.check_runs(later)) for later in later_main(gate, sha)))
     for commit, commit_runs in candidates:
+        result = verdict(commit, commit_runs)
+        if result is not None:
+            return commit, commit_runs, result
+    return sha, {}, "wait"
+
+
+def macos_result(gate: Gate, sha: str, runs: dict[str, dict], reran: bool) -> tuple[str, dict | None, str]:
+    """The commit whose macOS check settles sha, its check, and its macos_verdict: sha while it has a macOS run
+    (a shard or the aggregate), else the nearest later main commit with one; cancelled or "no result" never covers."""
+    def verdict(commit: str, commit_runs: dict[str, dict]) -> str | None:
         check = commit_runs.get(MACOS_CHECK)
         if not has_macos(commit_runs) or (commit != sha and outcome(check) == "cancelled"):
+            return None
+        result = macos_verdict(gate, commit, check, reran and commit == sha)
+        return None if result == "no result" else result
+
+    commit, commit_runs, result = first_result(gate, sha, runs, verdict)
+    return commit, commit_runs.get(MACOS_CHECK), result
+
+
+def own_result(runs: list[dict], landed_age: float) -> str:
+    """Whether a main commit has a usable own result for one workflow, from that workflow's runs on the commit
+    ({"status", "conclusion", "age" in seconds, "jobs": count, None when unreadable}) and the seconds since the
+    commit landed. Rule order is fixed:
+    1. a run has jobs, or its jobs are unreadable: "own" (its checks decide; red stays red)
+    2. no run: "none" after NO_RUN_SECONDS, else "wait"
+    3. every run ended startup_failure, completed with no jobs, or has no jobs after NO_RUN_SECONDS: "none"
+    4. else "wait" (a run may still start its jobs)
+    Only "none" lets a later commit cover the workflow's checks."""
+    if any(run["jobs"] != 0 for run in runs):
+        return "own"
+    if not runs:
+        return "none" if landed_age > NO_RUN_SECONDS else "wait"
+    dead = all(run["conclusion"] == "startup_failure" or run["status"] == "completed" or run["age"] > NO_RUN_SECONDS
+               for run in runs)
+    return "none" if dead else "wait"
+
+
+def seconds_since(stamp: str) -> float:
+    return time.time() - datetime.datetime.fromisoformat(stamp).timestamp()
+
+
+def workflow_of(check: str) -> str:
+    return MAIN_PY312_WORKFLOW if check == MAIN_PY312_CHECK else MAIN_WORKFLOW
+
+
+def own_workflow_result(gate: Gate, sha: str, workflow: str) -> str:
+    """own_result for workflow's push runs on sha; "wait" when github cannot list them (never cover from unknown)."""
+    status, body = gate.api(f"actions/runs?head_sha={sha}&event=push&per_page=100")
+    listed = body.get("workflow_runs") if status == 200 and isinstance(body, dict) else None
+    code, landed = gate.git("log", "-1", "--format=%ct", sha)
+    if not isinstance(listed, list) or code:
+        return "wait"
+    runs = []
+    for run in listed:
+        if not isinstance(run, dict) or run.get("name") != workflow:
             continue
-        verdict = macos_verdict(gate, commit, check, reran and commit == sha)
-        if verdict != "no result":
-            return commit, check, verdict
-    return sha, None, "wait"
+        jobs = 0
+        if run.get("conclusion") != "startup_failure":
+            status, body = gate.api(f"actions/runs/{run.get('id')}/jobs?per_page=1")
+            jobs = body.get("total_count") if status == 200 and isinstance(body, dict) else None
+        runs.append({"status": run.get("status"), "conclusion": run.get("conclusion"), "jobs": jobs,
+                     "age": seconds_since(str(run.get("created_at")))})
+    return own_result(runs, time.time() - int(landed))
+
+
+def checks_cover(gate: Gate, sha: str, runs: dict[str, dict], names: list[str]) -> dict[str, str]:
+    """For each workflow with a check missing on sha and no own result there, copy its checks from the nearest
+    later main commit where they are all green into runs; return {workflow: that commit}."""
+    covered = {}
+    for workflow in dict.fromkeys(workflow_of(name) for name in names if name not in runs):
+        checks = [name for name in names if workflow_of(name) == workflow]
+
+        def verdict(commit: str, commit_runs: dict[str, dict], workflow=workflow, checks=checks) -> str | None:
+            if commit == sha:
+                return None if own_workflow_result(gate, sha, workflow) == "none" else "own"
+            return "green" if all(outcome(commit_runs.get(name)) == "success" for name in checks) else None
+
+        commit, commit_runs, result = first_result(gate, sha, runs, verdict)
+        if result == "green":
+            runs.update({name: commit_runs[name] for name in checks})
+            covered[workflow] = commit
+    return covered
 
 
 def has_macos(runs: dict[str, dict]) -> bool:
@@ -953,6 +1038,7 @@ def macos_wait(gate: Gate, sha: str, receipt: dict, mac_sha: str, mac: dict | No
 def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | None:
     """Write and return green or red once main's checks on sha finish; None while any is pending."""
     runs = gate.check_runs(sha)
+    covered = checks_cover(gate, sha, runs, [name for name in names if name != MACOS_CHECK])
     mac_sha, runs[MACOS_CHECK], verdict = macos_result(gate, sha, runs, "macos_rerun" in receipt)
     states = {name: outcome(runs.get(name)) for name in names}
     alone = not any(state in ("failure", "cancelled") for name, state in states.items() if name != MACOS_CHECK)
@@ -965,6 +1051,7 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     # the check-run ids that made sha red: a rerun makes new ones, so `verify <sha>` can tell a newer attempt
     failed_runs = {name: runs[name].get("id") for name in failing}
     macos = {"macos_covered_by": mac_sha} if mac_sha != sha else {}
+    macos |= {"checks_covered_by": covered} if covered else {}
     if MACOS_CHECK in failing:
         macos |= {"macos_red": mac_sha, "suspects": macos_suspects(gate, mac_sha)}
     gate.state.write_receipt(sha, {
@@ -972,6 +1059,7 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     })
     say(f"main {sha[:12]} (#{receipt['pr']}) {state}" + (f": {', '.join(failing)}" if failing else "")
         + (f"; macOS from {mac_sha[:12]}" if mac_sha != sha else "")
+        + "".join(f"; {workflow} from {commit[:12]}" for workflow, commit in covered.items())
         + (f"; macOS red range: {', '.join(f'#{n}' for n in macos['suspects'])}" if "suspects" in macos else ""))
     return state
 
