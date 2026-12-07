@@ -1,12 +1,16 @@
 """Background history-index rebuild: resident reads, handoff, close, coalescing."""
 
+import fcntl
 import os
+import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from zeta.core import history_status
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -259,3 +263,69 @@ def test_close_cancels_the_rebuild_and_settles_pending_reads(
     assert rebuild is not None and not rebuild.is_alive()
     assert results == {"search": (), "page": None}
     assert not (tmp_path / "s" / _STAGING).exists()
+
+
+# The append lock must be free again this soon after the row is durable.
+_LOCK_FREE_BOUND_S = 2.0
+
+
+def test_slow_derived_history_update_does_not_hold_the_append_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZETA-270: a slow sidecar/status update must not block other appenders."""
+    store = ConversationStore(tmp_path, session_id="s")
+    entered, release = threading.Event(), threading.Event()
+    update = history_status.update
+
+    def gated(connection: sqlite3.Connection, current: object, entries: object) -> object:
+        entries = tuple(entries)  # type: ignore[arg-type]
+        if "slow index" in repr(entries):
+            entered.set()
+            assert release.wait(10), "derived update gate was never released"
+        return update(connection, current, entries)
+
+    # test-contract: seam gate the derived status update of one commit
+    monkeypatch.setattr(history_status, "update", gated)
+    outcome: dict[str, object] = {}
+
+    def owner() -> None:
+        try:
+            store.bind_owner_thread()
+            store.append_message(_user("first"))
+            store.append_message(_user("slow index"))
+            outcome["seq"] = store.branch_refs()[-1].seq
+            outcome["digest"] = store._entry_prefix_digest.hex()
+            outcome["available"] = store._history_index.available
+            outcome["projection"] = store._history_index.status_projection
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome["error"] = exc
+        finally:
+            store.close()
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    try:
+        assert entered.wait(10), "the derived history update never started"
+        with open(store.lock_path, "r+") as probe:
+            deadline = time.monotonic() + _LOCK_FREE_BOUND_S
+            while True:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, (
+                        "append lock stayed held while the derived history update ran"
+                    )
+                    time.sleep(0.01)
+            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive(), "owner thread did not finish"
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["available"] is True
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == outcome["seq"]
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == outcome["digest"]
+        assert history_status.load(connection) == outcome["projection"]
