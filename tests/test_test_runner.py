@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -264,3 +265,134 @@ def test_runner_streams_and_records_failed_output(
         f"\nrun: file {target} (all changed tests)\ncounts: 1 failed \nexit code: {status}\n"
     ).encode()
     assert record.read_bytes().partition(command)[2] == streamed + footer
+
+
+def run_runner(
+    repo: Path, env: dict[str, str], record: Path, *args: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sh", "scripts/test-pr.sh", "--record", str(record), *args],
+        cwd=repo,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def commit_file(repo: Path, path: str) -> str:
+    (repo / path).write_text("# change\n")
+    subprocess.run(["git", "add", path], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", path], cwd=repo, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True, capture_output=True, check=True
+    ).stdout.strip()
+
+
+def test_runner_production_only_change_is_not_success(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    commit_file(runner_repo, "src/zeta/__init__.py")
+    record = tmp_path / "record.txt"
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    result = run_runner(runner_repo, env, record)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "no behavioral target selected" in result.stderr
+    assert "result: no behavioral target selected; no tests run\n" in record.read_text()
+    plan = json.loads((tmp_path / "record.plan.json").read_text())
+    assert (plan["status"], plan["targets"]) == ("no_behavioral_target", [])
+
+    planned = run_runner(runner_repo, env, tmp_path / "plan.txt", "--plan")
+    assert planned.returncode == 3, planned.stdout + planned.stderr
+    assert json.loads(planned.stdout)["status"] == "no_behavioral_target"
+
+
+def test_runner_plan_records_exact_head_targets(tmp_path: Path, runner_repo: Path) -> None:
+    commit_file(runner_repo, "tests/test_changed.py")
+    head = commit_file(runner_repo, "src/zeta/__init__.py")
+    record = tmp_path / "record.txt"
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    result = run_runner(runner_repo, env, record, "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["head"] == head
+    assert plan["dirty"] is False
+    assert plan["status"] == "selected"
+    assert plan["targets"] == [
+        {"path": "tests/test_changed.py", "reason": "changed since origin/main merge base"}
+    ]
+    plan_path = tmp_path / "record.plan.json"
+    assert json.loads(plan_path.read_text()) == plan
+    contents = record.read_text()
+    assert f"head sha: {head}\n" in contents
+    assert f"plan: {plan_path}\n" in contents
+    assert "result: plan only (selected); no tests run\n" in contents
+
+
+def test_runner_plan_marks_dirty_head(tmp_path: Path, runner_repo: Path) -> None:
+    (runner_repo / "tests" / "test_new.py").touch()
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["dirty"] is True
+    empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert plan["dirty_tree_digest"] != empty_digest
+    assert plan["targets"] == [{"path": "tests/test_new.py", "reason": "untracked test file"}]
+
+
+def test_runner_rejects_missing_explicit_path(tmp_path: Path, runner_repo: Path) -> None:
+    record = tmp_path / "record.txt"
+    env = fake_uv(tmp_path, "echo 'unexpected uv call'; exit 1\n")
+    result = run_runner(
+        runner_repo, env, record, "tests/test_deleted.py", "tests/test_gone.py::test_a"
+    )
+    assert result.returncode == 2
+    assert "test-pr: explicit path not found: tests/test_gone.py::test_a" in result.stderr
+    assert "unexpected" not in result.stdout
+    assert not record.exists()
+
+
+def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: Path) -> None:
+    commit_file(runner_repo, "tests/test_changed.py")
+    record = tmp_path / "record.txt"
+    log = tmp_path / "pytest.log"
+    env = fake_uv(
+        tmp_path, f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n"
+    )
+    result = run_runner(runner_repo, env, record, "tests/test_deleted.py::test_a")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == ["run pytest -q tests/test_deleted.py::test_a"]
+    assert json.loads((tmp_path / "record.plan.json").read_text())["targets"] == [
+        {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"}
+    ]
+
+
+def test_runner_needs_origin_main_only_for_discovery(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    subprocess.run(
+        ["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=runner_repo, check=True
+    )
+    env = fake_uv(tmp_path, "printf '1 passed\\n'\n")
+    explicit = run_runner(runner_repo, env, tmp_path / "explicit.txt", "tests/test_deleted.py")
+    assert explicit.returncode == 0, explicit.stdout + explicit.stderr
+    discovery = run_runner(runner_repo, env, tmp_path / "discovery.txt")
+    assert discovery.returncode == 2, discovery.stdout + discovery.stderr
+    assert "test-pr: no origin/main merge base" in discovery.stderr
+
+
+def test_runner_untracked_non_test_file_is_not_a_change(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    (runner_repo / "notes.txt").write_text("scratch\n")
+    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["status"] == "no_changes"
+
+    (runner_repo / "src" / "zeta" / "__init__.py").write_text("# uncommitted\n")
+    tracked = run_runner(runner_repo, env, tmp_path / "tracked.txt", "--plan")
+    assert tracked.returncode == 3, tracked.stdout + tracked.stderr
+    assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"

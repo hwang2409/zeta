@@ -488,6 +488,10 @@ def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
 RESOURCE_METHODS = collect_families()
 _SERVED_METHODS = (*MethodDescriptor, *(item for item in RESOURCE_METHODS if not item.extends_legacy))
 _METHODS_BY_WIRE = {item.wire: item for item in served_methods()}
+# The same-connection control lane: these start while an ordinary request runs.
+CONTROL_METHODS = frozenset(
+    item.wire for item in (MethodDescriptor.ABORT, MethodDescriptor.APPROVE, MethodDescriptor.DENY, MethodDescriptor.PING)
+)
 _METHOD_EXTENSIONS: dict[str, ResourceDescriptor] = {}
 if len(_METHODS_BY_WIRE) != len(served_methods()):
     raise RuntimeError("serve resource methods must have unique names and may not replace legacy methods")
@@ -1158,6 +1162,7 @@ def bound_reconnect_approvals(
 
 
 __all__ = [
+    "CONTROL_METHODS",
     "FEATURES",
     "MAX_FRAME_BYTES",
     "MAX_NUMERIC_ID_DIGITS",
