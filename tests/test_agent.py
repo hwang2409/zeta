@@ -50,7 +50,7 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail
-from tests.support.processes import wait_for_path_command
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_for_path_command
 from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
 from zeta.agent._delivery_notifications import _notification_message
 from zeta.agent.adoption import adopt_agent_children
@@ -19835,13 +19835,14 @@ store.close()
         ],
         text=True,
     )
-    for _ in range(500):
+    import time
+
+    deadline = time.monotonic() + SPAWN_DEADLINE_SECONDS
+    while time.monotonic() < deadline:
         if ready.exists():
             return process
         if process.poll() is not None:
             raise AssertionError(f"lease holder exited with {process.returncode}")
-        import time
-
         time.sleep(0.01)
     _reap_lease_holder(process)
     raise AssertionError("lease holder did not become ready")

@@ -4,11 +4,9 @@ import asyncio
 import errno
 import json
 import os
-import select
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,6 +17,7 @@ import zeta.accounts.store as account_store_module
 import zeta.cli.main as cli_main
 import zeta.server.accounts as server_accounts
 from tests.support.credentials import named_account_credentials
+from tests.support.processes import wait_path, wait_readable
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountError, AccountId, AccountStore
 from zeta.accounts.session import SessionAccountContext
@@ -347,8 +346,7 @@ def test_accounts_status_is_bounded_while_every_account_lock_is_held(
         process.stdin.flush()
 
     def expect(stream, event: str) -> None:
-        readable, _, _ = select.select([stream], [], [], 10)
-        assert readable, f"timed out waiting for {event}"
+        wait_readable(stream, what=f"waiting for {event}")
         assert stream.readline() == event + "\n"
 
     status_process: subprocess.Popen[str] | None = None
@@ -442,15 +440,11 @@ def test_accounts_status_lock_timeout_keeps_json_valid_and_reports_other_account
             str(release),
         ]
     )
-    deadline = time.monotonic() + 10
-    while not ready.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert ready.exists()
-    monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.1, raising=False)
     fallback_release = threading.Timer(1, release.touch)
-    fallback_release.start()
-
     try:
+        wait_path(ready, what="lock holder ready")
+        monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.1, raising=False)
+        fallback_release.start()
         assert _run_json(tmp_path, monkeypatch) == 1
         # Status must answer while the other process still holds the lock.
         # Only the 1 s fallback timer can release it before this point.
@@ -458,7 +452,8 @@ def test_accounts_status_lock_timeout_keeps_json_valid_and_reports_other_account
     finally:
         release.touch()
         fallback_release.cancel()
-        fallback_release.join(timeout=2)
+        if fallback_release.ident is not None:  # not started when the holder never got ready
+            fallback_release.join(timeout=2)
         process.wait(timeout=10)
     assert process.returncode == 0
     assert lock_was_still_held
@@ -529,10 +524,7 @@ def test_accounts_status_refresh_lock_timeout_after_initial_read(
                     str(release),
                 ],
             )
-            deadline = time.monotonic() + 10
-            while not ready.exists() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            assert ready.exists()
+            await asyncio.to_thread(wait_path, ready, what="refresh lock holder ready")
         return result
 
     monkeypatch.setattr(cli_main, "_read_safe_account_status", read_then_lock)
@@ -580,13 +572,9 @@ def test_accounts_status_refresh_lock_timeout_has_refresh_result(
             str(release),
         ]
     )
-    deadline = time.monotonic() + 10
-    while not ready.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert ready.exists()
-    monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.01, raising=False)
-
     try:
+        wait_path(ready, what="refresh lock holder ready")
+        monkeypatch.setattr(cli_main, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.01, raising=False)
         assert _run_json(tmp_path, monkeypatch, "--refresh") == 1
     finally:
         release.touch()

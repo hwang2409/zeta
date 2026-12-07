@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import select
 import subprocess
 import sys
 from collections import Counter
@@ -16,6 +15,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.support.owned import await_or_fail
+from tests.support.processes import wait_readable
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
 from zeta import attention_records, storage_format
@@ -261,8 +261,8 @@ def test_external_lease_holder_status(tmp_path, surface, expected):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     try:
-        ready, _, _ = select.select([holder.stdout], [], [], 10)
-        assert ready and holder.stdout.readline() == "held\n", "lease holder did not start"
+        wait_readable(holder.stdout, what="lease holder start")
+        assert holder.stdout.readline() == "held\n", "lease holder did not start"
         assert statuses() == ([expected], expected), f"{surface} holder"
         holder.stdin.close()
         assert holder.wait(10) == 0

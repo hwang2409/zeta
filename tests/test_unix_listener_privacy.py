@@ -11,6 +11,8 @@ from textwrap import dedent
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
+
 
 def _add_inherited_acl(directory: Path) -> None:
     # Same ACL as `chmod +a 'everyone allow search,write,file_inherit,only_inherit'`, set in-process:
@@ -136,7 +138,7 @@ def test_unix_socket_privacy(
             [sys.executable, "-c", script, str(parent / "serve.sock"), str(private), str(default_path)],
             env=environment,
             umask=0o002 if ancestor_mode is None else 0o277 if mode is None else 0o022,
-            timeout=10,
+            timeout=SPAWN_DEADLINE_SECONDS,
             capture_output=True,
             text=True,
             check=False,

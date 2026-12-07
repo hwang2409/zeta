@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_readable
 from zeta import decisions
 from zeta.cli import main as cli
 from zeta.codex import CodexHTTPError
@@ -223,7 +224,7 @@ raise SystemExit(main())
             os.set_blocking(fd, False)
             remaining = memoryview(b"x" * (_INPUT_LIMIT + 1))
             while remaining:
-                assert select.select([], [fd], [], 10)[1], "child stopped reading input"
+                assert select.select([], [fd], [], SPAWN_DEADLINE_SECONDS)[1], "child stopped reading input"
                 remaining = remaining[os.write(fd, remaining):]
             # Keep the producer open: an oversized stream must be rejected without EOF.
             try:
@@ -268,7 +269,7 @@ raise SystemExit(main())
     ) as child:
         try:
             assert child.stdout is not None
-            assert select.select([child.stdout], [], [], 10)[0], "child did not reach stdin read"
+            wait_readable(child.stdout, what="child reaching stdin read")
             assert child.stdout.readline() == "reading stdin\n"
             child.send_signal(signal.SIGINT)
             # Keep stdin open and empty until the child exits, so EOF cannot unblock it.

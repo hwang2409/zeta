@@ -25,6 +25,7 @@ from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail, close_owned_app
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from tests.test_server_child_control import _session
 from zeta.acp import _child
 from zeta.acp import session as acp_session
@@ -50,6 +51,8 @@ from zeta.skills.agent_catalog import discover_session_agents
 from zeta.tui.app import TUIApp
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/first_use_runner.py"
+# The product's zeta import has the full spawn bound; the scenario itself stays short.
+_RUN_GUARD = SPAWN_DEADLINE_SECONDS + 10
 SPEC = importlib.util.spec_from_file_location("first_use_runner", SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = runner
@@ -203,7 +206,7 @@ def scenario(journey, ids=(Check.FIRST,)):
 
 async def exercise(tmp_path, scenario, surface=runner.Surface.SERVE):
     path = tmp_path.resolve() / "proof"
-    result = await asyncio.wait_for(runner.run(scenario, path, surface), 10)
+    result = await asyncio.wait_for(runner.run(scenario, path, surface), _RUN_GUARD)
     final = path / "result.json"
     rows = [json.loads(line) for line in (path / "journal.jsonl").read_bytes().splitlines()]
     assert [row["sequence"] for row in rows] == list(range(1, len(rows) + 1))

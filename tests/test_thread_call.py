@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.core.thread_call import ThreadCallWorkers, run_owned_thread_call
 from zeta.storage_format import drain_releases
 
@@ -37,7 +38,7 @@ def _run_guarded_subprocess(source: str) -> subprocess.CompletedProcess[str]:
             env=environment,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=SPAWN_DEADLINE_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:
