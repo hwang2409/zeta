@@ -54,6 +54,7 @@ from tests.support.notification_fixtures import (
 )
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_for_path_command
+from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import (
@@ -9374,7 +9375,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
         "# baseline origin/main 66c084d8; accepted deltas: "
         "W1, W2, W3, W5, text->output, decisions, runs_while_busy"
     )
-    assert observed == rows[1:]
+    assert [without_instance_id(line) for line in observed] == rows[1:]
 
 
 @pytest.mark.asyncio

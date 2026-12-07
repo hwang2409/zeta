@@ -4,6 +4,7 @@ import asyncio
 import collections
 import contextlib
 import logging
+import secrets
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -157,6 +158,8 @@ class ZetaServer:
             else self.home / "run" / "serve.sock"
         )
         self.port = port
+        # in memory only: a client that sees another id talks to a different server start
+        self.instance_id = secrets.token_hex(16)
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
         self._connection_warnings: dict[str, tuple[float, int]] = {}
@@ -216,6 +219,7 @@ class ZetaServer:
                 lock_path=discovery_lock_path,
                 secure_parent=ws_discovery is None,
                 accept=self._accept,
+                instance_id=self.instance_id,
             )
             if ws_port is not None
             else None
@@ -476,7 +480,7 @@ class ZetaServer:
                     "127.0.0.1", self.port, limit=MAX_FRAME_BYTES + 1, start_serving=False,
                 )
                 self.port = int(self._server.sockets[0].getsockname()[1])
-                self._tcp_discovery = TcpDiscovery(self.home, self.port, self._warn_connection)
+                self._tcp_discovery = TcpDiscovery(self.home, self.port, self.instance_id, self._warn_connection)
                 await self._tcp_discovery.start(self._server)
             except BaseException:
                 await self.close()
@@ -524,6 +528,12 @@ class ZetaServer:
         # Freeze every admission owner before taking either generation snapshot.
         registry = self.connections
         if registry is not None:
+            # queued before admission freezes; the bounded flush below sends it, no extra wait
+            for client in registry.clients():
+                registry.publish_connection(
+                    client, EventDescriptor.SERVER_CLOSING, None,
+                    data={"reason": "shutdown", "instance_id": self.instance_id},
+                )
             registry.stop_admission()
         if self._tcp_discovery is not None:
             self._tcp_discovery.stop_admission()
@@ -1408,6 +1418,7 @@ class _Client:
         )
         snapshot = self.server._home_approval.snapshot
         result.update(
+            instance_id=self.server.instance_id,
             enforce_approvals=self.server._enforce_approvals,
             default_approval_mode=snapshot.effective_default,
             persistent_approval_grants_allowed=not self.server._enforce_approvals,

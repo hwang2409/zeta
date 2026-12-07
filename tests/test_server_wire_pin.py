@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.raw_frames import without_instance_id
 from tests.support.serve_contract import ServeContract
 from zeta.server.protocol import EventDescriptor, FrameCodec
 
@@ -89,7 +90,7 @@ async def test_real_unix_wire_pin_allows_only_w4_deltas(tmp_path: Path) -> None:
                     **({"role": "observer"} if role == "observer" else {}),
                 },
             )
-            assert actual == pin["response"]
+            assert without_instance_id(actual) == pin["response"]
         finally:
             await hello_contract.close()
 

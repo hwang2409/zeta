@@ -356,6 +356,7 @@ class Driver:
         self._keys_left = 0
         self._dispatched = asyncio.Event()
         self._fds = self._pipe_files()
+        self._poller = self._poller_file()
         # Count keys where every app reads them, not on one app's key processor.
         for name in ("read_keys", "flush_keys"):
             setattr(self.pipe, name, self._counted(getattr(self.pipe, name)))
@@ -382,6 +383,39 @@ class Driver:
             except OSError:
                 files.append((fd, -1))
         return tuple(files)
+
+    @staticmethod
+    def _poller_file() -> tuple[int, int]:
+        """(fd, inode) of the running loop's epoll/kqueue fd, or -1 when it has none."""
+
+        poller = getattr(asyncio.get_running_loop()._selector, "_selector", None)
+        fd = poller.fileno() if hasattr(poller, "fileno") else -1
+        try:
+            return fd, os.fstat(fd).st_ino
+        except OSError:
+            return fd, -1
+
+    def _reader_state(self) -> str:
+        """Where the pipe's reader stands in the loop (ZETA-133); only built on a hang."""
+
+        try:
+            fd = self._fds[0][0]
+            key = asyncio.get_running_loop()._selector.get_map().get(fd)
+            reader = None if key is None else key.data[0]
+            poller = self._poller_file()
+            try:
+                with open(f"/proc/self/fdinfo/{poller[0]}") as info:
+                    polled = [int(line.split()[1]) for line in info if line.startswith("tfd:")]
+                in_poller: bool | str = fd in polled
+            except OSError as exc:
+                in_poller = f"n/a ({exc.strerror})"
+            return (
+                f"selector key={key is not None}"
+                f" reader={'none' if reader is None else ('cancelled ' if reader.cancelled() else 'live ') + repr(reader._callback)}"
+                f" fd in epoll={in_poller}; poller {self._poller} -> {poller}"
+            )
+        except Exception as exc:  # noqa: BLE001 - the probe must never hide the hang message
+            return f"probe error: {type(exc).__name__}: {exc}"
 
     def _unread(self) -> bool | str:
         try:
@@ -421,7 +455,8 @@ class Driver:
                 timeout=20,
                 what=lambda: (
                     f"dispatch of {data!r} ({self._keys_left} of {len(keys)} keys unread;"
-                    f" unread bytes={self._unread()}; pipe files {self._fds} -> {self._pipe_files()})"
+                    f" unread bytes={self._unread()}; pipe files {self._fds} -> {self._pipe_files()};"
+                    f" {self._reader_state()})"
                 ),
             )
         finally:
