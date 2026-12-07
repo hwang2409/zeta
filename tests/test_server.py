@@ -6404,7 +6404,10 @@ async def test_session_history_handles_task_legacy_and_unknown_kinds(
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    task_cause = "explicit-finish child task safety deadline expired after 3600 seconds"
+    task_cause = (
+        "task task-1 (printf hi) killed by the task safety bound: "
+        "running 3600 seconds, bound 3600 seconds"
+    )
     store.append_task_notification(
         task_id="task-1",
         command="printf hi",
