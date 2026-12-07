@@ -557,14 +557,19 @@ class AgentCard:
             ):
                 display_depth = value
         turns = turns or 0
-        receipt_status = terminal_state(
-            error=result.is_error,
-            canceled=result.is_canceled,
-            status=(
-                structured_status
-                if structured_status in {"completed", "error", "canceled"}
-                else None
-            ),
+        lifecycle_state = lifecycle.get("state") if lifecycle else None
+        receipt_status = (
+            (lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running")
+            if structured_status == "running"
+            else terminal_state(
+                error=result.is_error,
+                canceled=result.is_canceled,
+                status=(
+                    structured_status
+                    if structured_status in {"completed", "error", "canceled"}
+                    else None
+                ),
+            )
         )
         canonical_receipt = has_agent_receipt_suffix(result.content)
         receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []

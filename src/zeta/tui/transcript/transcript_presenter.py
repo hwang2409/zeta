@@ -490,7 +490,10 @@ class TranscriptPresenter:
             else None
         )
         is_background_start = (
-            structured is not None and structured.get("status") == "running"
+            event.tool_call is not None
+            and event.tool_call.name.casefold() == "agent"
+            and structured is not None
+            and structured.get("status") == "running"
         )
         if event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
