@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Literal
@@ -555,6 +556,69 @@ STREAM_EVENTS_HANDLED_ELSEWHERE = frozenset({
     StreamEventType.AGENT_END,
 })
 STREAM_EVENTS_HIDDEN = frozenset()
+
+
+class EventRow(Enum):
+    """Whether a reload repaints a live event row from the store."""
+
+    ECHO = "echo"  # history renders a stored twin of the row
+    NOTICE = "notice"  # the store holds no twin; the pager keeps the live row
+
+
+def _message_end_row(event: StreamEvent, stored: bool) -> EventRow:
+    # History renders the stored reply, never the truncation note.
+    return EventRow.NOTICE if event.data.get("truncated") else EventRow.ECHO
+
+
+def _turn_end_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Only a refusal or content-filter note renders; no stored row repeats it.
+    return EventRow.NOTICE if event.data.get("completion") in ("refusal", "content_filter") else EventRow.ECHO
+
+
+def _error_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Only some turn errors store a failed-turn row (not max_turns, output-limit
+    # or empty-turn stops); background and ui errors store none.
+    return EventRow.ECHO if stored else EventRow.NOTICE
+
+
+def _retry_row(event: StreamEvent, stored: bool) -> EventRow:
+    # Output-limit recovery stores a visible `[zeta] output-limit recovery` row.
+    return EventRow.ECHO if event.data.get("kind") == "output_limit_recovery" else EventRow.NOTICE
+
+
+def _notification_row(event: StreamEvent, stored: bool) -> EventRow:
+    # A relay notice is a stored visible harness row; history skips a presented
+    # notification card, so the pager keeps the live card.
+    return EventRow.ECHO if event.data.get("kind") == "harness_notice" else EventRow.NOTICE
+
+
+# The one owner of echo versus notice for every event row render_event or the
+# notification projection prints. Keep it exhaustive over the rendered sets.
+EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], EventRow]] = {
+    StreamEventType.MESSAGE_END: _message_end_row,
+    StreamEventType.TURN_END: _turn_end_row,
+    StreamEventType.ERROR: _error_row,
+    StreamEventType.RETRY: _retry_row,
+    StreamEventType.AGENT_NOTIFICATION: _notification_row,
+    # wake turn_start row
+    StreamEventType.TURN_START: EventRow.ECHO,
+    # the deferred `[zeta] skill refresh` harness row
+    StreamEventType.CONFIG_CHANGED: EventRow.ECHO,
+    # Not read: the tool presenter prints tool rows, echoes of stored tool messages.
+    StreamEventType.TOOL_EXECUTION_START: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_UPDATE: EventRow.ECHO,
+    StreamEventType.TOOL_EXECUTION_END: EventRow.ECHO,
+    StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
+    StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
+    StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+}
+
+
+def event_row(event: StreamEvent, *, stored: bool = False) -> EventRow:
+    """``stored``: the caller found the event's twin in the store (a turn ERROR's failed-turn row)."""
+    row = EVENT_ROWS[event.type]
+    return row if isinstance(row, EventRow) else row(event, stored)
 
 
 class NotificationDisposition(Enum):
