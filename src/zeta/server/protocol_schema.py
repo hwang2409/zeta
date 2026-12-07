@@ -1,0 +1,291 @@
+"""Generate the serve protocol doc tables from the descriptor registry.
+
+``uv run python -m zeta.server.protocol_schema --write`` rewrites every
+``<!-- generated:NAME -->`` block in docs/serve-protocol.md; without
+``--write`` it exits 1 when a block is stale.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from .protocol import (
+    ErrorDescriptor,
+    EventDescriptor,
+    FeatureDescriptor,
+    served_methods,
+)
+
+DOC = Path(__file__).parents[3] / "docs" / "serve-protocol.md"
+WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
+
+# one line per feature for the feature table; requirements and implications come from FeatureDescriptor
+FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
+    FeatureDescriptor.MCP_ACTION_REVISION_V1: (
+        '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
+        '`mcp_server_list` and reject stale revisions before acting'
+    ),
+    FeatureDescriptor.OTEL: (
+        '`session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level '
+        '`traceparent` and `tracestate`'
+    ),
+    FeatureDescriptor.SESSION_CWD: '`new_session` accepts `cwd`',
+    FeatureDescriptor.NEW_SESSION_SETTINGS: '`new_session` accepts `approval_mode` (with `model`) as an initial setting',
+    FeatureDescriptor.USER_MESSAGE_EVENT: '`send`, `steer`, and `send_images` emit `user_message`',
+    FeatureDescriptor.USER_MESSAGE_DELIVERY_ID: (
+        'with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events '
+        'and `session_history` user rows'
+    ),
+    FeatureDescriptor.SEND_IMAGES_DELIVERY_ID: (
+        'with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history '
+        'rows use `user_message_delivery_id`'
+    ),
+    FeatureDescriptor.LIST_SESSIONS_PAGING: '`list_sessions` accepts `offset` and `limit` and always returns `next_offset`',
+    FeatureDescriptor.MEMORY_UPDATED: 'automatic reconciliation emits `memory_updated` with a short `message`',
+    FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill and agent-profile reloads emit `config_changed`',
+    FeatureDescriptor.PING: 'the `ping` request exists and appears in `capabilities.requests`',
+    FeatureDescriptor.ASSISTANT_RESET: (
+        'enables post-stream provider retry; `assistant_reset` removes failed attempt output before '
+        'replacement deltas'
+    ),
+    FeatureDescriptor.MODEL_INPUT_IDS: (
+        '`slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by '
+        '`send`'
+    ),
+    FeatureDescriptor.PROJECTS: (
+        'adds `list_projects`, `project_show`, `project_memory_log`, and `project_inbox`; `list_sessions` '
+        'accepts `project_id`'
+    ),
+    FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
+    FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
+    FeatureDescriptor.TURN_CONTEXT: 'adds `set_turn_context` for one-shot context on the next server-started turn',
+    FeatureDescriptor.DELIVERY_ID: (
+        '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
+        'does too; adds `delivery_status`'
+    ),
+    FeatureDescriptor.SERVE_OBSERVERS: (
+        '`hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers '
+        'use the same `list_sessions` catalog projection as controllers'
+    ),
+    FeatureDescriptor.APPROVAL_HISTORY: (
+        'advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no '
+        'rows then means the session had no approvals, and a failed decision or history write marks approval '
+        'persistence unhealthy. it changes no output'
+    ),
+    FeatureDescriptor.APPROVAL_RECONNECT: (
+        'keeps pending approvals for the configured grace after controller loss, replays them after a '
+        "reclaiming controller's `hello`, and adds the bounded live status fields described above"
+    ),
+    FeatureDescriptor.SESSION_HISTORY_BACKWARD: 'enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator`',
+    FeatureDescriptor.SESSION_HOST_COMMANDS: 'allows controllers to bind validated session-scoped host commands on `new_session` and `resume`',
+    FeatureDescriptor.SESSION_MCP_BINDINGS: (
+        'allows controllers to bind transient headers for trusted global MCP servers on `new_session` and '
+        '`resume`'
+    ),
+    FeatureDescriptor.SESSION_HISTORY_FIDELITY: (
+        'preserves bounded tool arguments and structured results in live tool events and `session_history`; '
+        'adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image '
+        'metadata stubs'
+    ),
+    FeatureDescriptor.SESSION_REPLAY_SEQ: (
+        'enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and '
+        '`replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one '
+        '`replay_stream_ended` event, and its implied features let a replay client receive the live '
+        '`user_message` echo its history already includes'
+    ),
+    FeatureDescriptor.CHILD_RUN_HISTORY: "enables read-only paging of a selected child run's backward transcript history",
+    FeatureDescriptor.CHILD_RUN_EVENTS: 'enables the atomic newest-page and live child lifecycle join',
+    FeatureDescriptor.SERVED_TURN_END: (
+        'includes one durable whole-turn outcome as `served_turn_end` in `session_history`; distinct from '
+        'provider-segment `turn_end`'
+    ),
+    FeatureDescriptor.CONTENT_READ: (
+        'enables `content_read` for inline image rows exposed by negotiated history fidelity; observers must '
+        'negotiate both `serve_observers` and `content_read`'
+    ),
+    FeatureDescriptor.SESSION_GRANTS: (
+        'adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` '
+        'events for inspecting and removing session approval grants'
+    ),
+    FeatureDescriptor.PATH_COMPLETION: (
+        'adds controller-only `path_complete` using the active session working directory and the TUI '
+        'path-completion rules'
+    ),
+    FeatureDescriptor.CHILD_RUNS: (
+        'adds observer-allowed `child_run_list` and controller-only `child_run_send` for inspecting the '
+        'active session\'s child runs and sending one safe-point follow-up to a running child (see "child '
+        'runs")'
+    ),
+    FeatureDescriptor.CHILD_RECOVERY: 'exposes suspended status and the child recovery notice',
+    FeatureDescriptor.DELIVERY_SESSION_GUARD: (
+        'advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached '
+        'session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, '
+        'and older servers ignore `session_id` on `send` and `steer`'
+    ),
+    FeatureDescriptor.RUN_WORK: 'adds `run_work_list` and `background_task_cancel`, plus background task and todo update events',
+    FeatureDescriptor.ZETA_UPDATED: (
+        'emits one `zeta_updated` event when the running source revision changes; revision values are opaque '
+        'strings and clients must not parse them'
+    ),
+    FeatureDescriptor.APPROVAL_RESTART_REASON: (
+        'exposes the `server_restarted` abort reason on `approval_end`; a client without this feature still '
+        'receives the terminal end but never the reason (see "approve and deny")'
+    ),
+    FeatureDescriptor.SESSION_RETENTION: (
+        'enables negotiated live `session_retention` events; durable retention history remains available '
+        'through `/retention` after reconnect'
+    ),
+    FeatureDescriptor.MCP_REFRESH_TOOLS: (
+        'adds controller-only `mcp_refresh_tools`, which publishes a forced MCP `tools/list` refresh before a '
+        'later controller request is admitted'
+    ),
+    FeatureDescriptor.RESUME_ATTACH: (
+        '`resume` of the active session during a busy turn attaches without a swap: it keeps the turn, '
+        'approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: '
+        '"live_turn"`'
+    ),
+    FeatureDescriptor.TURN_RECONNECT: (
+        'a controller disconnect keeps a running turn for the reconnect grace '
+        "instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it "
+        'with reason `disconnect` (see "reconnecting sessions and background completions")'
+    ),
+    FeatureDescriptor.IN_FLIGHT_REPLAY: (
+        'a `session_history_and_subscribe` join during a reply starts its '
+        'stream with the reply text, thinking, and running-tool output streamed so far, as ordinary '
+        '`assistant_delta` and `tool_output` events (see "joining during a reply")'
+    ),
+    FeatureDescriptor.SESSION_PARK: (
+        '`new_session` and `resume` of another session park a busy attached session '
+        'instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes '
+        'once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: '
+        '"parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` '
+        'events (see "parking a busy session")'
+    ),
+    FeatureDescriptor.TOOL_APPROVAL_ORIGIN: (
+        'adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history '
+        '`tool_use` calls'
+    ),
+    FeatureDescriptor.TELEMETRY_READ_V1: (
+        'enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, '
+        '`telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, '
+        'and `telemetry_agent_tree` methods'
+    ),
+    FeatureDescriptor.STATE_READ_V1: (
+        'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
+        '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '
+        '`state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention`'
+    ),
+    FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
+    FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
+    FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',
+    FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
+    FeatureDescriptor.ACCOUNT_LIST_IDLE_V1: (
+        'enables controller-only idle `account_list` and named `login_start`; adds public failed-account '
+        'identity to live auth errors for controllers and observers'
+    ),
+    FeatureDescriptor.LIBRARY_READ_V1: 'enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family',
+    FeatureDescriptor.LIBRARY_WRITE_V1: 'enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family',
+    FeatureDescriptor.SESSION_HISTORY_READ_V1: 'enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family',
+    FeatureDescriptor.PROJECT_WRITES_V1: 'enables the [project writes](#project-writes-project_writes_v1-feature) resource family',
+    FeatureDescriptor.PROJECT_INIT_V1: 'enables the [project init](#project-init-project_init_v1-feature) resource family',
+    FeatureDescriptor.SHARED_SESSION_INTERACTION: (
+        'enables exact-id [shared session interaction](#shared_session_interaction) through '
+        '`session_interaction_join`'
+    ),
+    FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
+    FeatureDescriptor.MULTI_CONTROLLER: (
+        'enables up to sixteen session-holding controllers with exclusive ownership of attached and parked '
+        'sessions, sessionless controllers that do not count toward that cap, connection-local parking, and '
+        'exact-id reclaim of independent per-session reconnect grace; see '
+        '[`multi_controller`](#multi_controller) for limits and refusals'
+    ),
+    FeatureDescriptor.SESSION_IN_SCOPE: (
+        '`list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when '
+        'unknown): whether the [session visibility](#session-visibility) rule lets this connection read the '
+        'session; rows are never hidden'
+    ),
+}
+
+
+def _code(value: object) -> str:
+    return f"`{value}`"
+
+
+def _names(values: frozenset[str]) -> str:
+    return ", ".join(_code(value) for value in sorted(values)) or "none"
+
+
+def _table(header: tuple[str, ...], rows: list[tuple[str, ...]], align: tuple[str, ...] = ()) -> str:
+    rule = align or tuple("---" for _ in header)
+    return "\n".join("| " + " | ".join(row) + " |" for row in (header, rule, *rows))
+
+
+def methods_table() -> str:
+    return _table(("method", "since", "feature", "access", "control lane"), [
+        (_code(item.wire), _code(item.since or "1.0"), _code(item.feature or "none"), _code(item.access.value),
+         "yes" if item.control_lane else "no")
+        for item in served_methods()
+    ])
+
+
+def errors_table() -> str:
+    return _table(("name", "code", "data.code", "meaning"), [
+        (_code(item.name.lower()), _code(item.code), _code(item.data_code) if item.data_code else "none", item.meaning)
+        for item in ErrorDescriptor
+    ], ("---", "---:", "---", "---"))
+
+
+def events_table() -> str:
+    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields"), [
+        (_code(item.value), _names(item.features), _code(item.access.value), item.destination,
+         "yes" if item.legacy_observers else "no",
+         "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none")
+        for item in EventDescriptor
+    ])
+
+
+def features_table() -> str:
+    missing = set(FeatureDescriptor) ^ FEATURE_EFFECTS.keys()
+    if missing:
+        raise RuntimeError(f"every feature needs exactly one FEATURE_EFFECTS line: {sorted(missing)}")
+    return _table(("feature", "requires", "implies", "effect"), [
+        (_code(item.value), _names(item.requires), _names(item.implies), FEATURE_EFFECTS[item])
+        for item in FeatureDescriptor
+    ])
+
+
+TABLES: dict[str, Callable[[], str]] = {
+    "methods": methods_table,
+    "errors": errors_table,
+    "events": events_table,
+    "features": features_table,
+}
+
+
+def render(document: str) -> str:
+    """Replace each generated block in ``document`` with the registry's table."""
+    for name, table in TABLES.items():
+        pattern = re.compile(rf"(<!-- generated:{name} -->\n).*?(\n<!-- /generated:{name} -->)", re.DOTALL)
+        document, count = pattern.subn(lambda match, table=table: match[1] + table() + match[2], document)
+        if count != 1:
+            raise RuntimeError(f"docs/serve-protocol.md needs exactly one generated:{name} block, found {count}")
+    return document
+
+
+def main(argv: list[str]) -> int:
+    current = DOC.read_text(encoding="utf-8")
+    generated = render(current)
+    if generated == current:
+        return 0
+    if "--write" in argv:
+        DOC.write_text(generated, encoding="utf-8")
+        return 0
+    print(f"{DOC} generated tables are stale; run `{WRITE_COMMAND}`", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

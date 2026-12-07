@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from ..core.session_execution import execution_owner_state
 from ..core.session_files import SessionError, child_directory
@@ -44,6 +44,9 @@ class ResourceDescriptor:
     access: Access
     handler: Callable[..., Awaitable[Any]]
     extends_legacy: bool
+    # resource methods use the default version and feature errors and never run on the control lane
+    unavailable: ClassVar[None] = None
+    control_lane: ClassVar[bool] = False
 
 
 def _close_handler_errors(handler: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:

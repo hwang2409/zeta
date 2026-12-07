@@ -36,6 +36,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.main_only import main_only
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from zeta.accounts.availability import AccountDisplay
@@ -1124,9 +1125,7 @@ OPENER_CASES = [
         phase,
         burst,
         id=f"{opener.id}-{phase}-{burst}",
-        marks=pytest.mark.skip(
-            reason="ZETA-133: reader not registered while startup is held; quarantined until root fix"
-        )
+        marks=main_only("ZETA-133: reader not registered while startup is held; quarantined until root fix")
         if phase == "startup"
         else (),
     )
