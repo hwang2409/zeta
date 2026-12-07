@@ -165,6 +165,11 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         publish: Callable[[str, ToolCall], None],
         owner: ChildRunTransitionOwner,
     ) -> ApprovalDecision | None:
+        from ...acp.session import offered_option_id
+
+        if self.root.default is ApprovalDecision.ALLOW and offered_option_id(operation["options"], "allow_once"):
+            # Allowed by the session mode exactly like zeta's own tools: no prompt, no approval record.
+            return ApprovalDecision.ALLOW
         identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
         request_id = uuid.uuid4().hex
         request = ApprovalRequest(

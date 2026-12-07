@@ -349,10 +349,10 @@ class ACPSession:
         if signal.is_set() or not self._live_prompt(session_id):
             return cancelled
         kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(decision)
-        candidates = [option.option_id for option in options if option.kind == kind]
-        if len(candidates) != 1 or not candidates[0] or sum(o.option_id == candidates[0] for o in options) != 1:
+        option_id = offered_option_id(operation["options"], kind)
+        if option_id is None:
             return cancelled
-        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=candidates[0]))
+        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=option_id))
 
     async def _settle_permissions(self) -> None:
         pending = tuple(self._permission_work.items())
@@ -384,6 +384,14 @@ class ACPSession:
             finally:
                 process.close_pipes()
             await await_joined_offload(clear_external_record, self.directory)
+
+
+def offered_option_id(options: list[dict[str, object]], kind: str | None) -> str | None:
+    """Return the one unambiguous offered option ID of ``kind``; never infer another scope."""
+    candidates = [option["optionId"] for option in options if option["kind"] == kind]
+    if len(candidates) != 1 or not candidates[0] or sum(o["optionId"] == candidates[0] for o in options) != 1:
+        return None
+    return cast(str, candidates[0])
 
 
 def _safe_text(text: str) -> str:
