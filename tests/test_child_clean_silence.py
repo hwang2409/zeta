@@ -180,7 +180,7 @@ class _GrandchildBackend(CompletionBackend):
         report = {"status": "done", "summary": "done"}
         if self.rich_report:
             report.update(
-                # CJK escapes to 6 wire chars each: one digest exceeds 512 tokens.
+                # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
                 summary="界" * 256, verdict="pass", head_sha="a" * 40
             )
         blocks = [

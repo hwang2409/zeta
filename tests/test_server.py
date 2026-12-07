@@ -13112,7 +13112,7 @@ async def test_low_capacity_notice_wire_path(tmp_path: Path) -> None:
                     "child_session_path": "p" * 200,
                     "description": "d" * 120,
                     "status": "completed",
-                    # CJK escapes to 6 wire chars each: one digest exceeds 512 tokens.
+                    # the estimator counts each non-ASCII char as its 6-char escape, so this digest exceeds the 512-token notification budget.
                     "text": "界" * 256,
                     "report": {
                         "status": "done",
