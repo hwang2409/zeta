@@ -162,6 +162,8 @@ class ZetaServer:
         self.instance_id = secrets.token_hex(16)
         self._tcp_discovery: TcpDiscovery | None = None
         self.hello_timeout = 10.0
+        # a client that finished hello but never attached is a leaked tab or reconnect bug once idle this long
+        self.unattached_idle_timeout = 300.0
         self._connection_warnings: dict[str, tuple[float, int]] = {}
         self.approval_reconnect_grace = approval_reconnect_grace
         # deadlines for a controller connection lost mid-request (tests override).
@@ -633,6 +635,11 @@ class ZetaServer:
             return
         try:
             registry.register(client)
+        except ProtocolError as exc:
+            self._warn_connection("refusing serve connection: %s", exc)
+            request_id = None if hello is None else hello["id"]
+            await client.refuse(ProtocolError(exc.descriptor, exc.message, request_id=request_id))
+            return
         except RuntimeError as exc:
             self._warn_connection("refusing serve connection: %s", exc)
             writer.close()
@@ -671,6 +678,8 @@ class _Client:
         self.logins = login.Logins(server.home, account_operations=server.account_operations)
         self._mcp_auth_connection = MCPAuthConnection()
         self.handshaken = False
+        # sticky: a claimed session, legacy role, or subscription exempts it from the unattached idle deadline
+        self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
         self.protocol_version = "1.0"
@@ -748,12 +757,23 @@ class _Client:
                     return request
                 await self._write(self.codec.error_response(request.request_id, request.descriptor, request.message, request.data))
                 continue
-            if self.handshaken:
-                line = await self._read_frame()
-            elif (line := await self.read_first_frame(self.server.hello_timeout)) is None:
-                self._transport_failed = True
-                return None
+            if self.handshaken and not self._attached:
+                self._attached = self._claims_attachment()
+            if not self.handshaken:
+                line = await self.read_frame_before(self.server.hello_timeout, "hello")
+            elif self._attached:
+                line = await self._read_frame() or b""
+            else:
+                line = await self.read_frame_before(self.server.unattached_idle_timeout, "unattached idle")
             if self.connections.frozen:
+                return None
+            if line is None:
+                if self.handshaken:
+                    await self._write(self.codec.error_response(
+                        None, ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT, "unattached connection idle deadline expired"
+                    ))
+                else:
+                    self._transport_failed = True
                 return None
             if not line:
                 self._release_dead_connection()
@@ -1004,13 +1024,13 @@ class _Client:
                 return line
             self._read_buffer.extend(chunk)
 
-    async def read_first_frame(self, timeout: float) -> bytes | None:
-        """Read a frame before the hello deadline: b"" at EOF, None when the deadline expires."""
+    async def read_frame_before(self, timeout: float, deadline: str) -> bytes | None:
+        """Read a frame before ``deadline`` expires: b"" at EOF, None when it expires."""
         try:
             async with asyncio.timeout(timeout):
                 line = await self._read_frame() or b""
         except TimeoutError:
-            self.server._warn_connection("closing serve connection: hello deadline expired")
+            self.server._warn_connection(f"closing serve connection: {deadline} deadline expired")
             return None
         if line:
             self._last_frame_at = time.monotonic()
@@ -1020,11 +1040,20 @@ class _Client:
         """Close a connection that never entered the registry, sending ``error`` first when given."""
         with contextlib.suppress(OSError):
             if error is not None:
-                await self._write_physical(self.codec.error_response(None, error.descriptor, error.message))
+                await self._write_physical(self.codec.error_response(error.request_id, error.descriptor, error.message))
         self._cancel_pending_read()
         self.writer.close()
         with contextlib.suppress(OSError):
             await self.writer.wait_closed()
+
+    def _claims_attachment(self) -> bool:
+        """A legacy hello role binds the server's one session; a multi-mode client claims a session or subscription."""
+        controllers = self.server.controllers
+        return (
+            controllers.controller_mode != "multi"
+            or controllers.holds_session(self)
+            or self.connections.replay.scope_for(self) is not None
+        )
 
     def _ensure_chunk_read(self) -> asyncio.Task[bytes]:
         """One pending socket read, shared by the run loop and read-ahead so a

@@ -1293,6 +1293,12 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32014,"message":"the requested session is controlled by another client; the connection stays open","data":{"code":"session_controlled","session_id":"s1","holder":{"client_version":"1.4","connected_for_ms":12000}}}}\n',
     ),
     (
+        ErrorDescriptor.UNATTACHED_IDLE_TIMEOUT,
+        "unattached connection idle deadline expired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"unattached connection idle deadline expired","data":{"code":"unattached_idle_timeout"}}}\n',
+    ),
+    (
         ErrorDescriptor.STALE_EVENT_SEQUENCE,
         "replay continuity was invalidated",
         None,

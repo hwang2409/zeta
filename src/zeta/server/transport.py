@@ -236,7 +236,7 @@ class TcpDiscovery:
             self._handshakes.pop(client, None)
 
     async def _authenticate(self, client: _Client, timeout: float) -> dict[str, Any] | None:
-        line = await client.read_first_frame(timeout)
+        line = await client.read_frame_before(timeout, "hello")
         if not line or client.writer.is_closing():  # closing: evicted or stopped after the read finished
             await client.refuse(None)
             return None
