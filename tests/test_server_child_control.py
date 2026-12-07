@@ -56,6 +56,20 @@ class _GatedChild:
             yield event
 
 
+class _AnsweredBackend(FakeBackend):
+    def __init__(self, turns):
+        super().__init__(turns)
+        self.answered = asyncio.Event()
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        try:
+            async for event in FakeBackend.complete.__wrapped__(self, messages, tool_schemas):
+                yield event
+        finally:  # the consumer closes the stream after MESSAGE_END
+            self.answered.set()
+
+
 @asynccontextmanager
 async def _session(tmp_path, backend):
     server = replay_server(tmp_path, "unix", lambda *_args: (backend, "offline"))
@@ -859,7 +873,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
             'agy': {'command': sys.executable, 'args': [str(fixture), scenario]},
         }}))
     config('fixture-cycle')
-    fake = FakeBackend([])
+    fake = _AnsweredBackend([ScriptedTurn([TextContent('noted')])])
     async with _session(tmp_path, fake) as (server, client, sid):
         scope = {'session_id': sid}
         loop = server.controllers.attached().runtime.loop
@@ -915,6 +929,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                 units = len(app._viewed_transcript().units)
                 assert [x['method'] for x in frames] == ['initialize', 'session/load', *['session/set_config_option'] * 2]
                 assert [x['params']['value'] for x in frames[2:]] == list(NEON_CHOICES[args['model']])
+                assert records == 1 and not fake.calls, "resume must not wake the parent model"
                 if attempt == 2:
                     await client.request(4, 'session_history_and_subscribe', scope)
                     result = await client.request(5, 'child_run_cancel', {**scope, 'run_id': run_id})
@@ -932,9 +947,15 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                         StreamEventType.AGENT_NOTIFICATION, data=completion,
                     )))
                     assert rendered.getvalue().count(args['model']) == 1
+                    # the canceled child's completion is a durable notification: it wakes the parent once
+                    await await_or_fail(fake.answered.wait(), what="completion wake reaches the model")
+                    if (turn := app._active_task) is not None:
+                        await await_or_fail(turn, what="parent wake turn ends")
+                    (messages, _), = fake.calls
+                    assert any(completion['text'] in block.text for message in messages
+                               for block in message.content if isinstance(block, TextContent))
                 if attempt < 2:
                     assert log.read_bytes() == source
-                assert records == 1 and not fake.calls
                 assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1
             finally:
                 await close_owned_app(app)
