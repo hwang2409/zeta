@@ -530,14 +530,7 @@ async def test_status_counts_compaction_usage(tmp_path: Path) -> None:
         retained_tail=1,
         token_counter=_compaction_token_count,
     )
-    # no tools: the budget is sized for messages only, tool schemas would take 40 of it
-    loop = AgentLoop(
-        backend,
-        store,
-        context_assembler=assembler,
-        skill_catalog=SkillCatalog.empty(),
-        tool_schemas=[],
-    )
+    loop = AgentLoop(backend, store, context_assembler=assembler, skill_catalog=SkillCatalog.empty())
     app = TUIApp(loop, provider="claude", model="claude-sonnet-4-6")
 
     await app._consume_turn("first")
