@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import select
 import signal
 import time
 from dataclasses import replace
@@ -348,12 +349,8 @@ class _BackgroundTaskOwner:
             try:
                 await self.registry._terminate_owned([process])
             finally:
-                if process.returncode is not None and not self._output_done.is_set():
-                    try:
-                        async with asyncio.timeout(self.registry.term_grace):
-                            await self._output_done.wait()
-                    except TimeoutError:
-                        self.finish_close_output_drain()
+                if process.returncode is not None:
+                    await self.drain_output(self.registry.term_grace)
         # test-contract: durability kill returns the committed terminal outcome
         await self.wait()
         killed = (
@@ -376,14 +373,35 @@ class _BackgroundTaskOwner:
         )
         return process
 
-    def finish_close_output_drain(self) -> None:
+    async def drain_output(self, timeout: float) -> None:
+        """After the reap, wait for output EOF; cut off only output an outside process still holds."""
+        for wait in (timeout, self.registry.term_grace):
+            try:
+                async with asyncio.timeout(wait):
+                    await self._output_done.wait()
+                return
+            except TimeoutError:
+                if self._output_held():
+                    break
         self._finish_output_drain.set()
-        if not self._output_done.is_set():
+        if not self._output_done.is_set() and self._output_held():
             _set_terminal_note(self.record, OUTPUT_CUTOFF_NOTE, _NOTE_PRIORITY_ARCHIVE)
-        stream = self.process.stdout if self.process is not None else None
-        transport = getattr(stream, "_transport", None)
-        if transport is not None:
+        if (transport := self._output_transport()) is not None:
             transport.close()
+
+    def _output_transport(self) -> asyncio.ReadTransport | None:
+        stream = self.process.stdout if self.process is not None else None
+        return getattr(stream, "_transport", None)
+
+    def _output_held(self) -> bool:
+        """True while a live process still holds the write end of the output pipe."""
+        transport = self._output_transport()
+        if transport is None or transport.is_closing():
+            return False  # the reader already saw EOF
+        poller = select.poll()
+        poller.register(transport.get_extra_info("pipe"), select.POLLIN)
+        # macOS and Linux report POLLHUP once every write end is closed, even with data queued.
+        return not any(events & select.POLLHUP for _, events in poller.poll(0))
 
     async def wait_until_durable(self) -> None:
         # test-contract: durability close waits for the terminal commit

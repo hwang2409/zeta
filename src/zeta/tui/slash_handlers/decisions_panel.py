@@ -182,6 +182,8 @@ class DecisionsMixin:
         self._decisions_panel_control = OverlayControl()
         self._decisions_panel_open = False
         self._decisions_count = 0
+        self._decisions_elsewhere_count = 0
+        self._decisions_fyi_count = 0
         self._decisions_staged_count = 0
         self._decisions_error: str | None = None
         self._decisions_scan_task: asyncio.Task[None] | None = None
@@ -202,6 +204,14 @@ class DecisionsMixin:
     @property
     def decisions_count(self) -> int:
         return self._decisions_count
+
+    @property
+    def decisions_elsewhere_count(self) -> int:
+        return self._decisions_elsewhere_count
+
+    @property
+    def decisions_fyi_count(self) -> int:
+        return self._decisions_fyi_count
 
     @property
     def decisions_error(self) -> str | None:
@@ -348,6 +358,8 @@ class DecisionsMixin:
             (item.session_id, item.record.id) for item in items
             if not isinstance(item.record, Broken) and not item.is_fyi
         }
+        elsewhere = {(item.session_id, item.record.id) for item in items if item.other_project}
+        here = action_items - elsewhere
         staged = await asyncio.to_thread(
             lambda: {
                 item_id: reply
@@ -356,12 +368,24 @@ class DecisionsMixin:
                 if (owner, item_id) in action_items
             }
         )
-        changed = (len(action_items), len(staged)) != (
+        counts = (
+            len(here),
+            len(elsewhere),
+            sum(item.is_fyi for item in items),
+            sum(item_id in staged for _, item_id in here),
+        )
+        changed = counts != (
             self._decisions_count,
+            self._decisions_elsewhere_count,
+            self._decisions_fyi_count,
             self._decisions_staged_count,
         ) or self._decisions_error is not None
-        self._decisions_count = len(action_items)
-        self._decisions_staged_count = len(staged)
+        (
+            self._decisions_count,
+            self._decisions_elsewhere_count,
+            self._decisions_fyi_count,
+            self._decisions_staged_count,
+        ) = counts
         self._decisions_error = None
         if self._decisions_panel_open:
             self._decisions_panel.set_items(items, staged)

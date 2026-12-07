@@ -249,6 +249,27 @@ async def test_repeated_eviction_keeps_original_pin_seq(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_truncation_note_seq_is_recallable(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "old request"))
+        output = "head" + "x" * 4000 + "tail"
+        for message in tool_pair("bash", "call-large", output):
+            store.append_message(message)
+        context = await ContextAssembler(
+            store, token_budget=240, retained_tail=8
+        ).assemble_context()
+        note = context.messages[-1].tool_result.content
+        match = re.search(r"full output: recall_history seq_start=(\d+), seq_end=\1\]$", note)
+        assert match, note
+        seq = int(match.group(1))
+        recalled = recall_history(store, seq_start=seq, seq_end=seq, max_chars=10_000)
+        assert "head" + "x" * 4000 + "tail" in recalled, recalled
+    finally:
+        store.close()
+
+
 def test_view_seq_is_authoritative_over_metadata_source_seq() -> None:
     message = Message(
         MessageRole.ASSISTANT,
@@ -883,6 +904,38 @@ def test_provider_payload_unchanged_by_accounting_fix() -> None:
     )["messages"] == anthropic_before
     assert build_responses_payload(messages, [], model="gpt-test")["input"] == codex_before
     assert build_ollama_messages(messages) == ollama_before
+
+
+def test_message_estimate_matches_its_wire_size() -> None:
+    summary, encrypted, note = "s" * 2000, "e" * 4000, "n" * 3000
+    call = ToolCall("call-1", "bash", {"command": "ls", "note": note})
+    content = [ThinkingContent(summary, encrypted), ToolUseContent(call)]
+    codex_items = build_responses_payload(
+        [Message(MessageRole.ASSISTANT, content)], [], model="gpt-test"
+    )["input"]
+    message = Message(
+        MessageRole.ASSISTANT,
+        content,
+        metadata={
+            "codex_output_items": codex_items,
+            "provider_usage": {"input_tokens": 1, "note": note},
+            "notifications": [{"text": note}],
+        },
+    )
+    codex_wire = build_responses_payload([message], [], model="gpt-test")["input"]
+    anthropic_wire = build_messages_payload(
+        [Message(MessageRole.USER, [TextContent("go")]), message],
+        [],
+        model="claude-test",
+        max_tokens=2048,
+        thinking_budget=1024,
+    )["messages"][1]
+    for wire in (codex_wire, anthropic_wire):
+        wire_tokens = len(json.dumps(wire, separators=(",", ":"))) / 4
+        assert abs(message_token_count(message) / wire_tokens - 1) < 0.05, (
+            message_token_count(message),
+            wire_tokens,
+        )
 
 
 def rendered_text(messages: list[Message]) -> str:
@@ -1830,7 +1883,7 @@ def _full_recount_truncation_reference(
                 excerpt += "\n…\n" + content[len(content) - tail_size :]
             marker = (
                 f"[output truncated for context: showed {shown} of {len(content)} "
-                f"chars; full output is in the session log at seq {seq}]"
+                f"chars; full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             excerpt = f"{excerpt}\n{marker}" if excerpt else marker
             original = result[index].tool_result
@@ -1856,7 +1909,7 @@ def _full_recount_truncation_reference(
         if best is None:
             marker = (
                 f"[output truncated for context: showed 0 of {len(content)} chars; "
-                f"full output is in the session log at seq {seq}]"
+                f"full output: recall_history seq_start={seq}, seq_end={seq}]"
             )
             original = result[index].tool_result
             assert original is not None
@@ -3177,13 +3230,12 @@ def test_evict_replaces_edit_write_arguments_with_call_receipts(tmp_path: Path) 
     evicted = evict_messages(records, fixed_tokens=0, target_tokens=1)
 
     calls = {call.id: call for call in _tool_calls_for_test(evicted.messages)}
-    for call_id in ("write-1", "edit-1"):
+    for call_id in ("write-1", "edit-1", "write-failed"):
         assert calls[call_id].arguments["eviction_receipt"]["source_seq"] in {
             1,
             3,
             5,
         }
-    assert calls["write-failed"].arguments["content"] == "failed payload stays"
     results = {
         result.tool_call_id: result.content
         for message in evicted.messages
@@ -3814,7 +3866,7 @@ async def test_eviction_validates_replay_view_before_persisting(tmp_path: Path) 
     store = ConversationStore(sessions, session_id="metadata-budget")
     for index in range(12):
         store.append_message(with_message_origin(text(MessageRole.USER, f"u{index}"), MessageOrigin.USER))
-    call, result = tool_pair("read", "read-1", "x" * 700)
+    call, result = tool_pair("read", "read-1", "x" * 1400)
     store.append_message(call)
     store.append_message(result)
     store.append_message(text(MessageRole.ASSISTANT, "Read result consumed."))

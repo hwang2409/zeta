@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pty
+import queue
 import select
 import selectors
 import shlex
@@ -14,6 +15,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from contextlib import asynccontextmanager, contextmanager
 from multiprocessing import Process
 from multiprocessing.connection import Connection
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import TypeVar
 
@@ -297,6 +300,48 @@ def join_spawned(
             f"stopped with exit code {exitcode} (its stderr is in the captured output)"
         )
     return process.exitcode
+
+
+def wait_ready(
+    source: Connection | Queue | Event,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+) -> object:
+    """Wait for a spawned child's ready signal; on timeout, fail with the phase.
+
+    A Queue item is returned. A Connection is only polled: the caller receives.
+    """
+    if isinstance(source, Queue):
+        try:
+            return source.get(timeout=timeout)
+        except queue.Empty:
+            ready = False
+    elif isinstance(source, Connection):
+        ready = source.poll(timeout)
+    else:
+        ready = source.wait(timeout)
+    if not ready:
+        raise AssertionError(f"{what}: spawned child not ready after {timeout}s")
+    return None
+
+
+async def readline_ready(
+    stream: asyncio.StreamReader,
+    *,
+    what: str,
+    timeout: float = SPAWN_DEADLINE_SECONDS,
+) -> bytes:
+    """Read a subprocess's ready line; on timeout, fail with the phase.
+
+    On EOF it returns b"" and does not fail; callers assert on the content.
+    """
+    try:
+        return await asyncio.wait_for(stream.readline(), timeout)
+    except TimeoutError:
+        raise AssertionError(
+            f"{what}: subprocess wrote no line within {timeout}s"
+        ) from None
 
 
 def _close_owned_process(process: Process) -> None:

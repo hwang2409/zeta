@@ -41,6 +41,7 @@ from ...core.store import (
     UserTurnMessageAfter,
 )
 from ...protocol.types import MessageOrigin
+from ..event_contract import LIVE_NOTIFICATION_KINDS, NOTIFICATION_WIRE_EVENTS
 from ..protocol import EventDescriptor
 
 logger = logging.getLogger(__name__)
@@ -156,16 +157,13 @@ def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
     return "durable" if "notification_id" in _data(fields) else "display"
 
 
-_NOTIFICATION_EVENTS = (
-    EventDescriptor.SUB_AGENT_RECEIPT,
-    EventDescriptor.CHILD_IDLE,
-    EventDescriptor.CHILD_RECOVERED,
-    EventDescriptor.CHILD_SUSPENDED,
-    EventDescriptor.TASK_EXIT_NOTIFICATION,
-    EventDescriptor.PROJECT_INBOX_NOTIFICATION,
-    EventDescriptor.CHILD_QUESTION,
-    EventDescriptor.CHILD_QUESTION_WITHDRAWN,
-)
+# every notification kind serve publishes is routed from the one kind table, so a
+# new kind cannot reach a replay stream unrouted (that ends the session's streams):
+# a stored kind's row carries its frame, a live-only kind has no row
+_NOTIFICATION_EVENTS = tuple(dict.fromkeys(
+    event for kind, event in NOTIFICATION_WIRE_EVENTS.items() if kind not in LIVE_NOTIFICATION_KINDS
+))
+_LIVE_NOTIFICATION_EVENTS = tuple(NOTIFICATION_WIRE_EVENTS[kind] for kind in sorted(LIVE_NOTIFICATION_KINDS))
 _VARIANTS: dict[EventDescriptor, Classifier] = {
     EventDescriptor.TURN_START: lambda fields, facts, owner: "durable" if facts.seq is not None else "",
     EventDescriptor.USER_MESSAGE: _user_message,
@@ -180,8 +178,6 @@ NOT_PUBLISHED = frozenset(
     {
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
-        EventDescriptor.CHILD_HOLD,
-        EventDescriptor.PROJECT_INBOX_HEALTH,
         EventDescriptor.SERVER_CLOSING,
     }
 )
@@ -215,7 +211,7 @@ _LIVE_KINDS = (
 )
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
-    **{(event, ""): LIVE for event in _LIVE_KINDS},
+    **{(event, ""): LIVE for event in (*_LIVE_KINDS, *_LIVE_NOTIFICATION_EVENTS)},
     (EventDescriptor.TURN_START, ""): LIVE,
     (EventDescriptor.TURN_START, "durable"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
