@@ -704,6 +704,7 @@ def test_tui_resume_renders_receipt_for_corrupt_stored_image(tmp_path: Path) -> 
     )
     app._print_unit = printed.append
     app._print_system = printed.append
+    app._print_user = printed.append
 
     list(
         app._render_history_entries(
