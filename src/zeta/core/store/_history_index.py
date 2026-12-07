@@ -1273,7 +1273,7 @@ class HistoryPageStoreMixin:
         only the missed suffix, and only when the resident rows are exactly the
         transcript the facts describe.
         """
-        if self._read_only:
+        if self._read_only or self._history_index.available:
             return
         try:
             asyncio.get_running_loop()
