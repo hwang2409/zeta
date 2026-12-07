@@ -246,6 +246,20 @@ class ReconciliationState:
         return int(self._value["transcript_tokens"])
 
     @property
+    def covered_tokens(self) -> int:
+        """Return the highest token position a completed or retry-scheduled range reaches."""
+        return max(
+            (
+                self.transcript_tokens,
+                *(
+                    int(item.get("end_tokens", 0))
+                    for name in ("pending_failures", "completed_ranges")
+                    for item in self._value[name]
+                ),
+            )
+        )
+
+    @property
     def early_trigger_seq(self) -> int:
         """Highest completed assistant turn consumed by the early trigger."""
         return int(self._value["early_trigger_seq"])
@@ -739,14 +753,25 @@ class ReconciliationState:
 
     def _complete_unit(self, item: Mapping[str, Any]) -> None:
         start, end = int(item["seq_start"]), int(item["seq_end"])
-        completed = self._value["completed_ranges"]
-        # an explicit retry of a terminal receipt can complete a unit already held here.
-        if end <= self.seq or any(
-            int(value["seq_start"]) <= start and end <= int(value["seq_end"])
-            for value in completed
-        ):
+        if end <= self.seq:
             return
-        completed.append(dict(item))
+        # merge with every overlapping or adjacent range: one record per gap bounds the ledger.
+        touching: list[Mapping[str, Any]] = []
+        kept: list[Mapping[str, Any]] = []
+        for value in self._value["completed_ranges"]:
+            left, right = int(value["seq_start"]), int(value["seq_end"])
+            (kept if right + 1 < start or end + 1 < left else touching).append(value)
+        group = [*touching, item]
+        last = max(group, key=lambda value: int(value["seq_end"]))
+        kept.append(
+            {
+                "seq_start": min(int(value["seq_start"]) for value in group),
+                "seq_end": int(last["seq_end"]),
+                "end_offset": int(last.get("end_offset", 0)),
+                "end_tokens": int(last.get("end_tokens", 0)),
+            }
+        )
+        self._value["completed_ranges"] = kept
         self._collapse_ranges()
 
     def _collapse_ranges(self) -> None:
