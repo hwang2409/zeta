@@ -157,6 +157,15 @@ def _coarse_receipt_unit(
         return _ReceiptUnit((records[index],), "user"), index + 1
     if message.metadata.get("eviction_range"):
         return _ReceiptUnit((records[index],), "range"), index + 1
+    # A short assistant text never gets a smaller per-item receipt; fold it raw
+    # like a user message so it cannot accumulate across evictions.
+    if (
+        message.role is MessageRole.ASSISTANT
+        and message.tool_result is None
+        and not message.metadata.get("context_evicted")
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
+    ):
+        return _ReceiptUnit((records[index],), "assistant"), index + 1
     return _receipt_unit(records, index, allows)
 
 
