@@ -10353,7 +10353,7 @@ async def test_startup_replay_shows_root_notices_after_replay(tmp_path: Path) ->
 
         rendered = output.getvalue()
         assert "login expired" in rendered
-        assert "delivered to worker: check the retry" in rendered
+        assert "delivered to child :1: check the retry" in rendered
         assert "verifier is waiting for review" in rendered
 
 
