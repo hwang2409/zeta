@@ -25,7 +25,7 @@ MAC = "pytest (macos-latest)"
 PY312 = "pytest (ubuntu-latest)"  # main only, not required
 
 FAKE_GH = """\
-import fcntl, fnmatch, json, os, sys, time
+import fcntl, fnmatch, json, os, re, sys, time
 scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
 args = sys.argv[1:]
 if args[:2] == ["api", "--include"]:
@@ -61,6 +61,11 @@ with open(scenario_path + ".lock", "a") as lock:
     number = key.removeprefix("GET pulls/")
     if number.isdigit() and "merged " + number in counts and isinstance(reply.get("body"), dict):
         reply = {**reply, "body": {**reply["body"], "merged": True, "merge_commit_sha": counts["merged " + number]}}
+    # like github, an event= query lists only the runs of that event
+    event = re.search(r"[?&]event=([a-z_]+)", key)
+    if event and isinstance(reply.get("body"), dict) and "workflow_runs" in reply["body"]:
+        kept = [run for run in reply["body"]["workflow_runs"] if run.get("event", "push") == event[1]]
+        reply = {**reply, "body": {**reply["body"], "workflow_runs": kept}}
     json.dump(counts, open(counts_path, "w"))
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
@@ -1272,9 +1277,14 @@ def test_own_result_applies_its_rules_in_order(case: str, runs: list, landed_age
     assert load_gate_module().own_result(runs, landed_age) == expected
 
 
-def listed(workflow: str, run: int, status: str, conclusion: str | None, age: float = 0) -> dict:
-    created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
-    return {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "created_at": created}
+def listed(workflow: str, run: int, status: str, conclusion: str | None, age: float = 0, event: str = "push",
+           created_age: float | None = None) -> dict:
+    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago)."""
+    def stamp(seconds: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds))
+
+    return {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
+            "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
 
 
 STARTUP = [listed("CI", 601, "completed", "startup_failure"), listed("CI py3.12", 602, "completed", "startup_failure")]
@@ -1294,6 +1304,12 @@ MAC_ONLY = runs_reply((MAC, "completed", "success"))
     ("own red run with jobs stays red", runs_reply(("ruff", "completed", "failure"), (MAC, "completed", "success"),
                                                    (PY312, "completed", "success")),
      [listed("CI", 601, "completed", "failure")], [GREEN, GREEN], 6, None),
+    # a check present on c1 is its own result: a later green never replaces it, and a dispatched run is own
+    ("own red from a dispatched run is never covered", runs_reply(
+        ("ruff", "completed", "failure"), (MAC, "completed", "success"), (PY312, "completed", "success")),
+     [*STARTUP, listed("CI", 601, "completed", "failure", event="workflow_dispatch")], [GREEN, GREEN], 6, None),
+    ("re-queued attempt with no jobs under 20 min since its start waits", MAC_ONLY,
+     [listed("CI", 601, "queued", None, 60, created_age=105 * 60), STARTUP[1]], [GREEN, GREEN], 5, None),
 ])
 def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate: Harness, case: str, own_checks: dict, own_runs: list, later: list, code: int, covered_by: int | None,

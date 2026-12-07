@@ -527,8 +527,8 @@ def later_main(gate: Gate, sha: str) -> list[str]:
 
 def first_result(gate: Gate, sha: str, runs: dict[str, dict], verdict) -> tuple[str, dict[str, dict], str]:
     """The first of sha and its later first-parent main commits, nearest first, that verdict(commit, its check runs)
-    gives a result for (not None): that commit, its check runs, and the result; (sha, {}, "wait") when none has."""
-    gate.fetch()
+    gives a result for (not None): that commit, its check runs, and the result; (sha, {}, "wait") when none has.
+    The caller fetches origin/main first, once per poll."""
     candidates = itertools.chain([(sha, runs)], ((later, gate.check_runs(later)) for later in later_main(gate, sha)))
     for commit, commit_runs in candidates:
         result = verdict(commit, commit_runs)
@@ -578,12 +578,17 @@ def workflow_of(check: str) -> str:
     return MAIN_PY312_WORKFLOW if check == MAIN_PY312_CHECK else MAIN_WORKFLOW
 
 
-def own_workflow_result(gate: Gate, sha: str, workflow: str) -> str:
-    """own_result for workflow's push runs on sha; "wait" when github cannot list them (never cover from unknown)."""
-    status, body = gate.api(f"actions/runs?head_sha={sha}&event=push&per_page=100")
+def listed_runs(gate: Gate, sha: str) -> list[dict] | None:
+    """Every workflow run on sha, of any event (a dispatched run is sha's own result too); None when unreadable."""
+    status, body = gate.api(f"actions/runs?head_sha={sha}&per_page=100")
     listed = body.get("workflow_runs") if status == 200 and isinstance(body, dict) else None
+    return listed if isinstance(listed, list) else None
+
+
+def own_workflow_result(gate: Gate, sha: str, workflow: str, listed: list[dict] | None) -> str:
+    """own_result for workflow's runs in listed; "wait" when github cannot list them (never cover from unknown)."""
     code, landed = gate.git("log", "-1", "--format=%ct", sha)
-    if not isinstance(listed, list) or code:
+    if listed is None or code:
         return "wait"
     runs = []
     for run in listed:
@@ -593,26 +598,28 @@ def own_workflow_result(gate: Gate, sha: str, workflow: str) -> str:
         if run.get("conclusion") != "startup_failure":
             status, body = gate.api(f"actions/runs/{run.get('id')}/jobs?per_page=1")
             jobs = body.get("total_count") if status == 200 and isinstance(body, dict) else None
+        # run_started_at is the current attempt: a re-run or re-queue gets its own 20 min to start jobs
         runs.append({"status": run.get("status"), "conclusion": run.get("conclusion"), "jobs": jobs,
-                     "age": seconds_since(str(run.get("created_at")))})
+                     "age": seconds_since(str(run.get("run_started_at")))})
     return own_result(runs, time.time() - int(landed))
 
 
 def checks_cover(gate: Gate, sha: str, runs: dict[str, dict], names: list[str]) -> dict[str, str]:
-    """For each workflow with a check missing on sha and no own result there, copy its checks from the nearest
-    later main commit where they are all green into runs; return {workflow: that commit}."""
+    """For each workflow with a check missing on sha and no own result there, copy its missing checks from the
+    nearest later main commit where all its checks are green into runs; return {workflow: that commit}. A check
+    present on sha is sha's own result and is never replaced."""
+    missing = [name for name in names if name not in runs]
+    listed = listed_runs(gate, sha) if missing else None
     covered = {}
-    for workflow in dict.fromkeys(workflow_of(name) for name in names if name not in runs):
+    for workflow in dict.fromkeys(map(workflow_of, missing)):
+        if own_workflow_result(gate, sha, workflow, listed) != "none":
+            continue
         checks = [name for name in names if workflow_of(name) == workflow]
-
-        def verdict(commit: str, commit_runs: dict[str, dict], workflow=workflow, checks=checks) -> str | None:
-            if commit == sha:
-                return None if own_workflow_result(gate, sha, workflow) == "none" else "own"
-            return "green" if all(outcome(commit_runs.get(name)) == "success" for name in checks) else None
-
-        commit, commit_runs, result = first_result(gate, sha, runs, verdict)
+        commit, commit_runs, result = first_result(gate, sha, runs, lambda commit, commit_runs, checks=checks: (
+            "green" if commit != sha and all(outcome(commit_runs.get(name)) == "success" for name in checks) else None
+        ))
         if result == "green":
-            runs.update({name: commit_runs[name] for name in checks})
+            runs.update({name: commit_runs[name] for name in checks if name not in runs})
             covered[workflow] = commit
     return covered
 
@@ -1038,6 +1045,7 @@ def macos_wait(gate: Gate, sha: str, receipt: dict, mac_sha: str, mac: dict | No
 
 def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | None:
     """Write and return green or red once main's checks on sha finish; None while any is pending."""
+    gate.fetch()
     runs = gate.check_runs(sha)
     covered = checks_cover(gate, sha, runs, [name for name in names if name != MACOS_CHECK])
     mac_sha, runs[MACOS_CHECK], verdict = macos_result(gate, sha, runs, "macos_rerun" in receipt)
