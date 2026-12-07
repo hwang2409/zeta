@@ -410,6 +410,9 @@ class PagedTranscriptHistory:
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
         cursor, reread = edge
+        if cursor is None and not reread and self._segments:
+            # The edge ended after the caller saw it open; a None cursor reads the far end.
+            return TUIHistoryPage(())
         key = (
             self.generation,
             self.endpoint_id,

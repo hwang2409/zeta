@@ -100,7 +100,12 @@ class RemoteViewState:
         elif event.type is StreamEventType.MESSAGE_END:
             # live text arrives as deltas; the server can send a live assistant_message after the
             # next message's deltas, so only history rows are rendered from the message itself.
-            if event.data.get("remote_history") and event.message is not None:
+            # a live one still shows its truncation note.
+            if not event.data.get("remote_history"):
+                rendered = self.presenter.render_event(event)
+                if rendered is not None:
+                    self.presenter.print_unit(rendered)
+            elif event.message is not None:
                 render_replayed_message(
                     event.message, presenter=self.presenter,
                     print_user=lambda message: self.presenter.print_user(

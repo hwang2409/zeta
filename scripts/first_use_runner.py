@@ -1547,6 +1547,8 @@ _TUI_CAPTURES = {
 _AGY_MODEL = "gemini-4-neon-high"
 _AGY_PRESET = "agy-first-use"
 _AGY_STEP = "turn 1: thinking"
+# A vendor operation replaces the thinking step, the same shape as a native tool step.
+_AGY_TOOL_STEP = "turn 1: tool: external_operation "
 _AGY_PROGRESS = "last progress <age> ago"  # ZETA-95 progress age line; the age itself varies
 _AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
 _AGY_CANCEL_RESULT = "tool execution canceled"  # the cancel winner's lifecycle final_result on serve rows
@@ -1636,10 +1638,10 @@ def _require_agy_row(obs: Observation, run_id: str, state: str, child: _AgyChild
         if "terminal_error" in row or not (finished_at is None if state == "running" else finished):
             raise RunnerError("invalid terminal fields")
         if state == "running":
-            if "final_result" in row or step not in ("starting", _AGY_STEP):
+            if "final_result" in row or not (step == "starting" or _agy_step(step)):
                 raise RunnerError("invalid running progress or final_result")
         # A normal terminal row keeps the last live step (agent_state._clear_terminal_suspension).
-        elif (step != _AGY_STEP or (result or "final_result" in row)
+        elif (not _agy_step(step) or (result or "final_result" in row)
               and not _agy_result(row.get("final_result"), child, Terminal(state))):
             raise RunnerError("invalid terminal step or final_result")
         return float(elapsed), step
@@ -1672,6 +1674,10 @@ def _require_agy_history(obs: Observation, child: _AgyChild, *,
         return messages[0]["id"], text if completed else None
     except RunnerError as exc:
         raise _WaitError(f"exact child history for {child.description!r}", obs, exc) from exc
+
+
+def _agy_step(step: str) -> bool:
+    return step == _AGY_STEP or step.startswith(_AGY_TOOL_STEP)
 
 
 def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persisted: str | None) -> bool:
