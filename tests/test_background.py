@@ -3610,7 +3610,7 @@ class _TimelineTasks:
 
     async def kill(self, task_id: str, *, cause: str) -> dict[str, object]:
         self.kills[task_id] = (self.clock.now, cause)
-        return {}
+        return {"killed_by_this_call": True}
 
 
 class _TimelineChannel:

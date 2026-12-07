@@ -218,7 +218,6 @@ tests/test_agent.py::test_child_shell_approval_shows_cwd::ConversationStore=2
 tests/test_agent.py::test_child_shell_explicit_cwd_and_persisted_cd_respected::ConversationStore=2
 tests/test_agent.py::test_child_spawn_reports_every_unresolved_profile_tool::ConversationStore=2
 tests/test_agent.py::test_child_task_exit_does_not_wake_root::ConversationStore=3
-tests/test_agent.py::test_child_task_past_its_bound_is_killed_before_completion_receipt::ConversationStore=2
 tests/test_agent.py::test_child_thinking_only_reply_with_pending_notification_is_nudged::ConversationStore=2
 tests/test_agent.py::test_child_todos_do_not_make_an_empty_parent_widget_visible::ConversationStore=2
 tests/test_agent.py::test_child_usage_is_counted_separately_from_parent::AgentLoop=1
@@ -299,7 +298,6 @@ tests/test_agent.py::test_failed_background_receipt_matches_error_flag::Conversa
 tests/test_agent.py::test_failed_notification_wake_commits_durable_batch::ConversationStore=2
 tests/test_agent.py::test_finish_accepted_after_follow_up_attempt_is_accepted::ConversationStore=4
 tests/test_agent.py::test_finish_gate_cycles_cannot_bypass_model_cap::ConversationStore=2
-tests/test_agent.py::test_finish_gate_kills_task_past_its_bound_and_keeps_waiting::ConversationStore=2
 tests/test_agent.py::test_finish_gate_low_capacity_notification_does_not_block_completion::ConversationStore=2
 tests/test_agent.py::test_finish_gate_provider_failure_preserves_failure_while_draining_child::AgentLoop=1
 tests/test_agent.py::test_finish_gate_provider_failure_preserves_failure_while_draining_child::BackgroundTaskRegistry=1

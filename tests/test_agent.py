@@ -5213,7 +5213,7 @@ def _killable_task_registry() -> SimpleNamespace:
         registry.kills.append(task_id)
         task.running = False
         registry.running_count = 0
-        return {}
+        return {"killed_by_this_call": True}
 
     registry = SimpleNamespace(
         snapshot=lambda: (task,), task_start_generation=1, running_count=1,
@@ -14779,32 +14779,37 @@ async def test_finish_gate_kills_task_past_its_bound_and_keeps_waiting(
         skill_catalog=SkillCatalog.empty(),
     )
     completion_published = _record_completion_publication(loop)
-    run = asyncio.create_task(
-        _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-    )
-
-    await asyncio.wait_for(backend.gate_seen.wait(), 10)
-    state, _configured_timeout = deadlines.started[0]
-    deadlines.expire(state)
-    await asyncio.wait_for(run, 10)
-    notification = await _completion_after_publication(store, completion_published)
-    text = notification.data["text"]
-    # the gate kills only the overdue task, records its exit, then finishes normally
-    assert "background tasks killed on child completion" not in text
-    assert notification.data.get("killed_task_ids") is None
-    child_session = Path(notification.data["child_session_path"])
-    child_store = ConversationStore(child_session.parent, session_id=child_session.name)
     try:
-        task_exit = next(
-            entry
-            for entry in child_store.agent_notifications(pending_only=False)
-            if entry.data.get("kind") == "task_exited"
+        run = asyncio.create_task(
+            _collect(loop.run_turn("start", origin=MessageOrigin.USER))
         )
-        assert task_exit.data["background_phase"] == "task_kill"
-        assert "killed by the task safety bound" in task_exit.data["note"]
+
+        await asyncio.wait_for(backend.gate_seen.wait(), 10)
+        state, _configured_timeout = deadlines.started[0]
+        deadlines.expire(state)
+        await asyncio.wait_for(run, 10)
+        notification = await _completion_after_publication(store, completion_published)
+        text = notification.data["text"]
+        # the gate kills only the overdue task, records its exit, then finishes normally
+        assert "background tasks killed on child completion" not in text
+        assert notification.data.get("killed_task_ids") is None
+        child_session = Path(notification.data["child_session_path"])
+        child_store = ConversationStore(child_session.parent, session_id=child_session.name)
+        try:
+            task_exit = next(
+                entry
+                for entry in child_store.agent_notifications(pending_only=False)
+                if entry.data.get("kind") == "task_exited"
+            )
+            assert task_exit.data["background_phase"] == "task_kill"
+            assert "killed by the task safety bound" in task_exit.data["note"]
+        finally:
+            child_store.close()
     finally:
-        child_store.close()
-    await loop.close()
+        await await_or_fail(loop.close(), what="agent loop close")
+        for owned_store in owner.conversation_stores():
+            owned_store.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -15116,53 +15121,58 @@ async def test_child_task_past_its_bound_is_killed_before_completion_receipt(
             receipt_published.set()
 
     loop.set_background_event_sink(collect_event)
-    run = asyncio.create_task(
-        _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-    )
-    await asyncio.wait_for(deadlines.started_event.wait(), 10)
-    state, _configured_timeout = deadlines.started[0]
-    deadlines.expire(state)
-    events.extend(await asyncio.wait_for(run, timeout=10))
-    await asyncio.wait_for(receipt_published.wait(), timeout=10)
-    notifications = store.agent_notifications(pending_only=False)
-    # test-contract: durability child completion persists one receipt.
-    assert len(notifications) == 1
-    notification = notifications[0]
-    published = [
-        event
-        for event in events
-        if event.type is StreamEventType.TOOL_EXECUTION_END
-        and event.data.get("notification_id")
-    ]
-    # test-contract: durability child completion publishes one terminal event.
-    assert len(published) == 1
-    text = notification.data["text"]
-    assert "background tasks killed on child completion" not in text
-    stats_marker = " · error=false · canceled=false"
-    assert text.count("error=") == 1
-    assert text.count("canceled=") == 1
-    assert text.count(stats_marker) == 1
-    event = published[0]
-    assert event.tool_result is not None
-    assert event.tool_result.content.count("error=") == 1
-    assert event.tool_result.content.count("canceled=") == 1
-    assert notification.data.get("killed_task_ids") is None
-    child_session = Path(notification.data["child_session_path"])
-    child_store = ConversationStore(child_session.parent, session_id=child_session.name)
-    lifecycle = child_store.agent_lifecycle()
-    assert lifecycle is not None
-    assert lifecycle["final_result"] == text
-    task_exit = next(
-        entry
-        for entry in child_store.agent_notifications(pending_only=False)
-        if entry.data.get("kind") == "task_exited"
-    )
-    assert task_exit.data["background_phase"] == "task_kill"
-    task_id = task_exit.data["task_id"]
-    assert task_exit.data["note"].startswith(f"task {task_id} ("), task_exit.data["note"]
-    assert "killed by the task safety bound: running" in task_exit.data["note"]
-    child_store.close()
-    await loop.close()
+    try:
+        run = asyncio.create_task(
+            _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        )
+        await asyncio.wait_for(deadlines.started_event.wait(), 10)
+        state, _configured_timeout = deadlines.started[0]
+        deadlines.expire(state)
+        events.extend(await asyncio.wait_for(run, timeout=10))
+        await asyncio.wait_for(receipt_published.wait(), timeout=10)
+        notifications = store.agent_notifications(pending_only=False)
+        # test-contract: durability child completion persists one receipt.
+        assert len(notifications) == 1
+        notification = notifications[0]
+        published = [
+            event
+            for event in events
+            if event.type is StreamEventType.TOOL_EXECUTION_END
+            and event.data.get("notification_id")
+        ]
+        # test-contract: durability child completion publishes one terminal event.
+        assert len(published) == 1
+        text = notification.data["text"]
+        assert "background tasks killed on child completion" not in text
+        stats_marker = " · error=false · canceled=false"
+        assert text.count("error=") == 1
+        assert text.count("canceled=") == 1
+        assert text.count(stats_marker) == 1
+        event = published[0]
+        assert event.tool_result is not None
+        assert event.tool_result.content.count("error=") == 1
+        assert event.tool_result.content.count("canceled=") == 1
+        assert notification.data.get("killed_task_ids") is None
+        child_session = Path(notification.data["child_session_path"])
+        child_store = ConversationStore(child_session.parent, session_id=child_session.name)
+        lifecycle = child_store.agent_lifecycle()
+        assert lifecycle is not None
+        assert lifecycle["final_result"] == text
+        task_exit = next(
+            entry
+            for entry in child_store.agent_notifications(pending_only=False)
+            if entry.data.get("kind") == "task_exited"
+        )
+        assert task_exit.data["background_phase"] == "task_kill"
+        task_id = task_exit.data["task_id"]
+        assert task_exit.data["note"].startswith(f"task {task_id} ("), task_exit.data["note"]
+        assert "killed by the task safety bound: running" in task_exit.data["note"]
+        child_store.close()
+    finally:
+        await await_or_fail(loop.close(), what="agent loop close")
+        for owned_store in owner.conversation_stores():
+            owned_store.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -19150,8 +19160,132 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
 
 
 @pytest.mark.parametrize(
-    "task_count", [1, 2], ids=["first-task-after-long-idle", "later-task-after-clear"]
+    "task_count", [1, 2], ids=["first-task-after-long-idle", "later-task-after-drain"]
 )
+@pytest.mark.asyncio
+async def test_idle_task_safety_timer_restarts_after_tasks_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_count: int,
+) -> None:
+    store = ConversationStore(tmp_path)
+    store.start_agent_lifecycle(
+        model="offline", handle="root:1",
+        started_at="2026-01-01T00:00:00+00:00",
+        depth=1,
+        agent_type="worker",
+        description="work",
+    )
+    owner = BackgroundAgentOwner(store, finish_gate_task_timeout=5)
+    owner.conversation_channel.register_loop("root:1")
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.bind_session_store(store)
+    loop = _ExplicitFinishLoop(registry, owner)
+    loop._child_run_owner = ChildRunTransitionOwner(store, "test-call", explicit_finish=True)
+    now = 0.0
+    idle_entries = [asyncio.Event() for _ in range(task_count * 2)]
+    idle_releases = [asyncio.Event() for _ in idle_entries]
+    safety_calls: asyncio.Queue[tuple[float, asyncio.Event, asyncio.Event]] = (
+        asyncio.Queue()
+    )
+    idle_call = 0
+
+    async def consume(_loop, _prompt, **kwargs):
+        kwargs["finish_lifecycle"]("idle", "WAIT")
+        return {
+            "content": [],
+            "isError": False,
+            "structuredContent": {"status": "running"},
+        }
+
+    async def wait_idle(_wake, _timeout):
+        nonlocal idle_call
+        call = idle_call
+        idle_call += 1
+        idle_entries[call].set()
+        await asyncio.wait_for(idle_releases[call].wait(), timeout=10)
+        return True
+
+    async def controlled_task_deadline(_task_registry, timeout):
+        # like the real timer loop: it returns once no task runs
+        drained = asyncio.Event()
+        returned = asyncio.Event()
+        safety_calls.put_nowait((timeout, drained, returned))
+        await asyncio.wait_for(drained.wait(), timeout=10)
+        returned.set()
+
+    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
+    monkeypatch.setattr(
+        run_consumer_module,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            create_task=asyncio.create_task,
+            gather=asyncio.gather,
+        ),
+    )
+    monkeypatch.setattr(
+        run_consumer_module, "kill_tasks_after_deadline", controlled_task_deadline
+    )
+    run = asyncio.create_task(
+        agent_runner_module.consume_run(
+            loop,
+            "work",
+            child_store=store,
+            child_turns=lambda: 1,
+            finish_lifecycle=lambda *_: {},
+            idle_clock=lambda: now,
+            idle_wait=wait_idle,
+        )
+    )
+    try:
+        await asyncio.wait_for(idle_entries[0].wait(), timeout=10)
+        for task_index in range(task_count):
+            now += 10
+            task_id, _pid = await asyncio.wait_for(
+                registry.background_tasks.start(
+                    _python("import time; time.sleep(60)"), tmp_path
+                ),
+                timeout=10,
+            )
+            idle_releases[task_index * 2].set()
+            timeout, drained, returned = await asyncio.wait_for(
+                safety_calls.get(), timeout=10
+            )
+
+            task = next(
+                item
+                for item in registry.background_tasks.snapshot()
+                if item.task_id == task_id
+            )
+            assert task.running, "a task started after a long idle was killed at once"
+            assert safety_calls.empty()
+            assert timeout == owner.finish_gate_task_timeout
+
+            await asyncio.wait_for(
+                registry.background_tasks.kill(
+                    task_id, cause="test requested task stop"
+                ),
+                timeout=10,
+            )
+            drained.set()
+            await asyncio.wait_for(returned.wait(), timeout=10)
+            if task_index + 1 < task_count:
+                await asyncio.wait_for(
+                    idle_entries[task_index * 2 + 1].wait(), timeout=10
+                )
+                idle_releases[task_index * 2 + 1].set()
+                await asyncio.wait_for(
+                    idle_entries[(task_index + 1) * 2].wait(), timeout=10
+                )
+    finally:
+        run.cancel()
+        await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), timeout=10)
+        owner.conversation_channel.unregister_loop("root:1")
+        await asyncio.wait_for(registry.close(), timeout=10)
+        store.close()
+
+
 async def _idle_nudge_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

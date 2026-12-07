@@ -53,7 +53,7 @@ async def kill_tasks_past_bound(
             continue
         age = now - task.started_at
         if age >= bound:
-            await registry.kill(
+            result = await registry.kill(
                 task.task_id,
                 cause=(
                     f"task {task.task_id} ({task.headline}) killed by the "
@@ -61,7 +61,8 @@ async def kill_tasks_past_bound(
                     f"{bound:g} seconds"
                 ),
             )
-            killed.append(task.task_id)
+            if result["killed_by_this_call"]:
+                killed.append(task.task_id)
     return tuple(killed)
 
 
@@ -408,6 +409,8 @@ class FinishGateState:
         self, child_loop: AgentLoop, *, tasks_running: bool
     ) -> FinishGateResult | None:
         loop = asyncio.get_running_loop()
+        # the last task can exit after the caller sampled it; never wait unbounded
+        tasks_running = tasks_running and bool(self.owned_tasks(child_loop))
         deadline = self._task_deadline() if tasks_running else self._child_deadline()
         if loop.time() >= deadline:
             if tasks_running and loop.time() >= self._task_deadline():
