@@ -18,6 +18,7 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_ready
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
     AccountCredentials,
@@ -313,10 +314,11 @@ async def test_usage_request_does_not_hold_lifecycle_lock(
     try:
         await await_or_fail(request_started.wait(), what="usage request to start")
         saver.start()
-        assert await await_or_fail(
-            asyncio.to_thread(saver_ready.wait, 10),
+        await await_or_fail(
+            asyncio.to_thread(wait_ready, saver_ready, what="token saver process"),
+            timeout=SPAWN_DEADLINE_SECONDS + 5,
             what="token saver process to start",
-        ), "token saver process did not start"
+        )
         published = await await_or_fail(
             asyncio.to_thread(result.get, True, 10),
             what="token publish during usage request",

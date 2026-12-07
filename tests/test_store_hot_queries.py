@@ -12,6 +12,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.notification_fixtures import seed_completion
+from tests.support.processes import wait_ready
 from zeta.core.store import ConversationStore
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -151,7 +152,7 @@ def test_pending_approvals_does_not_wait_for_held_lock_when_unchanged(
     )
     process.start()
     try:
-        assert ready.wait(timeout=2)
+        wait_ready(ready, what="forked append lock holder")
         reader._append_lock = _unexpected_history_scan  # type: ignore[method-assign]
         assert asyncio.run(reader.pending_approval_page()).items == ()
     finally:
@@ -176,7 +177,7 @@ def test_pending_approvals_does_not_block_on_writer_mid_append(
     )
     process.start()
     try:
-        assert ready.wait(timeout=2)
+        wait_ready(ready, what="forked append lock holder")
         reader._load = _unexpected_history_scan  # type: ignore[method-assign]
         assert asyncio.run(reader.pending_approval_page()).items == ()
     finally:

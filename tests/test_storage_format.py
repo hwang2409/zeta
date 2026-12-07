@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.processes import join_spawned
+from tests.support.processes import join_spawned, wait_ready
 from zeta import storage_format
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.workspace import WorkspaceSnapshotStore
@@ -353,7 +353,7 @@ def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None
         for parent, _child in connections:
             parent.send("start")
         for parent, _child in connections:
-            assert parent.poll(15), "first-open process did not report an outcome"
+            wait_ready(parent, what="first-open process reports an outcome")
             outcomes.append(parent.recv())
     finally:
         for parent, _child in connections:

@@ -82,7 +82,12 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail, close_owned_app, owned_app
-from tests.support.processes import open_pty, read_pty_until, reap_process
+from tests.support.processes import (
+    open_pty,
+    read_pty_until,
+    reap_process,
+    wait_ready,
+)
 from tests.support.tui_render import render_full_screen as _render_full_screen
 from tests.test_agent import CancelledBeforeAnswerBackend, _collect
 from zeta.accounts import (
@@ -14411,7 +14416,10 @@ async def test_unhandled_loop_exception_shows_ui_error_without_leaking_secret(
                 break
         await asyncio.sleep(0.01)
     assert len(records) == 1
-    assert "sk-test-SECRET123" in json.loads(records[0])["traceback"]
+    record = json.loads(records[0])
+    assert "sk-test-SECRET123" in record["traceback"]
+    assert record["session_id"] == app.loop.store.session_id
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z", record["time"]), record
     assert os.stat(log_path).st_mode & 0o777 == 0o600
     assert os.stat(log_path.parent).st_mode & 0o777 == 0o700
     await app.close()
@@ -16344,7 +16352,6 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
         args=(str(account_home(home)), "anthropic", ready, release),
     )
     holder.start()
-    assert ready.wait(timeout=10)
     manager = SessionManager(home)
     opened = await asyncio.to_thread(
         manager.create, provider="codex", model="offline", cwd=tmp_path
@@ -16357,6 +16364,7 @@ async def test_tui_login_lock_failure_has_safe_cause_and_recovery(
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._presenter.print_unit = lambda _renderable: None
     try:
+        wait_ready(ready, what="provider login lock holder")
         result = await app._slash_commands.dispatch_async(
             app, "/accounts login anthropic work"
         )
