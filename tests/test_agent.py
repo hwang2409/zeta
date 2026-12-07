@@ -21092,7 +21092,9 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
         transition_idle(child_store)
         lifecycle = child_store.agent_lifecycle() or {}
         handle = lifecycle.get("handle")
-        if isinstance(handle, str) and handle.count(":") == 1:
+        # The first idle comes before the immediate finish reminder turn, whose store
+        # writes would land inside the lock hold; wait until that turn has run.
+        if isinstance(handle, str) and handle.count(":") == 1 and backend.calls["child"] >= 2:
             backend.child_idle.set()
 
     # test-contract: seam observes the exact idle transition without a sleep
@@ -21107,7 +21109,7 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
     )
     loop.explicit_finish = True
     lock_fd: int | None = None
-    release: asyncio.TimerHandle | None = None
+    release: threading.Timer | None = None
     try:
         await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
         await asyncio.wait_for(backend.child_idle.wait(), 10)
@@ -21118,9 +21120,12 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
             asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX), 10
         )
         # test-contract: latency the child's store lock stays held past the commit deadline
-        release = asyncio.get_running_loop().call_later(
-            1.25 if outcome == "delivered" else 0.5, fcntl.flock, lock_fd, fcntl.LOCK_UN
+        # A thread releases it: the in-process child's store writes block the loop
+        # thread while the lock is held, so a loop timer could never fire.
+        release = threading.Timer(
+            1.25 if outcome == "delivered" else 0.5, fcntl.flock, (lock_fd, fcntl.LOCK_UN)
         )
+        release.start()
         backend.child_idle.clear()
         sent = await loop.tool_registry.execute(
             ToolCall(
@@ -21167,6 +21172,7 @@ async def test_agent_send_outcome_matches_child_store_when_lock_is_held(
     finally:
         if release is not None:
             release.cancel()
+            release.join(10)
         if lock_fd is not None:
             os.close(lock_fd)
         loop._background_owner.cancel_all()
@@ -21209,7 +21215,9 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
         transition_idle(child_store)
         lifecycle = child_store.agent_lifecycle() or {}
         handle = lifecycle.get("handle")
-        if isinstance(handle, str) and handle.count(":") == 1:
+        # The first idle comes before the immediate finish reminder turn, whose store
+        # writes would land inside the lock hold; wait until that turn has run.
+        if isinstance(handle, str) and handle.count(":") == 1 and backend.calls["child"] >= 2:
             backend.child_idle.set()
 
     # test-contract: seam observes the exact idle transition without a sleep
@@ -21224,7 +21232,7 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
     )
     loop.explicit_finish = True
     lock_fd: int | None = None
-    release: asyncio.TimerHandle | None = None
+    release: threading.Timer | None = None
     try:
         await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
         await asyncio.wait_for(backend.child_idle.wait(), 10)
@@ -21238,12 +21246,10 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
         # confirm timeout fails an assertion instead of hanging.
         release_after = 1.25 if reported == "cancellation_confirmed" else 2.0
         # test-contract: latency the child's store lock stays held past the confirm wait
-        release = asyncio.get_running_loop().call_later(
-            release_after,
-            fcntl.flock,
-            lock_fd,
-            fcntl.LOCK_UN,
-        )
+        # A thread releases it: the in-process child's store writes block the loop
+        # thread while the lock is held, so a loop timer could never fire.
+        release = threading.Timer(release_after, fcntl.flock, (lock_fd, fcntl.LOCK_UN))
+        release.start()
         canceled = await loop.tool_registry.execute(
             ToolCall("cancel-while-locked", "agent_cancel", {"handle": child_handle})
         )
@@ -21259,6 +21265,7 @@ async def test_agent_cancel_report_matches_final_state_when_lock_is_held(
     finally:
         if release is not None:
             release.cancel()
+            release.join(10)
         if lock_fd is not None:
             os.close(lock_fd)
         loop._background_owner.cancel_all()
