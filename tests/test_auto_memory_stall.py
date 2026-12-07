@@ -23,7 +23,7 @@ from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
 from zeta.memory.provider import complete_reconciliation
-from zeta.oauth import OAuthTokens
+from zeta.oauth import OAuthTokens, ProviderLoginRequiredError
 from zeta.project_memory_commands import run_memory_command
 from zeta.project_registry import ProjectRegistryError
 from zeta.providers.codex import CodexBackend
@@ -40,7 +40,7 @@ def _memory_line(output: str) -> str:
     return line.split(": ", 1)[1]
 
 
-async def _status_lines(tmp_path: Path, runner: AutoMemoryReconciler) -> tuple[str, str]:
+async def _status_lines(tmp_path: Path, runner: AutoMemoryReconciler | None) -> tuple[str, str]:
     """Render `/status` through the TUI and the serve slash session; return each memory line."""
     loop = AgentLoop(
         FakeBackend([]),
@@ -133,7 +133,7 @@ async def test_scheduling_failure_stalls_visibly_and_next_activity_reconciles(
         await await_or_fail(runner.drain(), what="recovered drain")
 
         assert runner.last_reconciled_seq == 4
-        assert runner.automatic_memory_status is None
+        assert runner.automatic_memory_status == "healthy"
     finally:
         await runner.close()
 
@@ -217,13 +217,18 @@ async def test_quiet_backlog_reads_behind_in_status(tmp_path: Path) -> None:
     runner, _registry, _project_id, _ = await asyncio.to_thread(
         _runner, tmp_path, _no_op_proposal, idle_seconds=600, retry_clock=lambda: now[0]
     )
+    first = (runner.session_dir / "conversation.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)[0]
+    # an earlier reconcile covered row 1
+    runner.state.record_success(
+        seq_start=1, seq_end=1, reason="tokens", end_offset=len(first.encode()), end_tokens=estimated_text_tokens(first)
+    )
     try:
         runner.activity(4)
         # a fresh backlog inside the idle window is normal scheduling, not "behind"
-        assert all("behind" not in line for line in await _status_lines(tmp_path, runner))
+        assert await _status_lines(tmp_path, runner) == ("pending: 3 rows",) * 2
         now[0] += 600
         tui, serve = await _status_lines(tmp_path, runner)
-        assert tui == serve == "behind: 4 rows since 1970-01-01T00:16:40+00:00"
+        assert tui == serve == "behind: 3 rows since 1970-01-01T00:16:40+00:00"
     finally:
         await runner.close()
 
@@ -312,7 +317,8 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
     assert first_tui.startswith("stalled: provider held: codex:work subscription limit until "), first_tui
     assert "; behind: 4 rows since " in first_tui
     assert held[1][0] == held[1][1] and "; behind: 6 rows since " in held[1][0]
-    assert after == ("healthy",) * 2
+    # rows 5-6 wait for the next idle or token trigger
+    assert after == ("pending: 2 rows",) * 2
     assert runner.last_reconciled_seq == 4
     if wake == "reset":
         # the hold polls until the reset time, then probes once
@@ -322,3 +328,66 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
     assert [
         (row["stall_code"], row["detail"]) for row in _diagnostics(runner) if row["outcome"] == "stalled"
     ] == [("provider_hold", "codex")]
+
+
+@pytest.mark.asyncio
+async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_pause(tmp_path: Path) -> None:
+    now = [1_000.0]
+    credential = ["logged-out"]
+    calls: list[str] = []
+
+    def invoke(prompt: str, budget=None) -> str:
+        calls.append(credential[0])
+        if credential[0] == "logged-out":
+            raise ProviderLoginRequiredError("not logged in")
+        return _no_op_proposal(prompt)
+
+    runner, _registry, _project_id, notices = await asyncio.to_thread(
+        _runner,
+        tmp_path,
+        invoke,
+        token_threshold=1,
+        minimum_interval=0,
+        retry_backoff_seconds=60,
+        retry_clock=lambda: now[0],
+    )
+
+    async def settle(what: str) -> None:
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what=what)
+
+    try:
+        assert await _status_lines(tmp_path, None) == ("off", "off")
+        assert await _status_lines(tmp_path, runner) == ("behind: no reconcile yet",) * 2
+        # set after the base-reachable assertions: the base reconciler has no such parameter
+        runner._credential_generation = lambda: credential[0]
+
+        await settle("first attempt")
+        tui, serve = await _status_lines(tmp_path, runner)
+        assert tui == serve
+        assert tui.startswith(
+            "paused: model gpt-5.6-luna uses provider codex, but codex is not logged in; "
+            "log in with `zeta accounts login codex <name>`; behind: 4 rows since "
+        ), tui
+
+        # inside the backoff, appends and drains do not reach the provider
+        for _ in range(10):
+            await settle("paused drain")
+        assert len(calls) == 1
+
+        # one attempt per backoff while still logged out, with no repeated notice
+        now[0] += 60
+        for _ in range(10):
+            await settle("backoff drain")
+        assert len(calls) == 2
+        assert len(notices) == 1 and notices[0].startswith("automatic project-memory reconciliation paused: ")
+        assert (await _status_lines(tmp_path, runner))[0].startswith("paused: ")
+
+        # a re-login reopens the gate at once, inside the backoff
+        credential[0] = "relogin"
+        await settle("relogin drain")
+        assert calls == ["logged-out", "logged-out", "relogin"]
+        assert runner.last_reconciled_seq == 4
+        assert await _status_lines(tmp_path, runner) == ("healthy", "healthy")
+    finally:
+        await runner.close()
