@@ -1014,7 +1014,7 @@ def agy_history(child, *, completed=False):
 
 
 def agy_card(child, state):
-    description = child.description
+    description = f"{runner._AGY_PRESET} · {child.description}"
     user = ["user: Run the one-shot offline task.", "user:", f"user: {child.task}"]
     if state == "running":
         lines = [f"{description} (agy) · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",

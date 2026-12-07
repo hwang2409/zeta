@@ -1685,7 +1685,7 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
         return False
     running = state == "running"
     user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines()]
-    title = re.escape(child.description)
+    title = re.escape(f"{_AGY_PRESET} · {child.description}")
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
         header = rf"{title} \(agy\) · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
@@ -1718,7 +1718,7 @@ def _cards(text: str) -> list[list[str]]:
 async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state: str, persisted: str | None,
                          timeout: float) -> Observation:
     runtime, shown = tui._runtime, None
-    title, leaf = re.escape(child.description), re.escape(run_id.partition(":")[2])
+    title, leaf = re.escape(f"{_AGY_PRESET} · {child.description}"), re.escape(run_id.partition(":")[2])
     async with _wait(runtime, Stage.TUI, f"exact agy {state} card for {run_id!r}", timeout) as wait:
         try:
             while True:
