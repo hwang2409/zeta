@@ -108,28 +108,7 @@ class RemoteViewState:
             self.presenter.reset_assistant_message()
             self.live_text = ""
         elif event.type is StreamEventType.MESSAGE_END:
-            if event.message is None:
-                return
-            if not event.data.get("remote_history"):
-                # live text arrives as deltas; a late assistant_message can follow the next
-                # message's deltas, so only the message that matches the shown text is finished.
-                text = assistant_text(event.message)
-                if text and text == self.live_text:
-                    self.presenter.finish_assistant_message(render_markdown(text))
-                # the truncation note follows the finished reply.
-                rendered = self.presenter.render_event(event)
-                if rendered is not None:
-                    self.presenter.print_unit(rendered)
-            elif event.message.role is MessageRole.SYSTEM:
-                self.presenter.print_unit(system_row(assistant_text(event.message)))
-            else:
-                render_replayed_message(
-                    event.message, presenter=self.presenter,
-                    print_user=lambda message: self.presenter.print_user(
-                        user_message(Text(displayed_user_text(message), style=theme.BODY))
-                    ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
-                    replay_tool_starts=True, replay_tool_results=True,
-                )
+            self._render_message_end(event)
         elif event.type is StreamEventType.MESSAGE_UPDATE:
             if event.delta:
                 self.live_text += event.delta
@@ -146,6 +125,30 @@ class RemoteViewState:
             rendered = self.presenter.render_event(event)
             if rendered is not None:
                 self.presenter.print_unit(rendered)
+
+    def _render_message_end(self, event: StreamEvent) -> None:
+        if event.message is None:
+            return
+        if not event.data.get("remote_history"):
+            # live text arrives as deltas; a late assistant_message can follow the next
+            # message's deltas, so only the message that matches the shown text is finished.
+            text = assistant_text(event.message)
+            if text and text == self.live_text:
+                self.presenter.finish_assistant_message(render_markdown(text))
+            # the truncation note follows the finished reply.
+            rendered = self.presenter.render_event(event)
+            if rendered is not None:
+                self.presenter.print_unit(rendered)
+        elif event.message.role is MessageRole.SYSTEM:
+            self.presenter.print_unit(system_row(assistant_text(event.message)))
+        else:
+            render_replayed_message(
+                event.message, presenter=self.presenter,
+                print_user=lambda message: self.presenter.print_user(
+                    user_message(Text(displayed_user_text(message), style=theme.BODY))
+                ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
+                replay_tool_starts=True, replay_tool_results=True,
+            )
 
 
 class RemoteViewMixin:
