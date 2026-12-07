@@ -16,6 +16,7 @@ from typing import Any
 from prompt_toolkit.patch_stdout import patch_stdout
 
 from .. import storage_format
+from ..core.gc_policy import tui_heap_policy
 from ..core.session import env_home
 
 _TUI_STDERR_MAX_BYTES = 50 * 1024 * 1024
@@ -174,7 +175,7 @@ def run_tui_session(
     # a raw line would corrupt the screen the TUI owns: send notices to the log meanwhile
     sink, storage_format.NOTICE_SINK = storage_format.NOTICE_SINK, None
     try:
-        with patch_stdout(raw=True):
+        with patch_stdout(raw=True), tui_heap_policy():
             # prompt_toolkit temporarily proxies stderr to the terminal; incidental
             # diagnostics must keep using the already redirected descriptor.
             sys.stderr = sys.__stderr__
