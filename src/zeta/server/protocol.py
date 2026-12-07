@@ -33,7 +33,12 @@ class ErrorDescriptor(Enum):
     CONNECTION_CAPACITY = (
         -32001,
         None,
-        "requested controller or observer connection role is at capacity",
+        "the server connection limit or the requested controller or observer role is at capacity",
+    )
+    UNATTACHED_IDLE_TIMEOUT = (
+        -32001,
+        "unattached_idle_timeout",
+        "the connection never claimed a session, role, or subscription and was idle past the deadline",
     )
     SESSION_CONTROLLED = (
         -32014,

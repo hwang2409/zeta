@@ -259,7 +259,7 @@ class ConnectionRegistry(ReplayOutput):
         if self._closed:
             raise RuntimeError("connection registry is closed")
         if len(self._connections) >= MAX_CONNECTIONS:
-            raise RuntimeError("connection limit reached")
+            raise ProtocolError(ErrorDescriptor.CONNECTION_CAPACITY, "connection limit reached")
         state = _Connection(connection)
         output = _OutputState()
         output.ready = self.loop.create_future()
