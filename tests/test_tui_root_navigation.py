@@ -2341,13 +2341,6 @@ async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
         app = driver.app
         await driver.send("prompt zz-once" + ENTER)
         await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
-        # The streamed answer is on screen before the loop stores its row; a notice
-        # printed earlier follows the row stored before it.
-        store = app.loop.store
-        await driver.until(
-            lambda: store.entry(store.last_message_ref()).data["message"]["role"] == "assistant",
-            what="the stored answer row",
-        )
         app._print_system("notice zz-once")
         await driver.settle("idle after the turn")
         # The theme change path: a reset reload from the stored rows.

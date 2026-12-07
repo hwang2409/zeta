@@ -1974,7 +1974,6 @@ tests/test_context.py::test_fitting_compaction_output_is_byte_identical::Convers
 tests/test_context.py::test_marker_replay_chain_uses_bounded_id_comparisons::ConversationStore=1
 tests/test_context.py::test_marker_replays_as_digest_not_source_range::ConversationStore=1
 tests/test_context.py::test_minimal_tool_tail_is_truncated_without_mutating_store::ConversationStore=1
-tests/test_context.py::test_needs_compaction_uses_resident_branch_without_replay::ConversationStore=4
 tests/test_context.py::test_ollama_model_window_error_names_binding_limit::ConversationStore=1
 tests/test_context.py::test_over_budget_compaction_does_not_persist_marker::ConversationStore=1
 tests/test_context.py::test_parallel_mixed_tool_results_keep_flags_and_pairing_when_truncated::ConversationStore=1

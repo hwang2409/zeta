@@ -41,6 +41,7 @@ from zeta.core.store import (
 )
 from zeta.core.store._delivery_fold import DeliveryFold
 from zeta.core.store._history_index import (
+    HistoryIndex,
     HistoryIndexError,
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
@@ -645,6 +646,109 @@ async def test_off_loop_append_catches_up_on_loop_rows_like_a_full_rebuild(
         assert reopened._history_index.available
     finally:
         reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_close_catches_up_rows_an_on_loop_append_left_out_of_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = "history-index-close-catch-up"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "indexed")), 10
+        )
+        # A tool result is appended synchronously on the loop, so the index skips it.
+        store.append_message(message(MessageRole.ASSISTANT, "last row"))
+        assert not store._history_index.available
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = ConversationStore(
+        tmp_path, session_id=session_id, _must_exist=True, _read_only=True
+    )
+    try:
+        assert observer._history_index.warm_snapshot(
+            os.stat(tmp_path / session_id / "conversation.jsonl")
+        ) is not None, "close left the history index behind the transcript"
+    finally:
+        observer.close()
+
+    rebuilt: list[int] = []
+    original_rebuild = HistoryIndex._rebuild
+
+    def counting_rebuild(self, facts, refs, rows):
+        rebuilt.append(len(refs))
+        return original_rebuild(self, facts, refs, rows)
+
+    # test-contract: complexity a reopen after close must not rebuild the index
+    monkeypatch.setattr(HistoryIndex, "_rebuild", counting_rebuild)
+    reopened = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+        ),
+        10,
+    )
+    try:
+        assert rebuilt == []
+        assert reopened._history_index.available
+    finally:
+        reopened.close()
+    await _assert_matches_full_rebuild(tmp_path, session_id)
+
+
+@pytest.mark.asyncio
+async def test_close_never_indexes_rows_another_writer_appended_after_the_last_load(
+    tmp_path: Path,
+) -> None:
+    session_id = "history-index-close-foreign"
+    store = await asyncio.wait_for(
+        asyncio.to_thread(ConversationStore, tmp_path, session_id=session_id), 10
+    )
+    try:
+        await asyncio.wait_for(
+            store.append_message_async(message(MessageRole.USER, "mine")), 10
+        )
+        other = await asyncio.wait_for(
+            asyncio.to_thread(
+                ConversationStore, tmp_path, session_id=session_id, _must_exist=True
+            ),
+            10,
+        )
+        try:
+            # Both appends run on the loop, so neither writer updates the index.
+            store.append_message(message(MessageRole.ASSISTANT, "mine on loop"))
+            other.append_message(message(MessageRole.USER, "theirs"))
+            # This store closes while its resident rows lack "theirs".
+            await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+        finally:
+            # A writer that exits without its own catch-up, like a killed process.
+            other.close()
+    finally:
+        await asyncio.wait_for(asyncio.to_thread(store.close), 10)
+
+    observer = await asyncio.wait_for(
+        asyncio.to_thread(
+            ConversationStore,
+            tmp_path,
+            session_id=session_id,
+            _must_exist=True,
+            _read_only=True,
+        ),
+        10,
+    )
+    try:
+        texts = [
+            entry.data["message"]["content"][0]["text"]
+            for entry in resident_entries(observer)
+            if entry.type == "message"
+        ]
+        assert texts == ["mine", "mine on loop", "theirs"]
+    finally:
+        observer.close()
     await _assert_matches_full_rebuild(tmp_path, session_id)
 
 

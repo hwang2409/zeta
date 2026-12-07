@@ -6,7 +6,6 @@ import http.client
 import importlib.metadata
 import json
 import os
-import select
 import signal
 import sqlite3
 import stat
@@ -17,6 +16,8 @@ import warnings
 from pathlib import Path
 
 import pytest
+
+from tests.support.processes import wait_readable
 
 pytest.importorskip("opentelemetry.proto")
 pytest.importorskip("starlette")
@@ -492,8 +493,7 @@ def test_second_process_exits_and_bind_failure_releases_lock(tmp_path, builtin_p
     command, environment = _receiver_command(owner_home)
     owner = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        ready, _, _ = select.select([owner.stdout], [], [], 20)
-        assert ready, "receiver did not report ready"
+        wait_readable(owner.stdout, what="receiver ready")
         assert owner.stdout.readline().startswith(b"zeta otel receiver: http://127.0.0.1:4323/v1/traces")
         home_id = (owner_home / "telemetry" / "home-id").read_text().strip()
         # the ready line follows listen(), so this request waits in the backlog until uvicorn serves it

@@ -10,6 +10,7 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
+from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.codex import JWT_AUTH_CLAIM
 from zeta.oauth import OAuthTokens
 from zeta.subscription_proxy.codex_command import run_codex
@@ -682,7 +683,7 @@ assert termios.tcgetattr(0) == original
             start_new_session=True,
         ) as process:
             try:
-                result = process.wait(timeout=6)
+                result = process.wait(timeout=SPAWN_DEADLINE_SECONDS)
             finally:
                 if process.returncode is None:
                     process.kill()

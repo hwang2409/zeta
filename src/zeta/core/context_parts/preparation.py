@@ -87,13 +87,11 @@ class ContextPreparation:
         self,
         store: ConversationStore,
         prepare: PrepareAssembly,
-        token_budget: int,
-        estimator_budget: int,
+        estimator_budget: Callable[[], int],
         prompt_state: Callable[[], tuple[int, Message]],
     ) -> None:
         self._store = store
         self._prepare = prepare
-        self._token_budget = token_budget
         self._estimator_budget = estimator_budget
         self._prompt_state = prompt_state
         self._prepared: tuple[PreparationKey, Prepared] | None = None
@@ -109,19 +107,11 @@ class ContextPreparation:
     ) -> PreparationKey:
         return branch_id, force, assembly_budget, system_append, prompt_generation
 
-    def update_budgets(self, token_budget: int, estimator_budget: int) -> None:
-        self._token_budget = token_budget
-        self._estimator_budget = estimator_budget
-        self.discard()
-
     def budget(self, reserved_estimator_tokens: int) -> int:
+        """Return the assembly budget: what admission allows, less the reserve."""
         if reserved_estimator_tokens < 0:
             raise ValueError("reserved estimator tokens must be non-negative")
-        return (
-            self._token_budget
-            if reserved_estimator_tokens == 0
-            else max(1, self._estimator_budget - reserved_estimator_tokens)
-        )
+        return max(1, self._estimator_budget() - reserved_estimator_tokens)
 
     async def prepare_and_take(
         self,
