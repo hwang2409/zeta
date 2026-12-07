@@ -213,6 +213,8 @@ class AutoMemoryReconciler:
         self._drained = asyncio.Event()
         self._drained.set()
         self._worker_task: asyncio.Task[None] | None = None
+        # (memory state generation, format-2 profile or None) from the last read
+        self._profile: tuple[object, str | None] | None = None
         self._closing = False
         # set while the memory provider needs a login; see _login_gate_closed
         self._login_pause: str | None = None
@@ -1160,14 +1162,23 @@ class AutoMemoryReconciler:
         self, latest_seq: int
     ) -> tuple[int, float, float] | None:
         """Return the newest unseen completed turn and its profile delays."""
-        try:
-            projection = self.registry.memory_transactions.read(self.project_id)
-            if projection.format != 2:
-                return None
-            snapshot = projection.snapshot
-        except UnsupportedMemoryFormatError:
+        transactions = self.registry.memory_transactions
+        generation = transactions.state_generation(self.project_id)
+        # the full snapshot read costs ~20 ms; re-read the profile only after memory changes.
+        if self._profile is None or self._profile[0] != generation:
+            try:
+                projection = transactions.read(self.project_id)
+                profile = (
+                    projection.snapshot.state.schema.profile
+                    if projection.format == 2
+                    else None
+                )
+            except UnsupportedMemoryFormatError:
+                profile = None
+            self._profile = (generation, profile)
+        profile = self._profile[1]
+        if profile is None:
             return None
-        profile = snapshot.state.schema.profile
         debounce = self.config.early_trigger_debounce_seconds
         if debounce is None:
             debounce = early_update_debounce_seconds(profile)
