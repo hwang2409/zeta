@@ -2236,6 +2236,173 @@ async def test_text_streamed_under_the_head_row_survives_an_older_load(
         )
 
 
+def _store_and_print(app: TUIApp, rows: range) -> None:
+    for row in rows:
+        app.loop.store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"livemark {row}")])
+        )
+        app._print(Text(f"livemark {row}"))
+
+
+def _lines(driver: Driver) -> list[str]:
+    return [row.strip() for row in driver.rows() if row.strip()]
+
+
+@pytest.mark.asyncio
+async def test_notices_of_a_long_turn_come_back_in_place_after_an_older_reload(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        for row in range(600):
+            _store_and_print(app, range(row, row + 1))
+            if row % 50 == 49:
+                app._print_system(f"notice after {row}")
+        await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        # PageUp to the startup rows: the older load there reads stored pages
+        # around them and drops every printed segment of the turn.
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if not any(d.key.startswith("live:") for d in pager.descriptors):
+                break
+        else:
+            raise AssertionError(f"PageUp never reloaded older rows:\n{driver.screen()}")
+        seen: set[str] = set()
+        for _press in range(300):
+            lines = _lines(driver)
+            for index, line in enumerate(lines):
+                if line.startswith("system · notice after "):
+                    row = line.rsplit(" ", 1)[1]
+                    seen.add(row)
+                    assert index == 0 or lines[index - 1] == f"livemark {row}", (
+                        f"notice after {row} is not under its row:\n{driver.screen()}"
+                    )
+            if "livemark 599" in driver.screen() and not pager.can_load_newer:
+                break
+            await driver.send(PAGE_DOWN)
+            await driver.settle("idle after PageDown")
+        else:
+            raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
+        assert seen == {str(row) for row in range(49, 600, 50)}, (
+            f"notices lost after the older reload: {sorted(seen, key=int)}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
+    root_home: RootHome,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-once")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-once" + ENTER)
+        await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
+        app._print_system("notice zz-once")
+        await driver.settle("idle after the turn")
+        # The theme change path: a reset reload from the stored rows.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        screen = driver.screen()
+        # The prompt and answer printed during the turn are echoes of stored rows.
+        assert screen.count("prompt zz-once") == 1, f"prompt shown twice or lost:\n{screen}"
+        assert screen.count("answer zz-once") == 1, f"answer shown twice or lost:\n{screen}"
+        assert screen.count("notice zz-once") == 1, f"the notice was lost:\n{screen}"
+        lines = _lines(driver)
+        assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
+
+
+@pytest.mark.asyncio
+async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        assert not any(d.key.startswith("live:") for d in pager.descriptors), pager.descriptors
+        segment = pager.max_segment_rows
+        # One full printed segment; the next one starts with the notice.
+        _store_and_print(app, range(segment))
+        app._print_system("top notice")
+        # Three more full segments: the first one and the startup page leave.
+        _store_and_print(app, range(segment, 4 * segment))
+        await driver.until(
+            lambda: f"livemark {4 * segment - 1}" in driver.screen(), what="the live tail"
+        )
+        await driver.settle("idle at the live tail")
+        # Any page load repaints the view from the pager; then the notice is its top row.
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+        # One more segment evicts the notice's segment; the view still shows it.
+        _store_and_print(app, range(4 * segment, 5 * segment))
+        await driver.settle("idle after more rows")
+        oldest = pager.descriptors[0].key
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.descriptors[0].key != oldest:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
+        assert driver.top().strip() == "system · top notice", (
+            f"the older load moved the view off the notice:\n{driver.screen()}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_newer_load_keeps_the_view_on_the_same_row_of_a_multi_row_entry(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        store = app.loop.store
+        pager = app._agent_navigation.transcript_control.history_pager
+        segment = pager.max_segment_rows
+        # Five printed segments; the fourth ends with 60 printed rows of one entry.
+        _store_and_print(app, range(4 * segment - 60))
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("entry head")]))
+        for row in range(60):
+            app._print(Text(f"entry row {row}"))
+        _store_and_print(app, range(4 * segment, 5 * segment))
+        await driver.until(
+            lambda: f"livemark {5 * segment - 1}" in driver.screen(), what="the live tail"
+        )
+        await driver.settle("idle at the live tail")
+        app._render_active_resident_history()
+        await driver.settle("idle after the repaint")
+
+        def place() -> tuple[int, int]:
+            top = driver.top().strip()
+            kind, _, number = top.rpartition(" ")
+            assert kind in {"livemark", "entry row"}, f"unexpected top row {top!r}"
+            return (int(number), 0) if kind == "livemark" else (4 * segment - 60, int(number) + 1)
+
+        # PageUp to the widget top: the older load evicts the newest segment,
+        # so the window ends before the tail with the entry's rows still resident.
+        for _press in range(200):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+            if pager.can_load_newer:
+                break
+        else:
+            raise AssertionError(f"PageUp never loaded older rows:\n{driver.screen()}")
+        # PageDown to the window's end and past it: the newer load repaints with
+        # the entry's rows on top, and the press moves on from the same row.
+        before = place()
+        for _press in range(200):
+            await driver.send(PAGE_DOWN)
+            await driver.settle("idle after PageDown")
+            after = place()
+            assert after >= before, (
+                f"PageDown moved the view up from {before} to {after}:\n{driver.screen()}"
+            )
+            before = after
+            if not pager.can_load_newer:
+                break
+        else:
+            raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
+
+
 @pytest.mark.asyncio
 async def test_a_fork_drops_live_rows_that_page_from_the_old_branch(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:

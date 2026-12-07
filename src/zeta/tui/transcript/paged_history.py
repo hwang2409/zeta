@@ -265,7 +265,7 @@ class PagedTranscriptHistory:
             ),
         )
 
-    def holds(self, entry_id: str) -> bool:
+    def _holds(self, entry_id: str) -> bool:
         """True when a resident page shows the row ``entry_id``."""
 
         return any(unit.entry_id == entry_id for page in self.pages for unit in page.units)
@@ -300,15 +300,10 @@ class PagedTranscriptHistory:
         the page before the oldest resident row would not touch the view.
         """
 
-        if direction == "older" and edge_row is not None and not self.holds(edge_row):
-            target = next(
-                (after for after, notice, _size in self._notices if notice.entry_id == edge_row),
-                edge_row,
-            )
-            if not target.startswith(("live:", "notice:")):
-                page = await self.reveal(target)
-                if page.segments:
-                    return page
+        if direction == "older" and edge_row is not None and not self._holds(edge_row):
+            page = await self.reveal(edge_row)
+            if page.segments:
+                return page
         return await self.load(direction)
 
     def append_live(
@@ -550,8 +545,15 @@ class PagedTranscriptHistory:
         return True
 
     async def reveal(self, entry_id: str | None) -> TUIHistoryPage:
-        """Replace resident pages around an entry, or at the tail if not specified."""
+        """Replace resident pages around an entry, or at the tail if not specified.
 
+        A notice is revealed with the stored row it follows.
+        """
+
+        entry_id = next(
+            (after for after, notice, _size in self._notices if notice.entry_id == entry_id),
+            entry_id,
+        )
         self._reveal_target = entry_id
         source = self.source
         if source is None:
