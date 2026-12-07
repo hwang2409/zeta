@@ -1047,16 +1047,18 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 "attempt": plan.attempt,
                 "reason": plan.reason,
             }
+            # without an account generation an account switch cannot wake the hold
+            pinned = self._control.account_generation is None
             if limit is not None:
                 data["until"] = limit.resets_at.timestamp()
                 data["account"] = str(limit.account)
-                data["text"] = f"{limit.account} {rate_limit_hold_text(data)}"
+                data["text"] = f"{limit.account} {rate_limit_hold_text(data, pinned=pinned)}"
                 if limit.detail:
                     data["text"] += f" ({limit.detail})"
                 return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
-                "(log in again or switch account to resume sooner)"
+                f"(log in again{'' if pinned else ' or switch account'} to resume sooner)"
             )
             return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
         if plan.is_account_lock:

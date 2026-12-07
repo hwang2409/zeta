@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePath
 from typing import NamedTuple
 
@@ -12,6 +13,10 @@ MAX_CARD_LINES = 15
 MAX_CARD_COLUMNS = 240
 MAX_TOOL_SCAN_LINES = MAX_CARD_LINES * 4
 MAX_TOOL_SCAN_BYTES = 64 * 1024
+# An escape sequence that a cut left at the end of one line.
+PARTIAL_ESC_RE = re.compile(
+    r"(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*|\x1b)\Z"
+)
 
 LANGUAGE_BY_EXTENSION = {
     ".bash": "bash",
@@ -61,12 +66,12 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
         if newline < 0:
             end = scan_end
             line = content[start:end]
-            lines.append(line.removesuffix("\r")[: MAX_RESULT + 1])
+            lines.append(_cut_line(line))
             if end < len(content):
                 truncated = True
             start = len(content)
             break
-        lines.append(content[start:newline].removesuffix("\r")[: MAX_RESULT + 1])
+        lines.append(_cut_line(content[start:newline]))
         start = newline + 1
     if start < len(content):
         truncated = True
@@ -75,6 +80,14 @@ def scan_tool_output(content: str) -> BoundedToolOutput:
         None if truncated else len(lines),
         truncated,
     )
+
+
+def _cut_line(line: str) -> str:
+    line = line.removesuffix("\r")
+    if len(line) <= MAX_RESULT + 1:
+        return line
+    # Drop an escape sequence the cut split, or its tail shows as text.
+    return PARTIAL_ESC_RE.sub("", line[: MAX_RESULT + 1])
 
 
 def infer_language(path: str) -> str:

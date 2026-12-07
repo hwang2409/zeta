@@ -86,6 +86,7 @@ class ACPSession:
         self.remaining = OUTPUT_BYTES
         self.tools: set[str] = set()
         self._on_tool: Callable[[str], None] | None = None
+        self._on_text: Callable[[str], None] | None = None
         self.tasks: list[asyncio.Task] = []
 
     async def start(
@@ -138,8 +139,8 @@ class ACPSession:
             if cancellation.cancelled:
                 raise asyncio.CancelledError
 
-    async def prompt(self, text: str, on_tool: Callable[[str], None]) -> str:
-        """Run one prompt; ``on_tool`` gets each vendor operation's title once, live."""
+    async def prompt(self, text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None]) -> str:
+        """Run one prompt; ``on_tool`` gets each vendor operation's title once and ``on_text`` each kept text chunk, live."""
         assert self.connection is not None
         if not 1 <= len(text) <= 100_000:
             raise ACPError("acp_limit", "invalid prompt size")
@@ -149,6 +150,7 @@ class ACPSession:
         self.transport.prompt_settled.clear()
         self.transport.prompting = True
         self._on_tool = on_tool
+        self._on_text = on_text
         try:
             async with asyncio.timeout(client.PROMPT_SECONDS):
                 response = await self._exchange(self.connection.prompt(
@@ -170,6 +172,7 @@ class ACPSession:
             self.text.clear()
             self.tools.clear()
             self._on_tool = None
+            self._on_text = None
             if self._permission_work:
                 cleanup = asyncio.create_task(self._settle_permissions())
                 if await _complete_despite_cancellation(cleanup):
@@ -316,6 +319,8 @@ class ACPSession:
             if text:
                 self.text.append(text)
                 self.remaining -= size
+                if self._on_text is not None:
+                    self._on_text(text)
         elif isinstance(update, ToolCallStart):
             self._tool_seen(update.tool_call_id, update.title)
             self._mixed_output |= bool(self.text)

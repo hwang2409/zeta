@@ -23,6 +23,7 @@ from ...protocol.types import (
     MessageRole,
     ToolUseContent,
     is_passive_harness_message,
+    is_visible_harness_notice,
 )
 from ..agent_view_state import _bounded_message
 from ..user import displayed_user_text
@@ -178,7 +179,9 @@ class ChildLogHistorySource:
         projected: list[tuple[str, Any]] = []
         if entry.type == "message":
             raw_message = entry.data["message"]
-            if is_passive_harness_message(raw_message):
+            if is_passive_harness_message(raw_message) and not is_visible_harness_notice(
+                raw_message
+            ):
                 return [], 0
             # The per-line bound main's child replay used; the message stays whole.
             bounded = _bounded_message(raw_message)

@@ -466,9 +466,9 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
     dispatch = asyncio.Event()
     prompt = ACPSession.prompt
 
-    async def observe_prompt(session, text, on_tool):
+    async def observe_prompt(session, text, on_tool, on_text):
         dispatch.set()
-        return await prompt(session, text, on_tool)
+        return await prompt(session, text, on_tool, on_text)
 
     # test-contract: seam synchronize on the production ACP dispatch boundary; the peer holds its reply
     monkeypatch.setattr(ACPSession, "prompt", observe_prompt)
@@ -513,12 +513,12 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
             def card() -> list[str]:
                 lines = [line.strip(" │") for line in Text.from_ansi(tui._transcript.render(160)).plain.splitlines()]
                 header = next((i for i, line in enumerate(lines) if line.endswith(f"{model} · running")), None)
-                body = [] if header is None else lines[header + 1:header + 6]
+                body = [] if header is None else lines[header + 1:header + 5]
                 return [re.sub(r"^last progress .+ ago$", "last progress <age> ago", line) for line in body]
 
             # ZETA-95: the external child's durable progress age reaches serve and the TUI card.
             assert type(row["last_progress_at"]) is str and type(row["seconds_since_progress"]) is float, row
-            body = [row["current_step"], "last progress <age> ago", "user: Offline fixture.", "user:", f"user: {task}"]
+            body = [row["current_step"], "last progress <age> ago", "user: Offline fixture.", f"user: {task}"]
 
             while card() != body:
                 painted.clear()
@@ -669,16 +669,11 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
             )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("scenario", "settings", "step"), [
-    ("tool-start", None, "turn 1: tool: external_operation Held inspection"),
-    # an auto-allowed operation the vendor never announced still shows once
-    ("controls-reordered", _YOLO, "turn 1: tool: external_operation Inspect workspace"),
-])
-async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
+@asynccontextmanager
+async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
+    """Start one background agy child from a parent turn, with serve and the TUI card both watching."""
     if settings is not None:
         (tmp_path / "settings.toml").write_text(settings)
-    (tmp_path / "hold-step").touch()
     (tmp_path / "agents").mkdir()
     (tmp_path / "agents" / "agy-offline.md").write_text(
         "---\nname: agy-offline\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
@@ -699,33 +694,78 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
         # test-contract: seam select the full-screen render target without starting a prompt session
         monkeypatch.setattr(tui, "_full_screen_active", lambda: True)
         painted = asyncio.Event()
+        paint = tui._invalidate_prompt
 
-        def invalidate() -> None:
-            tui._invalidate_background_prompt()
+        def painted_prompt() -> None:
+            paint()
             painted.set()
 
-        stop_watch = tui._presenter.watch_child_activity(session_id, invalidate)
+        # test-contract: seam observe the coalesced paint that follows the active-card refresh
+        monkeypatch.setattr(tui, "_invalidate_prompt", painted_prompt)
+
+        async def wait_card(text: str) -> str:
+            while text not in (card := Text.from_ansi(tui._transcript.render(160)).plain):
+                painted.clear()
+                await await_or_fail(painted.wait(), what=lambda: f"card text {text!r}, got {card}")
+            return card
+
+        stop_watch = tui._presenter.watch_child_activity(session_id, tui._invalidate_background_prompt)
         try:
             async with aclosing(loop.run_turn("delegate", origin=MessageOrigin.USER)) as events:
                 async for event in events:
                     tui._handle_tool_event(event)
             run_id = (await client.event("child_started"))["run_id"]
-            progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": step})
-            assert progress["child"]["tool_count"] == 1
-
-            def card() -> str:
-                return Text.from_ansi(tui._transcript.render(160)).plain
-
-            while step not in card():
-                painted.clear()
-                await await_or_fail(painted.wait(), what=lambda: f"card step {step!r}, got {card()}")
-            (tmp_path / "release-step").touch()
-            ended = await client.event("child_ended", {"run_id": run_id})
-            assert ended["child"]["status"] == "completed"
+            yield server, client, {"session_id": session_id}, run_id, wait_card
         finally:
-            (tmp_path / "release-step").touch()
+            for release in ("release-text", "release-step"):
+                (tmp_path / release).touch()
             stop_watch()
             await close_owned_app(tui)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "settings", "step"), [
+    ("tool-start", None, "turn 1: tool: external_operation Held inspection"),
+    # an auto-allowed operation the vendor never announced still shows once
+    ("controls-reordered", _YOLO, "turn 1: tool: external_operation Inspect workspace"),
+])
+async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
+    (tmp_path / "hold-step").touch()
+    async with _watched_agy_child(tmp_path, monkeypatch, scenario, settings) as (_server, client, _scope, run_id, wait_card):
+        progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": step})
+        assert progress["child"]["tool_count"] == 1
+        await wait_card(step)
+        (tmp_path / "release-step").touch()
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_external_agent_text_streams_live_to_serve_and_tui(tmp_path, monkeypatch):
+    async with _watched_agy_child(tmp_path, monkeypatch, "text-stream") as (server, client, scope, run_id, wait_card):
+        observer = await connect_replay(server, "unix")
+        try:
+            await negotiate(observer, observer=True, extra=_FEATURES, protocol_version="1.2")
+            assert "result" in await observer.request(2, "child_run_events", {**scope, "run_id": run_id})
+            (tmp_path / "release-text").touch()
+            # the vendor still holds its prompt open: the text is live, not the buffered final reply
+            deltas = [
+                (await observer.event("assistant_delta", {"agent_instance_id": run_id}))["delta"] for _ in range(2)
+            ]
+            assert deltas == ["live ", "part"]
+            card = await wait_card("live part")
+            assert "offline probe (agy) · " in card, card
+            (tmp_path / "release-step").touch()
+            message = await observer.event("assistant_message", {"agent_instance_id": run_id})
+            assert json.dumps(message).count("live part done") == 1, message
+        finally:
+            await observer.close()
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "completed"
+        assert ended["child"]["final_result"].startswith("live part done · "), ended
+        history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
+        # the stored transcript keeps the reply once, as one message
+        assert json.dumps(history["result"]["messages"]).count("live part") == 1, history
 
 
 @pytest.mark.asyncio

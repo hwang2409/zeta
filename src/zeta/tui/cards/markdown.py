@@ -360,7 +360,7 @@ def _render_blocks(
             rendered.append(render_code(node.token.content, language))
         elif token_type in {"code_block", "html_block"}:
             rendered.append(
-                Text(_strip_terminal_controls(node.token.content), style=theme.BODY)
+                Text(node.token.content, style=theme.BODY)
             )
         elif token_type == "hr":
             rendered.append(Text("─" * max(1, width), style=theme.DIM, overflow="crop"))
@@ -399,7 +399,7 @@ class MarkdownDocument:
     def __rich_console__(self, console: Console, options: Any) -> Iterable[RenderableType]:
         self._parse()
         if self.nodes is None:
-            yield Text(_strip_terminal_controls(self.source), style=theme.BODY)
+            yield Text(self.source, style=theme.BODY)
             return
         width = max(1, options.max_width)
         started = time.monotonic()
@@ -411,7 +411,7 @@ class MarkdownDocument:
                 started + _MAX_MARKDOWN_SECONDS,
             )
         except Exception:  # noqa: BLE001 - fall back to plain text
-            yield Text(_strip_terminal_controls(self.source), style=theme.BODY)
+            yield Text(self.source, style=theme.BODY)
             return
         yield from _with_blank_lines(blocks)
 
@@ -419,4 +419,4 @@ class MarkdownDocument:
 def render_markdown(value: str) -> MarkdownDocument:
     """Return a width-independent document that parses on its first paint."""
 
-    return MarkdownDocument(value)
+    return MarkdownDocument(_strip_terminal_controls(value))

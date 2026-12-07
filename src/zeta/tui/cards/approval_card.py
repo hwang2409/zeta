@@ -12,6 +12,11 @@ from .base import arguments as _arguments
 from .base import command as _command
 
 
+def approval_child_identity(child_instance_id: str, harness: str | None) -> str:
+    """Name the child that owns an approval, as every approval surface shows it."""
+    return f"{child_instance_id} ({harness})" if harness else child_instance_id
+
+
 def render_approval_card(
     tool_name: str,
     arguments: dict[str, object],

@@ -32,6 +32,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    agent_header,
     render_agent_message,
     render_agent_notification_message,
     render_agent_tool_message,
@@ -127,6 +128,8 @@ def tool_render_mode(
         block.get("type") != "text" for block in result.content_blocks or []
     ):
         return "card"
+    if _websearch_summary(call, result.structured_content) is not None:
+        return "receipt"
     content = _tool_content(event)
     scan = _scan_tool_output(content) if scan is None else scan
     line_count = (
@@ -141,10 +144,25 @@ def tool_render_mode(
     return "card"
 
 
+def _websearch_summary(call: ToolCall, structured: object) -> str | None:
+    """Summarize a websearch result from its structured payload, not its text."""
+
+    if call.name.lower() != "websearch" or not isinstance(structured, dict):
+        return None
+    backend = structured.get("backend")
+    if not isinstance(backend, str) or not backend:
+        return None
+    items = structured.get("sources", structured.get("results"))
+    count = len(items) if isinstance(items, list) else 0
+    query = call.arguments.get("query", "")
+    return f'"{query}" · {backend} · {count} results'
+
+
 def _receipt_arguments(
     call: ToolCall,
     content: str,
     *,
+    structured: object = None,
     scan: _BoundedToolOutput | None = None,
 ) -> str:
     arguments = call.arguments
@@ -159,15 +177,9 @@ def _receipt_arguments(
         )
         if not content:
             return f'"{pattern}"'
-        if name == "websearch":
-            try:
-                payload = json.loads(content)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                payload = None
-            if isinstance(payload, dict) and payload.get("backend"):
-                items = payload.get("sources", payload.get("results", []))
-                count = len(items) if isinstance(items, list) else 0
-                return f'"{pattern}" · {payload["backend"]} · {count} results'
+        summary = _websearch_summary(call, structured)
+        if summary is not None:
+            return summary
         matches = re.search(r"(\d+)\s+matches?", content, re.IGNORECASE)
         count = (
             matches.group(1)
@@ -184,7 +196,7 @@ def _receipt_arguments(
     return _arguments(arguments)
 
 
-def render_error_card(event: StreamEvent) -> Panel:
+def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
     """Render a bounded error with a retry affordance when supported."""
 
     error = event.error
@@ -233,7 +245,7 @@ def render_error_card(event: StreamEvent) -> Panel:
         )
     elif reason:
         content.append(_safe_text(f"{label}: {reason}", style=theme.BODY, wrap=True))
-    if retryable:
+    if retryable and retry_hint:
         content.append(Text("retry: ctrl+y", style=theme.AFFORDANCE))
     return Panel(
         Group(*content),
@@ -295,7 +307,11 @@ def _tool_receipt(
     prefix = "⏺ "
     if result.is_error:
         prefix += "failed · "
-    suffix = _receipt_arguments(call, _tool_content(event), scan=scan)
+    suffix = _strip_terminal_controls(
+        _receipt_arguments(
+            call, _tool_content(event), structured=result.structured_content, scan=scan
+        )
+    )
     return Text(
         f"{prefix}{call.name}{f' {suffix}' if suffix else ''}",
         style=theme.RECEIPT,
@@ -321,11 +337,13 @@ def render_tool_progress(
     )
     if agent_render is not None:
         return agent_render
-    body = (
-        Text("running…", style=theme.DIM)
-        if not content
-        else _render_tool_output(content)
-    )
+    if not content:
+        return _tool_panel(call, Text("running…", style=theme.DIM))
+    # The transcript keeps a bounded tail, so the newest lines are the ones to show.
+    lines = content.splitlines()
+    body = _render_tool_output(_scan_tool_output("\n".join(lines[-MAX_TOOL_LINES:])))
+    if len(lines) > MAX_TOOL_LINES:
+        body = Text.assemble(("… earlier lines\n", theme.AFFORDANCE), body)
     return _tool_panel(call, body)
 
 
@@ -636,6 +654,10 @@ def project_agent_notification(
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "project_registry_busy":
+        # the same startup notice a local session prints
+        text = event.data.get("text")
+        return Text(text, style=theme.DIM) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -720,6 +742,13 @@ def project_agent_notification(
     )
 
 
+def system_row(output: str) -> Text:
+    return Text(
+        f"system · {output}",
+        style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+    )
+
+
 def render_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -777,16 +806,17 @@ def render_event(
         )
     if event.type is StreamEventType.CHILD_MESSAGE_DELIVERED:
         preview = event.data.get("preview", "")
-        if not isinstance(preview, str):
+        handle = event.data.get("agent_instance_id")
+        if not isinstance(preview, str) or not isinstance(handle, str):
             return Text("delivered child message unavailable", style=theme.ERROR)
+        identity = (identity_index or AgentIdentityIndex()).resolve(handle)
         answer_to = short_answer_id(preview)
         if answer_to is None:
-            label = event.data.get("child_label", "child")
-            return Text(f"delivered to {label}: {preview}", style=theme.DIM)
-        header = Text("receive ← parent", style=theme.AGENT_MAIN)
-        header.append(f" · answer to {answer_to}", style=theme.NOTICE)
-        header.append(" · delivered", style=theme.SUCCESS)
-        return render_agent_message(header, body=preview)
+            return Text(f"delivered to {identity.label}: {preview}", style=theme.DIM)
+        return render_agent_message(
+            agent_header("send", "→", identity, state="delivered", answer_to=answer_to),
+            body=preview,
+        )
     if event.type is StreamEventType.ACCOUNT_LIMIT:
         account = event.data.get("account", "account")
         reset = event.data.get("reset_local", event.data.get("resets_at", "unknown"))
@@ -815,7 +845,7 @@ def render_event(
         if card_renderer is not None:
             return card_renderer(event, True)
         if event.tool_call.name.lower() in RECEIPT_TOOLS:
-            suffix = _receipt_arguments(event.tool_call, "")
+            suffix = _strip_terminal_controls(_receipt_arguments(event.tool_call, ""))
             return Text(
                 f"⏺ {event.tool_call.name}{f' {suffix}' if suffix else ''} · running",
                 style=theme.RECEIPT,

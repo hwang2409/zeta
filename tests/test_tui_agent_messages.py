@@ -25,6 +25,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
+from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.render import render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
 
@@ -178,7 +179,7 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     answer = _agent_send(f"Re {QUESTION_ID}: wait for the writer")
     delivered = StreamEvent(
         StreamEventType.CHILD_MESSAGE_DELIVERED,
-        data={"preview": f"Re {QUESTION_ID}: wait for the writer"},
+        data={"agent_instance_id": HANDLE, "preview": f"Re {QUESTION_ID}: wait for the writer"},
     )
     child_output = _render(child_call, width)
     parent_output = _render(parent_question, width, markers=_markers())
@@ -330,6 +331,7 @@ def test_non_waking_child_notification_leaves_no_scrollback_unit(
         ({"kind": "harness_notice"}, "notification text"),
         ({"kind": "project_inbox"}, "notification text"),
         ({"kind": "project_inbox_health", "state": "healthy"}, "project inbox healthy"),
+        ({"kind": "project_registry_busy"}, "notification text"),
         ({"kind": "task_exited", "task_id": "t1", "exit_code": 0}, "task t1 exited (0)"),
         ({"kind": "task_exited", "task_id": "t1", "background_phase": "session_shutdown"}, "background tasks killed on session exit: t1"),
         ({"kind": "agent_completion", "background_owner": "background_macro"}, f"{DESCRIPTION} · completed"),
@@ -1081,3 +1083,178 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
             with ExitStack() as closes:
                 for store in (grandchild, child, root):
                     closes.callback(store.close)
+
+
+def test_ask_parent_note_renders_as_note() -> None:
+    call = ToolCall("note-1", "ask_parent", {"question": "slice 2 merged", "kind": "note"})
+    note = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(call.id, "note sent; no reply will come; continue your work"),
+    )
+
+    output = _render(note, 80)
+
+    assert "note → parent · sent" in output
+    assert "note sent" in output
+    assert "question" not in output
+
+
+def test_agent_type_label_reads_preset_then_structured_type() -> None:
+    from zeta.tui.cards.agent import AgentCard
+
+    start = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_START,
+        tool_call=ToolCall("agent-1", "agent", {"description": "plan x", "preset": "planner"}),
+    )
+    receipt = _tool_result_event(
+        "agent",
+        {"description": "plan x"},
+        "done",
+        {"child_instance_id": HANDLE, "agent_type": "planner", "status": "completed"},
+    )
+
+    assert "planner · plan x" in _render(start, 120)
+    rendered = AgentCard.render_receipt(receipt)
+    assert rendered is not None
+    assert "planner · plan x" in rendered.plain
+
+
+def test_agent_status_handle_query_shows_result_and_error_card() -> None:
+    final = "verdict: pass\nsecond line stays out of the row"
+    status = _tool_result_event(
+        "agent_status",
+        {"handle": HANDLE},
+        "raw",
+        {"children": [{
+            "handle": HANDLE, "agent_type": "planner", "state": "completed",
+            "final_result": final,
+        }]},
+    )
+    long_status = _tool_result_event(
+        "agent_status",
+        {"handle": HANDLE},
+        "raw",
+        {"children": [{"handle": HANDLE, "state": "completed", "final_result": "x" * 500}]},
+    )
+    error = _tool_result_event(
+        "agent_status", {"handle": HANDLE}, "agent error: unknown child handle", {}, is_error=True
+    )
+
+    output = _render(status, 120, markers=_markers())
+    assert "result: verdict: pass" in output
+    assert "second line" not in output
+    assert "x" * 200 not in _render(long_status, 300)
+    error_output = _render(error, 120, markers=_markers())
+    assert f"agent_status · {DESCRIPTION} :159 · error" in error_output
+    assert "handle=" not in error_output
+
+
+def test_agent_output_page_end_uses_next_offset() -> None:
+    page = _tool_result_event(
+        "agent_output",
+        {"handle": HANDLE, "offset": 0},
+        "a" * 100 + "\n[truncated: 100 of 500 chars; next_offset=100]",
+        {"handle": HANDLE, "offset": 0, "total": 500, "truncated": True, "next_offset": 100},
+    )
+
+    assert "page 1-100 of 500" in _render(page, 160)
+
+
+def test_delivered_answer_names_child_from_parent_view() -> None:
+    delivered = StreamEvent(
+        StreamEventType.CHILD_MESSAGE_DELIVERED,
+        data={
+            "agent_instance_id": HANDLE,
+            "child_label": HANDLE,
+            "preview": f"Re {QUESTION_ID}: wait for the writer",
+        },
+    )
+
+    output = _render(delivered, 120, markers=_markers())
+
+    assert f"send → {DESCRIPTION} :159 · answer to {QUESTION_ID} · delivered" in output
+    assert "receive ← parent" not in output
+
+
+def test_grandchild_tail_keeps_full_budget_under_a_long_child_tail() -> None:
+    from zeta.tui.cards.agent import MAX_TAIL_LINES, AgentCard
+    from zeta.tui.cards.agent_sync import (
+        AgentTailSnapshot,
+        AgentTranscriptTreeSnapshot,
+    )
+
+    root = Path("/sessions/root/agents/159")
+    worker_path = root / "agents" / "1"
+    spawn = ToolCall("spawn", "agent", {"prompt": "verify", "description": "nested verifier"})
+    chatter = "\n".join(f"child line {index}" for index in range(MAX_TAIL_LINES + 5))
+    nested = "\n".join(f"grandchild line {index}" for index in range(3))
+
+    def text(role: str, body: str) -> dict[str, object]:
+        return {"role": role, "content": [{"type": "text", "text": body}]}
+
+    snapshot = AgentTranscriptTreeSnapshot(
+        root,
+        (
+            (root, AgentTailSnapshot(("chatter", "spawn", "spawn-result"), (
+                ("chatter", text("assistant", chatter)),
+                ("spawn", {"role": "assistant", "content": [
+                    {"type": "tool_use", "tool_call": spawn.to_dict()}
+                ]}),
+                ("spawn-result", {
+                    "role": "tool_result",
+                    "content": [{"type": "text", "text": "started"}],
+                    "tool_result": {
+                        "tool_call_id": spawn.id,
+                        "content": "started",
+                        "structured_content": {
+                            "child_instance_id": f"{HANDLE}:1",
+                            "child_session_path": str(worker_path),
+                            "description": "nested verifier",
+                        },
+                    },
+                }),
+            ))),
+            (worker_path, AgentTailSnapshot(("nested",), (("nested", text("assistant", nested)),))),
+        ),
+    )
+
+    lines = AgentCard._tail_lines(snapshot, root, MAX_TAIL_LINES)
+
+    assert len(lines) <= MAX_TAIL_LINES
+    assert all(f"grandchild line {index}" in "\n".join(lines) for index in range(3))
+
+
+def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None:
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript, Console(file=StringIO()), lambda: True, transcript.append
+    )
+    spawn = ToolCall("spawn", "agent", {"prompt": "fix", "description": "retry worker"})
+    send = ToolCall(
+        "send",
+        "agent_send",
+        {"child_instance_id": "root:3", "message": "check the retry"},
+    )
+    started = ToolResult(
+        spawn.id,
+        "started",
+        structured_content={"child_instance_id": "root:3", "description": "retry worker"},
+    )
+    tool_calls: dict[str, ToolCall] = {}
+    for message in (
+        Message(MessageRole.ASSISTANT, [ToolUseContent(spawn)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=started),
+        Message(MessageRole.ASSISTANT, [ToolUseContent(send)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(send.id, "queued")),
+    ):
+        render_replayed_message(
+            message,
+            presenter=presenter,
+            print_unit=presenter.print_unit,
+            tool_calls=tool_calls,
+        )
+
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert "send → retry worker :3 · queued" in output

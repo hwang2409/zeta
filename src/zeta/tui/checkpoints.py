@@ -49,9 +49,10 @@ from ..protocol.types import (
 from . import theme
 from .cards.base import strip_terminal_controls
 from .render import (
+    BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
     NotificationDisposition,
     is_retryable_error,
-    render_event,
+    render_error_card,
     render_markdown,
     render_thought,
 )
@@ -61,6 +62,16 @@ if TYPE_CHECKING:
 
 FORCE_FLAGS = frozenset({"--force", "-f", "!"})
 _MAX_DEFERRED_TOOL_UPDATES = 64
+_TOOL_EXECUTION_EVENTS = frozenset({
+    StreamEventType.TOOL_EXECUTION_START,
+    StreamEventType.TOOL_EXECUTION_UPDATE,
+    StreamEventType.TOOL_EXECUTION_END,
+})
+_DEFERRED_NOTICE_EVENTS = BACKGROUND_EVENTS_RENDERED_IMMEDIATELY | {
+    StreamEventType.AGENT_NOTIFICATION,
+    StreamEventType.TOOL_APPROVAL_START,
+    StreamEventType.TOOL_APPROVAL_END,
+}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -501,18 +512,11 @@ class CheckpointTranscriptMixin:
     def _defer_startup_runtime_event(self, event: StreamEvent) -> bool:
         if not self._startup_replay_active:
             return False
-        if event.data.get("agent_instance_id") is not None and event.type not in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-        }:
-            return True
-        if event.type not in {
-            StreamEventType.TOOL_APPROVAL_START,
-            StreamEventType.TOOL_APPROVAL_END,
-            StreamEventType.TOOL_EXECUTION_START,
-            StreamEventType.TOOL_EXECUTION_UPDATE,
-            StreamEventType.TOOL_EXECUTION_END,
-        }:
+        # Queue only what the live handler shows; child tool streams stay in the child.
+        if event.type in _TOOL_EXECUTION_EVENTS:
+            if event.data.get("agent_instance_id") is not None:
+                return True
+        elif event.type not in _DEFERRED_NOTICE_EVENTS:
             return True
         if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
             call_id = event.tool_call.id if event.tool_call is not None else None
@@ -761,142 +765,163 @@ class CheckpointTranscriptMixin:
     ) -> Iterator[None]:
         """Render one already bounded, detached history page."""
 
-        tool_calls: dict[str, ToolCall] = {}
-        last_user: Message | None = None
-        rendered_users: set[str] = set()
-        acknowledged_notifications = {
-            entry.data["notification_id"]
-            for entry in branch
-            if entry.type == "notification_ack"
-        }
-        presented_notifications = {
-            entry.data["notification_id"]
-            for entry in branch
-            if entry.type == "notification_tui_presented"
-        }
         source = getattr(self, "_history_source", None)
-        provider = source.replay_provider if source is not None else None
+        renderer = HistoryEntryRenderer(
+            branch,
+            presenter=self._presenter,
+            print_unit=self._print_unit,
+            print_user=self._print_user,
+            print_system=self._print_system,
+            provider=source.replay_provider if source is not None else None,
+            offer_retry=True,
+        )
         transcript = getattr(self, "_transcript", None)
         for entry in branch:
             if transcript is not None:
                 transcript.begin_history_entry(entry.id)
             try:
-                if entry.type == "checkpoint":
-                    self._print_system(
-                        f"checkpoint '{entry.data['label']}' at seq {entry.seq}"
-                    )
-                    yield
-                    continue
-                if entry.type == "fork":
-                    self._print_system(_fork_banner(entry))
-                    yield
-                    continue
-                if entry.type == "compaction":
-                    self._print_system(
-                        "[compaction marker: entries "
-                        f"{entry.data['source_seq_start']}–{entry.data['source_seq_end']}]"
-                    )
-                    yield
-                    continue
-                if entry.type == "turn_end":
-                    text = {
-                        "user_stop": "turn stopped by the user",
-                        "error": "turn ended with an error",
-                        "disconnect": "turn ended when the controller disconnected",
-                    }.get(entry.data["reason"])
-                    if text is not None:
-                        self._print_system(text)
-                    yield
-                    continue
-                if entry.type != "message":
-                    if (data := wake_turn_start_data(entry)) is not None:
-                        rendered = self._presenter.render_event(
-                            StreamEvent(StreamEventType.TURN_START, data=data)
-                        )
-                        if rendered is not None:
-                            self._print_unit(rendered, blank_before=True)
-                    elif (
-                        entry.type == "warning"
-                        and entry.data.get("kind") == "transcript_recovery"
-                    ):
-                        self._print_system(
-                            "transcript recovered; preserved corrupt bytes in quarantine "
-                            f"{entry.data['quarantine_id']}"
-                        )
-                    elif (
-                        entry.type == "notification"
-                        and entry.id not in acknowledged_notifications
-                        and entry.id not in presented_notifications
-                    ):
-                        data = {
-                            "notification_id": entry.id,
-                            **project_notification_data(entry.data),
-                        }
-                        projected = self._presenter.project_agent_notification(
-                            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
-                        )
-                        if projected is not None:
-                            if projected is not NotificationDisposition.SUPPRESSED:
-                                self._print_unit(projected, blank_before=True)
-                            settled_notifications.append(entry.id)
-                    yield
-                    continue
-                message = entry.message
-                if message is None:
-                    raise RuntimeError("TUI message projection is missing its message")
-                if is_passive_harness_message(message):
-                    notice_text = _visible_harness_notice_text(message)
-                    if notice_text is not None:
-                        self._print_system(notice_text)
-                    yield
-                    continue
-                if message.role is MessageRole.USER:
-                    self._failed_turn = None
-                    last_user = message
-                    # A failed row can carry its prompt across a page boundary for retry.
-                    if entry.id not in rendered_users:
-                        self._print_user(message)
-                        rendered_users.add(entry.id)
-                elif message.role is MessageRole.ASSISTANT:
-                    render_replayed_message(
-                        message,
-                        presenter=self._presenter,
-                        print_user=self._print_user,
-                        print_unit=self._print_unit,
-                        tool_calls=tool_calls,
-                        provider=provider,
-                    )
-                    if not message.metadata.get(FAILED_TURN_MARKER):
-                        self._failed_turn = None
-                    else:
-                        error_value = message.metadata.get(FAILED_TURN_ERROR)
-                        error = (
-                            ErrorInfo.from_dict(error_value)
-                            if isinstance(error_value, dict)
-                            else ErrorInfo("backend_error", "provider failure")
-                        )
-                        if is_retryable_error(error) and last_user is not None:
-                            self._failed_turn = (assistant_text(last_user), last_user)
-                        else:
-                            self._failed_turn = None
-                        self._print_unit(
-                            render_event(StreamEvent(StreamEventType.ERROR, error=error))
-                        )
-                elif (
-                    message.role is MessageRole.TOOL_RESULT
-                    and message.tool_result is not None
-                ):
-                    render_replayed_message(
-                        message,
-                        presenter=self._presenter,
-                        print_unit=self._print_unit,
-                        tool_calls=tool_calls,
-                        provider=provider,
-                    )
+                if (settled := renderer.render(entry)) is not None:
+                    settled_notifications.append(settled)
+                self._failed_turn = renderer.failed_turn
                 yield
             finally:
                 if transcript is not None:
                     transcript.end_history_entry()
+
+
+class HistoryEntryRenderer:
+    """Render stored history entries for the root replay and the child view."""
+
+    def __init__(
+        self,
+        branch: tuple[Any, ...],
+        *,
+        presenter: Any,
+        print_unit: Callable[..., Any],
+        print_user: Callable[[Message], None],
+        print_system: Callable[[str], None],
+        provider: str | None,
+        offer_retry: bool,
+        include_thoughts: bool = False,
+        replay_tool_results: bool = False,
+        replay_tool_starts: bool = False,
+    ) -> None:
+        self._presenter = presenter
+        self._print_unit = print_unit
+        self._print_user = print_user
+        self._print_system = print_system
+        self._provider = provider
+        self._offer_retry = offer_retry
+        self._include_thoughts = include_thoughts
+        self._replay_tool_results = replay_tool_results
+        self._replay_tool_starts = replay_tool_starts
+        self._tool_calls: dict[str, ToolCall] = {}
+        self._last_user: Message | None = None
+        self._rendered_users: set[str] = set()
+        self._settled_notifications = {
+            entry.data["notification_id"]
+            for entry in branch
+            if entry.type in {"notification_ack", "notification_tui_presented"}
+        }
+        # The prompt a retry resends, when the last stored turn failed retryably.
+        self.failed_turn: tuple[str, Message] | None = None
+
+    def render(self, entry: Any) -> str | None:
+        """Render one entry; return a notification id it showed for the first time."""
+
+        if entry.type == "checkpoint":
+            self._print_system(f"checkpoint '{entry.data['label']}' at seq {entry.seq}")
+        elif entry.type == "fork":
+            self._print_system(_fork_banner(entry))
+        elif entry.type == "compaction":
+            self._print_system(
+                "[compaction marker: entries "
+                f"{entry.data['source_seq_start']}–{entry.data['source_seq_end']}]"
+            )
+        elif entry.type == "turn_end":
+            text = {
+                "user_stop": "turn stopped by the user",
+                "error": "turn ended with an error",
+                "disconnect": "turn ended when the controller disconnected",
+            }.get(entry.data["reason"])
+            if text is not None:
+                self._print_system(text)
+        elif entry.type != "message":
+            return self._render_event_entry(entry)
+        else:
+            self._render_message(entry)
+        return None
+
+    def _render_event_entry(self, entry: Any) -> str | None:
+        if (data := wake_turn_start_data(entry)) is not None:
+            rendered = self._presenter.render_event(
+                StreamEvent(StreamEventType.TURN_START, data=data)
+            )
+            if rendered is not None:
+                self._print_unit(rendered, blank_before=True)
+        elif entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
+            self._print_system(
+                "transcript recovered; preserved corrupt bytes in quarantine "
+                f"{entry.data['quarantine_id']}"
+            )
+        elif entry.type == "notification" and entry.id not in self._settled_notifications:
+            data = {"notification_id": entry.id, **project_notification_data(entry.data)}
+            projected = self._presenter.project_agent_notification(
+                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
+            )
+            if projected is not None:
+                if projected is not NotificationDisposition.SUPPRESSED:
+                    self._print_unit(projected, blank_before=True)
+                return entry.id
+        return None
+
+    def _render_message(self, entry: Any) -> None:
+        message = entry.message
+        if message is None:
+            raise RuntimeError("TUI message projection is missing its message")
+        if is_passive_harness_message(message):
+            notice_text = _visible_harness_notice_text(message)
+            if notice_text is not None:
+                self._print_system(notice_text)
+            return
+        if message.role is MessageRole.USER:
+            self.failed_turn = None
+            self._last_user = message
+            # A failed row can carry its prompt across a page boundary for retry.
+            if entry.id in self._rendered_users:
+                return
+            self._rendered_users.add(entry.id)
+        render_replayed_message(
+            message,
+            presenter=self._presenter,
+            print_user=self._print_user,
+            print_unit=self._print_unit,
+            tool_calls=self._tool_calls,
+            include_thoughts=self._include_thoughts,
+            replay_tool_results=self._replay_tool_results,
+            replay_tool_starts=self._replay_tool_starts,
+            provider=self._provider,
+        )
+        if message.role is not MessageRole.ASSISTANT:
+            return
+        if not message.metadata.get(FAILED_TURN_MARKER):
+            self.failed_turn = None
+            return
+        error_value = message.metadata.get(FAILED_TURN_ERROR)
+        error = (
+            ErrorInfo.from_dict(error_value)
+            if isinstance(error_value, dict)
+            else ErrorInfo("backend_error", "provider failure")
+        )
+        if is_retryable_error(error) and self._last_user is not None:
+            self.failed_turn = (assistant_text(self._last_user), self._last_user)
+        else:
+            self.failed_turn = None
+        self._print_unit(
+            render_error_card(
+                StreamEvent(StreamEventType.ERROR, error=error), retry_hint=self._offer_retry
+            )
+        )
 
 
 def render_replayed_message(
@@ -977,7 +1002,7 @@ def render_replayed_message(
                 if callable(replay):
                     replay(inner)
                 else:
-                    print_unit(render_event(inner))
+                    print_unit(presenter.render_event(inner))
         if event.tool_call is not None:
             parent, _, _ = result.tool_call_id.rpartition(":code:")
             if parent in tool_calls and tool_calls[parent].name == "code":
@@ -986,7 +1011,7 @@ def render_replayed_message(
         if callable(replay) and (replay_tool_results or is_code or event.data.get("code_parent_id")):
             replay(event)
         else:
-            print_unit(render_event(event))
+            print_unit(presenter.render_event(event))
 
 
 def _sanitize_replayed_message(message: Message) -> Message:

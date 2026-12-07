@@ -315,7 +315,8 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
     first_tui, first_serve = held[0]
     assert first_tui == first_serve
     assert first_tui.startswith("stalled: provider held: codex:work subscription limit until "), first_tui
-    assert "; behind: 4 rows since " in first_tui
+    # an account switch cannot wake this background hold; only a re-login or the reset can
+    assert "; log in on the pinned account to retry sooner; behind: 4 rows since " in first_tui, first_tui
     assert held[1][0] == held[1][1] and "; behind: 6 rows since " in held[1][0]
     # rows 5-6 wait for the next idle or token trigger
     assert after == ("pending: 2 rows",) * 2

@@ -27,7 +27,7 @@ from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
 from ..protocol.terminal_error import read_terminal_error
-from ..protocol.types import Message, ToolCall
+from ..protocol.types import Message
 from . import theme
 from .agent_view_state import (
     _TERMINAL_AGENT_STATES,
@@ -78,7 +78,8 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY, register_tool_card
-from .checkpoints import render_replayed_message
+from .checkpoints import HistoryEntryRenderer
+from .render import system_row
 from .todo import TodoSnapshot
 from .user import displayed_user_text, user_message
 
@@ -134,7 +135,6 @@ class AgentTranscriptControl(UIControl):
             lambda: True,
             self.transcript.append,
         )
-        self._tool_calls: dict[str, ToolCall] = {}
         self._live_text = ""
         self._live_unit = None
         self._path: Path | None = None
@@ -568,7 +568,6 @@ class AgentTranscriptControl(UIControl):
             previous = self._source
             if previous is not None:
                 self.presenter.clear()
-                self._tool_calls.clear()
                 self._live_text = ""
                 self._live_unit = None
 
@@ -672,30 +671,28 @@ class AgentTranscriptControl(UIControl):
         anchor = self.transcript.durable_scroll_anchor
         follow_tail = self.transcript.follow_tail
         self.presenter.clear()
-        self._tool_calls.clear()
         self._live_text = ""
         self._live_unit = None
-        provider = self._source.replay_provider if self._source is not None else None
-        for page in pages:
-            for unit in page.units:
-                entry = unit.value
-                if getattr(entry, "type", None) != "message" or entry.message is None:
-                    continue
-                self.transcript.begin_history_entry(unit.entry_id)
-                try:
-                    render_replayed_message(
-                        entry.message,
-                        presenter=self.presenter,
-                        print_user=self._print_user,
-                        print_unit=self.presenter.print_unit,
-                        tool_calls=self._tool_calls,
-                        include_thoughts=True,
-                        replay_tool_results=True,
-                        replay_tool_starts=True,
-                        provider=provider,
-                    )
-                finally:
-                    self.transcript.end_history_entry()
+        units = tuple(unit for page in pages for unit in page.units)
+        renderer = HistoryEntryRenderer(
+            tuple(unit.value for unit in units),
+            presenter=self.presenter,
+            print_unit=self.presenter.print_unit,
+            print_user=self._print_user,
+            print_system=lambda text: self.presenter.print_unit(system_row(text)),
+            provider=self._source.replay_provider if self._source is not None else None,
+            # ctrl+y retries the root's failed turn, so the child card offers no retry.
+            offer_retry=False,
+            include_thoughts=True,
+            replay_tool_results=True,
+            replay_tool_starts=True,
+        )
+        for unit in units:
+            self.transcript.begin_history_entry(unit.entry_id)
+            try:
+                renderer.render(unit.value)
+            finally:
+                self.transcript.end_history_entry()
         self.render_live_text()
         if not follow_tail and anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)

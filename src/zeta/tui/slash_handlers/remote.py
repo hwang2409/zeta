@@ -13,7 +13,13 @@ from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 
-from ...protocol.types import StreamEvent, StreamEventType, ToolCall
+from ...protocol.types import (
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    assistant_text,
+)
 from ...remote.client import RemoteSessionClient
 from ...remote.discovery import (
     RemoteSession,
@@ -23,8 +29,11 @@ from ...remote.discovery import (
 )
 from ...remote.wire import SERVER_CLOSED, RemoteWireError
 from .. import theme
+from ..cards.approval_card import approval_child_identity
+from ..cards.base import arguments, command, readable_argument, safe_text, truncate
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
+from ..render import render_markdown, system_row
 from ..transcript import TranscriptPresenter, TranscriptWidget
 from ..user import displayed_user_text, user_message
 
@@ -69,6 +78,8 @@ class RemoteViewState:
     disconnected: bool = False
     # history tool results name their call by id; keep the calls so the card shows the tool name.
     tool_calls: dict[str, ToolCall] = field(default_factory=dict)
+    # the deltas of the live assistant message being shown
+    live_text: str = ""
 
     @classmethod
     def create(cls, app: Any, host: str, session_id: str, name: str) -> RemoteViewState:
@@ -97,35 +108,80 @@ class RemoteViewState:
     def render(self, event: StreamEvent) -> None:
         if event.type is StreamEventType.MESSAGE_START:
             self.presenter.reset_assistant_message()
+            self.live_text = ""
+        elif event.type is StreamEventType.ASSISTANT_RESET:
+            # a retry drops the failed attempt, as in the local stream.
+            self.presenter.discard_assistant_message()
+            self.live_text = ""
         elif event.type is StreamEventType.MESSAGE_END:
-            # live text arrives as deltas; the server can send a live assistant_message after the
-            # next message's deltas, so only history rows are rendered from the message itself.
-            # a live one still shows its truncation note.
-            if not event.data.get("remote_history"):
-                rendered = self.presenter.render_event(event)
-                if rendered is not None:
-                    self.presenter.print_unit(rendered)
-            elif event.message is not None:
-                render_replayed_message(
-                    event.message, presenter=self.presenter,
-                    print_user=lambda message: self.presenter.print_user(
-                        user_message(Text(displayed_user_text(message), style=theme.BODY))
-                    ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
-                    replay_tool_starts=True, replay_tool_results=True,
-                )
+            self._render_message_end(event)
+        elif event.type in {StreamEventType.TOOL_APPROVAL_START, StreamEventType.TOOL_APPROVAL_END}:
+            self.presenter.print_unit(_approval_row(event))
         elif event.type is StreamEventType.MESSAGE_UPDATE:
             if event.delta:
+                self.live_text += event.delta
                 self.presenter.append_assistant(event.delta)
         elif event.type in {
             StreamEventType.TOOL_EXECUTION_START,
             StreamEventType.TOOL_EXECUTION_UPDATE,
             StreamEventType.TOOL_EXECUTION_END,
         }:
-            self.presenter.handle_tool_event(event, aborted=False)
+            # child tool events belong to the child's view, as in the local stream.
+            if event.data.get("agent_instance_id") is None:
+                self.presenter.handle_tool_event(event, aborted=False)
         else:
             rendered = self.presenter.render_event(event)
             if rendered is not None:
                 self.presenter.print_unit(rendered)
+
+    def _render_message_end(self, event: StreamEvent) -> None:
+        if event.message is None:
+            return
+        if not event.data.get("remote_history"):
+            # live text arrives as deltas; a late assistant_message can follow the next
+            # message's deltas, so only the message that matches the shown text is finished.
+            text = assistant_text(event.message)
+            if text and text == self.live_text:
+                self.presenter.finish_assistant_message(render_markdown(text))
+            # the truncation note follows the finished reply.
+            rendered = self.presenter.render_event(event)
+            if rendered is not None:
+                self.presenter.print_unit(rendered)
+        elif event.message.role is MessageRole.SYSTEM:
+            self.presenter.print_unit(system_row(assistant_text(event.message)))
+        else:
+            render_replayed_message(
+                event.message, presenter=self.presenter,
+                print_user=lambda message: self.presenter.print_user(
+                    user_message(Text(displayed_user_text(message), style=theme.BODY))
+                ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
+                replay_tool_starts=True, replay_tool_results=True,
+            )
+
+
+_APPROVAL_OUTCOMES = {"allow": "approved", "deny": "denied", "abort": "aborted"}
+
+
+def _approval_row(event: StreamEvent) -> Text:
+    # the host answers its own approvals; the viewer only sees that the turn waits.
+    call = event.tool_call
+    target = ""
+    if call is not None:
+        shell = command(call.arguments)
+        detail = arguments(call.arguments) if shell is None else truncate(readable_argument(shell), 140)
+        target = f" · {call.name} {detail}"
+    child = event.data.get("agent_instance_id")
+    if isinstance(child, str):
+        harness = event.data.get("harness")
+        identity = approval_child_identity(child, harness if isinstance(harness, str) else None)
+        target = f" · {truncate(identity, 120)}{target}"
+    if event.type is StreamEventType.TOOL_APPROVAL_START:
+        return safe_text(f"approval pending on host{target}", style=theme.DIM)
+    outcome = _APPROVAL_OUTCOMES.get(str(event.data.get("decision")), "closed")
+    reason = event.data.get("reason")
+    if isinstance(reason, str):
+        outcome += f" ({reason})"
+    return safe_text(f"approval {outcome} on host{target}", style=theme.DIM)
 
 
 class RemoteViewMixin:
@@ -154,7 +210,7 @@ class RemoteViewMixin:
         if self._remote_view is None:
             self._print_system(text)
         else:
-            self._remote_view.presenter.print_unit(self._system_row(text))
+            self._remote_view.presenter.print_unit(system_row(text))
 
     @property
     def remote_picker_active(self) -> bool:
