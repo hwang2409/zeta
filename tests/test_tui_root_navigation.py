@@ -2355,6 +2355,57 @@ async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
         assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
 
 
+class _AnswerHeldMidStream(FakeBackend):
+    """Streams the first half of an answer, then waits for ``release``."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.release = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent("answer zz-mid"))
+        await await_or_fail(self.release.wait(), what="the test released the answer")
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(role=MessageRole.ASSISTANT, content=[TextContent("answer zz-mid")]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_notice_printed_mid_answer_stays_under_the_answer_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    backend = _AnswerHeldMidStream()
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-mid" + ENTER)
+        await driver.until(lambda: "answer zz-mid" in driver.screen(), what="the streamed answer")
+        # The answer is on screen but not stored yet.
+        app._print_system("notice zz-mid")
+        backend.release.set()
+        await driver.until(lambda: not app._streaming, what="the end of the answer")
+        await driver.settle("idle after the turn")
+
+        def order() -> list[str]:
+            lines = _lines(driver)
+            return [
+                line
+                for line in lines
+                if line in {"prompt zz-mid", "answer zz-mid", "system · notice zz-mid"}
+            ]
+
+        live = order()
+        assert live == ["prompt zz-mid", "answer zz-mid", "system · notice zz-mid"], driver.screen()
+        # The theme change path: a reset reload from the stored rows.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order() == live, f"the reload moved the notice:\n{driver.screen()}"
+
+
 @pytest.mark.asyncio
 async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:
