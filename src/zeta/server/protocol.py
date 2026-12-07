@@ -8,8 +8,10 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any, Literal, Self
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple, Self
 
+from .protocol_shapes import ERROR_DATA_FIELDS, EVENT_PARAMS
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -198,6 +200,14 @@ class ErrorDescriptor(Enum):
         self.code = code
         self.data_code = data_code
         self.meaning = meaning
+        # JSON Schema of ``error.data``; a declared data code is always ``data.code``
+        fields = ERROR_DATA_FIELDS.get(self._name_, {})
+        self.data_schema: dict[str, object] = {"type": "object"}
+        if data_code is not None:
+            self.data_schema["required"] = ["code"]
+            fields = {"code": {"const": data_code}, **fields}
+        if fields:
+            self.data_schema["properties"] = fields
 
     def data(self, fields: dict[str, object] | None = None) -> dict[str, object] | None:
         if self.data_code is None:
@@ -409,7 +419,11 @@ class EventDescriptor(StrEnum):
         member.access = route.access
         member.destination = route.destination
         member.legacy_observers = route.legacy_observers
-        member.field_features = {name: frozenset(names) for name, names in route.field_features.items()}
+        member.field_features = MappingProxyType(
+            {name: frozenset(names) for name, names in route.field_features.items()}
+        )
+        # JSON Schema of the event's ``params``
+        member.schema = EVENT_PARAMS[wire]
         return member
 
 
@@ -418,10 +432,27 @@ if any(
     for item in EventDescriptor
 ):
     raise RuntimeError("event gates must name declared features")
+if EVENT_PARAMS.keys() != set(EventDescriptor):
+    raise RuntimeError("every event needs exactly one params schema")
+if not ERROR_DATA_FIELDS.keys() <= ErrorDescriptor.__members__.keys():
+    raise RuntimeError("error data fields must name declared errors")
 
 
 PROTOCOL_VERSION = "1.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("1.0", "1.1", PROTOCOL_VERSION)
+
+
+class _Method(NamedTuple):
+    wire: str
+    since: str | None
+    feature: str | None
+    access: Access
+    unavailable: str | None = None
+    control_lane: bool = False
+
+
+# the version error of the feature-less 1.1 methods names no method
+_V11_REQUEST = "request requires protocol 1.1"
 
 
 class MethodDescriptor(Enum):
@@ -437,15 +468,15 @@ class MethodDescriptor(Enum):
     RESUME = ("resume", None, None, Access.CONTROLLER_WRITE)
     SEND = ("send", None, None, Access.DELIVERY)
     STEER = ("steer", None, None, Access.DELIVERY)
-    APPROVE = ("approve", None, None, Access.SESSION_MUTATION, None, True)
-    DENY = ("deny", None, None, Access.SESSION_MUTATION, None, True)
-    ABORT = ("abort", None, None, Access.SESSION_MUTATION, None, True)
+    APPROVE = _Method("approve", None, None, Access.SESSION_MUTATION, control_lane=True)
+    DENY = _Method("deny", None, None, Access.SESSION_MUTATION, control_lane=True)
+    ABORT = _Method("abort", None, None, Access.SESSION_MUTATION, control_lane=True)
     STATUS = ("status", None, None, Access.READ)
-    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION)
-    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE)
-    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION)
-    SESSION_TREE = ("session_tree", "1.1", None, Access.READ)
-    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ)
+    RENAME_SESSION = ("rename_session", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    DELETE_SESSION = ("delete_session", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    REPAIR_TRANSCRIPT = ("repair_transcript", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SESSION_TREE = ("session_tree", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_HISTORY = ("session_history", "1.1", None, Access.READ, _V11_REQUEST)
     SESSION_HISTORY_AND_SUBSCRIBE = (
         "session_history_and_subscribe",
         "1.1",
@@ -458,30 +489,30 @@ class MethodDescriptor(Enum):
         "content_read", "1.1", "content_read", Access.READ,
         "content_read requires the negotiated content_read feature",
     )
-    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION)
-    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION)
-    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ)
-    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ)
-    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION)
-    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION)
-    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY)
+    SWITCH_BRANCH = ("switch_branch", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    FORK_MESSAGE = ("fork_message", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    MODEL_CATALOG = ("model_catalog", "1.1", None, Access.READ, _V11_REQUEST)
+    SESSION_SETTINGS = ("session_settings", "1.1", None, Access.READ, _V11_REQUEST)
+    SET_SETTINGS = ("set_settings", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SET_COMPACTION = ("set_compaction", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    SEND_IMAGES = ("send_images", "1.1", None, Access.DELIVERY, _V11_REQUEST)
     PATH_COMPLETE = (
         "path_complete",
         None,
         "path_completion",
         Access.CONTROLLER_READ,
     )
-    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ)
-    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION)
-    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ)
-    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE)
-    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE)
+    SLASH_LIST = ("slash_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    SLASH_RUN = ("slash_run", "1.1", None, Access.SESSION_MUTATION, _V11_REQUEST)
+    ACCOUNT_LIST = ("account_list", "1.1", None, Access.CONTROLLER_READ, _V11_REQUEST)
+    ACCOUNT_LOGOUT = ("account_logout", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_REFRESH = ("account_refresh", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
+    ACCOUNT_SWITCH = ("account_switch", "1.1", None, Access.CONTROLLER_WRITE, _V11_REQUEST)
     LOGIN_START = ("login_start", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
     LOGIN_STATUS = ("login_status", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
     LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
     LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
-    PING = ("ping", "1.1", "ping", Access.READ, "ping requires the negotiated ping feature", True)
+    PING = _Method("ping", "1.1", "ping", Access.READ, "ping requires the negotiated ping feature", control_lane=True)
     SET_TURN_CONTEXT = (
         "set_turn_context", "1.1", "turn_context", Access.SESSION_MUTATION,
         "set_turn_context requires negotiated turn_context feature",
@@ -842,10 +873,7 @@ def negotiate_protocol_version(requested: object, advertised: object) -> str:
 
 def protocol_error(descriptor: MethodDescriptor | ResourceDescriptor) -> ProtocolError:
     """The negotiated protocol version is older than the method's ``since``."""
-    message = descriptor.unavailable or (
-        f"{descriptor.wire} requires protocol {descriptor.since}"
-        if descriptor.feature is not None else f"request requires protocol {descriptor.since}"
-    )
+    message = descriptor.unavailable or f"{descriptor.wire} requires protocol {descriptor.since}"
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 

@@ -24,6 +24,7 @@ from tests.support.live_home import files_containing
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
+from tests.support.serve_contract import SCHEMA_BUNDLE, check_schema
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import (
     TIMEOUT,
@@ -1283,24 +1284,10 @@ async def test_extensions_report_missing_session_id_as_invalid_params(
 # Finding 5: documented SessionMetadata matches the serializer.
 
 
-def _schema_fields(name: str) -> tuple[set[str], set[str]]:
-    protocol = (Path(__file__).parents[1] / "docs" / "serve-protocol.md").read_text(
-        encoding="utf-8"
-    )
-    block = re.search(
-        rf"^{name} = \{{\n(.*?)\n\}}$", protocol, re.MULTILINE | re.DOTALL
-    )
-    assert block is not None, f"{name} schema block is missing"
-    sections = dict(
-        re.findall(r"(required|optional): \{(.*?)\}", block.group(1), re.DOTALL)
-    )
-    required = set(re.findall(r"(\w+):", sections.get("required", "")))
-    optional = set(re.findall(r"(\w+):", sections.get("optional", "")))
-    return required, optional
-
-
 def test_documented_session_metadata_matches_the_serializer() -> None:
-    required, optional = _schema_fields("SessionMetadata")
+    schema = SCHEMA_BUNDLE["$defs"]["SessionMetadata"]
+    required = set(schema["required"])
+    optional = set(schema["properties"]) - required
     common = {
         "session_id": "a" * 32,
         "provider": "codex",
@@ -1321,6 +1308,8 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
         {**project, "relay_address": address}, path=Path("meta.json")
     ).to_dict()
     assert joined["relay_address"] == address
+    for value in (plain, project, joined):
+        check_schema(value, "/$defs/SessionMetadata")
     assert required == set(plain)
     assert set(joined) - set(plain) <= optional
     assert optional == (set(joined) - set(plain)) | {

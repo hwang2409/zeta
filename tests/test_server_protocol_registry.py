@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.support.login import isolated_logins
-from tests.support.serve_contract import ServeContract
+from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
 from zeta.server.handlers.projects import ProjectRequests
@@ -1514,6 +1514,7 @@ def test_structured_error_frames_match_pinned_bytes() -> None:
     }
     for descriptor, message, fields, origin_main_frame in STRUCTURED_ERROR_FIXTURES:
         assert codec.error_response(7, descriptor, message, fields) == origin_main_frame
+        validate_frame(json.loads(origin_main_frame))
 
 
 def test_registered_protocol_values_match_pinned_bytes() -> None:

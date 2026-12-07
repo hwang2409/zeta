@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.raw_frames import without_instance_id
-from tests.support.serve_contract import ServeContract
+from tests.support.serve_contract import ServeContract, validate_frame
 from zeta.server.protocol import EventDescriptor, FrameCodec
 
 PIN = Path(__file__).parent / "fixtures" / "serve_wire_pin.jsonl"
@@ -31,6 +31,7 @@ def test_session_retention_event_codec_pin() -> None:
     frame = FrameCodec().notification(EventDescriptor.SESSION_RETENTION, "session", data=projection)
     assert frame is not None
     assert frame.decode() == row["frame"]
+    validate_frame(json.loads(frame))
 
 
 def _w4_delta(raw: str, method: str) -> str:
