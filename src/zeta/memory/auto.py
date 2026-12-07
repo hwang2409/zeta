@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import os
@@ -35,6 +36,7 @@ from ..providers.completion import CompletionRetryBudget
 from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
 from .entry_reconciler import EntryReconciliationFailure, reconcile_entry_range
 from .profiles import early_update_debounce_seconds, early_update_max_wait_seconds
+from .provider import report_provider_holds
 from .reconciler import (
     ReconciliationError,
     ReconciliationResponse,
@@ -71,6 +73,8 @@ _ROW_SEEK_BLOCK_BYTES = 64 * 1024
 _MAX_REQUEST_BYTES = 64 * 1024
 _REPAIR_PROMPT_BYTES = 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
+# resume catches up only this much recent transcript; older backlog gets a skip receipt
+_CATCH_UP_WINDOW_TOKENS = 200_000
 
 
 def _failure_summary(error: Exception) -> str:
@@ -219,6 +223,11 @@ class AutoMemoryReconciler:
         self._recovery_cutoff = self.state.recovery_cutoff
         self._paused_for_recovery = self.state.paused_for_recovery
         self._resume_catch_up = self._recovery_cutoff is not None and not self._paused_for_recovery
+        self._latest_seq = 0
+        self._last_progress = retry_clock()
+        self._stall: str | None = None
+        self._provider_hold: str | None = None
+        self._stall_events = 0
 
     @property
     def last_reconciled_seq(self) -> int:
@@ -245,8 +254,17 @@ class AutoMemoryReconciler:
                 f"{cause} (seq {seq}); reconciliation will resume only after "
                 "the transcript is readable."
             )
+        stall = self._provider_hold or self._stall
+        parts = [] if stall is None else [f"stalled: {stall}"]
+        rows = self.state.unreconciled_rows(self._latest_seq)
+        quiet = self._retry_clock() - self._last_progress
+        if rows and (stall is not None or quiet >= self.config.idle_seconds):
+            since = datetime.fromtimestamp(self._last_progress, UTC)
+            parts.append(f"behind: {rows} rows since {since.isoformat(timespec='seconds')}")
         failure = self.last_failure
-        return failure.status_line() if failure is not None else None
+        if failure is not None:
+            parts.append(failure.status_line())
+        return "; ".join(parts) or None
 
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
@@ -346,6 +364,8 @@ class AutoMemoryReconciler:
         ):
             return
         # the worker reads the authoritative durable sequence itself.
+        if seq is not None:
+            self._latest_seq = max(self._latest_seq, seq)
         self._begin_work_cycle()
         self._activity_generation += 1
         self._idle_deadline = self._clock() + self.config.idle_seconds
@@ -381,8 +401,13 @@ class AutoMemoryReconciler:
         self._ensure_worker()
         self._wake.set()
         worker = self._worker_task
-        # a stopped worker never sets _drained again.
-        while (worker is not None and not worker.done()) and (
+        stall_events = self._stall_events
+        # a stopped worker, or one that stalls or is held during this drain, settles nothing more.
+        while (
+            worker is not None
+            and not worker.done()
+            and self._stall_events == stall_events
+        ) and (
             self._busy
             or self._pending
             or self._resume_catch_up
@@ -440,7 +465,7 @@ class AutoMemoryReconciler:
     def _ensure_worker(self) -> None:
         if self.state.broken is not None:
             return
-        if self._worker_task is None:
+        if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker())
             self._worker_task.add_done_callback(lambda _task: self._drained.set())
 
@@ -483,6 +508,7 @@ class AutoMemoryReconciler:
 
     async def _scan_state(self) -> tuple[int, int, int]:
         result = await asyncio.to_thread(self._transcript_state)
+        self._latest_seq = max(self._latest_seq, result[0])
         if self._transcript_scan_error is not None:
             failure = await asyncio.to_thread(
                 self.state.record_scanner_failure,
@@ -499,167 +525,218 @@ class AutoMemoryReconciler:
 
     async def _worker(self) -> None:
         while True:
-            if self._closing:
-                self._drained.set()
-                return
-            self._queue_ready_retries()
-            if (
-                self._early_pending_end is not None
-                and self._early_deadline is not None
-                and self._clock() >= self._early_deadline
-            ):
+            try:
+                if await self._worker_iteration():
+                    return
+            except Exception as exc:  # noqa: BLE001 - one failed step must not end memory for the session
+                await self._record_stall(type(exc).__name__)
+                self._wake.clear()
+                try:
+                    await self._idle_wait(self._wake, self.config.idle_seconds)
+                except TimeoutError:
+                    pass
+
+    async def _record_stall(self, error_type: str) -> None:
+        self._stall = f"{error_type} while scheduling"
+        self._stall_events += 1
+        await asyncio.to_thread(
+            self.state.record_stall,
+            stall_code="scheduling_error",
+            detail=error_type,
+            occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        if self.notice is not None and not self._closing:
+            self.notice(f"automatic project-memory reconciliation stalled: {self._stall}")
+        self._drained.set()
+
+    def _provider_held(self, text: str | None) -> None:
+        """Show a provider hold until it ends; the provider wakes it at the reset."""
+        self._provider_hold = None if text is None else f"provider held: {text}"
+        if self._provider_hold is None:
+            return
+        self._stall_events += 1
+        self._drained.set()
+        # one diagnostics row per hold notice, written off the event loop
+        asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                self.state.record_stall,
+                stall_code="provider_hold",
+                detail=self.config.provider,
+                occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
+        )
+        if self.notice is not None and not self._closing:
+            self.notice(f"automatic project-memory reconciliation stalled: {self._provider_hold}")
+
+    async def _worker_iteration(self) -> bool:
+        """Run one scheduling step; return True when the worker must stop."""
+        if self._closing:
+            self._drained.set()
+            return True
+        self._queue_ready_retries()
+        if (
+            self._early_pending_end is not None
+            and self._early_deadline is not None
+            and self._clock() >= self._early_deadline
+        ):
+            self._add_pending(
+                self.last_reconciled_seq + 1,
+                self._early_pending_end,
+                "direct-user-turn",
+            )
+            self._early_pending_end = None
+            self._early_deadline = None
+            self._early_window_started_at = None
+        if self._resume_catch_up:
+            self._resume_catch_up = False
+            latest_seq, _, transcript_tokens = await self._scan_state()
+            if latest_seq > self.last_reconciled_seq:
+                await asyncio.to_thread(self._skip_stale_backlog, transcript_tokens)
                 self._add_pending(
-                    self.last_reconciled_seq + 1,
-                    self._early_pending_end,
-                    "direct-user-turn",
+                    self.last_reconciled_seq + 1, latest_seq, "resume"
                 )
-                self._early_pending_end = None
-                self._early_deadline = None
-                self._early_window_started_at = None
-            if self._resume_catch_up:
-                self._resume_catch_up = False
+        generation = self._activity_generation
+        if generation != self._seen_activity_generation:
+            (
+                latest_seq,
+                _transcript_bytes,
+                transcript_tokens,
+            ) = await self._scan_state()
+            self._seen_activity_generation = generation
+            growth = max(0, transcript_tokens - self.state.transcript_tokens)
+            if growth >= self.config.token_threshold:
+                self._add_pending(
+                    self.last_reconciled_seq + 1, latest_seq, "tokens"
+                )
+            early_turn = await asyncio.to_thread(
+                self._completed_direct_user_turn, latest_seq
+            )
+            if early_turn is not None:
+                completion_seq, debounce_seconds, max_wait_seconds = early_turn
+                consumed = await asyncio.to_thread(
+                    self.state.consume_early_trigger, completion_seq
+                )
+                if consumed:
+                    self._early_pending_end = max(
+                        self._early_pending_end or 0, completion_seq
+                    )
+                    now = self._clock()
+                    if self._early_window_started_at is None:
+                        self._early_window_started_at = now
+                    self._early_deadline = min(
+                        now + debounce_seconds,
+                        self._early_window_started_at + max_wait_seconds,
+                    )
+        if self._pending:
+            item = self._pending.pop(0)
+            # before_eviction can fire during the interval sleep or mid-request;
+            # the item covers its range.
+            self._in_flight = (item.start, item.end)
+            if item.key is not None:
+                self._retry_attempts_in_cycle[item.key] = (
+                    self._retry_attempts_in_cycle.get(item.key, 0) + 1
+                )
+            delay = self.config.minimum_interval - (
+                self._clock() - self._last_request_finished
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._closing:
+                self._in_flight = None
+                self._add_pending(item.start, item.end, *item.reasons)
+                self._drained.set()
+                return True
+            self._busy = True
+            try:
+                try:
+                    with report_provider_holds(self._provider_held):
+                        await self._reconcile_range(item)
+                finally:
+                    self._in_flight = None
+                self._conflict_retries = 0
+                self._stall = None
+                self._last_progress = self._retry_clock()
+            except ProviderLoginRequiredError:
+                await asyncio.to_thread(
+                    self.state.record_pause,
+                    provider=self.config.provider,
+                    occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+                )
+                self._pause_for_login()
+                return True
+            except _ConcurrentMemoryUpdate:
+                self._conflict_retries += 1
+                if not self._closing:
+                    if item.key is None:
+                        self._add_pending(item.start, item.end, *item.reasons)
+                    else:
+                        self._pending.append(item)
+                        self._pending.sort(key=lambda pending: pending.start)
+                    await asyncio.sleep(
+                        min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
+                    )
+            except _TranscriptScanError:
+                await self._scan_state()
+            except Exception as exc:  # noqa: BLE001 - isolate background work
+                failure = await asyncio.to_thread(
+                    self.state.record_failure,
+                    seq_start=item.start,
+                    seq_end=item.end,
+                    validation_summary=_failure_summary(exc),
+                    reason="+".join(sorted(item.reasons)),
+                    usage={},
+                    retry_backoff_seconds=self.config.retry_backoff_seconds,
+                    now=self._retry_clock(),
+                    occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+                )
+                await asyncio.to_thread(self._append_failure_log, failure)
+                self._publish_failure_notice()
+            finally:
+                self._busy = False
+                self._last_request_finished = self._clock()
+                self._idle_deadline = self._clock() + self.config.idle_seconds
+                if self._paused_for_login:
+                    self._drained.set()
+            return False
+        self._drained.set()
+        if self._closing:
+            return True
+        self._wake.clear()
+        if self._activity_generation != self._seen_activity_generation:
+            return False
+        timeout = None
+        if self._idle_deadline is not None:
+            timeout = max(0.0, self._idle_deadline - self._clock())
+        if self._early_deadline is not None:
+            early_timeout = max(0.0, self._early_deadline - self._clock())
+            timeout = (
+                early_timeout if timeout is None else min(timeout, early_timeout)
+            )
+        exhausted_retry_keys = frozenset(
+            key
+            for key, attempts in self._retry_attempts_in_cycle.items()
+            if attempts >= MAX_SCHEDULED_ATTEMPTS
+        )
+        retry_after = self.state.next_retry_after(exclude=exhausted_retry_keys)
+        if retry_after is not None:
+            retry_timeout = max(0.0, retry_after - self._retry_clock())
+            timeout = (
+                retry_timeout if timeout is None else min(timeout, retry_timeout)
+            )
+        try:
+            await self._idle_wait(self._wake, timeout)
+        except TimeoutError:
+            now = self._clock()
+            if self._idle_deadline is not None and now >= self._idle_deadline:
                 latest_seq, _, _ = await self._scan_state()
                 if latest_seq > self.last_reconciled_seq:
                     self._add_pending(
-                        self.last_reconciled_seq + 1, latest_seq, "resume"
+                        self.last_reconciled_seq + 1, latest_seq, "idle"
                     )
-            generation = self._activity_generation
-            if generation != self._seen_activity_generation:
-                (
-                    latest_seq,
-                    _transcript_bytes,
-                    transcript_tokens,
-                ) = await self._scan_state()
-                self._seen_activity_generation = generation
-                growth = max(0, transcript_tokens - self.state.transcript_tokens)
-                if growth >= self.config.token_threshold:
-                    self._add_pending(
-                        self.last_reconciled_seq + 1, latest_seq, "tokens"
-                    )
-                early_turn = await asyncio.to_thread(
-                    self._completed_direct_user_turn, latest_seq
-                )
-                if early_turn is not None:
-                    completion_seq, debounce_seconds, max_wait_seconds = early_turn
-                    consumed = await asyncio.to_thread(
-                        self.state.consume_early_trigger, completion_seq
-                    )
-                    if consumed:
-                        self._early_pending_end = max(
-                            self._early_pending_end or 0, completion_seq
-                        )
-                        now = self._clock()
-                        if self._early_window_started_at is None:
-                            self._early_window_started_at = now
-                        self._early_deadline = min(
-                            now + debounce_seconds,
-                            self._early_window_started_at + max_wait_seconds,
-                        )
-            if self._pending:
-                item = self._pending.pop(0)
-                # before_eviction can fire during the interval sleep or mid-request;
-                # the item covers its range.
-                self._in_flight = (item.start, item.end)
-                if item.key is not None:
-                    self._retry_attempts_in_cycle[item.key] = (
-                        self._retry_attempts_in_cycle.get(item.key, 0) + 1
-                    )
-                delay = self.config.minimum_interval - (
-                    self._clock() - self._last_request_finished
-                )
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if self._closing:
-                    self._in_flight = None
-                    self._add_pending(item.start, item.end, *item.reasons)
-                    self._drained.set()
-                    return
-                self._busy = True
-                try:
-                    try:
-                        await self._reconcile_range(item)
-                    finally:
-                        self._in_flight = None
-                    self._conflict_retries = 0
-                except ProviderLoginRequiredError:
-                    await asyncio.to_thread(
-                        self.state.record_pause,
-                        provider=self.config.provider,
-                        occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
-                    )
-                    self._pause_for_login()
-                    return
-                except _ConcurrentMemoryUpdate:
-                    self._conflict_retries += 1
-                    if not self._closing:
-                        if item.key is None:
-                            self._add_pending(item.start, item.end, *item.reasons)
-                        else:
-                            self._pending.append(item)
-                            self._pending.sort(key=lambda pending: pending.start)
-                        await asyncio.sleep(
-                            min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
-                        )
-                except _TranscriptScanError:
-                    await self._scan_state()
-                except Exception as exc:  # noqa: BLE001 - isolate background work
-                    failure = await asyncio.to_thread(
-                        self.state.record_failure,
-                        seq_start=item.start,
-                        seq_end=item.end,
-                        validation_summary=_failure_summary(exc),
-                        reason="+".join(sorted(item.reasons)),
-                        usage={},
-                        retry_backoff_seconds=self.config.retry_backoff_seconds,
-                        now=self._retry_clock(),
-                        occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
-                    )
-                    await asyncio.to_thread(self._append_failure_log, failure)
-                    self._publish_failure_notice()
-                finally:
-                    self._busy = False
-                    self._last_request_finished = self._clock()
-                    self._idle_deadline = self._clock() + self.config.idle_seconds
-                    if self._paused_for_login:
-                        self._drained.set()
-                continue
-            self._drained.set()
-            if self._closing:
-                return
-            self._wake.clear()
-            if self._activity_generation != self._seen_activity_generation:
-                continue
-            timeout = None
-            if self._idle_deadline is not None:
-                timeout = max(0.0, self._idle_deadline - self._clock())
-            if self._early_deadline is not None:
-                early_timeout = max(0.0, self._early_deadline - self._clock())
-                timeout = (
-                    early_timeout if timeout is None else min(timeout, early_timeout)
-                )
-            exhausted_retry_keys = frozenset(
-                key
-                for key, attempts in self._retry_attempts_in_cycle.items()
-                if attempts >= MAX_SCHEDULED_ATTEMPTS
-            )
-            retry_after = self.state.next_retry_after(exclude=exhausted_retry_keys)
-            if retry_after is not None:
-                retry_timeout = max(0.0, retry_after - self._retry_clock())
-                timeout = (
-                    retry_timeout if timeout is None else min(timeout, retry_timeout)
-                )
-            try:
-                await self._idle_wait(self._wake, timeout)
-            except TimeoutError:
-                now = self._clock()
-                if self._idle_deadline is not None and now >= self._idle_deadline:
-                    latest_seq, _, _ = await self._scan_state()
-                    if latest_seq > self.last_reconciled_seq:
-                        self._add_pending(
-                            self.last_reconciled_seq + 1, latest_seq, "idle"
-                        )
-                        self._drained.clear()
-                    self._idle_deadline = now + self.config.idle_seconds
+                    self._drained.clear()
+                self._idle_deadline = now + self.config.idle_seconds
+        return False
 
     async def _reconcile_range(self, item: _PendingRange) -> None:
         cursor = item.start
@@ -1190,6 +1267,38 @@ class AutoMemoryReconciler:
         except FileNotFoundError:
             self._transcript_cursor = None
             return 0, 0, 0
+
+    def _skip_stale_backlog(self, transcript_tokens: int) -> None:
+        """Close unreconciled rows older than the catch-up window with a skip receipt."""
+        window_start = transcript_tokens - _CATCH_UP_WINDOW_TOKENS
+        skip_end: tuple[int, int, int] | None = None
+        tokens = 0
+        try:
+            with (self.session_dir / "conversation.jsonl").open("rb") as handle:
+                for raw in handle:
+                    if not raw.endswith(b"\n") or tokens >= window_start:
+                        break
+                    seq = self._row_seq(raw)
+                    if seq is None:
+                        continue
+                    tokens += estimated_text_tokens(raw.decode("utf-8"))
+                    skip_end = (seq, handle.tell(), tokens)
+        except FileNotFoundError:
+            return
+        if skip_end is None or skip_end[0] <= self.state.seq:
+            return
+        seq_end, end_offset, end_tokens = skip_end
+        self.state.record_skip(
+            seq_start=self.state.seq + 1,
+            seq_end=seq_end,
+            end_offset=end_offset,
+            end_tokens=end_tokens,
+            summary=(
+                f"skipped on resume: older than the {_CATCH_UP_WINDOW_TOKENS}-token "
+                "catch-up window"
+            ),
+            occurred_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
 
     @classmethod
     def _row_ends_at(
