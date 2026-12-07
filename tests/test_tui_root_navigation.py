@@ -605,7 +605,6 @@ async def running_tui(
         AgentLoop(backend or FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="offline",
-        resumed=True,
         zeta_home=home.home,
     )
     output = Vt100_Output(StringIO(), lambda: size, enable_cpr=False)
