@@ -4,7 +4,6 @@ import fcntl
 import os
 import sqlite3
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -265,9 +264,6 @@ def test_close_cancels_the_rebuild_and_settles_pending_reads(
     assert not (tmp_path / "s" / _STAGING).exists()
 
 
-# The append lock must be free again this soon after the row is durable.
-_LOCK_FREE_BOUND_S = 2.0
-
 
 def test_slow_derived_history_update_does_not_hold_the_append_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -306,17 +302,13 @@ def test_slow_derived_history_update_does_not_hold_the_append_lock(
     thread.start()
     try:
         assert entered.wait(10), "the derived history update never started"
+        # The row is durable before the derived update starts, so the lock must
+        # already be free: a non-blocking take, no waiting.
         with open(store.lock_path, "r+") as probe:
-            deadline = time.monotonic() + _LOCK_FREE_BOUND_S
-            while True:
-                try:
-                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    assert time.monotonic() < deadline, (
-                        "append lock stayed held while the derived history update ran"
-                    )
-                    time.sleep(0.01)
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pytest.fail("append lock stayed held while the derived history update ran")
             fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
     finally:
         release.set()
