@@ -42,6 +42,7 @@ async def agent_cancel(
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
     del stream_publisher, execution_context
+    from ..agent import background_owner
     from .agent import _agent_error, _bounded_agent_result
 
     max_bytes = registry.max_output_chars
@@ -70,7 +71,11 @@ async def agent_cancel(
         }[outcome_status]
         text = {
             "confirmed": "agent cancellation confirmed: ",
-            "unconfirmed": "agent cancellation not confirmed within 1 second: ",
+            "unconfirmed": (
+                "agent cancellation not confirmed within "
+                f"{background_owner._AGENT_CANCEL_CONFIRM_TIMEOUT:g} seconds; "
+                "it may still complete: "
+            ),
             "failed": "agent cancellation failed: ",
             "already_finished": "agent already finished: ",
         }[outcome_status] + handle

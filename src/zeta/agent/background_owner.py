@@ -16,7 +16,8 @@ from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
 
-_AGENT_CANCEL_CONFIRM_TIMEOUT = 1.0
+# The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
+_AGENT_CANCEL_CONFIRM_TIMEOUT = 10.0
 _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT = 5.0
 
 

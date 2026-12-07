@@ -456,7 +456,6 @@ async def test_agent_cancel_racing_child_finish_reports_already_finished(
 ) -> None:
     # Forced order: the cancel request reaches the child's store only after its
     # accepted finish has unregistered the child and closed that store.
-    from zeta.agent import background_owner
     from zeta.agent.child_run_owner import ChildRunTransitionOwner
 
     child_backend = _GrandchildBackend(1, rich_report=False)
@@ -464,8 +463,6 @@ async def test_agent_cancel_racing_child_finish_reports_already_finished(
         "zeta.agent.runner.resolve_child_backend",
         lambda _loop, _model: (child_backend, None),
     )
-    # test-contract: seam a slow CI host must not turn the forced order into a timeout
-    monkeypatch.setattr(background_owner, "_AGENT_CANCEL_CONFIRM_TIMEOUT", 10.0)
     store = ConversationStore(tmp_path, cwd=tmp_path)
     loop = AgentLoop(
         _ParentBackend("explicit-test"),
