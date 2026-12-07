@@ -1,9 +1,11 @@
 name: CI py3.12
 
-# Python 3.12 runs in full on every push to main and never on a pull request
-# (ZETA-70): pull requests test Python 3.14 only (ci.yml), so a separate
-# workflow keeps any py3.12 check, even a skipped one, off the PR. It never
-# depends on pr-coverage, and `pytest (ubuntu-latest)` is not a required check.
+# Main-only checks, run on every push to main and never on a pull request, so
+# no check from here, even a skipped one, shows on a PR. Python 3.12 runs in
+# full here (ZETA-70): pull requests test Python 3.14 only (ci.yml). The
+# main-only-quarantine job runs quarantined flaky tests (ZETA-133, ZETA-166) on
+# Python 3.14; every PR shard skips them. It never depends on pr-coverage, and
+# `pytest (ubuntu-latest)` is not a required check.
 on:
   push:
     branches: [main]
@@ -32,11 +34,12 @@ jobs:
           shard: ${{ matrix.shard }}
           shard-count: 4
 
-  # ZETA-133: the quarantined startup params of the overlay-opener test run here
-  # on main pushes only, on Python 3.14 where the hangs were seen; every shard
-  # (PR and main) skips them. They return to PRs after 20 clean main runs.
-  zeta133-startup:
-    name: zeta133 startup params (ubuntu-latest, py3.14)
+  # Quarantined flaky tests run here on main pushes only, on Python 3.14 where
+  # they flaked; every shard (PR and main) skips them via tests/support/main_only.py.
+  # ZETA-133: overlay-opener startup params; back on PRs after 20 clean main runs.
+  # ZETA-166: agy journey test; its root-fix PR removes the skip.
+  main-only-quarantine:
+    name: main-only quarantined tests (ubuntu-latest, py3.14)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -48,20 +51,24 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - name: Run the ZETA-133 startup params
+      - name: Run the quarantined tests
         env:
           RUN_MAIN_ONLY_TESTS: "1"
-        run: uv run --python 3.14 --frozen --extra otel --extra code pytest -q tests/test_tui_root_navigation.py -k "overlay_opener and startup"
+        run: >-
+          uv run --python 3.14 --frozen --extra otel --extra code pytest -q
+          "tests/test_tui_root_navigation.py" -k "overlay_opener and startup"
+          && uv run --python 3.14 --frozen --extra otel --extra code pytest -q
+          "tests/test_first_use_runner.py::test_agy_journey_accepts_real_product_shapes"
 
   ubuntu-py312:
     name: pytest (ubuntu-latest)
     # merge_gate verify waits on this check, so it covers both jobs.
-    needs: [ubuntu-py312-shards, zeta133-startup]
+    needs: [ubuntu-py312-shards, main-only-quarantine]
     # always() so a canceled run reports a failure instead of a skip.
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           SHARD_RESULT: ${{ needs.ubuntu-py312-shards.result }}
-          ZETA133_RESULT: ${{ needs.zeta133-startup.result }}
-        run: test "$SHARD_RESULT" = success && test "$ZETA133_RESULT" = success
+          QUARANTINE_RESULT: ${{ needs.main-only-quarantine.result }}
+        run: test "$SHARD_RESULT" = success && test "$QUARANTINE_RESULT" = success

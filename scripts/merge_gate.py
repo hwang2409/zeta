@@ -18,7 +18,7 @@ Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
 main's required checks, `pytest (macos-latest)`, and the main-only check
-`pytest (ubuntu-latest)` (Python 3.12 shards plus the ZETA-133 startup params)
+`pytest (ubuntu-latest)` (Python 3.12 shards plus quarantined flaky tests)
 finish on that commit.
 `run` releases the merge lock first, then verifies main until its deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per

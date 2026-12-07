@@ -36,6 +36,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.main_only import main_only
 from tests.support.owned import await_or_fail
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
@@ -1117,12 +1118,7 @@ OPENER_CASES = [
         phase,
         burst,
         id=f"{opener.id}-{phase}-{burst}",
-        # Main pushes run these in ci-py312.yml (job zeta133-startup); PRs skip them.
-        # Not ZETA_-prefixed: the test home guard strips ZETA_* before collection.
-        marks=pytest.mark.skipif(
-            os.environ.get("RUN_MAIN_ONLY_TESTS") != "1",
-            reason="ZETA-133: reader not registered while startup is held; quarantined until root fix",
-        )
+        marks=main_only("ZETA-133: reader not registered while startup is held; quarantined until root fix")
         if phase == "startup"
         else (),
     )

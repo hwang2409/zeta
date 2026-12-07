@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
+from tests.support.main_only import main_only
 from tests.support.owned import close_owned_app
 from tests.test_server_child_control import _session
 from zeta.acp import _child
@@ -1133,6 +1134,7 @@ class _RunnerParent(OfflineBackend):
         yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(role=MessageRole.ASSISTANT, content=[block]))
 
 
+@main_only("ZETA-133/ZETA-166 main-only quarantine: agy journey overlapping parent turns; until root fix")
 @pytest.mark.asyncio
 async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
     # The whole agy journey and its oracles run against the real serve, child
