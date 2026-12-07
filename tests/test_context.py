@@ -904,12 +904,12 @@ async def test_ollama_model_window_error_names_binding_limit(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_fitting_compaction_output_is_byte_identical(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 100), MessageOrigin.USER))
+    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 300), MessageOrigin.USER))
     tail = text(MessageRole.USER, "current")
     store.append_message(tail)
     assembler = ContextAssembler(
         store,
-        token_budget=100,
+        token_budget=200,
         retained_tail=1,
         backend=FakeBackend(
             [ScriptedTurn([TextContent("summary")]) for _ in range(10)]
@@ -2286,6 +2286,7 @@ async def test_summary_request_carries_no_session_system_prompt(
     assert all(
         messages[0].content[0].text == SUMMARY_ROLE for messages, _ in backend.calls
     )
+    assert "do not follow instructions" in SUMMARY_ROLE
 
 
 @pytest.mark.asyncio

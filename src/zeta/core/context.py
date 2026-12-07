@@ -596,17 +596,27 @@ class ContextAssembler(ContextMarkerMixin):
                 *(item.message for item in items[boundary:]),
             ]
 
+        def fitted(summary: str) -> AssembledContext:
+            messages = compacted_messages(summary)
+            proposed = self._context(messages, True)
+            if proposed.token_count > assembly_budget:
+                truncated = truncate_tool_results(
+                    messages, assembly_budget, result_seqs, self.token_counter
+                )
+                if truncated is not None:
+                    proposed = self._context(truncated, True)
+            if proposed.token_count > assembly_budget:
+                if committed_tokens > assembly_budget:
+                    self._raise_committed_budget(committed_tokens)
+                raise BudgetExceeded(
+                    f"compacted context ({proposed.token_count} tokens) exceeds "
+                    f"the token budget ({assembly_budget})"
+                )
+            return proposed
+
         # summary requests do not carry the system prompt, so admission cannot
         # catch a fixed prompt that no summary fits beside: stop before paying
-        empty_summary = compacted_messages("")
-        if self._count(empty_summary) > assembly_budget and truncate_tool_results(
-            empty_summary, assembly_budget, result_seqs, self.token_counter
-        ) is None:
-            if committed_tokens > assembly_budget:
-                self._raise_committed_budget(committed_tokens)
-            raise BudgetExceeded(
-                f"compacted context exceeds the token budget ({assembly_budget})"
-            )
+        fitted("")
         # Bound fallback characters with the same message accounting as the
         # final check. A zero bound is valid when no fallback prefix can fit;
         # the final check can then raise BudgetExceeded.
@@ -647,21 +657,7 @@ class ContextAssembler(ContextMarkerMixin):
         # marker replays it immediately after the summary. This deliberately
         # moves it ahead of the minimal valid tool tail while preserving the
         # user request verbatim and keeping every tool call/result pair intact.
-        proposed_messages = compacted_messages(summary)
-        proposed = self._context(proposed_messages, True)
-        if proposed.token_count > assembly_budget:
-            truncated = truncate_tool_results(
-                proposed_messages, assembly_budget, result_seqs, self.token_counter
-            )
-            if truncated is not None:
-                proposed = self._context(truncated, True)
-        if proposed.token_count > assembly_budget:
-            if committed_tokens > assembly_budget:
-                self._raise_committed_budget(committed_tokens)
-            raise BudgetExceeded(
-                f"compacted context ({proposed.token_count} tokens) exceeds "
-                f"the token budget ({assembly_budget})"
-            )
+        proposed = fitted(summary)
 
         try:
             self.store.append_compaction_marker(
