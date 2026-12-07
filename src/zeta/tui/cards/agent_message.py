@@ -736,5 +736,5 @@ def _message_body(body: str) -> Text:
         total_lines = body.count("\n") + (0 if body.endswith("\n") else 1)
         scan = scan._replace(total_lines=total_lines)
     if scan.truncated or scan.total_lines is None or scan.total_lines > MAX_CARD_LINES:
-        return render_tool_output(body, scan=scan)
+        return render_tool_output(scan)
     return safe_text(body, style=theme.BODY, wrap=True)

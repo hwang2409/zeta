@@ -6,6 +6,7 @@ import base64
 import errno
 import fcntl
 import gc
+import io
 import json
 import multiprocessing
 import os
@@ -41,6 +42,7 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
@@ -211,6 +213,7 @@ from zeta.tui.render import (
     STREAM_EVENTS_RENDERED,
     EventRow,
     _render_tool_output,
+    _scan_tool_output,
     event_row,
     format_status,
     format_thought,
@@ -4381,7 +4384,9 @@ def test_render_event_shows_tool_result_truncation_metadata() -> None:
     )
 
     assert rendered is not None
-    assert "[truncated; full_size=8 bytes]" in renderable_plain(rendered)
+    plain = renderable_plain(rendered)
+    assert "[truncated: 4 of 8 bytes]" in plain
+    assert "[truncated; full_size" not in plain
 
 
 def test_render_event_shows_non_text_tool_block_placeholders() -> None:
@@ -4417,7 +4422,7 @@ def test_render_event_shows_non_text_tool_block_placeholders() -> None:
 
 def test_image_placeholders_use_dim_style() -> None:
     rendered = _render_tool_output(
-        "[image block] media_type=image/png bytes=70\nanswer"
+        _scan_tool_output("[image block] media_type=image/png bytes=70\nanswer")
     )
 
     assert any(span.start == 0 and span.style == DIM for span in rendered.spans)
@@ -4521,14 +4526,15 @@ def test_tool_card_renders_nested_arguments_without_json_escapes() -> None:
     assert r"\n" not in plain
 
 
-def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
+def test_tool_card_omits_empty_output_sections() -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-1", "bash", {"cmd": "true"}),
             tool_result=ToolResult(
                 "bash-1",
-                "exit_code: 0\nstdout:\nstderr:\n",
+                "stdout:\nstderr:\n",
+                structured_content={"exit_code": 0},
             ),
         )
     )
@@ -4538,19 +4544,19 @@ def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
     assert "true" in plain
     assert "stdout:" not in plain
     assert "stderr:" not in plain
-    assert "exit_code:" not in plain
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_never_displays_exit_codes(exit_code: int) -> None:
+def test_bash_card_states_exit_code_once(exit_code: int) -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-2", "bash", {"command": "false"}),
             tool_result=ToolResult(
                 "bash-2",
-                f"exit_code: {exit_code}\nstdout:\nstderr:\nfailed",
+                "stdout:\nexit_code: 3\nstderr:\nfailed",
                 is_error=exit_code != 0,
+                structured_content={"exit_code": exit_code},
             ),
         )
     )
@@ -4558,7 +4564,25 @@ def test_tool_card_never_displays_exit_codes(exit_code: int) -> None:
     assert rendered is not None
     plain = renderable_plain(rendered)
     assert "failed" in plain
-    assert "exit_code:" not in plain
+    assert f"· exit {exit_code}" in plain
+    # Output lines that look like a receipt field are the command's own output.
+    assert "stdout:\nexit_code: 3" in plain
+
+
+def test_generic_tool_card_keeps_exit_code_lines() -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("task-1", "task_output", {"task_id": "t1"}),
+            tool_result=ToolResult(
+                "task-1",
+                "task_id: t1\ncursor: 5\nrunning: False\nexit_code: 3\nhello\n",
+            ),
+        )
+    )
+
+    assert rendered is not None
+    assert "running: False\nexit_code: 3\nhello" in renderable_plain(rendered)
 
 
 def _bash_card(exit_code: int) -> Panel:
@@ -4776,6 +4800,84 @@ def test_no_tui_card_uses_a_red_border() -> None:
         assert card.border_style == theme.CARD_BORDER
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "structured", "present", "absent"),
+    [
+        # 40 lines fit the bounded scan: the count is exact.
+        ("fetch", "\n".join(f"line{i}" for i in range(40)), None, ["… +25 lines"], ["… more lines"]),
+        # 500 lines exceed the scan: the total is unknown, never the scan size.
+        ("fetch", "\n".join(f"line{i}" for i in range(500)), None, ["… more lines"], ["… +45 lines"]),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["stdout:\no0", "… more lines", "stderr:\nBOOM"],
+            ["… +44 lines"],
+        ),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(20)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["… +5 lines", "stderr:\nBOOM"],
+            [],
+        ),
+        # Repeated label lines (for example a cat of bash spill files) stay in the last section.
+        ("bash", "a\nstderr:\nb\n" * 20000, {"exit_code": 0}, ["a\n\nstderr:\nb"], []),
+    ],
+    ids=["generic-40", "generic-500", "bash-100-stderr", "bash-20-stderr", "bash-repeated-labels"],
+)
+def test_tool_card_counts_omitted_lines_from_the_whole_output(
+    name: str,
+    content: str,
+    structured: dict[str, object] | None,
+    present: list[str],
+    absent: list[str],
+) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("count-1", name, {"command": "run"}),
+            tool_result=ToolResult("count-1", content, structured_content=structured),
+        )
+    )
+
+    plain = renderable_plain(rendered)
+    for value in present:
+        assert value in plain
+    for value in absent:
+        assert value not in plain
+    assert plain.count("\n") < 80, "a tool card stays bounded"
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("fetch", "\n".join(f"line{i}" for i in range(30))),
+        # A cut stdout before a short stderr: the flattened note stays visible at the end.
+        ("bash", "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM"),
+    ],
+    ids=["generic", "bash-cut-stdout"],
+)
+def test_tool_card_repeats_cut_truncation_note_once(name: str, text: str) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("cut-1", name, {"command": "x"}),
+            tool_result=ToolResult(
+                "cut-1",
+                text,
+                content_blocks=[
+                    {"type": "text", "text": text, "truncated": True, "full_size": 9999}
+                ],
+            ),
+        )
+    )
+
+    plain = renderable_plain(rendered)
+    assert plain.count("truncated") == 1, plain[-200:]
+    assert plain.endswith("9999 bytes]")
+
+
 def test_tool_card_renders_only_nonempty_output_sections() -> None:
     rendered = render_event(
         StreamEvent(
@@ -4884,51 +4986,62 @@ def test_tool_card_keeps_trailing_text_in_active_section() -> None:
     assert "result:" not in plain
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_omits_exit_codes_in_any_section_position(
-    position: str, exit_code: int
-) -> None:
-    sections = {
-        "leading": f"exit_code: {exit_code}\nstdout:\nout",
-        "middle": f"stdout:\nout\nexit_code: {exit_code}\nstderr:\nerr",
-        "trailing": f"stdout:\nout\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
+def test_markdown_and_tool_headers_drop_non_sgr_terminal_controls() -> None:
+    evil = "hi\x1b]0;PWNED\x07 \x1b[2J\x1b]52;c;ZXZpbA==\x07 \x1b[31mred\x1b[0m end"
+    renderables = [
+        render_markdown(evil),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_START,
+                tool_call=ToolCall("evil-1", "bash", {"command": evil}),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-2", "fetch", {"url": evil}),
+                tool_result=ToolResult("evil-2", "line\n" * 5),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-3", "read", {"path": evil}),
+                tool_result=ToolResult("evil-3", "ok"),
+            )
+        ),
+    ]
+    for renderable in renderables:
+        output = io.StringIO()
+        Console(
+            file=output, force_terminal=True, color_system="truecolor", width=200
+        ).print(renderable)
+        # The full-screen transcript converts through prompt_toolkit ANSI(), which keeps SGR.
+        visible = "".join(text for _, text in to_formatted_text(ANSI(output.getvalue())))
+        assert "hi" in visible and "end" in visible
+        assert "PWNED" not in visible
+        assert "52;c" not in visible
+        assert "2J" not in visible
+
+    # The header cuts long arguments before stripping; a cut SGR sequence leaves no visible residue.
+    cut = render_event(
         StreamEvent(
-            StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-3", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-3", sections[position]),
+            StreamEventType.TOOL_EXECUTION_START,
+            tool_call=ToolCall("evil-4", "fetch", {"url": "a" * 131 + "\x1b[31m" + "b" * 50}),
         )
     )
-
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "exit_code:" not in plain
+    assert "a..." in renderable_plain(cut)
+    assert "[" not in renderable_plain(cut)
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_preserves_unlabeled_output_around_exit_codes(
-    position: str, exit_code: int
-) -> None:
-    outputs = {
-        "leading": f"exit_code: {exit_code}\nbefore\nafter",
-        "middle": f"before\nexit_code: {exit_code}\nafter",
-        "trailing": f"before\nafter\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
-        StreamEvent(
-            StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-4", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-4", outputs[position]),
-        )
-    )
+def test_markdown_keeps_text_after_unterminated_escape_sequences() -> None:
+    # An unterminated OSC must not hide the paragraphs after it.
+    plain = renderable_plain(render_markdown("see\x1b]0;x\n\nimportant paragraph\n\nmore"))
+    assert "important paragraph" in plain and "more" in plain
 
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "before\nafter" in plain
-    assert "exit_code:" not in plain
+    # Many unterminated OSC starts strip in linear time and keep their text.
+    plain = renderable_plain(render_markdown("\x1b]x" * 5_000 + "\n\nthe end"))
+    assert "]x]x]x" in plain and "the end" in plain
 
 
 def test_render_event_error_is_visible() -> None:
@@ -6655,8 +6768,8 @@ def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
     units = presenter._tool_region_units
     assert units[(None, "agent-1")].card._child_session_path == "/tmp/child-1"
     assert units[(None, "agent-2")].card._child_session_path == "/tmp/child-2"
-    assert "step-1" in "\n".join(units[(None, "agent-1")].output)
-    assert "step-2" in "\n".join(units[(None, "agent-2")].output)
+    assert "step-1" in units[(None, "agent-1")].output
+    assert "step-2" in units[(None, "agent-2")].output
 
     for index, call in enumerate(calls, start=1):
         presenter.handle_tool_event(
@@ -7451,14 +7564,37 @@ def test_tool_card_truncates_at_fifteen_lines() -> None:
     assert "… +5 lines" in plain
 
 
-def test_live_tool_preview_reuses_the_fifteen_line_limit() -> None:
-    call = ToolCall("live-1", "bash", {"cmd": "seq 20"})
-    rendered = render_tool_progress(call, "\n".join(f"line-{i}" for i in range(20)))
-    plain = renderable_plain(rendered)
+def test_live_tool_preview_shows_the_latest_raw_output() -> None:
+    call = ToolCall("live-1", "bash", {"cmd": "seq 30"})
+    transcript = TranscriptWidget()
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    transcript.start_tool(call.id, call, render_event(start), start)
+    # Pipe chunks are not line aligned: one line arrives split across two chunks.
+    for delta in ["a1\na2\n", "b1 part", "ial\n", *(f"L{i}\n" for i in range(3))]:
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=delta,
+            data={"stream": "stdout"},
+        )
+        transcript.update_tool(call.id, render_event(update), update)
+    unit = transcript._tools[(None, call.id)]
+    assert renderable_plain(unit.renderable).splitlines()[-6:] == [
+        "a1", "a2", "b1 partial", "L0", "L1", "L2",
+    ]
 
-    assert "line-14" in plain
-    assert "line-15" not in plain
-    assert "… +5 lines" in plain
+    for index in range(3, 30):
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=f"L{index}\n",
+            data={"stream": "stdout"},
+        )
+        transcript.update_tool(call.id, render_event(update), update)
+    plain = renderable_plain(unit.renderable)
+    assert "L29" in plain and "L15" in plain
+    assert "L14" not in plain
+    assert "… earlier lines" in plain
 
 
 def test_thought_renders_full_trace_with_header_and_duration() -> None:

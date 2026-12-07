@@ -101,7 +101,7 @@ class _ToolUnit:
         self.call = call
         parent = start_event.data.get("code_parent_id") if start_event is not None else None
         self.code_parent_id = parent if isinstance(parent, str) else None
-        self.output: list[str] = []
+        self.output = ""
         self.finished = False
         self.revision = 0
         self.card = AgentCard(call)
@@ -117,16 +117,13 @@ class _ToolUnit:
     def update(
         self, rendered: RenderableType, event: StreamEvent | None = None
     ) -> None:
-        text = getattr(rendered, "plain", None)
-        if isinstance(text, str):
-            self.output.append(text)
-            output = "".join(self.output)
-            if len(output) > MAX_TOOL_TAIL_CHARS:
-                self.output = [output[-MAX_TOOL_TAIL_CHARS:]]
+        if event is not None and event.delta is not None:
+            # Raw deltas: pipe chunks are not line aligned.
+            self.output = (self.output + event.delta)[-MAX_TOOL_TAIL_CHARS:]
         if not self.finished:
             self.search_renderable = rendered
             self.renderable = self.card.update(rendered, event) or render_tool_progress(
-                self.call, "\n".join(self.output)
+                self.call, self.output
             )
         self.revision += 1
 
