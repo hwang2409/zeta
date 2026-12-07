@@ -14675,7 +14675,7 @@ async def test_mcp_prompt_error_restores_draft_and_attachments(
         ]
     )
     rendered: list[Text] = []
-    app._print_unit = rendered.append
+    app._print_unit = lambda value, **_kwargs: rendered.append(value)
 
     async def fail(_name: str, _arguments: dict[str, str]) -> str:
         raise RuntimeError("prompt unavailable")

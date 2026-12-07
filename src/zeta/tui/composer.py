@@ -890,8 +890,11 @@ class SubmissionMixin:
             self._fork_rebuilt = False
         elif output.startswith("[Image #"):
             self._insert_paste_token(output)
+        elif isinstance(output, StoredRowEcho):
+            # The command stored this row: print an echo, so a reload shows it once.
+            self._print_unit(self._system_row(output))
         elif output:
-            self._print_system(output, echo=isinstance(output, StoredRowEcho))
+            self._print_system(output)
 
     @property
     def _preprocessing_tasks(self) -> dict[int, asyncio.Task[Any]]:

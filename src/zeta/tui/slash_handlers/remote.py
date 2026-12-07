@@ -149,7 +149,7 @@ class RemoteViewMixin:
         if self._remote_view is None:
             self._print_system(text)
         else:
-            self._remote_view.presenter.print_unit(Text(f"system · {text}", style=theme.CHROME))
+            self._remote_view.presenter.print_unit(self._system_row(text))
 
     @property
     def remote_picker_active(self) -> bool:
