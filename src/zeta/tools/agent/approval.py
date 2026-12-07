@@ -15,6 +15,7 @@ from ...core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovedExecution,
+    Authorization,
 )
 from ...core.store import ConversationStore
 from ...protocol.types import ToolCall
@@ -118,8 +119,8 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
 
-    async def matches_explicit_deny(self, capability: ApprovalCapability) -> bool:
-        return await self.root.matches_explicit_deny(
+    async def explicit_deny(self, capability: ApprovalCapability) -> Authorization | None:
+        return await self.root.explicit_deny(
             capability, delegated_cwd=(self.rule_cwd, lambda: os.fspath(
                 self._effective_cwd(capability.tool, capability.arguments)
             )),

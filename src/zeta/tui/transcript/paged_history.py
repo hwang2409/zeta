@@ -123,18 +123,29 @@ class PagedTranscriptHistory:
             tuple[int, str | None, str, str | None], asyncio.Task[TUIHistoryPage]
         ] = {}
         self._live_sequence = 0
+        # Printed notices the store never holds, with the stored row each follows,
+        # oldest first: a stored page shows them again after their live segment left.
+        self._notices: deque[tuple[str, TUIHistoryUnit, int]] = deque()
+        self._notice_bytes = 0
 
     @property
     def pages(self) -> tuple[TUIHistoryPage, ...]:
+        notices: dict[str, list[TUIHistoryUnit]] = {}
+        for after, notice, _size in self._notices:
+            notices.setdefault(after, []).append(notice)
         seen: set[tuple[str, int]] = set()
         pages: list[TUIHistoryPage] = []
         for descriptor in self._segments:
             units: list[TUIHistoryUnit] = []
             for unit in descriptor.page.units:
-                identity = (unit.entry_id, unit.unit_ordinal)
-                if identity not in seen:
-                    seen.add(identity)
-                    units.append(unit)
+                following = (
+                    () if descriptor.key.startswith("live:") else notices.get(unit.entry_id, ())
+                )
+                for shown in (unit, *following):
+                    identity = (shown.entry_id, shown.unit_ordinal)
+                    if identity not in seen:
+                        seen.add(identity)
+                        units.append(shown)
             if units:
                 pages.append(
                     TUIHistoryPage(
@@ -254,6 +265,50 @@ class PagedTranscriptHistory:
             ),
         )
 
+    def _holds(self, entry_id: str) -> bool:
+        """True when a resident page shows the row ``entry_id``."""
+
+        return any(unit.entry_id == entry_id for page in self.pages for unit in page.units)
+
+    def append_notice(self, value: Any, *, after: str | None, position: int) -> str:
+        """Print a row the store never holds after the stored row ``after``; return its id.
+
+        The newest notices stay known beyond the resident pages (bounded like one
+        segment), so any page that shows ``after`` shows them again.
+        """
+
+        self._live_sequence += 1
+        entry_id = f"notice:{self._live_sequence}"
+        if after is not None:
+            # shortcut: str() counts a Text row exactly but a card only by its short
+            # repr, as append_live does; the 128-row bound holds for cards. Measure
+            # the rendered card if a card can grow large.
+            size = len(str(value).encode("utf-8", errors="replace"))
+            self._notices.append((after, TUIHistoryUnit(entry_id, value), size))
+            self._notice_bytes += size
+            while len(self._notices) > self.max_segment_rows or (
+                self._notice_bytes > self.max_segment_bytes and len(self._notices) > 1
+            ):
+                self._notice_bytes -= self._notices.popleft()[2]
+        self.append_live(entry_id, value, position=position)
+        return entry_id
+
+    async def load_past(
+        self, direction: Literal["older", "newer"], edge_row: str | None
+    ) -> TUIHistoryPage:
+        """Load the page past the view's edge, whose row there is ``edge_row``.
+
+        The view can still show rows the resident pages evicted (printed before
+        newer pages arrived). An older load then reads the rows around that row:
+        the page before the oldest resident row would not touch the view.
+        """
+
+        if direction == "older" and edge_row is not None and not self._holds(edge_row):
+            page = await self.reveal(edge_row)
+            if page.segments:
+                return page
+        return await self.load(direction)
+
     def append_live(
         self, entry_id: str, value: Any, *, position: int, unit_ordinal: int = 0
     ) -> None:
@@ -289,7 +344,7 @@ class PagedTranscriptHistory:
                         ),
                     )
                     return
-        if self.can_load_newer and not entry_id.startswith("live:"):
+        if self.can_load_newer and not entry_id.startswith(("live:", "notice:")):
             # The resident pages end before the session tail, so this stored
             # row would leave a gap: the newer edge reads it from the source.
             self._unread_tail += 1
@@ -493,8 +548,15 @@ class PagedTranscriptHistory:
         return True
 
     async def reveal(self, entry_id: str | None) -> TUIHistoryPage:
-        """Replace resident pages around an entry, or at the tail if not specified."""
+        """Replace resident pages around an entry, or at the tail if not specified.
 
+        A notice is revealed with the stored row it follows.
+        """
+
+        entry_id = next(
+            (after for after, notice, _size in self._notices if notice.entry_id == entry_id),
+            entry_id,
+        )
         self._reveal_target = entry_id
         source = self.source
         if source is None:

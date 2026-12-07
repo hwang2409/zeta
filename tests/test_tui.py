@@ -198,10 +198,14 @@ from zeta.tui.layout import (
 )
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.render import (
+    BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
+    EVENT_ROWS,
     STREAM_EVENTS_HANDLED_ELSEWHERE,
     STREAM_EVENTS_HIDDEN,
     STREAM_EVENTS_RENDERED,
+    EventRow,
     _render_tool_output,
+    event_row,
     format_status,
     format_thought,
     infer_language,
@@ -972,6 +976,30 @@ def test_shutdown_does_not_surface_task_kill_notification_after_snapshot(
     assert not store.is_agent_notification_presented_to_tui(entry.id)
     assert store.agent_notifications() == [entry]
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_receipts_print_past_an_open_child_view(tmp_path: Path) -> None:
+    output = StringIO()
+    with ConversationStore(tmp_path / "sessions") as store:
+        entry = seed_completion(store,
+            "macro:zz-exit",
+            child_session_path="/tmp/macro.log",
+            description="/zzdeploy",
+            status="canceled",
+            text="background macro /zzdeploy canceled",
+            background_metadata=("background_macro", "session_shutdown"),
+        )
+        app = _test_tui_app(store, output)
+        async with owned_app(app):
+            # zeta exits while a child view owns the transcript.
+            app._agent_navigation.current_path = tmp_path / "child"
+            assert app._agent_navigation.child_view_active
+
+            surface_shutdown_notifications(app, set())
+
+        assert "/zzdeploy" in Text.from_ansi(output.getvalue()).plain, output.getvalue()
+        assert store.is_agent_notification_presented_to_tui(entry.id)
 
 
 @pytest.mark.asyncio
@@ -2096,6 +2124,35 @@ def test_every_stream_event_has_one_tui_owner() -> None:
 
     assert set().union(*owners) == set(StreamEventType)
     assert sum(len(owner) for owner in owners) == len(set(StreamEventType))
+
+
+def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
+    # TURN_START (wake) and TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
+    rendered = (
+        STREAM_EVENTS_RENDERED
+        | BACKGROUND_EVENTS_RENDERED_IMMEDIATELY
+        | {StreamEventType.TURN_START, StreamEventType.TURN_END}
+    )
+    assert set(EVENT_ROWS) == rendered
+    for kind in rendered:
+        for stored in (True, False):
+            assert event_row(StreamEvent(kind), stored=stored) in set(EventRow), kind
+
+    def row(event_type: StreamEventType, *, stored: bool = False, **data: object) -> EventRow:
+        return event_row(StreamEvent(event_type, data=data), stored=stored)
+
+    assert row(StreamEventType.MESSAGE_END, truncated=True) is EventRow.NOTICE
+    assert row(StreamEventType.MESSAGE_END) is EventRow.ECHO
+    assert row(StreamEventType.TURN_END, completion="refusal") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END, completion="content_filter") is EventRow.NOTICE
+    assert row(StreamEventType.TURN_END) is EventRow.ECHO
+    assert row(StreamEventType.ERROR, stored=True) is EventRow.ECHO
+    assert row(StreamEventType.ERROR) is EventRow.NOTICE
+    assert row(StreamEventType.RETRY, kind="output_limit_recovery") is EventRow.ECHO
+    assert row(StreamEventType.RETRY, kind="provider_rate_limit_hold") is EventRow.NOTICE
+    assert row(StreamEventType.AGENT_NOTIFICATION, kind="harness_notice") is EventRow.ECHO
+    assert row(StreamEventType.AGENT_NOTIFICATION, status="completed") is EventRow.NOTICE
+    assert row(StreamEventType.CONFIG_CHANGED) is EventRow.ECHO
 
 
 def test_rate_limit_hold_renders_as_waiting_text() -> None:
@@ -14637,7 +14694,7 @@ async def test_mcp_prompt_error_restores_draft_and_attachments(
         ]
     )
     rendered: list[Text] = []
-    app._print_unit = rendered.append
+    app._print_unit = lambda value, **_kwargs: rendered.append(value)
 
     async def fail(_name: str, _arguments: dict[str, str]) -> str:
         raise RuntimeError("prompt unavailable")
