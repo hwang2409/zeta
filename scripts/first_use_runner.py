@@ -1545,6 +1545,7 @@ _TUI_CAPTURES = {
 _AGY_MODEL = "gemini-4-neon-high"
 _AGY_PRESET = "agy-first-use"
 _AGY_STEP = "turn 1: thinking"
+_AGY_PROGRESS = "last progress <age> ago"  # ZETA-95 progress age line; the age itself varies
 _AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
 _AGY_CANCEL_RESULT = "tool execution canceled"  # the cancel winner's lifecycle final_result on serve rows
 
@@ -1680,7 +1681,7 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
         header = rf"{title} · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
-        body = [_AGY_STEP, *user]
+        body = [_AGY_STEP, _AGY_PROGRESS, *user]
     else:
         _, separator, leaf = run_id.partition(":")
         if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
@@ -1691,6 +1692,7 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
         body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() or [""])]
                 if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
     for title_line, *tail in _cards(obs.value):
+        tail = [_AGY_PROGRESS if re.fullmatch(r"last progress .+ ago", line) else line for line in tail]
         if (match := re.fullmatch(header, title_line)) and (not running or float(match[1]) > 0) and tail == body:
             return True
     return False
