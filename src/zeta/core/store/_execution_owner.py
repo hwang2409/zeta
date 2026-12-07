@@ -17,6 +17,21 @@ class ExecutionOwnerStoreMixin:
     """Keep execution ownership and append locking in one store seam."""
 
     @contextmanager
+    def _append_excluded(self) -> Iterator[None]:
+        """Hold ``.lock`` without loading the log, so no append runs while
+        another thread reads this store's resident facts."""
+        with shape_lock():
+            fd = open_session_file(self.directory_fd, ".lock", os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @contextmanager
     def _append_lock(
         self,
         *,

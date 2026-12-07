@@ -78,7 +78,8 @@ from ._child_runs import ChildRunStoreMixin
 from ._client_delivery import ClientDeliveryMixin
 from ._delivery_fold import DeliveryFold
 from ._execution_owner import ExecutionOwnerStoreMixin
-from ._history_index import HistoryIndex, HistoryPageStoreMixin
+from ._history_index import HistoryIndex
+from ._history_rebuild import HistoryPageStoreMixin
 from ._incremental_validation import (
     IncrementalValidationMixin,
     _ApprovalValidationOverlay,

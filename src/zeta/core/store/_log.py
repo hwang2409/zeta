@@ -519,9 +519,21 @@ class ConversationLogMixin:
         self._installed_callback_local.defer = True
         self._installed_callback_local.flock_held = True
 
+    def _after_append_unlock(self: ConversationStore, work: Callable[[], object]) -> None:
+        """Run derived work once this thread's append lock is released (ZETA-270)."""
+        local = self._installed_callback_local
+        if getattr(local, "flock_held", False):
+            local.after_unlock = [*getattr(local, "after_unlock", ()), work]
+        else:
+            work()
+
     def _finish_entries_installed(self: ConversationStore) -> None:
         self._installed_callback_local.defer = False
         self._installed_callback_local.flock_held = False
+        work = getattr(self._installed_callback_local, "after_unlock", ())
+        self._installed_callback_local.after_unlock = []
+        for item in work:
+            item()
         if getattr(self._installed_callback_local, "drain_after_unlock", False):
             del self._installed_callback_local.drain_after_unlock
             self._drain_entries_installed()

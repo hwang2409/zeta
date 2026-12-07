@@ -707,7 +707,7 @@ class ResidentRows:
     def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> Sequence[ConversationEntry]:
         """Branch rows plus an unpublished tail, decoded only when indexed, so a
         history-index catch-up reads O(missed rows) instead of the whole branch."""
-        return _LazyBranch(self, self.rows, tail)
+        return _LazyBranch(self, self.rows, len(self.rows), tail)
 
     def stream_rows(
         self, refs: Iterable[RowRef], *, batch: int = 256
@@ -792,18 +792,24 @@ class ResidentRows:
 
 class _LazyBranch(Sequence[ConversationEntry]):
     def __init__(
-        self, rows: ResidentRows, refs: list[RowRef], tail: Sequence[ConversationEntry]
+        self,
+        rows: ResidentRows,
+        refs: list[RowRef],
+        count: int,
+        tail: Sequence[ConversationEntry],
     ) -> None:
-        self._rows, self._refs, self._tail = rows, refs, tail
+        # ``count`` pins the branch as of creation: a catch-up that runs after
+        # the append lock is released must not see rows appended since.
+        self._rows, self._refs, self._count, self._tail = rows, refs, count, tail
 
     def __len__(self) -> int:
-        return len(self._refs) + len(self._tail)
+        return self._count + len(self._tail)
 
     def __getitem__(self, index):
         if isinstance(index, slice):
             return [self[i] for i in range(len(self))[index]]
         if index < 0:
             index += len(self)
-        if index < len(self._refs):
+        if index < self._count:
             return self._rows.entry(self._refs[index])
-        return self._tail[index - len(self._refs)]
+        return self._tail[index - self._count]

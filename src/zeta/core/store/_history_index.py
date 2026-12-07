@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -12,20 +12,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NamedTuple
 
 from ...agent.receipt import encode_json
-from ...protocol.types import ToolCall
 from .. import history_status, session_files
 from ..checkpoints import ConversationEntry
-from ..transcript_recovery import recovery_status
 from . import _row_history
-from ._history_rebuild import history_index_ready, join_history_index
 
-_HISTORY_PAGE_ATTEMPTS = 16
-
-if TYPE_CHECKING:
-    from ._store import ConversationStore
+_LOGGER = logging.getLogger(__name__)
 
 
 class HistoryIndexError(RuntimeError):
@@ -86,6 +80,14 @@ class IndexedHistoryPage:
     nested_anchors: frozenset[str] = frozenset()
 
 
+class RebuildSource(NamedTuple):
+    """What a full rebuild needs: the facts before the commit and its rows."""
+
+    facts: Mapping[str, object]
+    refs: Callable[[], Sequence[object]]
+    rows: Callable[[Iterable[object]], Iterable[object]]
+
+
 class HistoryIndex:
     """A serialized leaf owner for one store family's derived history."""
 
@@ -110,12 +112,19 @@ class HistoryIndex:
         self._closed = False
         self._rebuilds_cancelled = False
         self._available = False
+        # Bumped by every lock-free unavailable mark, so a deferred update that
+        # finishes after a newer append cannot leave stale facts available.
+        self._generation = 0
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
         self._warm_active_ids: tuple[str, ...] | None = None
 
     @property
     def available(self) -> bool:
         return self._available
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     def _check_directory(self) -> None:
         pinned = os.fstat(self._directory_fd)
@@ -688,37 +697,42 @@ class HistoryIndex:
     ) -> bool:
         """Append only rows after a matching indexed boundary."""
         with self._lock:
-            self._check_open()
-            if self._observer:
+            return self._catch_up_unlocked(source_facts, validated_rows)
+
+    def _catch_up_unlocked(
+        self, source_facts: object, validated_rows: Sequence[object]
+    ) -> bool:
+        self._check_open()
+        if self._observer:
+            return False
+        expected = history_status.facts(source_facts)
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._connection(write=True)
+            self._create_schema(connection)
+            stored = history_status.stored_facts(connection)
+            if stored is None:
                 return False
-            expected = history_status.facts(source_facts)
-            connection: sqlite3.Connection | None = None
-            try:
-                connection = self._connection(write=True)
-                self._create_schema(connection)
-                stored = history_status.stored_facts(connection)
-                if stored is None:
-                    return False
-                if all(
-                    stored.get(key) == value for key, value in expected.items()
-                ) and stored.get("schema_version") == self.SCHEMA_VERSION:
-                    self._status_projection = history_status.load(connection)
-                    self._available = True
-                    return True
-                suffix_start = self._suffix_start(stored, expected, validated_rows)
-                if suffix_start is None:
-                    return False
-                self._append_entries(
-                    connection, source_facts, tuple(validated_rows[suffix_start:])
-                )
+            if all(
+                stored.get(key) == value for key, value in expected.items()
+            ) and stored.get("schema_version") == self.SCHEMA_VERSION:
+                self._status_projection = history_status.load(connection)
                 self._available = True
                 return True
-            except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
-                self._available = False
+            suffix_start = self._suffix_start(stored, expected, validated_rows)
+            if suffix_start is None:
                 return False
-            finally:
-                if connection is not None:
-                    connection.close()
+            self._append_entries(
+                connection, source_facts, tuple(validated_rows[suffix_start:])
+            )
+            self._available = True
+            return True
+        except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
+            self._available = False
+            return False
+        finally:
+            if connection is not None:
+                connection.close()
 
     def sync_validated(
         self,
@@ -728,37 +742,56 @@ class HistoryIndex:
     ) -> None:
         """Make the disposable index match validated authority without retaining it."""
         with self._lock:
-            self._check_open()
-            if self._observer:
-                self._available = session_files.regular_file_exists(self._directory_fd, self._NAME)
-                return
-            refs = tuple(row_refs)
-            def rows() -> Iterable[object]:
-                if validated_rows is None:
-                    return refs
-                return validated_rows() if callable(validated_rows) else validated_rows
-            expected = history_status.facts(source_facts)
+            self._sync_unlocked(source_facts, row_refs, validated_rows)
+
+    def _sync_unlocked(
+        self,
+        source_facts: object,
+        row_refs: Iterable[object],
+        validated_rows: Iterable[object] | Callable[[], Iterable[object]] | None = None,
+    ) -> None:
+        self._check_open()
+        if self._observer:
+            self._available = session_files.regular_file_exists(self._directory_fd, self._NAME)
+            return
+        refs = tuple(row_refs)
+        def rows() -> Iterable[object]:
+            if validated_rows is None:
+                return refs
+            return validated_rows() if callable(validated_rows) else validated_rows
+        expected = history_status.facts(source_facts)
+        try:
+            connection = self._connection(write=True)
             try:
-                connection = self._connection(write=True)
-                try:
-                    self._create_schema(connection)
-                    stored = history_status.stored_facts(connection)
-                    warm_count = connection.execute(
-                        "SELECT COUNT(*) FROM warm_rows"
-                    ).fetchone()[0]
-                    if (
-                        stored is not None
-                        and all(
-                            stored.get(key) == value for key, value in expected.items()
-                        )
-                        and stored.get("schema_version") == self.SCHEMA_VERSION
-                        and warm_count == len(refs)
-                    ):
-                        self._status_projection = history_status.load(connection)
-                        self._available = True
-                        return
-                finally:
-                    connection.close()
+                self._create_schema(connection)
+                stored = history_status.stored_facts(connection)
+                warm_count = connection.execute(
+                    "SELECT COUNT(*) FROM warm_rows"
+                ).fetchone()[0]
+                if (
+                    stored is not None
+                    and all(
+                        stored.get(key) == value for key, value in expected.items()
+                    )
+                    and stored.get("schema_version") == self.SCHEMA_VERSION
+                    and warm_count == len(refs)
+                ):
+                    self._status_projection = history_status.load(connection)
+                    self._available = True
+                    return
+            finally:
+                connection.close()
+            self._rebuild(source_facts, refs, rows())
+        except (
+            HistoryIndexError,
+            OSError,
+            sqlite3.Error,
+            TypeError,
+            ValueError,
+            json.JSONDecodeError,
+        ):
+            self._available = False
+            try:
                 self._rebuild(source_facts, refs, rows())
             except (
                 HistoryIndexError,
@@ -769,39 +802,84 @@ class HistoryIndex:
                 json.JSONDecodeError,
             ):
                 self._available = False
-                try:
-                    self._rebuild(source_facts, refs, rows())
-                except (
-                    HistoryIndexError,
-                    OSError,
-                    sqlite3.Error,
-                    TypeError,
-                    ValueError,
-                    json.JSONDecodeError,
-                ):
-                    self._available = False
 
-    def apply_committed(self, facts: object, rows: Iterable[object]) -> None:
-        """Commit an immutable post-fsync delta before resident publication."""
-        entries = tuple(rows)
-        if not entries:
-            return
+    def update_after_unlock(
+        self,
+        directory_fd: int,
+        facts: Mapping[str, object],
+        generation: int,
+        branch: Sequence[object],
+        entries: tuple[object, ...] = (),
+        *,
+        catch_up: bool = True,
+        rebuild: RebuildSource | None = None,
+    ) -> bool | None:
+        """Bring the index to ``facts`` (captured under the append lock) after
+        the lock is released.
+
+        Returns True when the index is current, False when it cannot catch up,
+        and None when a later append raced it: it writes only while the log
+        still ends at ``facts``, and any mark since ``generation`` keeps the
+        index unavailable, so a later append always wins. ``entries`` is a
+        commit's delta; a non-contiguous delta falls through to the suffix
+        catch-up, then to ``rebuild``.
+        """
         with self._lock:
-            self._check_open()
-            if self._observer:
-                raise HistoryIndexUnavailableError("observer index is read-only")
-            connection: sqlite3.Connection | None = None
             try:
-                connection = self._connection(write=True)
-                self._append_entries(connection, facts, entries)
-                self._available = True
-            except HistoryIndexError:
-                raise
-            except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
-                raise HistoryIndexUnavailableError("history index commit failed") from exc
-            finally:
-                if connection is not None:
-                    connection.close()
+                self._check_open()
+                if self._observer:
+                    return False
+                log = os.stat("conversation.jsonl", dir_fd=directory_fd, follow_symlinks=False)
+                if (log.st_dev, log.st_ino, log.st_size) != (
+                    facts["st_dev"], facts["st_ino"], facts["byte_boundary"]
+                ):
+                    return None  # the later append's update owns the index now
+                done = bool(entries) and (self._available or not catch_up) and self._apply_unlocked(facts, entries)
+                if not done and catch_up:
+                    done = self._catch_up_unlocked(facts, branch)
+                    if not done and rebuild is not None:
+                        if self._stored_after(facts):
+                            return None  # a later writer won after the log check
+                        refs = rebuild.refs()
+                        self._sync_unlocked(rebuild.facts, refs, lambda: rebuild.rows(refs))
+                        done = self._apply_unlocked(facts, entries)
+            except HistoryIndexClosedError:
+                return False  # the store closed first; nothing to write
+            except Exception:  # derived state never fails the commit
+                _LOGGER.warning("history index update failed", exc_info=True)
+                done = False
+            # A lock-free mark bumps the generation before it clears the flag,
+            # so checking after the set lets every later mark win.
+            if self._generation != generation:
+                self._available = False
+                return None
+            if not done:
+                self._available = False
+            return done
+
+    def _stored_after(self, facts: Mapping[str, object]) -> bool:
+        """Whether the sidecar already records rows past ``facts``."""
+        try:
+            with closing(self._connection(write=False)) as connection:
+                stored = history_status.stored_facts(connection)
+        except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        last_seq = stored.get("last_seq") if stored is not None else None
+        return isinstance(last_seq, int) and last_seq > facts["last_seq"]  # type: ignore[operator]
+
+    def _apply_unlocked(self, facts: object, entries: tuple[object, ...]) -> bool:
+        """Append a post-fsync delta; False when it does not follow the index."""
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._connection(write=True)
+            self._append_entries(connection, facts, entries)
+            self._available = True
+            return True
+        except (HistoryIndexUnavailableError, OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        finally:
+            if connection is not None:
+                connection.close()
 
     def _page_bounds(
         self, request: Mapping[str, object], total: int
@@ -918,20 +996,28 @@ class HistoryIndex:
                     connection.close()
 
     @contextmanager
-    def _tui_read(self, g0: object) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+    def _tui_snapshot(self) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+        """One read of the sidecar and the facts it was built from."""
         with self._lock:
             self._check_open()
             try:
                 with closing(self._connection(write=False)) as connection:
                     stored = history_status.stored_facts(connection)
-                    if stored is None or any(
-                        stored.get(key) != value
-                        for key, value in history_status.facts(g0).items()
-                    ):
+                    if stored is None:
                         raise StaleHistorySnapshot
                     yield connection, stored
             except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
                 raise HistoryIndexUnavailableError("TUI history index read failed") from exc
+
+    @contextmanager
+    def _tui_read(self, g0: object) -> Iterator[tuple[sqlite3.Connection, dict[str, object]]]:
+        with self._tui_snapshot() as (connection, stored):
+            if any(
+                stored.get(key) != value
+                for key, value in history_status.facts(g0).items()
+            ):
+                raise StaleHistorySnapshot
+            yield connection, stored
 
     def tui_page(self, request: object, g0: object) -> IndexedHistoryPage:
         with self._tui_read(g0) as (connection, stored):
@@ -972,11 +1058,24 @@ class HistoryIndex:
         self,
         query: str,
         limit: int,
-        g0: object,
         cancel: threading.Event | None = None,
-    ) -> tuple[tuple[str, int], ...]:
-        with self._tui_read(g0) as (connection, _):
-            return _row_history.search(connection, query, limit, cancel)
+    ) -> tuple[tuple[tuple[str, int], ...], dict[str, object]]:
+        """Search the sidecar as stored; the caller checks the returned facts
+        with ``extends_to``."""
+        with self._tui_snapshot() as (connection, stored):
+            return _row_history.search(connection, query, limit, cancel), stored
+
+    def extends_to(
+        self, stored: Mapping[str, object], facts: object, rows: Sequence[object]
+    ) -> bool:
+        """Whether ``stored`` describes ``facts`` or a prefix that ``rows`` only
+        append to: same log file and repair generation, a byte boundary not past
+        the log's, and a parent-linked suffix whose digest chain reaches the
+        current prefix digest. A rewrite, branch switch, or repair fails it."""
+        expected = history_status.facts(facts)
+        return all(
+            stored.get(key) == value for key, value in expected.items()
+        ) or self._suffix_start(stored, expected, rows) is not None
 
     def user_dependency(
         self, before_seq: int, g0: object
@@ -1110,6 +1209,7 @@ class HistoryIndex:
         )
 
     def _mark_unavailable(self) -> None:
+        self._generation += 1
         self._available = False
 
     def cancel_rebuilds(self) -> None:
@@ -1119,34 +1219,6 @@ class HistoryIndex:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-
-
-def _read_stable_page(
-    store: ConversationStore,
-    index: HistoryIndex,
-    request: Mapping[str, object],
-    read: Callable[[object, object], IndexedHistoryPage],
-    ready: Callable[[ConversationStore], bool],
-) -> IndexedHistoryPage | None:
-    """Read one index page, or None while the sidecar cannot answer it."""
-    attempts = _HISTORY_PAGE_ATTEMPTS if "end" in request else 1
-    for attempt in range(attempts):
-        try:
-            if not ready(store):
-                return None
-            facts = store._history_index_facts()
-            page = read(request, facts)
-        except (StaleHistorySnapshot, HistoryIndexUnavailableError):
-            index._mark_unavailable()
-            if store._read_only or attempt == attempts - 1:
-                return None
-            continue
-        if store._history_index_facts() == facts:
-            return page
-        if store._read_only or attempt == attempts - 1:
-            return None
-        index._mark_unavailable()
-    return None
 
 
 def _tool_call_entry(
@@ -1165,343 +1237,3 @@ def _tool_call_entry(
             }
         },
     )
-
-
-def _decide_approval(
-    store: ConversationStore, index_query: object, resident: object
-) -> object:
-    """Answer an approval read from the index when its facts match, else from
-    the resident active branch.
-
-    The seam never rebuilds the sidecar and never marks it unavailable: a
-    closed, read-only, or index-less store, an unavailable index (any on-loop
-    append marks it so), or a facts change around the query all fall back to
-    ``resident``, the O(1) memoized in-memory projection. The async caller has
-    already run ``_sync_log_without_waiting`` so resident is current. The
-    sidecar rebuild belongs to the history-page path (``_read_stable_page``),
-    not to an approval read on the hot loop.
-    """
-    index = store._history_index
-    if store._closed or store._read_only or index is None or not index.available:
-        return resident()
-    facts = store._history_index_facts()
-    try:
-        result = index_query(index, facts)
-    except (StaleHistorySnapshot, HistoryIndexUnavailableError, OSError):
-        return resident()
-    if store._history_index_facts() == facts:
-        return result
-    return resident()
-
-
-class HistoryPageStoreMixin:
-    def slash_status_projection(
-        self: ConversationStore,
-    ) -> tuple[int, int, tuple[object, ...]] | None:
-        index = self._history_index
-        return index.status_projection if index is not None and index.available else None
-
-    def _refresh_repair_generation(self: ConversationStore) -> None:
-        record = recovery_status(self.directory_fd, self._repair_target).latest_committed
-        self._repair_generation = record.quarantine_id if record is not None else None
-
-    def _initialize_history_index(
-        self: ConversationStore, *, observer: bool
-    ) -> None:
-        if self._history_index is None:
-            self._history_index = HistoryIndex(
-                self.session_dir, self.directory_fd, observer=observer
-            )
-        if not self._history_index_owner or observer:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            self._history_index._mark_unavailable()
-            return
-        try:
-            self._sync_history_index(
-                self.entry(ref) for ref in self.branch_refs()
-            )
-        except (OSError, HistoryIndexError):
-            self._history_index._mark_unavailable()
-
-    def _history_index_facts(self: ConversationStore) -> dict[str, object]:
-        stat = os.stat(
-            "conversation.jsonl", dir_fd=self.directory_fd, follow_symlinks=False
-        )
-        last = self.entry(self._resident_rows.rows[-1]) if self._resident_rows.rows else None
-        return {
-            "cwd": self.cwd,
-            "st_dev": stat.st_dev,
-            "st_ino": stat.st_ino,
-            "byte_boundary": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
-            "ctime_ns": stat.st_ctime_ns,
-            "last_seq": last.seq if last else 0,
-            "last_id": last.id if last else None,
-            "last_parent": last.parent_id if last else None,
-            "prefix_digest": self._entry_prefix_digest.hex(),
-            "prefix_fingerprint": self._log_prefix_fingerprint.hex(),
-            "repair_generation": self._repair_generation,
-        }
-
-    def _sync_history_index(
-        self: ConversationStore, entries: Iterable[ConversationEntry]
-    ) -> None:
-        if self._history_index is None:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            refs = self._resident_rows.resident_refs()
-            self._history_index.sync_validated(
-                self._history_index_facts(),
-                refs,
-                lambda: self._resident_rows.stream_validated_rows(refs),
-            )
-        else:
-            self._history_index._mark_unavailable()
-
-    def _apply_history_index_entries(
-        self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
-        leave_stale_on_loop: bool = False, rebuild_unavailable: bool = True,
-    ) -> None:
-        if self._history_index is None or not entries:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            if not leave_stale_on_loop:
-                self._history_index._mark_unavailable()
-            return
-        digest = self._entry_prefix_digest
-        for entry in entries:
-            digest = self._next_entry_prefix_digest(
-                digest, encode_json(entry.to_dict()) + b"\n"
-            )
-        facts = self._history_index_facts()
-        last = entries[-1]
-        facts.update(
-            last_seq=last.seq,
-            last_id=last.id,
-            last_parent=last.parent_id,
-            prefix_digest=digest.hex(),
-        )
-        if not self._history_index.available and rebuild_unavailable:
-            # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
-            if self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch(entries)):
-                return
-            self._sync_history_index(self.entry(ref) for ref in self.branch_refs())
-        try:
-            self._history_index.apply_committed(facts, entries)
-        except Exception:  # noqa: BLE001 -- derived state cannot fail authority
-            self._history_index._mark_unavailable()
-
-    @property
-    def repair_generation(self: ConversationStore) -> str | None:
-        return self._repair_generation
-
-    async def approval_state(
-        self, request_id: str
-    ) -> tuple[ToolCall, str | None] | None:
-        if not self._closed:
-            self._sync_log_without_waiting()
-
-        def index_query(index: HistoryIndex, facts: Mapping[str, object]) -> object:
-            result = index.approval_state(facts, request_id)
-            return (
-                None
-                if result is None
-                else (ToolCall.from_dict(dict(result.tool_call)), result.decision)
-            )
-
-        return await self._to_thread_store(
-            lambda: _decide_approval(
-                self,
-                index_query,
-                lambda: self.approval_state_now(request_id),
-            )
-        )
-
-    async def approval_resolution(self, request_id: str) -> Mapping[str, str] | None:
-        if not self._closed:
-            self._sync_log_without_waiting()
-
-        def index_query(index: HistoryIndex, facts: Mapping[str, object]) -> object:
-            result = index.approval_resolution(facts, request_id)
-            return None if result is None else result.data
-
-        return await self._to_thread_store(
-            lambda: _decide_approval(
-                self,
-                index_query,
-                lambda: self.approval_resolution_now(request_id),
-            )
-        )
-
-    async def pending_approval_page(
-        self, after_seq: int = 0, limit: int = HistoryIndex.PAGE_LIMIT
-    ) -> IndexedPendingApprovalPage:
-        if not self._closed:
-            self._sync_log_without_waiting()
-        return await self._to_thread_store(
-            lambda: _decide_approval(
-                self,
-                lambda index, facts: index.pending_approval_page(
-                    facts, after_seq, limit
-                ),
-                lambda: self._resident_pending_approval_page(after_seq, limit),
-            )
-        )
-
-    def tui_history_search(
-        self: ConversationStore,
-        query: str,
-        *,
-        limit: int = 200,
-        cancel: threading.Event | None = None,
-    ) -> tuple[tuple[str, int], ...]:
-        index = self._history_index
-        if self._closed or index is None:
-            return ()
-        for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
-            try:
-                # A search needs every row, so it has no resident answer.
-                if not join_history_index(self, cancel):
-                    return ()
-                facts = self._history_index_facts()
-                result = index.tui_search(query, limit, facts, cancel)
-            except (StaleHistorySnapshot, HistoryIndexUnavailableError):
-                index._mark_unavailable()
-                if self._read_only:
-                    return ()
-                continue
-            if self._history_index_facts() == facts:
-                return result
-            index._mark_unavailable()
-        return ()
-
-    def _tui_dependency(
-        self: ConversationStore,
-        read: Callable[[HistoryIndex, Mapping[str, object]], ConversationEntry | None],
-        resident: Callable[[ConversationEntry], ConversationEntry | None],
-        before_seq: int,
-    ) -> ConversationEntry | None:
-        index = self._history_index
-        if self._closed or index is None or (self._read_only and not index.available):
-            return None
-        for _attempt in range(2):
-            try:
-                if not history_index_ready(self):
-                    break
-                facts = self._history_index_facts()
-                dependency = read(index, facts)
-            except (StaleHistorySnapshot, HistoryIndexUnavailableError):
-                index._mark_unavailable()
-                if self._read_only:
-                    return None
-                continue
-            if self._history_index_facts() == facts:
-                return dependency
-        return None if self._read_only else self._resident_dependency(resident, before_seq)
-
-    def _resident_dependency(
-        self: ConversationStore,
-        resident: Callable[[ConversationEntry], ConversationEntry | None],
-        before_seq: int,
-    ) -> ConversationEntry | None:
-        # shortcut: scans back to the nearest match, O(branch) only when none exists.
-        for ref in reversed(self.branch_refs()):
-            if ref.seq < before_seq and ref.type == "message":
-                dependency = resident(self.entry(ref))
-                if dependency is not None:
-                    return dependency
-        return None
-
-    def tui_user_dependency(
-        self: ConversationStore, before_seq: int
-    ) -> ConversationEntry | None:
-        return self._tui_dependency(
-            lambda index, facts: index.user_dependency(before_seq, facts),
-            lambda entry: entry if _row_history.is_user_dependency(entry) else None,
-            before_seq,
-        )
-
-    def tui_tool_call_dependency(
-        self: ConversationStore, call_id: str, before_seq: int
-    ) -> ConversationEntry | None:
-        def resident(entry: ConversationEntry) -> ConversationEntry | None:
-            call = _row_history.tool_call_in(entry, call_id)
-            return None if call is None else _tool_call_entry(
-                entry.seq, entry.id, entry.parent_id, entry.lane, call
-            )
-
-        return self._tui_dependency(
-            lambda index, facts: index.tool_call_dependency(call_id, before_seq, facts),
-            resident,
-            before_seq,
-        )
-
-    def _resident_tui_page(
-        self: ConversationStore, request: Mapping[str, object]
-    ) -> IndexedHistoryPage | None:
-        """The TUI page the index would return, read from resident rows."""
-        refs = self.branch_refs()
-        total = int(request.get("end", len(refs)))
-        if not 0 <= total <= len(refs):
-            return None
-        start, stop = self._history_index._page_bounds(request, total)
-        return IndexedHistoryPage(
-            tuple((self.entry(ref),) for ref in refs[start:stop]),
-            start,
-            total,
-            {},
-            refs[total - 1].id if total else None,
-            self._repair_generation,
-        )
-
-    def tui_history_index_page(
-        self: ConversationStore, request: Mapping[str, object]
-    ) -> IndexedHistoryPage | None:
-        index = self._history_index
-        if self._closed:
-            return None
-        if index is None or (self._read_only and not index.available):
-            return None
-        page = _read_stable_page(
-            self, index, request, index.tui_page, history_index_ready
-        )
-        if page is None and not self._read_only:
-            page = self._resident_tui_page(request)
-        return (
-            _row_history.overlay_resident_entries(self, page)
-            if page is not None
-            else None
-        )
-
-    def history_index_page(
-        self: ConversationStore, request: Mapping[str, object]
-    ) -> IndexedHistoryPage | None:
-        """Read one stable derived page, or defer to the resident projection.
-
-        Serve groups are numbered over the whole branch, so no resident page is
-        bounded: this read joins the store's background rebuild.
-        """
-        index = self._history_index
-        if self._closed:
-            return None
-        if index is None or (self._read_only and not index.available):
-            return None
-        page = _read_stable_page(
-            self, index, request, index.page, join_history_index
-        )
-        return (
-            _row_history.overlay_resident_entries(self, page)
-            if page is not None
-            else None
-        )
