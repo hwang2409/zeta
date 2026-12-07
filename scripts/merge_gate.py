@@ -18,7 +18,7 @@ Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
 main's required checks, `pytest (macos-latest)`, and the main-only check
-`pytest (ubuntu-latest)` (Python 3.12 shards plus quarantined flaky tests)
+`pytest (ubuntu-latest)` (the Python 3.12 shards)
 finish on that commit.
 Coalesced main macOS: a merge commit with no macOS result of its own (missing or
 cancelled before it ran) settles from the nearest later first-parent main commit
@@ -88,7 +88,7 @@ MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
 NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted runner took the job
-# Main-push-only aggregate (ci-py312.yml): the Python 3.12 shards (ZETA-70) and the main-only quarantine job.
+# Main-push-only aggregate (ci-py312.yml) of the Python 3.12 shards (ZETA-70).
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most

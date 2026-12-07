@@ -1,13 +1,17 @@
 """Background history-index rebuild: resident reads, handoff, close, coalescing."""
 
+import asyncio
+import fcntl
 import os
+import sqlite3
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from zeta.core.store import ConversationStore
+from zeta.core import history_status
+from zeta.core.store import ConversationStore, _row_history
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
     Message,
@@ -259,3 +263,264 @@ def test_close_cancels_the_rebuild_and_settles_pending_reads(
     assert rebuild is not None and not rebuild.is_alive()
     assert results == {"search": (), "page": None}
     assert not (tmp_path / "s" / _STAGING).exists()
+
+
+
+def test_slow_derived_history_update_does_not_hold_the_append_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZETA-270: a slow sidecar/status update must not block other appenders."""
+    store = ConversationStore(tmp_path, session_id="s")
+    entered, release = threading.Event(), threading.Event()
+    update = history_status.update
+
+    def gated(connection: sqlite3.Connection, current: object, entries: object) -> object:
+        entries = tuple(entries)  # type: ignore[arg-type]
+        if "slow index" in repr(entries):
+            entered.set()
+            assert release.wait(10), "derived update gate was never released"
+        return update(connection, current, entries)
+
+    # test-contract: seam gate the derived status update of one commit
+    monkeypatch.setattr(history_status, "update", gated)
+    outcome: dict[str, object] = {}
+
+    def owner() -> None:
+        try:
+            store.bind_owner_thread()
+            store.append_message(_user("first"))
+            store.append_message(_user("slow index"))
+            outcome["seq"] = store.branch_refs()[-1].seq
+            outcome["digest"] = store._entry_prefix_digest.hex()
+            outcome["available"] = store._history_index.available
+            outcome["projection"] = store._history_index.status_projection
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome["error"] = exc
+        finally:
+            store.close()
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    try:
+        assert entered.wait(10), "the derived history update never started"
+        # The row is durable before the derived update starts, so the lock must
+        # already be free: a non-blocking take, no waiting.
+        with open(store.lock_path, "r+") as probe:
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pytest.fail("append lock stayed held while the derived history update ran")
+            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive(), "owner thread did not finish"
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["available"] is True
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == outcome["seq"]
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == outcome["digest"]
+        assert history_status.load(connection) == outcome["projection"]
+
+
+def _gated_update_after_unlock(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> tuple[threading.Event, threading.Event]:
+    """Hold the deferred update of the commit that carries ``text`` before it runs."""
+    entered, release = threading.Event(), threading.Event()
+    original = HistoryIndex.update_after_unlock
+
+    def gated(index: HistoryIndex, *args: object, **kwargs: object) -> object:
+        if text in repr(args):
+            entered.set()
+            assert release.wait(10), "update gate was never released"
+        return original(index, *args, **kwargs)
+
+    # test-contract: seam gate one commit's deferred derived update
+    monkeypatch.setattr(HistoryIndex, "update_after_unlock", gated)
+    return entered, release
+
+
+def test_stale_deferred_update_never_rewinds_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit that lands between an update's commit and its run wins."""
+    first = ConversationStore(tmp_path, session_id="s")
+    first.append_message(_user("one"))
+    entered, release = _gated_update_after_unlock(monkeypatch, "slow index")
+    failure: list[BaseException] = []
+
+    def slow() -> None:
+        try:
+            first.append_message(_user("slow index"))
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failure.append(exc)
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    second = None
+    try:
+        assert entered.wait(10), "the deferred update never started"
+        second = ConversationStore(tmp_path, session_id="s", _must_exist=True)
+        second.append_message(_user("later"))
+        assert second._history_index.available
+        digest = second._entry_prefix_digest.hex()
+    finally:
+        release.set()
+        thread.join(10)
+        if second is not None:
+            second.close()
+        first.close()
+    assert not thread.is_alive() and not failure, failure
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == 3
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == digest, (
+            "a stale deferred update rewound the sidecar"
+        )
+
+
+def test_mark_during_deferred_update_keeps_the_index_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop append's lock-free mark during an update is never overwritten."""
+    store = ConversationStore(tmp_path, session_id="s")
+    store.append_message(_user("one"))
+    entered, release = threading.Event(), threading.Event()
+    update = history_status.update
+
+    def gated(connection: sqlite3.Connection, current: object, entries: object) -> object:
+        entries = tuple(entries)  # type: ignore[arg-type]
+        if "slow index" in repr(entries):
+            entered.set()
+            assert release.wait(10), "derived update gate was never released"
+        return update(connection, current, entries)
+
+    # test-contract: seam gate the derived status update of one commit
+    monkeypatch.setattr(history_status, "update", gated)
+    failure: list[BaseException] = []
+
+    def slow() -> None:
+        try:
+            store.append_message(_user("slow index"))
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failure.append(exc)
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    try:
+        assert entered.wait(10), "the derived update never started"
+        # What an on-loop append does: mark without the index lock.
+        store._history_index._mark_unavailable()
+    finally:
+        release.set()
+        thread.join(10)
+    try:
+        assert not thread.is_alive() and not failure, failure
+        assert not store._history_index.available, "a raced update left stale facts available"
+    finally:
+        store.close()
+
+
+def test_search_finds_rows_when_appends_race_the_reader_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search during sustained on-loop appends still finds the row, not '()'."""
+    store = ConversationStore(tmp_path, session_id="s")
+    try:
+        store.append_message(_user("needle"))
+        store.append_message(_user("hay"))
+        catch_up = HistoryIndex._catch_up_unlocked
+        locked_catch_ups: list[bool] = []
+
+        def racing(index: HistoryIndex, *args: object) -> bool:
+            done = catch_up(index, *args)
+            # An on-loop append marks the index whenever it can take .lock.
+            with open(store.lock_path, "r+") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    locked_catch_ups.append(done)
+                    return done
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            index._mark_unavailable()
+            return done
+
+        # test-contract: seam race an on-loop append against the reader catch-up
+        monkeypatch.setattr(HistoryIndex, "_catch_up_unlocked", racing)
+        store._history_index._mark_unavailable()
+        hits = store.tui_history_search("needle")
+        assert [hit[0] for hit in hits] == [store.branch_refs()[0].id], hits
+        assert locked_catch_ups, "no catch-up ran while .lock was held"
+    finally:
+        store.close()
+
+
+def test_search_result_stands_when_rows_append_during_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows appended on the loop while a search reads the sidecar do not void
+    its result: the sidecar is a prefix of the log, so the hits stand."""
+    store = ConversationStore(tmp_path, session_id="s")
+    try:
+        store.append_message(_user("needle"))
+        store.append_message(_user("hay"))
+        search = _row_history.search
+
+        async def run() -> tuple[tuple[str, int], ...]:
+            store.bind_owner_thread()
+            loop = asyncio.get_running_loop()
+
+            def appending_search(*args: object) -> object:
+                appended = threading.Event()
+
+                def append() -> None:
+                    store.append_message(_user("hay"))
+                    appended.set()
+
+                loop.call_soon_threadsafe(append)
+                assert appended.wait(10), "the on-loop append did not run"
+                return search(*args)
+
+            # test-contract: seam an on-loop append lands during every sidecar search
+            monkeypatch.setattr(_row_history, "search", appending_search)
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, store.tui_history_search, "needle"), 10
+            )
+
+        hits = asyncio.run(run())
+        assert [hit[0] for hit in hits] == [store.branch_refs()[0].id], hits
+    finally:
+        store.close()
+
+
+def test_commit_after_another_writer_catches_up_the_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit whose delta does not follow the sidecar catches up, not rebuilds."""
+    first = ConversationStore(tmp_path, session_id="s")
+    second = ConversationStore(tmp_path, session_id="s", _must_exist=True)
+    try:
+        first.append_message(_user("one"))
+        # Another writer whose own update never ran (as if another process).
+        # test-contract: seam leave the sidecar one row behind the log
+        monkeypatch.setattr(second._history_index, "update_after_unlock", lambda *a, **k: None)
+        second.append_message(_user("other"))
+        assert first._history_index.available
+
+        def no_rebuild(*args: object, **kwargs: object) -> None:
+            raise AssertionError("fell back to a full rebuild")
+
+        # test-contract: seam the suffix catch-up must suffice
+        monkeypatch.setattr(HistoryIndex, "_sync_unlocked", no_rebuild)
+        first.append_message(_user("three"))
+        assert first._history_index.available
+        digest = first._entry_prefix_digest.hex()
+    finally:
+        second.close()
+        first.close()
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == 3
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == digest

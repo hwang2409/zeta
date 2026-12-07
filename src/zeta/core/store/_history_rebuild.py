@@ -1,9 +1,32 @@
-"""One background owner that rebuilds a store's lost history sidecar."""
+"""Store side of the history index: page and approval reads, readiness
+catch-up, and the one background owner that rebuilds a lost sidecar."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import threading
+from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
+
+from ...agent.receipt import encode_json
+from ...protocol.types import ToolCall
+from ..checkpoints import ConversationEntry
+from ..transcript_recovery import recovery_status
+from . import _row_history
+from ._history_index import (
+    HistoryIndex,
+    HistoryIndexError,
+    HistoryIndexUnavailableError,
+    IndexedHistoryPage,
+    IndexedPendingApprovalPage,
+    RebuildSource,
+    StaleHistorySnapshot,
+    _tool_call_entry,
+)
+
+_HISTORY_PAGE_ATTEMPTS = 16
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -45,7 +68,38 @@ def _run(store: ConversationStore) -> None:
             store._history_rebuild = None
 
 
-def history_index_ready(store: ConversationStore) -> bool:
+def _catch_up_after_unlock(
+    store: ConversationStore, index: HistoryIndex, cancel: threading.Event | None
+) -> bool:
+    """Catch the writable store's sidecar up to its log; False sends the
+    caller to the shared background rebuild.
+
+    Each try snapshots under ``.lock`` and catches up after it, like a
+    commit's derived update; a raced try adds only the new suffix next time.
+    """
+    for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
+        if index._rebuilds_cancelled:
+            return False  # the store is closing
+        if cancel is not None and cancel.is_set():
+            break
+        with store._append_excluded():
+            facts = store._history_index_facts()
+            generation = index.generation
+            branch = store._resident_rows.lazy_branch()
+        caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
+        if caught_up is not None:
+            return caught_up
+    # Appends kept racing, or the reader was cancelled: one catch-up under
+    # .lock cannot race, and the suffix it adds is small.
+    with store._append_excluded():
+        return index.catch_up_validated(
+            store._history_index_facts(), store._resident_rows.lazy_branch()
+        )
+
+
+def history_index_ready(
+    store: ConversationStore, cancel: threading.Event | None = None
+) -> bool:
     """Make the sidecar current without a full rebuild on the reader's thread.
 
     A writer appends only the rows the index missed. Anything more starts, or
@@ -59,18 +113,9 @@ def history_index_ready(store: ConversationStore) -> bool:
         settled = store._history_index_owner and not store._history_rebuild_open
         if store._history_rebuild is not None or settled or store._closing or store._closed:
             return False
-        if not store._read_only:
-            writer = store._new_persistent_durable_writer()
-            try:
-                with writer._append_lock():
-                    if index.catch_up_validated(
-                        store._history_index_facts(),
-                        store._resident_rows.lazy_branch(),
-                    ):
-                        return True
-            finally:
-                writer.close()
-        if store._history_rebuild_open:
+        if not store._read_only and _catch_up_after_unlock(store, index, cancel):
+            return True
+        if store._history_rebuild_open and not index._rebuilds_cancelled:
             store._history_rebuild = threading.Thread(
                 target=_run,
                 args=(store,),
@@ -85,21 +130,407 @@ def join_history_index(
     store: ConversationStore, cancel: threading.Event | None = None
 ) -> bool:
     """Wait for the store's one rebuild instead of starting a second one."""
-    if history_index_ready(store):
+    if history_index_ready(store, cancel):
         return True
     rebuild = store._history_rebuild
     while rebuild is not None and rebuild.is_alive():
         if cancel is not None and cancel.is_set():
             return False
         rebuild.join(0.05)
-    return history_index_ready(store)
+    return history_index_ready(store, cancel)
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:
-    """Stop scheduling rebuilds, then cancel and join the running one."""
+    """Cancel rebuilds and reader catch-ups, stop scheduling, then join the
+    running rebuild. Cancel comes first: a reader holds the rebuild lock
+    across its catch-up tries and stops at the next one."""
+    store._history_index.cancel_rebuilds()
     with store._history_rebuild_lock:
         store._history_rebuild_open = False
         rebuild = store._history_rebuild
     if rebuild is not None:
-        store._history_index.cancel_rebuilds()
         rebuild.join()
+
+
+def _read_stable_page(
+    store: ConversationStore,
+    index: HistoryIndex,
+    request: Mapping[str, object],
+    read: Callable[[object, object], IndexedHistoryPage],
+    ready: Callable[[ConversationStore], bool],
+) -> IndexedHistoryPage | None:
+    """Read one index page, or None while the sidecar cannot answer it."""
+    attempts = _HISTORY_PAGE_ATTEMPTS if "end" in request else 1
+    for attempt in range(attempts):
+        try:
+            if not ready(store):
+                return None
+            facts = store._history_index_facts()
+            page = read(request, facts)
+        except (StaleHistorySnapshot, HistoryIndexUnavailableError):
+            index._mark_unavailable()
+            if store._read_only or attempt == attempts - 1:
+                return None
+            continue
+        if store._history_index_facts() == facts:
+            return page
+        if store._read_only or attempt == attempts - 1:
+            return None
+        index._mark_unavailable()
+    return None
+
+
+def _decide_approval(
+    store: ConversationStore, index_query: object, resident: object
+) -> object:
+    """Answer an approval read from the index when its facts match, else from
+    the resident active branch.
+
+    The seam never rebuilds the sidecar and never marks it unavailable: a
+    closed, read-only, or index-less store, an unavailable index (any on-loop
+    append marks it so), or a facts change around the query all fall back to
+    ``resident``, the O(1) memoized in-memory projection. The async caller has
+    already run ``_sync_log_without_waiting`` so resident is current. The
+    sidecar rebuild belongs to the history-page path (``_read_stable_page``),
+    not to an approval read on the hot loop.
+    """
+    index = store._history_index
+    if store._closed or store._read_only or index is None or not index.available:
+        return resident()
+    facts = store._history_index_facts()
+    try:
+        result = index_query(index, facts)
+    except (StaleHistorySnapshot, HistoryIndexUnavailableError, OSError):
+        return resident()
+    if store._history_index_facts() == facts:
+        return result
+    return resident()
+
+
+class HistoryPageStoreMixin:
+    def slash_status_projection(
+        self: ConversationStore,
+    ) -> tuple[int, int, tuple[object, ...]] | None:
+        index = self._history_index
+        return index.status_projection if index is not None and index.available else None
+
+    def _refresh_repair_generation(self: ConversationStore) -> None:
+        record = recovery_status(self.directory_fd, self._repair_target).latest_committed
+        self._repair_generation = record.quarantine_id if record is not None else None
+
+    def _initialize_history_index(
+        self: ConversationStore, *, observer: bool
+    ) -> None:
+        if self._history_index is None:
+            self._history_index = HistoryIndex(
+                self.session_dir, self.directory_fd, observer=observer
+            )
+        if not self._history_index_owner or observer:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._history_index._mark_unavailable()
+            return
+        try:
+            self._sync_history_index(
+                self.entry(ref) for ref in self.branch_refs()
+            )
+        except (OSError, HistoryIndexError):
+            self._history_index._mark_unavailable()
+
+    def _history_index_facts(self: ConversationStore) -> dict[str, object]:
+        stat = os.stat(
+            "conversation.jsonl", dir_fd=self.directory_fd, follow_symlinks=False
+        )
+        last = self.entry(self._resident_rows.rows[-1]) if self._resident_rows.rows else None
+        return {
+            "cwd": self.cwd,
+            "st_dev": stat.st_dev,
+            "st_ino": stat.st_ino,
+            "byte_boundary": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "ctime_ns": stat.st_ctime_ns,
+            "last_seq": last.seq if last else 0,
+            "last_id": last.id if last else None,
+            "last_parent": last.parent_id if last else None,
+            "prefix_digest": self._entry_prefix_digest.hex(),
+            "prefix_fingerprint": self._log_prefix_fingerprint.hex(),
+            "repair_generation": self._repair_generation,
+        }
+
+    def _sync_history_index(
+        self: ConversationStore, entries: Iterable[ConversationEntry]
+    ) -> None:
+        if self._history_index is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            refs = self._resident_rows.resident_refs()
+            self._history_index.sync_validated(
+                self._history_index_facts(),
+                refs,
+                lambda: self._resident_rows.stream_validated_rows(refs),
+            )
+        else:
+            self._history_index._mark_unavailable()
+
+    def _apply_history_index_entries(
+        self: ConversationStore, entries: tuple[ConversationEntry, ...], *,
+        rebuild_unavailable: bool = True,
+    ) -> None:
+        if self._history_index is None or not entries:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._history_index._mark_unavailable()
+            return
+        digest = self._entry_prefix_digest
+        for entry in entries:
+            digest = self._next_entry_prefix_digest(
+                digest, encode_json(entry.to_dict()) + b"\n"
+            )
+        # Facts, generation and the pinned branch are taken under the append
+        # lock; the sidecar and status writes run after it is released.
+        index = self._history_index
+        before = self._history_index_facts()
+        last = entries[-1]
+        facts = {
+            **before,
+            "last_seq": last.seq,
+            "last_id": last.id,
+            "last_parent": last.parent_id,
+            "prefix_digest": digest.hex(),
+        }
+        resident = self._resident_rows
+        rows, count = resident.rows, len(resident.rows)
+        update = partial(
+            index.update_after_unlock,
+            self.directory_fd,
+            facts,
+            index.generation,
+            resident.lazy_branch(entries),
+            entries,
+            catch_up=rebuild_unavailable,
+            # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
+            rebuild=(
+                RebuildSource(before, lambda: tuple(rows[:count]), resident.stream_validated_rows)
+                if rebuild_unavailable
+                else None
+            ),
+        )
+        self._after_append_unlock(update)
+
+    @property
+    def repair_generation(self: ConversationStore) -> str | None:
+        return self._repair_generation
+
+    async def approval_state(
+        self, request_id: str
+    ) -> tuple[ToolCall, str | None] | None:
+        if not self._closed:
+            self._sync_log_without_waiting()
+
+        def index_query(index: HistoryIndex, facts: Mapping[str, object]) -> object:
+            result = index.approval_state(facts, request_id)
+            return (
+                None
+                if result is None
+                else (ToolCall.from_dict(dict(result.tool_call)), result.decision)
+            )
+
+        return await self._to_thread_store(
+            lambda: _decide_approval(
+                self,
+                index_query,
+                lambda: self.approval_state_now(request_id),
+            )
+        )
+
+    async def approval_resolution(self, request_id: str) -> Mapping[str, str] | None:
+        if not self._closed:
+            self._sync_log_without_waiting()
+
+        def index_query(index: HistoryIndex, facts: Mapping[str, object]) -> object:
+            result = index.approval_resolution(facts, request_id)
+            return None if result is None else result.data
+
+        return await self._to_thread_store(
+            lambda: _decide_approval(
+                self,
+                index_query,
+                lambda: self.approval_resolution_now(request_id),
+            )
+        )
+
+    async def pending_approval_page(
+        self, after_seq: int = 0, limit: int = HistoryIndex.PAGE_LIMIT
+    ) -> IndexedPendingApprovalPage:
+        if not self._closed:
+            self._sync_log_without_waiting()
+        return await self._to_thread_store(
+            lambda: _decide_approval(
+                self,
+                lambda index, facts: index.pending_approval_page(
+                    facts, after_seq, limit
+                ),
+                lambda: self._resident_pending_approval_page(after_seq, limit),
+            )
+        )
+
+    def tui_history_search(
+        self: ConversationStore,
+        query: str,
+        *,
+        limit: int = 200,
+        cancel: threading.Event | None = None,
+    ) -> tuple[tuple[str, int], ...]:
+        index = self._history_index
+        if self._closed or index is None:
+            return ()
+        for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
+            try:
+                # A search needs every row, so it has no resident answer.
+                if not join_history_index(self, cancel):
+                    return ()
+                result, stored = index.tui_search(query, limit, cancel)
+            except (StaleHistorySnapshot, HistoryIndexUnavailableError):
+                index._mark_unavailable()
+                if self._read_only:
+                    return ()
+                continue
+            # The catch-up above indexed every row that existed when the search
+            # began. Rows appended since only extend the searched sidecar, so
+            # the result stands for that snapshot; any other change retries.
+            if index.extends_to(
+                stored, self._history_index_facts(), self._resident_rows.lazy_branch()
+            ):
+                return result
+            index._mark_unavailable()
+        return ()
+
+    def _tui_dependency(
+        self: ConversationStore,
+        read: Callable[[HistoryIndex, Mapping[str, object]], ConversationEntry | None],
+        resident: Callable[[ConversationEntry], ConversationEntry | None],
+        before_seq: int,
+    ) -> ConversationEntry | None:
+        index = self._history_index
+        if self._closed or index is None or (self._read_only and not index.available):
+            return None
+        for _attempt in range(2):
+            try:
+                if not history_index_ready(self):
+                    break
+                facts = self._history_index_facts()
+                dependency = read(index, facts)
+            except (StaleHistorySnapshot, HistoryIndexUnavailableError):
+                index._mark_unavailable()
+                if self._read_only:
+                    return None
+                continue
+            if self._history_index_facts() == facts:
+                return dependency
+        return None if self._read_only else self._resident_dependency(resident, before_seq)
+
+    def _resident_dependency(
+        self: ConversationStore,
+        resident: Callable[[ConversationEntry], ConversationEntry | None],
+        before_seq: int,
+    ) -> ConversationEntry | None:
+        # shortcut: scans back to the nearest match, O(branch) only when none exists.
+        for ref in reversed(self.branch_refs()):
+            if ref.seq < before_seq and ref.type == "message":
+                dependency = resident(self.entry(ref))
+                if dependency is not None:
+                    return dependency
+        return None
+
+    def tui_user_dependency(
+        self: ConversationStore, before_seq: int
+    ) -> ConversationEntry | None:
+        return self._tui_dependency(
+            lambda index, facts: index.user_dependency(before_seq, facts),
+            lambda entry: entry if _row_history.is_user_dependency(entry) else None,
+            before_seq,
+        )
+
+    def tui_tool_call_dependency(
+        self: ConversationStore, call_id: str, before_seq: int
+    ) -> ConversationEntry | None:
+        def resident(entry: ConversationEntry) -> ConversationEntry | None:
+            call = _row_history.tool_call_in(entry, call_id)
+            return None if call is None else _tool_call_entry(
+                entry.seq, entry.id, entry.parent_id, entry.lane, call
+            )
+
+        return self._tui_dependency(
+            lambda index, facts: index.tool_call_dependency(call_id, before_seq, facts),
+            resident,
+            before_seq,
+        )
+
+    def _resident_tui_page(
+        self: ConversationStore, request: Mapping[str, object]
+    ) -> IndexedHistoryPage | None:
+        """The TUI page the index would return, read from resident rows."""
+        refs = self.branch_refs()
+        total = int(request.get("end", len(refs)))
+        if not 0 <= total <= len(refs):
+            return None
+        start, stop = self._history_index._page_bounds(request, total)
+        return IndexedHistoryPage(
+            tuple((self.entry(ref),) for ref in refs[start:stop]),
+            start,
+            total,
+            {},
+            refs[total - 1].id if total else None,
+            self._repair_generation,
+        )
+
+    def tui_history_index_page(
+        self: ConversationStore, request: Mapping[str, object]
+    ) -> IndexedHistoryPage | None:
+        index = self._history_index
+        if self._closed:
+            return None
+        if index is None or (self._read_only and not index.available):
+            return None
+        page = _read_stable_page(
+            self, index, request, index.tui_page, history_index_ready
+        )
+        if page is None and not self._read_only:
+            page = self._resident_tui_page(request)
+        return (
+            _row_history.overlay_resident_entries(self, page)
+            if page is not None
+            else None
+        )
+
+    def history_index_page(
+        self: ConversationStore, request: Mapping[str, object]
+    ) -> IndexedHistoryPage | None:
+        """Read one stable derived page, or defer to the resident projection.
+
+        Serve groups are numbered over the whole branch, so no resident page is
+        bounded: this read joins the store's background rebuild.
+        """
+        index = self._history_index
+        if self._closed:
+            return None
+        if index is None or (self._read_only and not index.available):
+            return None
+        page = _read_stable_page(
+            self, index, request, index.page, join_history_index
+        )
+        return (
+            _row_history.overlay_resident_entries(self, page)
+            if page is not None
+            else None
+        )
