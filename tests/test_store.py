@@ -24,6 +24,7 @@ from tests.support.notification_fixtures import (
     seed_child_question,
     seed_completion,
 )
+from tests.test_session_state_marker_writes import _resume
 from zeta import storage_format
 from zeta.core import agent_state, transcript_recovery
 from zeta.core.approval import ApprovalPolicy, ApprovalRequest
@@ -3130,47 +3131,125 @@ async def test_async_bash_cwd_installs_when_the_writer_log_is_ahead(tmp_path: Pa
 
 
 _TODO = [{"content": "kept", "status": "pending"}]
+_LIVE = {"turns_used": 2, "tool_calls": 3}
+
+
+def _child(store: ConversationStore, key: str, **kwargs: object) -> None:
+    store.register_agent_child(
+        ToolCall(key, "agent", {"prompt": key}), child_session_path=f"agents/{key}", description=key, **kwargs
+    )
+
+
+def _external(store: ConversationStore) -> None:
+    resume = {"harness": "agy", "process": None, "cwd": str(store.cwd), "description": "ext", "depth": 1,
+              "session_id": None, "prompt_seq": 0, "prompt_state": None, "effective_max_turns": None}
+    _child(store, "run-ext", background=True, child_instance_id="run-ext", resume=resume)
+
+
+def _branch_head(store: ConversationStore) -> str:
+    first = store.append_message(message(MessageRole.USER, "first"))
+    head = store.append_message(message(MessageRole.USER, "second"))
+    store.append_message_fork(first.id)
+    return head.id
+
+
+def _no_setup(store: ConversationStore) -> None:
+    return None
+
+
+def _on_writer(store: ConversationStore) -> ConversationStore:
+    writer = store._durable_writer
+    assert writer is not None
+    return writer
+
+
+# Every session_state writer. Each row: setup on the resident (its result goes to the write),
+# the write under test on the store instance production runs it on, and the other store
+# instance that first changes a field the write does not own.
+_TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
+_CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"})
+_TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("other_write", "own_write", "expected"),
+    ("setup", "own", "other"),
     [
+        (_no_setup, lambda store, _: store.set_bash_cwd("/var/tmp"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.set_todo_items(_TODO), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.dismiss_todo(), _CWD_ON_WRITER),
+        (_no_setup, lambda store, _: store.allocate_agent_index(), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: _child(store, "call-1"), _TODO_ON_WRITER),
         (
-            lambda writer: writer.set_todo_items(_TODO),
-            lambda store: store.set_bash_cwd("/var/tmp"),
-            {"bash_cwd": "/var/tmp", "todo_items": _TODO},
+            _external,
+            lambda store, _: store.checkpoint_external_child("run-ext", {"session_id": "s-1"}),
+            _TODO_ON_WRITER,
         ),
         (
-            lambda writer: writer.set_bash_cwd("/var/tmp"),
-            lambda store: store.set_todo_items(_TODO),
-            {"bash_cwd": "/var/tmp", "todo_items": _TODO},
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.select_child_accounts("run-1", {"codex": "codex:me"}),
+            _TODO_ON_WRITER,
         ),
         (
-            lambda writer: writer.set_bash_cwd("/var/tmp"),
-            lambda store: store.dismiss_todo(),
-            {"bash_cwd": "/var/tmp", "todo_dismissed": True},
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.switch_child_model(
+                "run-1", expected=("codex", "gpt-5.6-sol"), provider="codex", model="gpt-6.2-sol",
+                pins={"codex": "codex:me"},
+            ),
+            _TODO_ON_WRITER,
         ),
+        (
+            lambda store: _child(store, "run-1", background=True, child_instance_id="run-1", resume=_resume(str(store.cwd))),
+            lambda store, _: store.persist_agent_child_turns("run-1", 5),
+            _TODO_ON_WRITER,
+        ),
+        (lambda store: _child(store, "call-1"), lambda store, _: store.finish_agent_child("call-1"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.mark_agent_parent("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.mark_agent_parent("call-parent", agent_type="worker"),
+            lambda store, _: store.finish_agent_parent(),
+            _TODO_ON_WRITER,
+        ),
+        (_no_setup, lambda store, _: store.mark_agent_canceled("call-parent"), _TODO_ON_WRITER),
+        (
+            lambda store: store.append_checkpoint("cp"),
+            lambda store, _: _on_writer(store).append_fork("cp"),
+            _TODO_ON_RESIDENT,
+        ),
+        (_branch_head, lambda store, head: _on_writer(store).switch_to_branch(head), _TODO_ON_RESIDENT),
     ],
-    ids=["set_bash_cwd", "set_todo_items", "dismiss_todo"],
+    ids=[
+        "set_bash_cwd", "set_todo_items", "dismiss_todo", "allocate_agent_index", "register_agent_child",
+        "checkpoint_external_child", "select_child_accounts", "switch_child_model", "persist_agent_child_turns",
+        "finish_agent_child", "mark_agent_parent", "finish_agent_parent", "mark_agent_canceled",
+        "append_fork", "switch_to_branch",
+    ],
 )
-async def test_session_state_writer_keeps_another_instances_newer_field(
+async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
     tmp_path: Path,
-    other_write: Callable[[ConversationStore], None],
-    own_write: Callable[[ConversationStore], None],
-    expected: dict[str, object],
+    setup: Callable[[ConversationStore], object],
+    own: Callable[[ConversationStore, object], object],
+    other: tuple[str, Callable[[ConversationStore], None], dict[str, object]],
 ) -> None:
     store = ConversationStore(tmp_path, cwd=tmp_path)
     store.bind_owner_thread()
     try:
+        store.start_agent_lifecycle(
+            handle="child", started_at="2026-12-07T00:00:00Z", depth=1, agent_type="general",
+            description="child", model="gpt-5.6-sol",
+        )
+        store.update_agent_lifecycle(**_LIVE)  # a live marker ahead of agent_lifecycle.json
         await store.set_bash_cwd_async("/tmp")  # opens the durable writer
-        writer = store._durable_writer
-        assert writer is not None
-        other_write(writer)  # another store instance writes a field the resident has not seen
-        own_write(store)
+        arg = setup(store)
+        other_instance, other_write, expected = other
+        other_write(store if other_instance == "resident" else _on_writer(store))
+        own(store, arg)
 
         state = json.loads(store.state_path.read_text(encoding="utf-8"))
         assert {key: state.get(key) for key in expected} == expected
+        lifecycle = store.agent_lifecycle()
+        assert lifecycle is not None
+        assert {key: lifecycle[key] for key in _LIVE} == _LIVE
     finally:
         store.close()
 
