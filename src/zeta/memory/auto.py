@@ -643,7 +643,7 @@ class AutoMemoryReconciler:
                 transcript_tokens,
             ) = await self._scan_state()
             self._seen_activity_generation = generation
-            growth = max(0, transcript_tokens - self.state.transcript_tokens)
+            growth = max(0, transcript_tokens - self.state.covered_tokens)
             if growth >= self.config.token_threshold:
                 self._add_pending(
                     self.last_reconciled_seq + 1, latest_seq, "tokens"
