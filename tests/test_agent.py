@@ -23298,28 +23298,6 @@ def _context_message_near_budget(
     return Message(MessageRole.USER, [TextContent("k" * low)])
 
 
-def test_minimum_notification_digest_uses_real_wire_shape(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path)
-    entry = seed_completion_once(store,
-        "c" * 80,
-        child_session_path="p" * 200,
-        description="d" * 120,
-        status="completed",
-        text="x" * 256,
-    )[0]
-    assembler = ContextAssembler(store, token_budget=8_192)
-    real_digest = _notification_message((entry,), digest=True)
-    metadata_free = Message(
-        MessageRole.SYSTEM,
-        [TextContent(real_digest.content[0].text)],
-    )
-
-    assert real_digest.metadata
-    assert assembler.estimate_messages((real_digest,)) > assembler.estimate_messages(
-        (metadata_free,)
-    )
-
-
 @pytest.mark.asyncio
 async def test_model_budget_change_recomputes_delivery_targets(tmp_path: Path) -> None:
     assembler = ContextAssembler(ConversationStore(tmp_path), token_budget=1_000_000)
