@@ -904,12 +904,12 @@ async def test_ollama_model_window_error_names_binding_limit(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_fitting_compaction_output_is_byte_identical(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 100), MessageOrigin.USER))
+    store.append_message(with_message_origin(text(MessageRole.USER, "old" * 300), MessageOrigin.USER))
     tail = text(MessageRole.USER, "current")
     store.append_message(tail)
     assembler = ContextAssembler(
         store,
-        token_budget=100,
+        token_budget=200,
         retained_tail=1,
         backend=FakeBackend(
             [ScriptedTurn([TextContent("summary")]) for _ in range(10)]
@@ -1066,7 +1066,7 @@ async def test_compaction_summary_replaces_image_base64_with_placeholder(
 
     await assembler.assemble()
 
-    summary_prompt = backend.calls[0][0][0].content[0].text
+    summary_prompt = backend.calls[0][0][-1].content[0].text
     assert image_data not in summary_prompt
     assert (
         "[image block] media_type=image/jpeg bytes=4 caption=a test image"
@@ -1108,7 +1108,7 @@ async def test_compaction_summary_replaces_message_image_with_placeholder(
 
     await assembler.assemble()
 
-    summary_prompt = backend.calls[0][0][0].content[0].text
+    summary_prompt = backend.calls[0][0][-1].content[0].text
     assert image_data not in summary_prompt
     assert (
         "[image attachment] filename=reference.png media_type=image/jpeg bytes=14"
@@ -1149,7 +1149,10 @@ async def test_marker_replays_as_digest_not_source_range(context_root: Path) -> 
         store,
         token_budget=70,
         retained_tail=1,
-        token_counter=compact_count,
+        # a range receipt does not fit either, so the summary path runs
+        token_counter=lambda message: (
+            100 if message.metadata.get("eviction_range") else compact_count(message)
+        ),
         backend=backend,
     )
 
@@ -1403,6 +1406,69 @@ async def test_emergency_eviction_targets_half_provider_limit(
     assert raw_results[0].tokens_after * assembler.calibration_ratio > 90
     assert compacted.compacted is True
     assert compacted.token_count * assembler.calibration_ratio < 90
+
+
+def _lone_tool_result_assembler(
+    root: Path, result_floor: int, *after: Message
+) -> ContextAssembler:
+    store = ConversationStore(root)
+    store.bind_owner_thread()
+    store.append_message(
+        Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("c1", "line\n" * 4_000))
+    )
+    for message in after:
+        store.append_message(message)
+
+    def count(message: Message) -> int:
+        result = message.tool_result
+        return 10 if result is None else result_floor + len(result.content) // 10
+
+    return ContextAssembler(store, token_budget=400, retained_tail=1, token_counter=count)
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_truncates_lone_tool_result(context_root: Path) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 10)
+    try:
+        assembled = await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+    (message,) = assembled.messages
+    assert message.tool_result is not None
+    assert "recall_history seq_start=" in message.tool_result.content
+    assert assembled.token_count == 10 + len(message.tool_result.content) // 10
+    assert assembled.token_count <= assembler.estimator_token_budget == 400
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_truncation_cannot_fit(
+    context_root: Path,
+) -> None:
+    assembler = _lone_tool_result_assembler(context_root, 500)
+    try:
+        with pytest.raises(
+            BudgetExceeded, match=r"retained tail \(2500 tokens\) exceed the token budget \(400\)"
+        ):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
+
+
+@pytest.mark.asyncio
+async def test_emergency_assembly_raises_when_older_result_cannot_fit(
+    context_root: Path,
+) -> None:
+    latest = with_message_origin(text(MessageRole.USER, "next"), MessageOrigin.USER)
+    assembler = _lone_tool_result_assembler(context_root, 500, latest)
+    try:
+        with pytest.raises(
+            BudgetExceeded,
+            match=r"context \(2510 tokens\) exceeds the token budget \(400\) after tool-result truncation",
+        ):
+            await assembler.assemble_context(force=True, emergency=True)
+    finally:
+        assembler.store.close()
 
 
 def test_summary_usage_does_not_change_context_calibration(
@@ -2256,16 +2322,41 @@ async def test_chunked_compaction_reports_non_content_telemetry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "system_words",
-    [
-        pytest.param(13_142, id="half-size"),
-        # Fixed overhead is 30,068 tokens, leaving less than 1/8 of 24,000.
-        pytest.param(24_000, id="near-budget"),
-    ],
-)
+async def test_summary_request_carries_no_session_system_prompt(
+    owned_context_store: ConversationStore,
+) -> None:
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "old " * 100))
+    store.append_message(text(MessageRole.USER, "current request"))
+    backend = FakeBackend([ScriptedTurn([TextContent("summary")])] * 10)
+    assembler = ContextAssembler(
+        store,
+        token_budget=200,
+        retained_tail=1,
+        system_prompt="SESSION-RULES " * 20,
+        backend=backend,
+    )
+
+    await assembler.assemble_context()
+
+    assert backend.calls
+    sent = [
+        block.text
+        for messages, _tools in backend.calls
+        for message in messages
+        for block in message.content
+    ]
+    assert not any("SESSION-RULES" in part for part in sent), sent
+    from zeta.compaction import SUMMARY_ROLE
+
+    assert all(
+        messages[0].content[0].text == SUMMARY_ROLE for messages, _ in backend.calls
+    )
+
+
+@pytest.mark.asyncio
 async def test_compaction_splits_source_rejected_by_session_admission(
-    owned_context_store: ConversationStore, system_words: int,
+    owned_context_store: ConversationStore,
 ) -> None:
     store = owned_context_store
     store.append_message(
@@ -2285,11 +2376,15 @@ async def test_compaction_splits_source_rejected_by_session_admission(
                 message=text(MessageRole.ASSISTANT, summary),
             )
 
+    def dense_count(message: Message) -> int:
+        # denser than the 4 characters per token that sizes summary chunks
+        return sum(len(block.text) for block in message.content) // 2 + 1
+
     assembler = ContextAssembler(
         store,
         token_budget=32_000,
         retained_tail=1,
-        system_prompt=text(MessageRole.SYSTEM, "word " * system_words),
+        token_counter=dense_count,
         backend=OrderedBackend(),
     )
 
@@ -2310,7 +2405,7 @@ async def test_compaction_splits_source_rejected_by_session_admission(
 
 
 @pytest.mark.asyncio
-async def test_compaction_cannot_split_oversized_fixed_prompt(
+async def test_compaction_skips_summary_when_fixed_prompt_cannot_fit(
     owned_context_store: ConversationStore,
 ) -> None:
     store = owned_context_store
@@ -2326,7 +2421,7 @@ async def test_compaction_cannot_split_oversized_fixed_prompt(
         backend=backend,
     )
 
-    with pytest.raises(RequestBudgetExceeded, match="exceeds the current context window"):
+    with pytest.raises(BudgetExceeded, match="system prompt and retained tail"):
         await assembler.assemble_context()
 
     assert not backend.calls
@@ -2454,7 +2549,7 @@ async def test_bounded_fallback_uses_space_left_after_retained_messages(
     backend = FakeBackend([ScriptedTurn([TextContent("")])] * 20)
 
     def count_with_large_tail(message: Message) -> int:
-        if message.role is MessageRole.COMPACTION:
+        if message.role in {MessageRole.COMPACTION, MessageRole.SYSTEM}:
             return 1
         if message.metadata.get("compaction_summary"):
             return (len(message.content[0].text) + 9) // 10
@@ -2485,7 +2580,7 @@ async def test_bounded_fallback_keeps_small_compacted_context_in_budget(
     backend = FakeBackend([ScriptedTurn([TextContent("")])] * 20)
 
     def small_budget_count(message: Message) -> int:
-        if message.role is MessageRole.COMPACTION:
+        if message.role in {MessageRole.COMPACTION, MessageRole.SYSTEM}:
             return 1
         if message.metadata.get("compaction_summary"):
             return (len(message.content[0].text) + 3) // 4

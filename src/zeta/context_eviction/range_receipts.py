@@ -13,6 +13,7 @@ from .receipt_constructors import (
     RANGE_RECEIPT_SUFFIX,
     RECEIPT_FIELDS_METADATA,
     RECEIPT_KIND_METADATA,
+    _is_plain_assistant_text,
     reasoning_marker,
 )
 
@@ -157,6 +158,12 @@ def _coarse_receipt_unit(
         return _ReceiptUnit((records[index],), "user"), index + 1
     if message.metadata.get("eviction_range"):
         return _ReceiptUnit((records[index],), "range"), index + 1
+    # A short assistant text never gets a smaller per-item receipt; fold it raw
+    # like a user message so it cannot accumulate across evictions.
+    if _is_plain_assistant_text(message) and not message.metadata.get(
+        "compaction_summary"
+    ):
+        return _ReceiptUnit((records[index],), "assistant"), index + 1
     return _receipt_unit(records, index, allows)
 
 

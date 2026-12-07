@@ -17908,8 +17908,60 @@ async def test_idle_notice_waits_for_finish_reminder_and_carries_its_text(
             if entry.data.get("kind") == "child_idle"
         ]
         assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
+        # a waiting child is told to hand in through ask_parent, which then skips the reminder
+        assert "hand in your current result or question with `ask_parent`" in prompts[1]
         assert len(notices) == 1
         assert notices[0].data["text"] == "status after reminder"
+        assert wakes == ["notification"]
+    finally:
+        await _cancel_idle_fixture(run, registry, parent, child)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_user_turn", [False, True])
+async def test_child_that_handed_in_through_ask_parent_gets_no_finish_reminder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later_user_turn: bool
+) -> None:
+    parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
+        tmp_path
+    )
+    child.append_message(
+        with_message_origin(
+            Message(MessageRole.USER, [TextContent("work")]), MessageOrigin.AGENT_PROMPT
+        )
+    )
+    call = ToolCall("ask-1", "ask_parent", {"question": "PR #1 ready", "kind": "note"})
+    child.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    child.append_message(
+        Message(MessageRole.TOOL_RESULT, tool_result=ToolResult(call.id, "note sent"))
+    )
+    child.append_message(
+        Message(MessageRole.ASSISTANT, [TextContent("handed in; waiting for review")])
+    )
+    if later_user_turn:
+        # the hand-in belongs to an earlier turn, so this turn is reminded
+        child.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("next")]), MessageOrigin.AGENT_PROMPT
+            )
+        )
+        child.append_message(Message(MessageRole.ASSISTANT, [TextContent("done")]))
+    run, _idle_waiting, prompts = await _run_until_idle_wait(
+        loop, child, monkeypatch, replies=["handed in; waiting for review"]
+    )
+    try:
+        notices = [
+            entry
+            for entry in parent.agent_notifications(pending_only=False)
+            if entry.data.get("kind") == "child_idle"
+        ]
+        if later_user_turn:
+            assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
+            assert notices[0].data["text"] == "later child message"
+        else:
+            assert prompts == ["work"]
+            assert notices[0].data["text"] == "handed in; waiting for review"
+        assert len(notices) == 1
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18712,6 +18764,8 @@ async def test_immediate_reminder_counts_toward_nudge_limit(
         run_consumer_module._IDLE_NUDGE_PROMPT,
         run_consumer_module._IDLE_NUDGE_PROMPT,
     ]
+    # waiting is not a reason to wake the parent: the nudge must not ask for ask_parent
+    assert "ask_parent" not in prompts[2]
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(run, what="join idle child")

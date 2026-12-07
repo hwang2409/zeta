@@ -438,16 +438,22 @@ class ChildRunTransitionOwner:
                 return
             if self._execution is not None and self._execution.done():
                 return
-            if self._explicit_finish and await self._store.explicit_finish_report() is not None:
-                self._winner = "finish"
-                return
-            self._shutdown_suspended = True
-            self._provider_unsubscribe()
-            if self._abort_runtime is not None:
-                self._abort_runtime()
-            task = self._execution if self._execution is not None else self._setup_task
-            if task is not None and not task.done() and task is not asyncio.current_task():
-                task.cancel()
+            finished = False
+            try:
+                finished = self._explicit_finish and await self._store.explicit_finish_report() is not None
+            finally:
+                # The read only short-cuts a durable finish; a failed read still stops
+                # the child in memory, so shutdown never waits on a child it cannot write.
+                if finished:
+                    self._winner = "finish"
+                else:
+                    self._shutdown_suspended = True
+                    self._provider_unsubscribe()
+                    if self._abort_runtime is not None:
+                        self._abort_runtime()
+                    task = self._execution if self._execution is not None else self._setup_task
+                    if task is not None and not task.done() and task is not asyncio.current_task():
+                        task.cancel()
 
     async def _commit_activation(
         self, parent: AgentLoop, description: str, episode: int, schedule: RecoverySchedule | None = None,
