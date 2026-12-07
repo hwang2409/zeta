@@ -87,8 +87,6 @@ def validate_reply(method: str, params: dict[str, object], reply: dict[str, Any]
         assert reply["result"]["protocol_version"] in SCHEMA_BUNDLE["protocol_versions"]
         return
     assert method in SCHEMA_BUNDLE["methods"], f"serve answered an undeclared method: {method!r}"
-    if "result" not in SCHEMA_BUNDLE["methods"][method]:  # shortcut: core legacy methods get schemas in ZETA-111 slice 4
-        return
     check_schema(params, f"/methods/{method}/params")
     check_schema(reply["result"], f"/methods/{method}/result")
 

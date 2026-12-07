@@ -37,6 +37,10 @@ def _object(required: dict[str, object] | None = None, optional: dict[str, objec
 
 
 _CONTENT_PATH = {"path": STRING, "size": INTEGER}
+RELAY_AUTHORITY = {
+    **_enum("information", "trusted_assignment"),
+    "description": 'authority of relay messages delivered to this session; "information" by default',
+}
 
 DEFS: dict[str, dict[str, object]] = {
     "ToolCall": _object(
@@ -86,13 +90,10 @@ DEFS: dict[str, dict[str, object]] = {
             "system_prompt": STRING, "context_files": STRINGS,
             "skill_catalog": _nullable({"type": "array", "items": OBJECT}),
             "agent_catalog": _nullable({"type": "array", "items": OBJECT}),
-            "vim_mode": BOOLEAN, "budget_pinned": BOOLEAN, "plan_mode": BOOLEAN, "name": STRING,
+            "vim_mode": BOOLEAN, "budget_pinned": BOOLEAN, "plan_mode": BOOLEAN,
             "approval_mode": _nullable(STRING), "project_id": _nullable(STRING),
             "project_role": _nullable(STRING), "parent_session_id": _nullable(STRING),
-            "relay_authority": {
-                **_enum("information", "trusted_assignment"),
-                "description": 'authority of relay messages delivered to this session; "information" by default',
-            },
+            "relay_authority": RELAY_AUTHORITY,
             "project_memory_offset": _nullable(INTEGER), "project_memory_length": _nullable(INTEGER),
             "project_memory_digest": _nullable(STRING), "prompt_recipe": _nullable(STRING),
             "prompt_components": OBJECT, "tool_allow": _nullable(STRINGS), "tool_deny": STRINGS,
@@ -101,6 +102,7 @@ DEFS: dict[str, dict[str, object]] = {
         },
         {
             "relay_address": {**STRING, "description": "relay address `<slug>/<project_id>/<name>`"},
+            "name": {**STRING, "description": "absent from protocol 1.0 session lists"},
             "tool_allow_layers": {"type": "array", "items": STRINGS},
             # list_sessions rows only; in_scope only with session_in_scope
             "first_message_preview": STRING, "in_use": BOOLEAN, "owner_pid": INTEGER,

@@ -3406,9 +3406,8 @@ registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 - `hello.params` and `hello.result`: the handshake.
 - `events.<name>.params`: each event's `params`, with its routing.
 - `errors.<name>.data`: each error's `data`, with its code and data code.
-- `methods.<name>.params` and `methods.<name>.result`: the request params and
-  result of each resource, `state_read_v1`, and `telemetry_read_v1` method.
-  The other methods list only their registry entry for now.
+- `methods.<name>.params` and `methods.<name>.result`: each method's request
+  params and successful result.
 - `methods` and `features`: the method and feature registry.
 
 `required` lists fields that always exist; other listed fields are optional.

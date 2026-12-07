@@ -371,7 +371,37 @@
           "properties": {
             "content": {
               "items": {
-                "$ref": "#/$defs/ContentBlock"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ContentBlock"
+                  },
+                  {
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "size": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "const": "attachment"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "size",
+                      "type"
+                    ],
+                    "type": "object"
+                  }
+                ]
               },
               "type": "array"
             },
@@ -740,6 +770,7 @@
           "type": "string"
         },
         "name": {
+          "description": "absent from protocol 1.0 session lists",
           "type": "string"
         },
         "native_context_boundaries": {
@@ -920,7 +951,6 @@
         "created_at",
         "cwd",
         "model",
-        "name",
         "native_context_boundaries",
         "override_audit",
         "parent_session_id",
@@ -5273,30 +5303,310 @@
       "access": "session_mutation",
       "control_lane": true,
       "feature": null,
+      "params": {
+        "properties": {
+          "scope": {
+            "enum": [
+              "session",
+              "foreground"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "aborted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "aborted"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "account_list": {
       "access": "controller_read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "properties": {
+              "accounts": {
+                "items": {
+                  "properties": {
+                    "account": {
+                      "type": "string"
+                    },
+                    "available": {
+                      "type": "boolean"
+                    },
+                    "current": {
+                      "type": "boolean"
+                    },
+                    "default": {
+                      "type": "boolean"
+                    },
+                    "detail": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "usage": true
+                  },
+                  "required": [
+                    "account",
+                    "available",
+                    "current",
+                    "default",
+                    "detail",
+                    "label",
+                    "usage"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "accounts"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "properties": {
+                  "accounts": {
+                    "items": {
+                      "properties": {
+                        "account": {
+                          "type": "string"
+                        },
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "current": {
+                          "type": "boolean"
+                        },
+                        "default": {
+                          "type": "boolean"
+                        },
+                        "detail": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "usage": true
+                      },
+                      "required": [
+                        "account",
+                        "available",
+                        "current",
+                        "default",
+                        "detail",
+                        "label",
+                        "usage"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "accounts"
+                ],
+                "type": "object"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "revision"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "since": "1.1"
     },
     "account_logout": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "message"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "account_refresh": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "properties": {
+                "account": {
+                  "type": "string"
+                },
+                "available": {
+                  "type": "boolean"
+                },
+                "current": {
+                  "type": "boolean"
+                },
+                "default": {
+                  "type": "boolean"
+                },
+                "detail": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "usage": true
+              },
+              "required": [
+                "account",
+                "available",
+                "current",
+                "default",
+                "detail",
+                "label",
+                "usage"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "account_switch": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "account_state": {
+            "type": "string"
+          },
+          "replay": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "account",
+          "account_state",
+          "replay"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "agent_profile_catalog": {
@@ -5637,12 +5947,109 @@
       "access": "session_mutation",
       "control_lane": true,
       "feature": null,
+      "params": {
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "decision": {
+            "const": "approve"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "decision",
+          "request_id"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "background_task_cancel": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": "run_work",
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "task": {
+            "properties": {
+              "cancelable": {
+                "type": "boolean"
+              },
+              "command": {
+                "type": "string"
+              },
+              "elapsed_seconds": {
+                "type": "number"
+              },
+              "exit_code": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cancelable",
+              "command",
+              "elapsed_seconds",
+              "id",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "child_run_cancel": {
@@ -5703,24 +6110,195 @@
       "access": "read",
       "control_lane": false,
       "feature": "child_run_events",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/HistoryJoin"
+          }
+        ],
+        "properties": {
+          "child": {
+            "$ref": "#/$defs/ChildRun"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "child",
+          "revision"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "child_run_history": {
       "access": "read",
       "control_lane": false,
       "feature": "child_run_history",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "before": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history_validator": {
+            "type": "object"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "history_validator": {
+            "type": "object"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/$defs/HistoryRow"
+            },
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "child_run_list": {
       "access": "read",
       "control_lane": false,
       "feature": "child_runs",
+      "params": {
+        "properties": {
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/ChildRun"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "child_run_send": {
       "access": "controller_write",
       "control_lane": false,
       "feature": "child_runs",
+      "params": {
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "run_id"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "child_run_spawn": {
@@ -5790,36 +6368,239 @@
       "access": "session_mutation",
       "control_lane": false,
       "feature": "abort_scope",
+      "params": {
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "cleared": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cleared"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "content_read": {
       "access": "read",
       "control_lane": false,
       "feature": "content_read",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "handle": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "handle"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "eof": {
+            "type": "boolean"
+          },
+          "handle": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "next_offset": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "data",
+          "eof",
+          "handle",
+          "media_type",
+          "next_offset",
+          "offset",
+          "size",
+          "title"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "delete_session": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "index_repair": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "index_repair",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "delivery_status": {
       "access": "read",
       "control_lane": false,
       "feature": "delivery_id",
+      "params": {
+        "properties": {
+          "delivery_id": {
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "delivery_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "delivery_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delivery_id",
+          "status"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "deny": {
       "access": "session_mutation",
       "control_lane": true,
       "feature": null,
+      "params": {
+        "properties": {
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "decision": {
+            "const": "deny"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "decision",
+          "request_id"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "fork_message": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "message_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "branches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branches"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "home_settings_get": {
@@ -5938,36 +6719,296 @@
       "access": "controller_read",
       "control_lane": false,
       "feature": "projects",
+      "params": {
+        "properties": {
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projects": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "last_activity": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "roots": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "session_count": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "last_activity",
+                "name",
+                "roots",
+                "scope",
+                "session_count"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "next_offset",
+          "projects"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "list_sessions": {
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/$defs/SessionMetadata"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "login_cancel": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "provider": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "login_providers": {
       "access": "controller_read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "providers": {
+            "items": {
+              "properties": {
+                "credentials_present": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "credentials_present",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "login_start": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "login_status": {
       "access": "controller_read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "provider": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "mcp_auth_cancel": {
@@ -6169,6 +7210,41 @@
       "access": "session_mutation",
       "control_lane": false,
       "feature": "mcp_refresh_tools",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "server": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "servers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "servers",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "mcp_server_add": {
@@ -6597,24 +7673,168 @@
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "providers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "models",
+          "providers"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "new_session": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "approval_mode": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "cwd": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "host_commands": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mcp_bindings": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "model": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "provider": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "path_complete": {
       "access": "controller_read",
       "control_lane": false,
       "feature": "path_completion",
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "text_before_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "text_before_cursor"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "display": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "start_position": {
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "display",
+                "kind",
+                "start_position",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "ping": {
       "access": "read",
       "control_lane": true,
       "feature": "ping",
+      "params": {
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "pong": {
+            "const": true
+          }
+        },
+        "required": [
+          "pong"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "process_status": {
@@ -6675,6 +7895,66 @@
       "access": "controller_read",
       "control_lane": false,
       "feature": "projects",
+      "params": {
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "invalid": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "untrusted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "invalid",
+          "messages",
+          "next_offset",
+          "status",
+          "untrusted"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "project_inbox_send": {
@@ -6811,6 +8091,69 @@
       "access": "controller_read",
       "control_lane": false,
       "feature": "projects",
+      "params": {
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "version_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "properties": {
+              "next_offset": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "versions": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "next_offset",
+              "versions"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "version": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "version"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "since": "1.1"
     },
     "project_memory_update": {
@@ -6928,66 +8271,656 @@
       "access": "controller_read",
       "control_lane": false,
       "feature": "projects",
+      "params": {
+        "properties": {
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "memory": {
+            "type": "object"
+          },
+          "project": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "memory",
+          "project"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "rename_session": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "repair_transcript": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "child_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "confirm": {
+            "const": true
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirm",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "child_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_review_required": {
+            "type": "boolean"
+          },
+          "overlapping_memory_versions": {
+            "items": true,
+            "type": "array"
+          },
+          "quarantine_id": {
+            "type": "string"
+          },
+          "retained_last_sequence": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "child_run_id",
+          "memory_review_required",
+          "overlapping_memory_versions",
+          "quarantine_id",
+          "retained_last_sequence",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "resume": {
       "access": "controller_write",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "host_commands": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mcp_bindings": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "revoke_session_grants": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": "session_grants",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "grant": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "grant"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "clear": {
+                "const": true
+              }
+            },
+            "required": [
+              "clear"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "properties": {
+          "grants": {
+            "properties": {
+              "default": {
+                "type": "string"
+              },
+              "precedence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rules": {
+                "properties": {
+                  "allow": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "ask": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "deny": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "allow",
+                  "ask",
+                  "deny"
+                ],
+                "type": "object"
+              },
+              "session_grants": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "default",
+              "precedence",
+              "rules",
+              "session_grants",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          "removed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants",
+          "removed"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "run_work_list": {
       "access": "controller_read",
       "control_lane": false,
       "feature": "run_work",
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "tasks": {
+            "items": {
+              "properties": {
+                "cancelable": {
+                  "type": "boolean"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "elapsed_seconds": {
+                  "type": "number"
+                },
+                "exit_code": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cancelable",
+                "command",
+                "elapsed_seconds",
+                "id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "todo": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tasks",
+          "todo"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "send": {
       "access": "delivery",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "oneOf": [
+          {
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "required": [
+              "input_id"
+            ]
+          }
+        ],
+        "properties": {
+          "delivery_id": {
+            "type": "string"
+          },
+          "input_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "send_images": {
       "access": "delivery",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "images": {
+            "items": {
+              "properties": {
+                "data": {
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "data",
+                "mime_type",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "images",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "session_grants": {
       "access": "read",
       "control_lane": false,
       "feature": "session_grants",
+      "params": {
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "default": {
+            "type": "string"
+          },
+          "precedence": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "properties": {
+              "allow": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ask": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "deny": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "allow",
+              "ask",
+              "deny"
+            ],
+            "type": "object"
+          },
+          "session_grants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "default",
+          "precedence",
+          "rules",
+          "session_grants",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "session_history": {
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "before": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history_validator": {
+            "type": "object"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "history_validator": {
+            "type": "object"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/$defs/HistoryRow"
+            },
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "session_history_and_subscribe": {
       "access": "read",
       "control_lane": false,
       "feature": "session_replay_seq",
+      "params": {
+        "properties": {
+          "before": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history_validator": {
+            "type": "object"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "$ref": "#/$defs/HistoryJoin"
+      },
       "since": "1.1"
     },
     "session_history_read": {
@@ -7103,30 +9036,220 @@
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "approval_mode": {
+            "enum": [
+              "ask",
+              "allow",
+              "deny"
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan_mode": {
+            "type": "boolean"
+          },
+          "relay_authority": {
+            "description": "authority of relay messages delivered to this session; \"information\" by default",
+            "enum": [
+              "information",
+              "trusted_assignment"
+            ]
+          },
+          "telemetry": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "approval_mode",
+          "model"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "session_tree": {
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "branches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branches"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "set_compaction": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "mode": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": false,
       "since": "1.1"
     },
     "set_settings": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "approval_mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_mode",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "approval_mode": {
+            "enum": [
+              "ask",
+              "allow",
+              "deny"
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan_mode": {
+            "type": "boolean"
+          },
+          "relay_authority": {
+            "description": "authority of relay messages delivered to this session; \"information\" by default",
+            "enum": [
+              "information",
+              "trusted_assignment"
+            ]
+          },
+          "telemetry": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "approval_mode",
+          "model"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "set_turn_context": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": "turn_context",
+      "params": {
+        "properties": {
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "pending",
+          "session_id"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "skill_catalog": {
@@ -7404,12 +9527,91 @@
       "access": "controller_read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "include_unavailable": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "commands": {
+            "items": {
+              "properties": {
+                "description": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "description",
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "notices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "commands",
+          "notices"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "slash_run": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "state_accounts": {
@@ -8371,18 +10573,147 @@
       "access": "read",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "include_connection_setup_counts": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "compaction_markers": {
+            "type": "integer"
+          },
+          "explicit_finish": {
+            "type": "boolean"
+          },
+          "max_agent_depth": {
+            "type": "integer"
+          },
+          "parked_sessions": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "pending_approvals": {
+            "items": {
+              "$ref": "#/$defs/StatusPendingApproval"
+            },
+            "type": "array"
+          },
+          "pending_approvals_truncated": {
+            "type": "boolean"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "compaction_markers",
+          "explicit_finish",
+          "pending_approvals",
+          "session",
+          "state",
+          "usage"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "steer": {
       "access": "delivery",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "delivery_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "type": "object"
+      },
       "since": "1.0"
     },
     "switch_branch": {
       "access": "session_mutation",
       "control_lane": false,
       "feature": null,
+      "params": {
+        "properties": {
+          "head_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "head_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "branches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branches"
+        ],
+        "type": "object"
+      },
       "since": "1.1"
     },
     "telemetry_agent_tree": {

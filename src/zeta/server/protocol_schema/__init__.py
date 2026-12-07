@@ -18,7 +18,6 @@ from ..protocol import (
     ErrorDescriptor,
     EventDescriptor,
     FeatureDescriptor,
-    ResourceDescriptor,
     served_methods,
 )
 from . import methods
@@ -300,9 +299,8 @@ def bundle() -> str:
     if not ERROR_DATA_FIELDS.keys() <= ErrorDescriptor.__members__.keys():
         raise RuntimeError("error data fields must name declared errors")
     served = {item.wire: item for item in served_methods()}
-    resources = {wire for wire, item in served.items() if isinstance(item, ResourceDescriptor)}
-    if not resources <= methods.METHODS.keys() <= served.keys():
-        raise RuntimeError("every resource method needs params and result schemas, and only served methods have them")
+    if methods.METHODS.keys() != served.keys():
+        raise RuntimeError("every served method needs params and result schemas")
     value = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "zeta serve protocol",
@@ -311,7 +309,7 @@ def bundle() -> str:
         "methods": {
             item.wire: {
                 "since": item.since or "1.0", "feature": item.feature, "access": item.access.value,
-                "control_lane": item.control_lane, **methods.METHODS.get(item.wire, {}),
+                "control_lane": item.control_lane, **methods.METHODS[item.wire],
             }
             for item in served.values()
         },

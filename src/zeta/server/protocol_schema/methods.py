@@ -2,8 +2,7 @@
 
 Params schemas state what the handler accepts: resource methods bound their params
 with ``require_params``, so their schemas are closed. Results stay open so additive
-fields stay valid. This slice covers the resource, ``state_read_v1``, and ``telemetry_read_v1``
-families; the remaining legacy methods follow in the next slice of ZETA-111.
+fields stay valid. Legacy methods read only the params they know, so their params schemas are open.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from .shapes import (
     BOOLEAN,
     INTEGER,
     OBJECT,
+    RELAY_AUTHORITY,
     STRING,
     STRINGS,
     _enum,
@@ -98,7 +98,13 @@ DEFS: dict[str, dict[str, object]] = {
     }),
     # a stored message, or a durable event row with ``event`` (approval, turn, delivery, served_turn_end)
     "HistoryRow": {**_object({"id": STRING, "role": STRING}), "anyOf": [
-        _object({"content": _array(_ref("ContentBlock")), "tool_result": _nullable(_ref("ToolResult"))}),
+        _object({
+        # history shows a stored image as an attachment block
+        "content": _array({"anyOf": [_ref("ContentBlock"), _object(
+            {"type": {"const": "attachment"}, "name": STRING, "size": _nullable(INTEGER)},
+        )]}),
+        "tool_result": _nullable(_ref("ToolResult")),
+    }),
         _object({"role": {"const": "system"}, "event": STRING}),
     ]},
     # the atomic history page and live subscription of a replay join
@@ -281,6 +287,197 @@ _TELEMETRY = {
     ),
 }
 
+
+_SESSION_ID = {"session_id": _TEXT}
+_NONNEGATIVE = {"type": "integer", "minimum": 0}
+_BEFORE = {"before": _nullable(_NONNEGATIVE), "history_validator": OBJECT}
+_HISTORY_PAGE = _object(
+    {"messages": _array(_ref("HistoryRow"))},
+    {"next_offset": _nullable(INTEGER), "next_before": _nullable(INTEGER), "history_validator": OBJECT},
+)
+_ACCOUNT = _object({
+    "account": STRING, "label": STRING, "available": BOOLEAN, "current": BOOLEAN, "default": BOOLEAN,
+    "detail": _nullable(STRING), "usage": True,
+})
+_ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
+_SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
+_SESSION_START = _object(optional={
+    "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
+})
+_DECISION = {"accepted": BOOLEAN, "request_id": STRING}
+_TASK = _object(
+    {"id": STRING, "status": STRING, "command": STRING, "elapsed_seconds": {"type": "number"}, "cancelable": BOOLEAN},
+    {"exit_code": _nullable(INTEGER)},
+)
+_BRANCHES = _object({"branches": _array(OBJECT)})
+_LOGIN = _object({"state": STRING}, {"authorization_url": STRING, "error": _object({"code": STRING, "message": STRING})})
+_PROVIDER = _object(optional={"provider": STRING})
+_SETTINGS = _object(
+    {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
+    {
+        "relay_authority": RELAY_AUTHORITY,
+        "plan_mode": BOOLEAN, "telemetry": OBJECT,
+    },
+)
+_GRANTS = _object({
+    "session_id": STRING, "default": STRING, "precedence": STRINGS,
+    "rules": _object({"deny": STRINGS, "ask": STRINGS, "allow": STRINGS}), "session_grants": STRINGS,
+})
+_SESSION = {
+    "list_sessions": (
+        _object(optional={"offset": _NONNEGATIVE, "limit": {"type": "integer", "minimum": 1}, "project_id": STRING}),
+        _object({"sessions": _array(_ref("SessionMetadata"))}, {"next_offset": _nullable(INTEGER)}),
+    ),
+    "new_session": (
+        {**_SESSION_START, "properties": {
+            **_SESSION_START["properties"], "provider": _TEXT, "model": _TEXT, "cwd": _TEXT, "approval_mode": _TEXT,
+        }},
+        _SESSION_RESULT,
+    ),
+    "resume": ({**_SESSION_START, "required": ["session_id"], "properties": {
+        **_SESSION_START["properties"], **_SESSION_ID,
+    }}, _SESSION_RESULT),
+    "rename_session": (_object({**_SESSION_ID, "name": STRING}), _SESSION_RESULT),
+    "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(OBJECT)})),
+    "repair_transcript": (
+        _object({**_SESSION_ID, "confirm": {"const": True}}, {"child_run_id": _nullable(STRING)}),
+        _object({
+            "session_id": STRING, "child_run_id": _nullable(STRING), "quarantine_id": STRING,
+            "retained_last_sequence": INTEGER, "memory_review_required": BOOLEAN,
+            "overlapping_memory_versions": _array(True),
+        }),
+    ),
+    "status": (
+        _object(optional={"session_id": STRING, "include_connection_setup_counts": BOOLEAN}),
+        _object(
+            {
+                "session": _nullable(_ref("SessionMetadata")), "state": STRING, "explicit_finish": BOOLEAN,
+                "pending_approvals": _array(_ref("StatusPendingApproval")), "usage": OBJECT,
+                "compaction_markers": INTEGER,
+            },
+            {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT)},
+        ),
+    ),
+    "send": (
+        {**_object(optional={
+            "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
+        }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
+        _object({"accepted": BOOLEAN, "session_id": STRING}, {"duplicate": BOOLEAN}),
+    ),
+    "steer": (
+        _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING}),
+        _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING}),
+    ),
+    "send_images": (
+        _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(
+            {"name": {"type": "string", "minLength": 1, "maxLength": 128}, "mime_type": STRING, "data": STRING},
+        )}}, {"text": STRING}),
+        _object({"accepted": BOOLEAN, "session_id": STRING}),
+    ),
+    "approve": (
+        _object({"request_id": STRING}, {"scope": STRING}),
+        _object({**_DECISION, "decision": {"const": "approve"}}, {"scope": STRING}),
+    ),
+    "deny": (_object({"request_id": STRING}), _object({**_DECISION, "decision": {"const": "deny"}})),
+    "abort": (_object(optional={"scope": _enum("session", "foreground")}), _object({"aborted": BOOLEAN})),
+    "clear_steering": (OBJECT, _object({"cleared": INTEGER})),
+    "delivery_status": (
+        _object({"delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"}}),
+        _object({"delivery_id": STRING, "status": STRING}, {"outcome": STRING}),
+    ),
+    "set_turn_context": (_object({"text": _nullable(STRING)}), _object({"accepted": BOOLEAN, "session_id": STRING, "pending": BOOLEAN})),
+    "session_tree": (_object(_SESSION_ID), _BRANCHES),
+    "switch_branch": (_object({**_SESSION_ID, "head_id": _TEXT}), _BRANCHES),
+    "fork_message": (_object({**_SESSION_ID, "message_id": _TEXT}), _BRANCHES),
+    "session_history": (_object(_SESSION_ID, {"offset": _NONNEGATIVE, **_BEFORE}), _HISTORY_PAGE),
+    "session_history_and_subscribe": (_object(_SESSION_ID, _BEFORE), _ref("HistoryJoin")),
+    "child_run_history": (
+        _params({"session_id": STRING, "run_id": STRING}, _BEFORE), _HISTORY_PAGE,
+    ),
+    "child_run_events": (
+        _params({"session_id": STRING, "run_id": STRING}),
+        {"allOf": [_ref("HistoryJoin")], **_object({"child": _ref("ChildRun"), "revision": INTEGER})},
+    ),
+    "child_run_list": (
+        _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
+    ),
+    "child_run_send": (
+        _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
+        _object({"accepted": BOOLEAN, "run_id": STRING}),
+    ),
+    "content_read": (
+        _params({"handle": STRING}, {"offset": INTEGER, "limit": INTEGER}),
+        _object({
+            "handle": STRING, "media_type": STRING, "title": _nullable(STRING), "size": INTEGER, "offset": INTEGER,
+            "data": STRING, "next_offset": INTEGER, "eof": BOOLEAN,
+        }),
+    ),
+    "model_catalog": (
+        _object(optional={"session_id": STRING}),
+        _object({"models": STRINGS, "providers": {"type": "object", "additionalProperties": STRING}}),
+    ),
+    "session_settings": (_object(_SESSION_ID), _SETTINGS),
+    "set_settings": (_object({**_SESSION_ID, "approval_mode": STRING}, {"model": STRING}), _SETTINGS),
+    # every request is rejected: eviction is the only compaction mode
+    "set_compaction": (_object({**_SESSION_ID, "mode": _TEXT}), False),
+    "path_complete": (
+        _object({**_SESSION_ID, "text_before_cursor": STRING}),
+        _object({"entries": _array(_object({
+            "text": STRING, "start_position": INTEGER, "display": STRING, "kind": STRING,
+        })), "truncated": BOOLEAN}),
+    ),
+    "slash_list": (
+        _object(_SESSION_ID, {"include_unavailable": BOOLEAN}),
+        _object({"commands": _array(_object({"name": STRING, "description": STRING, "kind": STRING})), "notices": STRINGS}),
+    ),
+    "slash_run": (_object({**_SESSION_ID, "text": STRING}), _object({"kind": STRING})),
+    # the resource variant (account_list_idle_v1) needs no session and wraps the rows
+    "account_list": (
+        _object(optional={"session_id": STRING}),
+        {"anyOf": [_ACCOUNTS, _revisioned(_ACCOUNTS)]},
+    ),
+    "account_logout": (_object({**_SESSION_ID, "account": STRING}), _object({"account": STRING, "message": STRING})),
+    "account_refresh": (_object(_SESSION_ID, {"account": STRING}), _ACCOUNTS),
+    "account_switch": (
+        _object({**_SESSION_ID, "account": STRING}),
+        _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
+    ),
+    "login_start": (_object(optional={"provider": STRING, "account": STRING}), _LOGIN),
+    "login_status": (_PROVIDER, _LOGIN),
+    "login_cancel": (_PROVIDER, _LOGIN),
+    "login_providers": (OBJECT, _object({"providers": _array(_object({"provider": STRING, "credentials_present": BOOLEAN}))})),
+    "ping": (OBJECT, _object({"pong": {"const": True}})),
+    "list_projects": (
+        _object(optional={"offset": _NONNEGATIVE, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}),
+        _object({"projects": _array(_object({
+            "id": STRING, "name": STRING, "scope": STRING, "roots": STRINGS, "session_count": INTEGER,
+            "last_activity": _nullable(STRING),
+        })), "next_offset": _nullable(INTEGER)}),
+    ),
+    "project_show": (_object({"project_id": STRING}), _object({"project": OBJECT, "memory": OBJECT})),
+    "project_memory_log": (
+        _object({"project_id": STRING}, {"version_id": STRING, "file": STRING, "limit": INTEGER, "offset": INTEGER}),
+        {"anyOf": [
+            _object({"versions": _array(OBJECT), "next_offset": _nullable(INTEGER)}), _object({"version": OBJECT}),
+        ]},
+    ),
+    "project_inbox": (
+        _object({"project_id": STRING}, {"status": STRING, "limit": INTEGER, "offset": INTEGER}),
+        _object({
+            "status": STRING, "untrusted": BOOLEAN, "invalid": _array(OBJECT), "messages": _array(OBJECT),
+            "next_offset": _nullable(INTEGER),
+        }),
+    ),
+    "session_grants": (OBJECT, _GRANTS),
+    "revoke_session_grants": (
+        {"oneOf": [_params({"grant": _TEXT}), _params({"clear": {"const": True}})]},
+        _object({"removed": STRINGS, "grants": _GRANTS}),
+    ),
+    "run_work_list": (_object(_SESSION_ID), _object({"tasks": _array(_TASK), "todo": _array(OBJECT)})),
+    "background_task_cancel": (_object({**_SESSION_ID, "task_id": STRING}), _object({"task": _TASK})),
+    "mcp_refresh_tools": (_params(_SESSION_ID, {"server": _TEXT}), _object({"session_id": STRING, "servers": STRINGS})),
+}
+
 METHODS: dict[str, dict[str, dict[str, object]]] = {
     "home_settings_get": {
         "params": _params(),
@@ -382,6 +579,6 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         }))}),
     },
     **{name: {"params": params, "result": result} for name, (params, result) in {
-        **_STATE, **_TELEMETRY,
+        **_STATE, **_TELEMETRY, **_SESSION,
     }.items()},
 }
