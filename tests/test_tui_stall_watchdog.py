@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.processes import wait_ready
 from zeta.diagnostics.tui_stalls import (
     TUIStallWatchdog,
     start_tui_stall_watchdog,
@@ -373,7 +374,7 @@ def test_concurrent_processes_write_valid_bounded_logs(tmp_path: Path) -> None:
     try:
         for process in processes:
             process.start()
-        errors = [result.get(timeout=15) for result in results]
+        errors = [wait_ready(result, what="stall log writer") for result in results]
     finally:
         for process in processes:
             process.join(15)

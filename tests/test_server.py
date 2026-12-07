@@ -53,7 +53,7 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail
-from tests.support.processes import wait_for_path_command
+from tests.support.processes import readline_ready, wait_for_path_command
 from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
@@ -5852,7 +5852,7 @@ asyncio.run(run_server(server))
     )
     try:
         assert process.stdout is not None
-        ready = await asyncio.wait_for(process.stdout.readline(), timeout=10)
+        ready = await readline_ready(process.stdout, what="serve script")
         assert ready == b"ready\n"
         reader, writer = await asyncio.open_unix_connection(str(socket_path))
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
@@ -5867,7 +5867,7 @@ asyncio.run(run_server(server))
     finally:
         if process.returncode is None:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.wait(), TIMEOUT)
     assert not socket_path.exists()
 
 

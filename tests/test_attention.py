@@ -18,6 +18,7 @@ import pytest
 
 import zeta
 from tests.support.branch_reads import branch_entries, branch_messages
+from tests.support.processes import SPAWN_DEADLINE_SECONDS, join_spawned, wait_ready
 from zeta import attention_forks
 from zeta.attention_forks import (
     ATTENTION_FORK_POLICY,
@@ -760,11 +761,11 @@ def test_p06_8_discussion_fork_allocation_process_progress(
     )
     creator.start()
     try:
-        assert publication_started.wait(10), "fork project publication did not start"
+        wait_ready(publication_started, what="fork project publication")
         mutator.start()
         publication_release.set()
-        creator.join(10)
-        mutator.join(10)
+        join_spawned(creator, what="fork creator")
+        join_spawned(mutator, what="source mutator")
         assert not creator.is_alive(), "fork creator did not finish"
         assert not mutator.is_alive(), "source mutator did not finish"
         assert creator.exitcode == 0
@@ -904,7 +905,7 @@ def _reply_in_process(
 
             def gated_publish(self, *args, **kwargs):
                 send_started.set()  # type: ignore[attr-defined]
-                if not send_release.wait(10):  # type: ignore[attr-defined]
+                if not send_release.wait(SPAWN_DEADLINE_SECONDS):  # type: ignore[attr-defined]
                     raise TimeoutError("holder was not released")
                 return original_publish(self, *args, **kwargs)
 
@@ -959,9 +960,9 @@ def test_p06_8_attention_resolution_process_progress(tmp_path: Path) -> None:
     )
     holder.start()
     try:
-        assert send_started.wait(10), "holder did not reach its inbox publication"
+        wait_ready(send_started, what="holder inbox publication")
         opponent.start()
-        outcome = opponent_result.get(timeout=10)
+        outcome = wait_ready(opponent_result, what="opposing attention resolution")
         assert not send_release.is_set()
         assert outcome[0] in {"refused", "delivered"}, (
             "opposing attention resolution made no progress while the holder held"
