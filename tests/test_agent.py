@@ -17887,7 +17887,7 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
 
 
 @pytest.mark.asyncio
-async def test_empty_idle_notifies_parent_once_with_last_message(
+async def test_idle_notice_waits_for_finish_reminder_and_carries_its_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
@@ -17897,7 +17897,7 @@ async def test_empty_idle_notifies_parent_once_with_last_message(
         loop,
         child,
         monkeypatch,
-        replies=["final useful status", "reminder did no work"],
+        replies=["status before reminder", "status after reminder"],
     )
     try:
         notices = [
@@ -17907,10 +17907,70 @@ async def test_empty_idle_notifies_parent_once_with_last_message(
         ]
         assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
         assert len(notices) == 1
-        assert notices[0].data["text"] == "final useful status"
+        assert notices[0].data["text"] == "status after reminder"
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
+
+
+@pytest.mark.asyncio
+async def test_child_that_finishes_after_reminder_never_notifies_parent_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.tools.finish import register
+
+    parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
+        tmp_path
+    )
+    register(registry, child_loop=loop)
+    prompts: list[str] = []
+
+    async def consume(_loop, prompt, **kwargs):
+        await _ack_fake_delivery(child, kwargs)
+        prompts.append(prompt)
+        if prompt == run_consumer_module._IMMEDIATE_FINISH_REMINDER:
+            result = await registry.execute(
+                ToolCall("finish", "finish", {"status": "done", "summary": "finished"})
+            )
+            assert result["isError"] is False
+            return {
+                "content": [],
+                "isError": False,
+                "structuredContent": {"status": "done"},
+                "explicitFinishReport": loop._explicit_finish_report,
+            }
+        return {
+            "content": [{"type": "text", "text": "status before reminder"}],
+            "isError": False,
+            "structuredContent": {"status": "running"},
+        }
+
+    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
+    try:
+        await await_or_fail(
+            agent_runner_module.consume_run(
+                loop,
+                "work",
+                child_store=child,
+                child_turns=lambda: len(prompts),
+                child_path=str(child.session_dir),
+                explicit_finish_metadata={
+                    "child_instance_id": "root:1",
+                    "description": "work",
+                },
+            ),
+            what="reminded child run",
+        )
+        assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
+        assert [
+            entry.data.get("kind")
+            for entry in parent.agent_notifications(pending_only=False)
+        ] == []
+        assert wakes == []
+    finally:
+        await asyncio.wait_for(registry.close(), 10)
+        parent.close()
+        child.close()
 
 
 @pytest.mark.asyncio
@@ -18186,8 +18246,11 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         channel, "produce_to_live_parent", gated_produce_to_live_parent
     )
 
+    answered_idle_text = f"after {run_consumer_module._IMMEDIATE_FINISH_REMINDER}"
+
     async def gated_publish_idle(**kwargs):
-        if kwargs.get("text") == "after Re q-reset: approved":
+        # The answered turn gets its finish reminder first; the notice carries the reminder reply.
+        if answer_consumed and kwargs.get("text") == answered_idle_text:
             answer_notice_started.set()
             answer_progress.set()
             await await_or_fail(
@@ -18315,7 +18378,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         ]
         assert len(notices) == 2
         assert notices[0].id != notices[1].id
-        assert notices[1].data["text"] == "after Re q-reset: approved"
+        assert notices[1].data["text"] == answered_idle_text
     finally:
         release_answer_ack.set()
         release_answer_notice.set()
