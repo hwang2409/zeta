@@ -34,9 +34,8 @@ from ._path import (
 )
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
-    WRITE_TOOLS,
-    command_mutates_sessions,
-    path_in_sessions,
+    capability_mutates_sessions,
+    guarded_root,
 )
 
 __all__ = [
@@ -341,7 +340,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         sessions_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         # The running process's own session tree; agent tool calls never mutate it.
-        self._sessions_dir = None if sessions_dir is None else os.path.realpath(sessions_dir)
+        self._sessions_dir = None if sessions_dir is None else guarded_root(sessions_dir)
         self._rule_resolver: Callable[[str | ApprovalRule], ApprovalRule] | None = None
         self._rule_sources: dict[str, tuple[str | ApprovalRule, ...]] = {}
         self._notices: list[str] = []
@@ -719,25 +718,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             raise
 
     def _mutates_sessions(self, capability: ApprovalCapability, cwd: str | None = None) -> bool:
-        """Check shell commands and write targets; `cwd` is the delegated effective cwd."""
-        sessions = self._sessions_dir
-        kind = str(capability.binding)
-        value = capability.subject_value
-        if sessions is None or kind not in ("path", "cwd"):
-            return False
-        if cwd is None:
-            cwd = capability.path_cwd
-            requested = capability.arguments.get("cwd") if kind == "cwd" else None
-            if isinstance(requested, str) and requested:
-                requested = os.path.expanduser(requested)
-                cwd = requested if cwd is None else os.path.join(cwd, requested)
-        if kind == "path":
-            return (capability.tool in WRITE_TOOLS and isinstance(value, str)
-                    and path_in_sessions(value, cwd, sessions))
-        commands = value.commands if isinstance(value, BashApprovalBatch) else (value,)
-        return any(
-            isinstance(command, str) and command_mutates_sessions(command, cwd, sessions)
-            for command in commands
+        return self._sessions_dir is not None and capability_mutates_sessions(
+            capability, cwd, self._sessions_dir
         )
 
     def _retained(self, key: ApprovalKey) -> Authorization | None:

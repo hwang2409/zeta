@@ -10,9 +10,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from itertools import pairwise
 from pathlib import PurePath
+from typing import Protocol
 
 from ..bash_commands import _BASH_COMMAND_SEPARATORS, _parse_bash_commands
 from ._path import _canonical_path
@@ -22,7 +24,7 @@ SESSIONS_PROTECTED = (
     "to copy or replay a session, or the zeta CLI to manage sessions"
 )
 
-WRITE_TOOLS = frozenset({"write", "edit"})
+_WRITE_TOOLS = frozenset({"write", "edit"})
 _WRITERS = frozenset({
     "rm", "rmdir", "unlink", "mv", "ln", "link", "shred", "truncate", "touch", "tee",
     "chmod", "chown", "chflags", "mkdir", "install",
@@ -32,6 +34,43 @@ _WRAPPERS = frozenset({"sudo", "env", "nohup", "nice", "time", "command", "exec"
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
+
+
+class _Capability(Protocol):
+    tool: str
+    binding: object
+    subject_value: object
+    arguments: Mapping[str, object]
+    path_cwd: str | None
+
+
+def guarded_root(sessions_dir: str | os.PathLike[str]) -> str:
+    """Resolve the home, not the tree: session files are touched only through directory fds."""
+    head, name = os.path.split(os.path.abspath(sessions_dir))
+    return os.path.join(os.path.realpath(head), name)
+
+
+def capability_mutates_sessions(capability: _Capability, cwd: str | None, sessions: str) -> bool:
+    """Check shell commands and write targets; `cwd` is a delegated child's effective cwd."""
+    kind = str(capability.binding)
+    value = capability.subject_value
+    if kind not in ("path", "cwd"):
+        return False
+    if cwd is None:
+        cwd = capability.path_cwd
+        requested = capability.arguments.get("cwd") if kind == "cwd" else None
+        if isinstance(requested, str) and requested:
+            requested = os.path.expanduser(requested)
+            cwd = requested if cwd is None else os.path.join(cwd, requested)
+    if kind == "path":
+        return (capability.tool in _WRITE_TOOLS and isinstance(value, str)
+                and path_in_sessions(value, cwd, sessions))
+    # A BashApprovalBatch carries one command per inline shell span.
+    commands = (value,) if isinstance(value, str) else getattr(value, "commands", ())
+    return any(
+        isinstance(command, str) and command_mutates_sessions(command, cwd, sessions)
+        for command in commands
+    )
 
 
 def path_in_sessions(word: str, cwd: str | None, sessions: str) -> bool:
