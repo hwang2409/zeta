@@ -196,7 +196,7 @@ def _receipt_arguments(
     return _arguments(arguments)
 
 
-def render_error_card(event: StreamEvent) -> Panel:
+def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
     """Render a bounded error with a retry affordance when supported."""
 
     error = event.error
@@ -245,7 +245,7 @@ def render_error_card(event: StreamEvent) -> Panel:
         )
     elif reason:
         content.append(_safe_text(f"{label}: {reason}", style=theme.BODY, wrap=True))
-    if retryable:
+    if retryable and retry_hint:
         content.append(Text("retry: ctrl+y", style=theme.AFFORDANCE))
     return Panel(
         Group(*content),
@@ -654,6 +654,10 @@ def project_agent_notification(
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "project_registry_busy":
+        # the same startup notice a local session prints
+        text = event.data.get("text")
+        return Text(text, style=theme.DIM) if isinstance(text, str) else None
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -735,6 +739,13 @@ def project_agent_notification(
         style=theme.ERROR if state == "failed" else theme.RECEIPT,
         overflow="ellipsis",
         no_wrap=True,
+    )
+
+
+def system_row(output: str) -> Text:
+    return Text(
+        f"system · {output}",
+        style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
     )
 
 

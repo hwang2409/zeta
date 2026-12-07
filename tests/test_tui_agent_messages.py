@@ -25,6 +25,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
+from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.render import render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
 
@@ -330,6 +331,7 @@ def test_non_waking_child_notification_leaves_no_scrollback_unit(
         ({"kind": "harness_notice"}, "notification text"),
         ({"kind": "project_inbox"}, "notification text"),
         ({"kind": "project_inbox_health", "state": "healthy"}, "project inbox healthy"),
+        ({"kind": "project_registry_busy"}, "notification text"),
         ({"kind": "task_exited", "task_id": "t1", "exit_code": 0}, "task t1 exited (0)"),
         ({"kind": "task_exited", "task_id": "t1", "background_phase": "session_shutdown"}, "background tasks killed on session exit: t1"),
         ({"kind": "agent_completion", "background_owner": "background_macro"}, f"{DESCRIPTION} · completed"),
@@ -1221,3 +1223,38 @@ def test_grandchild_tail_keeps_full_budget_under_a_long_child_tail() -> None:
 
     assert len(lines) <= MAX_TAIL_LINES
     assert all(f"grandchild line {index}" in "\n".join(lines) for index in range(3))
+
+
+def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None:
+    transcript = TranscriptWidget()
+    presenter = TranscriptPresenter(
+        transcript, Console(file=StringIO()), lambda: True, transcript.append
+    )
+    spawn = ToolCall("spawn", "agent", {"prompt": "fix", "description": "retry worker"})
+    send = ToolCall(
+        "send",
+        "agent_send",
+        {"child_instance_id": "root:3", "message": "check the retry"},
+    )
+    started = ToolResult(
+        spawn.id,
+        "started",
+        structured_content={"child_instance_id": "root:3", "description": "retry worker"},
+    )
+    tool_calls: dict[str, ToolCall] = {}
+    for message in (
+        Message(MessageRole.ASSISTANT, [ToolUseContent(spawn)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=started),
+        Message(MessageRole.ASSISTANT, [ToolUseContent(send)]),
+        Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(send.id, "queued")),
+    ):
+        render_replayed_message(
+            message,
+            presenter=presenter,
+            print_unit=presenter.print_unit,
+            tool_calls=tool_calls,
+        )
+
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert "send → retry worker :3 · queued" in output

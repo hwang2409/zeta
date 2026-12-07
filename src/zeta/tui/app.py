@@ -1395,14 +1395,8 @@ class TUIApp(
             except (OSError, RuntimeError) as exc: return f"project instructions editor error: {exc} ({path})"
             return (f"project instructions editor error: exited with status {status} ({path})" if status else f"project instructions: {path} (applies to new and resumed sessions)")
         return run()
-    def _system_row(self, output: str) -> Text:
-        return Text(
-            f"system · {output}",
-            style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
-        )
-
     def _print_system(self, output: str) -> None:
-        self._print_notice(self._system_row(output))
+        self._print_notice(render.system_row(output))
 
     def _print_hook_notice(self, output: str) -> None:
         self._print_notice(Text(f"hook · {output}", style=theme.DIM))

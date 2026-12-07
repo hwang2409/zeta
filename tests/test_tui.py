@@ -10298,6 +10298,44 @@ def test_startup_replay_coalesces_tool_updates_without_reordering_boundaries(
 
 
 @pytest.mark.asyncio
+async def test_startup_replay_shows_root_notices_after_replay(tmp_path: Path) -> None:
+    output = StringIO()
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), output)
+    async with owned_app(app):
+        app._begin_startup_replay()
+        for event in (
+            StreamEvent(StreamEventType.ERROR, error=ErrorInfo("auth_error", "login expired")),
+            StreamEvent(
+                StreamEventType.CHILD_MESSAGE_DELIVERED,
+                data={
+                    "agent_instance_id": "root:1",
+                    "child_label": "worker",
+                    "preview": "check the retry",
+                },
+            ),
+            StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={
+                    "kind": "child_idle",
+                    "child_instance_id": "root:2",
+                    "description": "verifier",
+                    "status": "child_idle",
+                    "text": "verifier is waiting for review",
+                },
+            ),
+        ):
+            app._handle_background_event(event)
+        assert output.getvalue() == ""
+
+        app._finish_startup_replay(completed=True)
+
+        rendered = output.getvalue()
+        assert "login expired" in rendered
+        assert "delivered to worker: check the retry" in rendered
+        assert "verifier is waiting for review" in rendered
+
+
+@pytest.mark.asyncio
 async def test_exit_during_committed_recovery_persists_child_completion_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
