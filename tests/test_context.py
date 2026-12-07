@@ -1149,7 +1149,10 @@ async def test_marker_replays_as_digest_not_source_range(context_root: Path) -> 
         store,
         token_budget=70,
         retained_tail=1,
-        token_counter=compact_count,
+        # a range receipt does not fit either, so the summary path runs
+        token_counter=lambda message: (
+            100 if message.metadata.get("eviction_range") else compact_count(message)
+        ),
         backend=backend,
     )
 
