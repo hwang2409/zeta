@@ -214,8 +214,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._preparation_owner = ContextPreparation(
             self.store,
             self._prepare_assembly,
-            self.token_budget,
-            self.estimator_token_budget,
+            lambda: self.estimator_token_budget,
             self._prompt_state,
         )
 
@@ -226,23 +225,6 @@ class ContextAssembler(ContextMarkerMixin):
     def _prompt_state(self) -> tuple[int, Message]:
         return self._prompt_generation, self.system_prompt
 
-    def needs_compaction(self, *, force: bool = False, system_append: str = "") -> bool:
-        """Return whether the next assembly must compact the active branch."""
-        if force:
-            return True
-        branch = tuple(self.store.entry(ref) for ref in self.store.context_refs())
-        items = self._visible_items(
-            branch, active_source_seqs=self.store.context_source_seqs()
-        )
-        self._track_token_counts(items)
-        system_prompt = self._system_prompt_message(system_append)
-        messages = [
-            *([] if system_prompt is None else [system_prompt]),
-            *(item.message for item in items),
-        ]
-        return self.compaction_policy.should_compact(
-            self._total_tokens(messages), self.trigger_token_budget
-        )
     @property
     def token_count(self) -> int | None:
         return self.last_context.token_count if self.last_context is not None else None
@@ -262,9 +244,7 @@ class ContextAssembler(ContextMarkerMixin):
             raise ValueError("token budget must be positive")
         self.token_budget = token_budget
         self._request_budget.update_provider_limit(token_budget)
-        self._preparation_owner.update_budgets(
-            token_budget, self.estimator_token_budget
-        )
+        self._preparation_owner.discard()
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the session backend without bypassing request admission."""
@@ -612,9 +592,11 @@ class ContextAssembler(ContextMarkerMixin):
         # Bound fallback characters with the same message accounting as the
         # final check. A zero bound is valid when no fallback prefix can fit;
         # the final check can then raise BudgetExceeded.
+        # summary requests carry no tool schemas: size chunks without the reserve
+        summary_budget = self._preparation_owner.budget(0)
         max_source_tokens = min(
             SUMMARY_SOURCE_TOKEN_LIMIT,
-            max(1, assembly_budget // 2, assembly_budget - 8_000),
+            max(1, summary_budget // 2, summary_budget - 8_000),
         )
         low, high = 0, max_source_tokens * 4
         while low < high:
@@ -723,8 +705,14 @@ class ContextAssembler(ContextMarkerMixin):
         all_messages = [*system_messages, *(item.message for item in items)]
         context = self._context(all_messages, False)
         total_tokens = self._request_budget.calibrated_tokens(context.token_count)
-        should_compact = force or self.compaction_policy.should_compact(
-            total_tokens, self.trigger_token_budget
+        # a context over the assembly budget (admission less the reserve) needs work
+        # even below the trigger, or the request would be assembled again
+        should_compact = (
+            force
+            or context.token_count > assembly_budget
+            or self.compaction_policy.should_compact(
+                total_tokens, self.trigger_token_budget
+            )
         )
         adaptive_tail = committed_tokens > assembly_budget
         if adaptive_tail:
@@ -896,9 +884,12 @@ class ContextAssembler(ContextMarkerMixin):
             if not bypass_hysteresis and growth < max(
                 1, int(assembly_budget * HYSTERESIS_RATIO)
             ):
-                return self._plan_reuse_eviction(
+                reuse = self._plan_reuse_eviction(
                     branch, active_source_seqs, system_messages, assembly_budget
                 )
+                # an old view that no longer fits gets a new eviction plan, not a summary
+                if reuse.outcome == "reuse":
+                    return reuse
         candidates = [item for index, item in enumerate(items) if index != latest_user]
         latest_user_item = items[latest_user] if latest_user is not None else None
         source_entries = {
