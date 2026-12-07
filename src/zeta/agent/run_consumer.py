@@ -207,8 +207,7 @@ async def consume_run(
     kwargs.setdefault("background", True)
     kwargs.setdefault("finish_gate_state", FinishGateState())
 
-    safety_started: float | None = None
-    safety_task: asyncio.Task[tuple[str, ...]] | None = None
+    safety_task: asyncio.Task[None] | None = None
     owner = getattr(child_loop, "_child_run_owner", None)
     control = getattr(child_loop, "child_turn_control", None)
 
@@ -306,12 +305,6 @@ async def consume_run(
                 task.running
                 for task in child_loop.tool_registry.background_tasks.snapshot()
             )
-            if not running_tasks:
-                safety_started = None
-                if safety_task is not None:
-                    safety_task.cancel()
-                    await asyncio.gather(safety_task, return_exceptions=True)
-                    safety_task = None
             finish_gate_state = kwargs["finish_gate_state"]
             settled = (
                 await flow.settle_terminal()
@@ -424,8 +417,7 @@ async def consume_run(
                         **kwargs,
                     )
                     continue
-                if running_tasks and safety_started is None:
-                    safety_started = idle_clock()
+                if running_tasks and (safety_task is None or safety_task.done()):
                     safety_task = asyncio.create_task(
                         kill_tasks_after_deadline(
                             child_loop.tool_registry.background_tasks,
