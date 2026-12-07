@@ -2474,12 +2474,15 @@ async def test_subagent_view_renders_stored_non_message_rows_like_root(
         await store.append_turn_end_async("0" * 32, "user_stop")
     finally:
         store.close()
+        root.close()
     control = agent_card.AgentTranscriptControl()
-    load = control.activate(child)
-    assert load is not None
-    await await_or_fail(load, what="child transcript activation")
-
-    rendered = Text.from_ansi(control.transcript.render(120)).plain
+    try:
+        load = control.activate(child)
+        assert load is not None
+        await await_or_fail(load, what="child transcript activation")
+        rendered = Text.from_ansi(control.transcript.render(120)).plain
+    finally:
+        await control.close()
 
     assert "do the work" in rendered
     assert "login expired" in rendered

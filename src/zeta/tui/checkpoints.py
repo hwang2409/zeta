@@ -887,8 +887,6 @@ class HistoryEntryRenderer:
             if entry.id in self._rendered_users:
                 return
             self._rendered_users.add(entry.id)
-        elif message.role is MessageRole.TOOL_RESULT and message.tool_result is None:
-            return
         render_replayed_message(
             message,
             presenter=self._presenter,
