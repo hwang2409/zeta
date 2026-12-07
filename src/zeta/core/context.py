@@ -505,7 +505,6 @@ class ContextAssembler(ContextMarkerMixin):
         items = preparation.items
         result_seqs = preparation.result_seqs
         boundary = preparation.boundary
-        system_prompt = preparation.system_prompt
         system_messages = preparation.system_messages
         latest_user = preparation.latest_user
         committed_messages = preparation.committed_messages
@@ -589,6 +588,35 @@ class ContextAssembler(ContextMarkerMixin):
         replaces = [
             entry.id for entry in source_entries.values() if entry.type == "compaction"
         ]
+        def compacted_messages(summary: str) -> list[Message]:
+            return [
+                *system_messages,
+                *self._marker_messages(source_start, source_end, summary),
+                *([] if pinned_user is None else [pinned_user.message]),
+                *(item.message for item in items[boundary:]),
+            ]
+
+        def fitted(summary: str) -> AssembledContext:
+            messages = compacted_messages(summary)
+            proposed = self._context(messages, True)
+            if proposed.token_count > assembly_budget:
+                truncated = truncate_tool_results(
+                    messages, assembly_budget, result_seqs, self.token_counter
+                )
+                if truncated is not None:
+                    proposed = self._context(truncated, True)
+            if proposed.token_count > assembly_budget:
+                if committed_tokens > assembly_budget:
+                    self._raise_committed_budget(committed_tokens)
+                raise BudgetExceeded(
+                    f"compacted context ({proposed.token_count} tokens) exceeds "
+                    f"the token budget ({assembly_budget})"
+                )
+            return proposed
+
+        # summary requests do not carry the system prompt, so admission cannot
+        # catch a fixed prompt that no summary fits beside: stop before paying
+        fitted("")
         # Bound fallback characters with the same message accounting as the
         # final check. A zero bound is valid when no fallback prefix can fit;
         # the final check can then raise BudgetExceeded.
@@ -601,13 +629,7 @@ class ContextAssembler(ContextMarkerMixin):
         low, high = 0, max_source_tokens * 4
         while low < high:
             midpoint = (low + high + 1) // 2
-            bounded_messages = [
-                *system_messages,
-                *self._marker_messages(source_start, source_end, "x" * midpoint),
-                *([] if pinned_user is None else [pinned_user.message]),
-                *(item.message for item in items[boundary:]),
-            ]
-            if self._count(bounded_messages) <= assembly_budget:
+            if self._count(compacted_messages("x" * midpoint)) <= assembly_budget:
                 low = midpoint
             else:
                 high = midpoint - 1
@@ -619,7 +641,6 @@ class ContextAssembler(ContextMarkerMixin):
         summary = await self.compaction_policy.summarize_chunked(
             [item.message for item in candidates],
             backend=admitted_backend,
-            system_prompt=system_prompt,
             max_fallback_chars=low,
             # Product backends can expose smaller windows than model cards.
             # Bound each request and summarize larger ranges in chunks.
@@ -632,31 +653,11 @@ class ContextAssembler(ContextMarkerMixin):
         if self.store.active_branch_head_id() != branch_id:
             raise StaleBranchError("active branch changed during compaction")
 
-        marker_messages = self._marker_messages(source_start, source_end, summary)
         # When adaptive shrinking crosses the latest user message, the durable
         # marker replays it immediately after the summary. This deliberately
         # moves it ahead of the minimal valid tool tail while preserving the
         # user request verbatim and keeping every tool call/result pair intact.
-        proposed_messages = [
-            *system_messages,
-            *marker_messages,
-            *([] if pinned_user is None else [pinned_user.message]),
-            *(item.message for item in items[boundary:]),
-        ]
-        proposed = self._context(proposed_messages, True)
-        if proposed.token_count > assembly_budget:
-            truncated = truncate_tool_results(
-                proposed_messages, assembly_budget, result_seqs, self.token_counter
-            )
-            if truncated is not None:
-                proposed = self._context(truncated, True)
-        if proposed.token_count > assembly_budget:
-            if committed_tokens > assembly_budget:
-                self._raise_committed_budget(committed_tokens)
-            raise BudgetExceeded(
-                f"compacted context ({proposed.token_count} tokens) exceeds "
-                f"the token budget ({assembly_budget})"
-            )
+        proposed = fitted(summary)
 
         try:
             self.store.append_compaction_marker(
@@ -745,7 +746,6 @@ class ContextAssembler(ContextMarkerMixin):
             items,
             result_seqs,
             boundary,
-            system_prompt,
             system_messages,
             latest_user,
             committed_messages,
