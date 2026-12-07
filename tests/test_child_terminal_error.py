@@ -14,6 +14,7 @@ from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, open_serve_tcp, request
 from zeta.agent import runner
 from zeta.core.store import ConversationStore
+from zeta.protocol.terminal_error import read_terminal_error
 from zeta.protocol.types import (
     ErrorInfo,
     StreamEvent,
@@ -104,13 +105,13 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
             "session_id": store.session_id,
         }))[-1]["result"]
         wire_notice = next(row["notification"] for row in reply["messages"] if row.get("notification"))
-        assert notice.data["text"].startswith("agent error: cyber_policy: stream error")
+        assert notice.data["text"].startswith("agent error: provider refused (cyber_policy); not retryable")
         assert wire_notice["text"] == notice.data["text"]
         assert notice.data["status"] == "error"
         assert notice.data["stats"]["error"] is True
         error = {
             "kind": "provider", "code": "cyber_policy", "retryable": False,
-            "message": "cyber_policy: stream error",
+            "message": "provider refused (cyber_policy); not retryable",
         }
         child_path = Path(notice.data["child_session_path"])
         lifecycle = json.loads((child_path / "agent_lifecycle.json").read_text())
@@ -131,7 +132,7 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
         assert rendered is not None
         output = StringIO()
         Console(file=output, width=120, color_system=None).print(rendered)
-        assert "cyber_policy: stream error" in output.getvalue()
+        assert "provider refused (cyber_policy); not retryable" in output.getvalue()
 
         navigation = await asyncio.to_thread(AgentNavigation, store)
         task = navigation.transcript_control.activate(child_path)
@@ -139,8 +140,16 @@ async def test_provider_failure_is_persisted_and_rendered_on_the_real_child_path
         await await_or_fail(task, what="opening failed child's transcript")
         assert navigation.child_view_active
         breadcrumb = "".join(text for _, text in navigation._breadcrumb_fragments())
-        assert breadcrumb.endswith(" · failed: cyber_policy: stream error")
+        assert breadcrumb.endswith(" · failed: provider refused (cyber_policy); not retryable")
     finally:
         if navigation is not None:
             await navigation.close()
         await close_serve(server, writer)
+
+
+def test_terminal_error_written_with_older_wording_reads_with_current_message():
+    stored = {"kind": "provider", "code": "cyber_policy", "retryable": False,
+              "message": "cyber_policy: stream error"}
+    assert read_terminal_error(stored) == {**stored, "message": "provider refused (cyber_policy); not retryable"}
+    assert read_terminal_error({**stored, "extra": 1}) is None
+    assert read_terminal_error({**stored, "message": None}) is None

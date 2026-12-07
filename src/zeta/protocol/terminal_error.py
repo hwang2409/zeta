@@ -23,21 +23,26 @@ def safe_provider_code(value: object) -> str:
     return value if isinstance(value, str) and value in _PROVIDER_CODES else "unknown"
 
 
+_REFUSAL_CODES = frozenset({"content_filter", "cyber_policy"})
+
+
 def provider_terminal_error(code: object, *, retryable: bool) -> TerminalError:
     code = safe_provider_code(code)
-    return {
-        "kind": "provider",
-        "code": code,
-        "retryable": retryable,
-        "message": f"{code}: stream error" if code != "unknown" else "provider stream error",
-    }
+    if code in _REFUSAL_CODES:
+        message = f"provider refused ({code}); {'retryable' if retryable else 'not retryable'}"
+    elif code != "unknown":
+        message = f"{code}: stream error"
+    else:
+        message = "provider stream error"
+    return {"kind": "provider", "code": code, "retryable": retryable, "message": message}
 
 
 def read_terminal_error(value: object) -> TerminalError | None:
     if not isinstance(value, dict) or value.get("kind") != "provider":
         return None
     retryable = value.get("retryable")
-    if type(retryable) is not bool:
+    if type(retryable) is not bool or type(value.get("message")) is not str:
         return None
     error = provider_terminal_error(value.get("code"), retryable=retryable)
-    return error if value == error else None
+    # The message is derived from the code, so records written with older wording still read.
+    return error if value.keys() == error.keys() and value["code"] == error["code"] else None
