@@ -198,7 +198,7 @@ async def test_cleanup_diagnostic_failure_preserves_primary_and_is_secret_safe(
 
     session = SimpleNamespace(app=PromptApplication())
     app = SimpleNamespace(
-        _print_unit=printed.append,
+        _print_event_row=lambda _event, row, **_kwargs: printed.append(row),
         _invalidate_prompt=lambda: None,
     )
 

@@ -283,7 +283,6 @@ def _notification_replay_app(
         provider="codex",
         model="offline",
         console=Console(file=StringIO(), force_terminal=False),
-        resumed=True,
     )
     return app, store, notification_ids
 

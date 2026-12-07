@@ -617,7 +617,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if definition is None:
             raise KeyError(name)
         capability = resolve_capability(definition, arguments)
-        if capability.binding is ApprovalBinding.PATH:
+        if capability.binding is not ApprovalBinding.NONE:
             capability = replace(capability, path_cwd=self.bash_cwd)
         return capability
 
@@ -1021,7 +1021,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if not self.enforce_approvals and (
             not capability.requires_approval or self.is_code_mode_call(tool_call.name)
         ):
-            if await self.approval_policy.matches_explicit_deny(capability):
+            if await self.approval_policy.explicit_deny(capability) is not None:
                 self.discard_prepared_approval(tool_call.id)
             return None
         return await self.approval_policy.prepare(
