@@ -18,18 +18,22 @@ class _FreezeAfterFullCollection:
 
     def __init__(self) -> None:
         self.baseline = 0
+        self.frozen = 0
 
     def __call__(self, phase: str, info: dict[str, Any]) -> None:
         if phase != "stop" or info["generation"] != 2:
             return
-        if self.baseline and gc.get_freeze_count() > self.baseline * RESCAN_GROWTH:
+        if self.baseline and self.frozen > self.baseline * RESCAN_GROWTH:
             # The next full collection scans the whole heap and freezes again.
             gc.unfreeze()
-            self.baseline = 0
+            self.baseline = self.frozen = 0
             return
+        # After a full collection every survivor is in generation 2. Count only
+        # them: gc.get_freeze_count() walks the whole frozen heap on each call.
+        self.frozen += len(gc.get_objects(generation=2))
         gc.freeze()
         if not self.baseline:
-            self.baseline = gc.get_freeze_count()
+            self.baseline = self.frozen
 
 
 @contextmanager
