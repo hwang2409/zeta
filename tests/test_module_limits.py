@@ -23,8 +23,9 @@ MAX_FILE_LINES = 1508
 # for the child-history observer store seam, and on 2026-11-12 to 24 for the
 # core/store delivery-fold seam (_delivery_fold.py owns the notification /
 # prompt / receipt relations as one immutable fold; p08b-2), and to 25 for the
-# server/session_visibility.py owner (one rule for session reads and resume).
-MAX_FILES_PER_DIRECTORY = 25
+# server/session_visibility.py owner (one rule for session reads and resume),
+# and to 26 for server/protocol_schema.py, the doc-table generator (ZETA-111).
+MAX_FILES_PER_DIRECTORY = 26
 
 
 def test_module_limits() -> None:
