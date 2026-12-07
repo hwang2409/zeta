@@ -1109,17 +1109,7 @@ def _hold_startup(
 
 
 OPENER_CASES = [
-    pytest.param(
-        opener.values[0],
-        phase,
-        burst,
-        id=f"{opener.id}-{phase}-{burst}",
-        marks=pytest.mark.skip(
-            reason="ZETA-133: reader not registered while startup is held; quarantined until root fix"
-        )
-        if phase == "startup"
-        else (),
-    )
+    pytest.param(opener.values[0], phase, burst, id=f"{opener.id}-{phase}-{burst}")
     for opener in OPENERS
     for phase in ("before-first-page", "startup", "settled")
     for burst in ("word+enter", "miss+enter", "word+esc", "enter", "word")
