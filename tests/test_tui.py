@@ -2980,6 +2980,87 @@ def test_write_card_uses_all_additions_without_rereading() -> None:
     assert not _contains_background_sgr(output.getvalue())
 
 
+def test_write_card_labels_an_overwrite_without_a_new_file_header() -> None:
+    call = ToolCall("write-overwrite", "write", {"path": "old.py", "content": "print(2)"})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "wrote 8 bytes to old.py",
+                structured_content={"was_created": False, "was_overwritten": True},
+            ),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert "+print(2)" in plain
+    assert "overwritten · pre-image unavailable" in plain
+    assert "new file" not in plain
+    assert "/dev/null" not in plain
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "omitted"),
+    [
+        ("a\nb\nc\n", "a\nB\nc\n", False),
+        ("l0\nl1\nl2\nl3\nl4", "l0\nl1\nX\nl3\nl4", False),
+        (
+            "\n".join(f"l{i}" for i in range(20)),
+            "\n".join("X" if i == 1 else f"l{i}" for i in range(20)),
+            True,
+        ),
+    ],
+)
+def test_edit_card_marks_trailing_lines_only_when_omitted(
+    old: str, new: str, omitted: bool
+) -> None:
+    call = ToolCall(
+        "edit-trailing", "edit", {"path": "f.py", "old_string": old, "new_string": new}
+    )
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert " · diff" in plain
+    assert ("unchanged lines omitted" in plain) is omitted
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"},
+        {"old_string": "x" * 300 + "a\nq\n", "new_string": "x" * 300 + "b\nq\n"},
+        {"edits": [{"old_string": "x" * 300 + "a", "new_string": "x" * 300 + "b"}]},
+    ],
+)
+def test_edit_card_notes_a_change_past_the_column_limit(
+    arguments: dict[str, object],
+) -> None:
+    call = ToolCall("edit-wide", "edit", {"path": "f.py", **arguments})
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "edited"),
+        )
+    )
+
+    assert rendered is not None
+    plain = renderable_plain(rendered)
+    assert " · diff" in plain
+    assert "change past column 240" in plain
+    assert "unchanged lines omitted" not in plain
+
+
 def test_diff_card_truncates_at_the_shared_line_budget() -> None:
     call = ToolCall(
         "write-long",
@@ -17758,10 +17839,9 @@ async def test_root_tui_paging_render_path_table(
                 )
                 assert Text.from_ansi(app._transcript.render(120)).plain.strip()
                 owner = navigation.transcript_control
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "root and child retained more than the one global page budget"
-                )
+                root_pages = owner.history_pager.descriptors
+                assert 0 < len(root_pages) <= 4
+                assert not owner._child_pager.descriptors
 
                 session.layout.focus(session.default_buffer)
                 session.app.key_processor.feed(KeyPress(Keys.Down))
@@ -17778,13 +17858,10 @@ async def test_root_tui_paging_render_path_table(
                     "returning to a child lost its parked durable anchor"
                 )
                 assert owner.history_pager.source is owner._source
-                retained_pages = len(owner.history_pager.descriptors)
-                assert retained_pages <= 4, (
-                    "active child retained root descriptors outside the global page budget"
-                )
-                assert not app._transcript.units, (
-                    "active child left rendered units in the inactive root widget"
-                )
+                assert 0 < len(owner.history_pager.descriptors) <= 4
+                assert app._root_pager.descriptors == root_pages
+                assert app._transcript.durable_scroll_anchor == root_anchor
+                assert app._transcript.units, "active child discarded the parked root paint"
 
                 navigation.refresh(force=True)
                 await navigation.wait_for_publication()
@@ -18530,7 +18607,7 @@ async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
         rendered = Text.from_ansi(app._transcript.render(120)).plain
         assert navigation.current_path == navigation.root_path
         assert navigation._path_stack == [navigation.root_path]
-        assert navigation.transcript_control._history_pager.source is app._history_source
+        assert navigation.transcript_control.history_pager.source is app._history_source
         assert "root owner row" in rendered
         assert "first row" not in rendered and "second row" not in rendered
 

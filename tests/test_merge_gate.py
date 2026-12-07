@@ -471,37 +471,85 @@ NO_RUNNER = "The job was not acquired by Runner of type hosted even after multip
 SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-12 exists"
 
 
-@pytest.mark.parametrize(("case", "attempt", "shard", "note"), [
-    ("not acquired", 1, "cancelled", NO_RUNNER),
-    ("already rerun", 2, "cancelled", NO_RUNNER),
-    ("test failure", 1, "failure", NO_RUNNER),
-    ("normal cancel", 1, "cancelled", SUPERSEDED),
+@pytest.mark.parametrize(("route", "case", "attempt", "shard", "note"), [
+    *[(route, *row) for route in ("pr", "main") for row in [
+        ("not acquired", 1, "cancelled", NO_RUNNER),
+        ("already rerun", 2, "cancelled", NO_RUNNER),
+        ("test failure", 1, "failure", NO_RUNNER),
+        ("normal cancel", 1, "cancelled", SUPERSEDED),
+    ]],
+    ("main", "duplicate verify", 1, "cancelled", NO_RUNNER),
+    ("main", "ruff red", 1, "cancelled", NO_RUNNER),
+    ("main", "run in progress", 1, "cancelled", NO_RUNNER),
 ])
-def test_macos_shard_not_acquired_by_a_runner_is_rerun_once_on_a_pr_only(
-    gate: Harness, case: str, attempt: int, shard: str, note: str
+def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
+    gate: Harness, route: str, case: str, attempt: int, shard: str, note: str
 ) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
-    gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
-    red_mac = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
-                         ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"))
-    gate.set(f"GET commits/{h12}/check-runs", red_mac)
+    main = merge_sha(12)
+    gate.set("GET pulls/12", pr_reply(h12, ("macos",) if route == "pr" else ()))
+    red_mac = runs_reply(*[(name, "completed", "failure" if case == "ruff red" and name == "ruff" else "success")
+                           for name in REQUIRED],
+                         ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"),
+                         (PY312, "completed", "success"))
+    go = gate.tmp / "go-main"
+    if route == "pr":
+        gate.set(f"GET commits/{h12}/check-runs", red_mac)
+    elif case == "duplicate verify":  # GitHub lists the rerun's new check runs late: the cancelled one stays latest
+        gate.set(f"GET commits/{main}/check-runs", {**red_mac, "until": str(go)}, GREEN)
+    elif case == "run in progress":  # the macOS aggregate check completes before its run does
+        gate.set(f"GET commits/{main}/check-runs", red_mac, red_mac, GREEN)
+    else:
+        gate.set(f"GET commits/{main}/check-runs", red_mac, GREEN)
     gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
         {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": shard},
         {"id": 903, "name": MAC, "conclusion": "failure"},
     ]}})
-    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": attempt}})
+    run = {"body": {"status": "completed", "run_attempt": attempt}}
+    if case == "run in progress":
+        gate.set("GET actions/runs/*", {"body": {"status": "in_progress", "run_attempt": attempt}}, run)
+    else:
+        gate.set("GET actions/runs/*", run)
     gate.set("GET check-runs/*/annotations", {"body": [{"message": note}]})
     gate.set("rerun *", {})
-    code, output = gate.run("run", "12", "--lane", "a")
-    reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
-    assert code == 3 and "macOS not green" in output, output
-    assert "took the merge lock" not in output and gate.merges() == []
-    if case == "not acquired":
-        assert reruns == [["run", "rerun", "504", "--failed"]], reruns
-        assert f"macOS shard not acquired by a runner on {h12[:12]}; reran failed jobs of run 504" in output
+
+    def reruns() -> list[list[str]]:
+        return [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
+
+    reran = f"macOS shard not acquired by a runner on {(h12 if route == 'pr' else main)[:12]}; reran failed jobs of run 504"
+    if route == "pr":
+        code, output = gate.run("run", "12", "--lane", "a")
+        assert code == 3 and "macOS not green" in output, output
+        assert "took the merge lock" not in output and gate.merges() == []
+    elif case == "duplicate verify":
+        a = gate.start("run", "12", "--lane", "a")
+        a.wait_for(reran)
+        # a concurrent verify of the same merge never polls it, so it cannot rerun it again
+        code, output = gate.run("verify", main)
+        assert code == 2 and "duplicate" in output, output
+        a.proc.send_signal(signal.SIGKILL)
+        assert a.finish() == -signal.SIGKILL
+        # a later verify still sees the cancelled run as latest: it waits, and never reruns it a second time
+        code, output = gate.run("verify", "--deadline-min", "0.02")
+        assert code == 5 and reran not in output, output
+        go.touch()
+        code, output = gate.run("verify")
+        assert code == 0 and f"main {main[:12]} (#12) green" in output, output
     else:
-        assert reruns == [], reruns
+        code, output = gate.run("run", "12", "--lane", "a")
+        if case in ("not acquired", "run in progress"):
+            assert code == 0 and f"main {main[:12]} (#12) green" in output, output
+        elif case == "ruff red":
+            assert code == 6 and f"main {main[:12]} (#12) red: ruff, {MAC}" in output, output
+        else:
+            assert code == 6 and f"main {main[:12]} (#12) red: {MAC}" in output, output
+            assert gate.receipt(main)["failing"] == [MAC]
+    if case in ("not acquired", "duplicate verify", "run in progress"):
+        assert reruns() == [["run", "rerun", "504", "--failed"]], reruns()
+        assert reran in output or case == "duplicate verify", output
+    else:
+        assert reruns() == [], reruns()
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -905,7 +953,47 @@ def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, 
     calls = len(gate.calls())
     code, output = gate.run("verify", main)
     assert code == 6 and "already red" in output, output
-    assert len(gate.calls()) == calls  # a terminal receipt needs no GitHub call
+    # one read to see that no newer attempt exists, and no polling loop
+    assert gate.call_keys()[calls:] == [f"GET commits/{main}/check-runs"]
+
+
+RED_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
+                     (MAC, "completed", "failure"), (PY312, "completed", "success"))  # macOS check-run id 3
+
+
+@pytest.mark.parametrize("case, recorded, current, code, failing", [
+    ("newer attempt green", {MAC: 1}, GREEN, 0, []),
+    ("old receipt with no record", None, GREEN, 0, []),
+    ("same attempt", {MAC: 3}, RED_MAC, 6, [MAC]),
+    ("newer attempt still red", {MAC: 1}, runs_reply(
+        (REQUIRED[0], "completed", "success"), ("ruff", "completed", "failure"),
+        (MAC, "completed", "success"), (PY312, "completed", "success")), 6, ["ruff"]),
+    ("concurrent owner", {MAC: 1}, GREEN, 2, [MAC]),
+])
+def test_verify_sha_rechecks_a_red_receipt_only_on_a_newer_attempt(
+    gate: Harness, case: str, recorded: dict | None, current: dict, code: int, failing: list[str]
+) -> None:
+    # a macOS shard GitHub never gave a runner made main red; a manual rerun of the run may have passed since
+    main = merge_sha(12)
+    put_receipt(gate, main, "red", 12)
+    receipt = gate.receipt(main) | {"failing": [MAC]} | ({"failed_runs": recorded} if recorded else {})
+    (gate.state / "receipts" / f"{main}.json").write_text(json.dumps(receipt))
+    gate.set(f"GET commits/{main}/check-runs", current)
+    with open(gate.state / "receipts" / f"{main}.lock", "a") as lock:
+        if case == "concurrent owner":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        got, output = gate.run("verify", main)
+    assert got == code, output
+    state = "green" if code == 0 else "red"
+    assert gate.receipt(main)["state"] == state and gate.receipt(main)["failing"] == failing, gate.receipt(main)
+    polls = gate.call_keys().count(f"GET commits/{main}/check-runs")
+    if case == "concurrent owner":
+        assert "duplicate" in output and polls == 0, output
+    elif case == "same attempt":
+        assert "already red" in output and polls == 1, output
+    else:
+        assert f"main {main[:12]} (#12) {state}" in output, output
+        assert gate.receipt(main)["failed_runs"] == ({"ruff": 2} if failing else {})
 
 
 def test_github_errors_while_verifying_keep_the_receipt_pending(gate: Harness) -> None:
