@@ -96,6 +96,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
             "prompt": "inspect",
             "description": "background",
             "background": True,
+            "pin_provider": True,
         },
     )
     backend = PerActorFakeBackend(
@@ -158,6 +159,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
         (Path(child_path) / "agent_lifecycle.json").read_text(encoding="utf-8")
     )
     assert durable_lifecycle["current_step"] == "starting"
+    assert durable_lifecycle["provider_switch"] == {"state": "pinned"}
 
     try:
         await await_or_fail(
