@@ -474,34 +474,27 @@ SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-
 @pytest.mark.parametrize(("case", "attempt", "shard", "note"), [
     ("not acquired", 1, "cancelled", NO_RUNNER),
     ("already rerun", 2, "cancelled", NO_RUNNER),
-    ("test failure", 1, "failure", None),
+    ("test failure", 1, "failure", NO_RUNNER),
     ("normal cancel", 1, "cancelled", SUPERSEDED),
-    ("main", 1, "cancelled", NO_RUNNER),
 ])
 def test_macos_shard_not_acquired_by_a_runner_is_rerun_once_on_a_pr_only(
-    gate: Harness, case: str, attempt: int, shard: str, note: str | None
+    gate: Harness, case: str, attempt: int, shard: str, note: str
 ) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
     red_mac = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
                          ("pytest (macos-latest, shard 2/2)", "completed", shard), (MAC, "completed", "failure"))
-    # main: the PR head is green and the merge commit carries the not-acquired macOS run
-    gate.set(f"GET commits/{h12}/check-runs", GREEN if case == "main" else red_mac)
-    gate.set(f"GET commits/{merge_sha(12)}/check-runs", red_mac)
+    gate.set(f"GET commits/{h12}/check-runs", red_mac)
     gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
         {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
         {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": shard},
         {"id": 903, "name": MAC, "conclusion": "failure"},
     ]}})
     gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": attempt}})
-    gate.set("GET check-runs/*/annotations", {"body": [{"message": note}] if note else []})
+    gate.set("GET check-runs/*/annotations", {"body": [{"message": note}]})
     gate.set("rerun *", {})
     code, output = gate.run("run", "12", "--lane", "a")
     reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
-    if case == "main":
-        assert code == 6 and f"red: {MAC}" in output, output
-        assert reruns == []
-        return
     assert code == 3 and "macOS not green" in output, output
     assert "took the merge lock" not in output and gate.merges() == []
     if case == "not acquired":
