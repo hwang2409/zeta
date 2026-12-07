@@ -361,3 +361,56 @@ async def test_shutdown_joins_inflight_start(
         await asyncio.wait_for(
             asyncio.gather(registry.close(), return_exceptions=True), 10
         )
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_exit_receipt_of_task_that_already_exited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink_entered = asyncio.Event()
+    release_sink = asyncio.Event()
+    order: list[str] = []
+
+    async def notify_exit(_notification: TaskExitInput) -> None:
+        sink_entered.set()
+        await asyncio.wait_for(release_sink.wait(), 10)
+
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    registry = BackgroundTaskRegistry(
+        session_dir=tmp_path,
+        directory_fd=directory_fd,
+        term_grace=0.03,
+        notification_sink=notify_exit,
+    )
+    os.close(directory_fd)
+    original_persist = registry._persist
+
+    def observe_persist(rows=None) -> None:
+        if registry._directory_fd is not None:
+            order.append("persisted")
+        original_persist(rows)
+
+    # test-contract: durability records whether each persist ran on an open directory
+    monkeypatch.setattr(registry, "_persist", observe_persist)
+    task_id, _ = await registry.start("true", tmp_path)
+    # test-contract: durability close joins the owner that is delivering its exit
+    owner = registry._owners[task_id]
+    closing: asyncio.Task[tuple[str, ...]] | None = None
+    try:
+        await asyncio.wait_for(sink_entered.wait(), 10)
+        assert not registry.records[0].running
+        order.clear()
+        # the exit is mid-delivery: close starts before the receipt commit
+        closing = asyncio.create_task(registry.close())
+        closing.add_done_callback(lambda _task: order.append("closed"))
+        release_sink.set()
+        assert await asyncio.wait_for(closing, 10) == ()
+        await asyncio.wait_for(owner.wait(), 10)
+    finally:
+        release_sink.set()
+        if closing is None:
+            await registry.close()
+
+    assert order == ["persisted", "closed"]
+    rows = json.loads((tmp_path / "background_tasks.json").read_text())
+    assert [(row["task_id"], row["receipt_pending"]) for row in rows] == [(task_id, False)]

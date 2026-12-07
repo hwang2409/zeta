@@ -387,7 +387,7 @@ def history_projection(
             store, started_entries, ended_run_ids, branch[-1].seq if branch else 0
         )
         entries[-1].extend(orphan_ended)
-        skip_cache = has_unended
+        skip_cache = skip_cache or has_unended
 
     entry_index = {
         entry.id: entry for group in entries for entry in group if hasattr(entry, "id")

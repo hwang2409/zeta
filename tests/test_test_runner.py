@@ -74,30 +74,10 @@ def test_repository_pytest_rejects_external_import_with_external_rootdir(
     assert "wrong zeta import:" in output
 
 
-def test_runner_refuses_wrong_import(tmp_path: Path) -> None:
-    fake_uv = tmp_path / "uv"
-    fake_uv.write_text(
-        "#!/bin/sh\nprintf '%s\\n' /outside/site-packages/zeta/__init__.py\n"
-    )
-    fake_uv.chmod(0o755)
-    result = subprocess.run(
-        [str(RUNNER), "--record", str(tmp_path / "record.txt")],
-        cwd=ROOT,
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 2
-    assert (
-        "refusing: zeta imports from /outside/site-packages/zeta/__init__.py"
-        in result.stderr
-    )
-
-
 @pytest.fixture
 def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    repo = tmp_path / "repo"
+    """A linked worktree, like .worktrees/<name>; its main checkout is tmp_path/main."""
+    repo = tmp_path / "main"
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
@@ -113,18 +93,64 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     subprocess.run(
         ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True
     )
-    return repo
+    worktree = tmp_path / "repo"
+    subprocess.run(["git", "worktree", "add", "-q", str(worktree)], cwd=repo, check=True)
+    return worktree
 
 
-def fake_uv(tmp_path: Path, pytest_body: str) -> dict[str, str]:
+def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
+    """Stub `uv sync` on PATH and the repo's .venv python; pytest_body runs for `-m pytest`."""
     uv = tmp_path / "uv"
-    uv.write_text(
+    uv.write_text("#!/bin/sh\n")
+    uv.chmod(0o755)
+    python = repo / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
         "#!/bin/sh\n"
-        'if [ "$2" = python ]; then printf \'%s\\n\' "$PWD/src/zeta/__init__.py"; exit 0; fi\n'
+        'if [ "$1" = -c ]; then printf \'%s\\n\' "$PWD/src/zeta/__init__.py"; exit 0; fi\n'
         + pytest_body
     )
-    uv.chmod(0o755)
+    python.chmod(0o755)
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
+    main = tmp_path / "main"
+    env = fake_venv(tmp_path, main, "echo 'unexpected pytest call'; exit 1\n")
+    (tmp_path / "uv").write_text("#!/bin/sh\necho 'unexpected uv call'; exit 1\n")
+    result = run_runner(main, env, tmp_path / "record.txt", "tests/test_deleted.py")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "is the main checkout" in result.stderr
+    assert "unexpected" not in result.stdout + result.stderr
+
+
+def test_runner_refuses_wrong_import(tmp_path: Path, runner_repo: Path) -> None:
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
+    (runner_repo / ".venv" / "bin" / "python").write_text(
+        "#!/bin/sh\nprintf '%s\\n' /outside/site-packages/zeta/__init__.py\n"
+    )
+    result = run_runner(runner_repo, env, tmp_path / "record.txt", "tests/test_deleted.py")
+    assert result.returncode == 2
+    assert (
+        "refusing: zeta imports from /outside/site-packages/zeta/__init__.py"
+        in result.stderr
+    )
+
+
+def test_runner_records_explicit_test(tmp_path: Path, runner_repo: Path) -> None:
+    test_file = tmp_path / "test probe.py"
+    test_file.touch()
+    record = tmp_path / "record.txt"
+    env = fake_venv(tmp_path, runner_repo, "printf '1 passed\\n'\n")
+    result = run_runner(runner_repo, env, record, str(test_file))
+    assert result.returncode == 0, result.stdout + result.stderr
+    contents = record.read_text()
+    assert "head sha:" in contents
+    assert "dirty-tree digest:" in contents
+    assert "zeta.__file__: " in contents
+    assert "/.venv/bin/python -m pytest -q" in contents
+    assert "pytest exit 0" in contents
+    assert "1 passed" in contents
 
 
 def test_runner_ignores_deleted_tests_during_discovery(
@@ -132,7 +158,7 @@ def test_runner_ignores_deleted_tests_during_discovery(
 ) -> None:
     (runner_repo / "tests" / "test_deleted.py").unlink()
     subprocess.run(["git", "commit", "-qam", "delete test"], cwd=runner_repo, check=True)
-    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
     result = subprocess.run(
         [
             str(runner_repo / "scripts" / "test-pr.sh"),
@@ -149,28 +175,6 @@ def test_runner_ignores_deleted_tests_during_discovery(
     assert "no changed tests; no tests run" in result.stdout
 
 
-def test_runner_records_explicit_test(tmp_path: Path) -> None:
-    test_file = tmp_path / "test probe.py"
-    test_file.write_text("def test_probe():\n    assert True\n")
-    record = tmp_path / "record.txt"
-    result = subprocess.run(
-        [str(RUNNER), "--record", str(record), str(test_file)],
-        cwd=ROOT,
-        env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv-cache")},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    contents = record.read_text()
-    assert "head sha:" in contents
-    assert "dirty-tree digest:" in contents
-    assert "zeta.__file__: " in contents
-    assert "uv run pytest -q" in contents
-    assert "exit code: 0" in contents
-    assert "1 passed" in contents
-
-
 @pytest.mark.parametrize("target_count", [1, 2])
 def test_runner_invokes_discovered_tests(
     tmp_path: Path, runner_repo: Path, target_count: int
@@ -180,8 +184,10 @@ def test_runner_invokes_discovered_tests(
         (runner_repo / target).touch()
     record = tmp_path / "record.txt"
     log = tmp_path / "pytest.log"
-    env = fake_uv(
-        tmp_path, f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n"
+    env = fake_venv(
+        tmp_path,
+        runner_repo,
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n",
     )
     result = subprocess.run(
         ["sh", "scripts/test-pr.sh", "--record", str(record)],
@@ -196,16 +202,16 @@ def test_runner_invokes_discovered_tests(
     calls = log.read_text().splitlines()
     contents = record.read_text()
     if target_count == 1:
-        assert calls == [f"run pytest -q {targets[0]}"], "one changed file must run once"
+        assert calls == [f"-m pytest -q {targets[0]}"], "one changed file must run once"
         assert f"run: file {targets[0]} (all changed tests)\n" in contents
     else:
         assert calls == [
-            *(f"run pytest -q {target}" for target in targets),
-            f"run pytest -q {' '.join(targets)}",
+            *(f"-m pytest -q {target}" for target in targets),
+            f"-m pytest -q {' '.join(targets)}",
         ]
         labels = [line for line in contents.splitlines() if line.startswith("run: ")]
         assert labels == [*(f"run: file {target}" for target in targets), "run: all changed tests"]
-    assert contents.count("counts: 1 passed \nexit code: 0\n") == len(calls)
+    assert contents.count("counts: 1 passed \npytest exit 0\n") == len(calls)
 
 
 @pytest.mark.parametrize(("stop", "status"), [("exit 7", 7), ("kill -TERM $$", 143)])
@@ -218,8 +224,9 @@ def test_runner_streams_and_records_failed_output(
     gate = tmp_path / "release"
     os.mkfifo(gate)
     early = b"started on stdout\nstarted on stderr\n"
-    env = fake_uv(
+    env = fake_venv(
         tmp_path,
+        runner_repo,
         "printf 'started on stdout\\n'\nprintf 'started on stderr\\n' >&2\n"
         f"read -r release < {shlex.quote(str(gate))}\n"
         "dd if=/dev/zero bs=65536 count=16 2>/dev/null | tr '\\000' x\n"
@@ -251,10 +258,11 @@ def test_runner_streams_and_records_failed_output(
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
-    assert proc.returncode == status
-    assert b"test-pr: failed:" in stderr
+    assert proc.returncode == 1
+    assert f"test-pr: failed: file {target} (all changed tests) (pytest exit {status})".encode() in stderr
     pytest_output = early + b"x" * 1048576 + b"\n1 failed\n\n\n"
-    command = f"\ncommand: isolated uv run pytest -q {target}\n".encode()
+    python = runner_repo / ".venv" / "bin" / "python"
+    command = f"\ncommand: isolated {python} -m pytest -q {target}\n".encode()
     streamed = (prefix + stdout).removeprefix(command)
     if status == 7:
         assert streamed == pytest_output
@@ -262,7 +270,7 @@ def test_runner_streams_and_records_failed_output(
         # The shell may append a signal diagnostic to the merged stream.
         assert streamed.startswith(pytest_output)
     footer = (
-        f"\nrun: file {target} (all changed tests)\ncounts: 1 failed \nexit code: {status}\n"
+        f"\nrun: file {target} (all changed tests)\ncounts: 1 failed \npytest exit {status}\n"
     ).encode()
     assert record.read_bytes().partition(command)[2] == streamed + footer
 
@@ -295,7 +303,7 @@ def test_runner_production_only_change_is_not_success(
 ) -> None:
     commit_file(runner_repo, "src/zeta/__init__.py")
     record = tmp_path / "record.txt"
-    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
     result = run_runner(runner_repo, env, record)
     assert result.returncode == 3, result.stdout + result.stderr
     assert "no behavioral target selected" in result.stderr
@@ -312,7 +320,7 @@ def test_runner_plan_records_exact_head_targets(tmp_path: Path, runner_repo: Pat
     commit_file(runner_repo, "tests/test_changed.py")
     head = commit_file(runner_repo, "src/zeta/__init__.py")
     record = tmp_path / "record.txt"
-    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
     result = run_runner(runner_repo, env, record, "--plan")
     assert result.returncode == 0, result.stdout + result.stderr
     plan = json.loads(result.stdout)
@@ -332,7 +340,7 @@ def test_runner_plan_records_exact_head_targets(tmp_path: Path, runner_repo: Pat
 
 def test_runner_plan_marks_dirty_head(tmp_path: Path, runner_repo: Path) -> None:
     (runner_repo / "tests" / "test_new.py").touch()
-    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
     result = run_runner(runner_repo, env, tmp_path / "record.txt", "--plan")
     assert result.returncode == 0, result.stdout + result.stderr
     plan = json.loads(result.stdout)
@@ -344,7 +352,7 @@ def test_runner_plan_marks_dirty_head(tmp_path: Path, runner_repo: Path) -> None
 
 def test_runner_rejects_missing_explicit_path(tmp_path: Path, runner_repo: Path) -> None:
     record = tmp_path / "record.txt"
-    env = fake_uv(tmp_path, "echo 'unexpected uv call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected uv call'; exit 1\n")
     result = run_runner(
         runner_repo, env, record, "tests/test_deleted.py", "tests/test_gone.py::test_a"
     )
@@ -358,12 +366,14 @@ def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: P
     commit_file(runner_repo, "tests/test_changed.py")
     record = tmp_path / "record.txt"
     log = tmp_path / "pytest.log"
-    env = fake_uv(
-        tmp_path, f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n"
+    env = fake_venv(
+        tmp_path,
+        runner_repo,
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n",
     )
     result = run_runner(runner_repo, env, record, "tests/test_deleted.py::test_a")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == ["run pytest -q tests/test_deleted.py::test_a"]
+    assert log.read_text().splitlines() == ["-m pytest -q tests/test_deleted.py::test_a"]
     assert json.loads((tmp_path / "record.plan.json").read_text())["targets"] == [
         {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"}
     ]
@@ -375,7 +385,7 @@ def test_runner_needs_origin_main_only_for_discovery(
     subprocess.run(
         ["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=runner_repo, check=True
     )
-    env = fake_uv(tmp_path, "printf '1 passed\\n'\n")
+    env = fake_venv(tmp_path, runner_repo, "printf '1 passed\\n'\n")
     explicit = run_runner(runner_repo, env, tmp_path / "explicit.txt", "tests/test_deleted.py")
     assert explicit.returncode == 0, explicit.stdout + explicit.stderr
     discovery = run_runner(runner_repo, env, tmp_path / "discovery.txt")
@@ -387,7 +397,7 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     tmp_path: Path, runner_repo: Path
 ) -> None:
     (runner_repo / "notes.txt").write_text("scratch\n")
-    env = fake_uv(tmp_path, "echo 'unexpected pytest call'; exit 1\n")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
     result = run_runner(runner_repo, env, tmp_path / "record.txt", "--plan")
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["status"] == "no_changes"
