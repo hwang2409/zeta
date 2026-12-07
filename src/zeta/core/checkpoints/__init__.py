@@ -328,6 +328,7 @@ class CheckpointForkMixin:
             raise ValueError("fork requires a checkpoint label or sequence")
         with self._append_lock():
             self._load()
+            self._load_session_state_file()  # another store instance may have changed session_state
             if not self.is_turn_boundary():
                 raise ConversationIntegrityError(
                     "cannot fork while a turn is in flight"
@@ -484,6 +485,7 @@ class CheckpointForkMixin:
             raise ValueError("branch switch requires a head entry id")
         with self._append_lock():
             self._load()
+            self._load_session_state_file()  # another store instance may have changed session_state
             refs = self.resident_refs()
             refs_by_id = {ref.id: ref for ref in refs}
             source_ref = refs_by_id.get(head_entry_id)
