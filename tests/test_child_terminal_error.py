@@ -153,3 +153,5 @@ def test_terminal_error_written_with_older_wording_reads_with_current_message():
     assert read_terminal_error(stored) == {**stored, "message": "provider refused (cyber_policy); not retryable"}
     assert read_terminal_error({**stored, "extra": 1}) is None
     assert read_terminal_error({**stored, "message": None}) is None
+    assert read_terminal_error({**stored, "message": "sk-secret"}) is None
+    assert read_terminal_error({**stored, "code": "sk-x"}) is None

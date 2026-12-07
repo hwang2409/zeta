@@ -41,8 +41,9 @@ def read_terminal_error(value: object) -> TerminalError | None:
     if not isinstance(value, dict) or value.get("kind") != "provider":
         return None
     retryable = value.get("retryable")
-    if type(retryable) is not bool or type(value.get("message")) is not str:
+    if type(retryable) is not bool:
         return None
     error = provider_terminal_error(value.get("code"), retryable=retryable)
-    # The message is derived from the code, so records written with older wording still read.
-    return error if value.keys() == error.keys() and value["code"] == error["code"] else None
+    # Serve replays stored rows, so accept only generated text: current or the pre-refusal wording.
+    legacy = {**error, "message": f"{error['code']}: stream error"}
+    return error if value in (error, legacy) else None
