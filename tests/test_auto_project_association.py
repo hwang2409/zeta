@@ -16,6 +16,7 @@ import pytest
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.processes import join_spawned
 from tests.support.storage_homes import initialize_storage_home
 from zeta.cli.main import build_parser
 from zeta.config.settings import load_settings
@@ -953,8 +954,7 @@ def test_concurrent_session_creation_across_processes_is_unique(tmp_path: Path) 
     for process in processes:
         process.start()
     for process in processes:
-        process.join(timeout=20)
-        assert process.exitcode == 0
+        assert join_spawned(process, what="concurrent session creator") == 0
     project_ids = [queue.get(timeout=2) for _ in processes]
 
     assert len(set(project_ids)) == 1
