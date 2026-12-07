@@ -272,9 +272,12 @@ class TurnConsumerMixin:
                                 json.dumps(event.to_dict(), sort_keys=True), style=theme.DIM
                             )
                         )
+                    if event.type is StreamEventType.MESSAGE_START:
+                        self._end_answer_anchoring()
                     if event.type is StreamEventType.MESSAGE_UPDATE:
-                        # Streamed output belongs to the assistant row stored next.
-                        self._answer_position = self.loop.store.active_branch_length()
+                        if self._answer_position is None:
+                            # Streamed output belongs to the next assistant row stored.
+                            self._answer_position = self.loop.store.active_branch_length()
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue

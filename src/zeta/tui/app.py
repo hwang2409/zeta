@@ -43,7 +43,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import Message, StreamEvent
+from ..protocol.types import Message, MessageRole, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
@@ -310,10 +310,10 @@ class TUIApp(
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
         self._printing_notice = False
-        # Branch index of the streamed answer while it is on screen but not stored,
-        # and the notices printed under it: (notice id, that index).
+        # Branch length at the first delta of an answer that is on screen but not
+        # stored yet, and the ids of the notices printed under that answer.
         self._answer_position: int | None = None
-        self._notices_under_answer: list[tuple[str, int]] = []
+        self._notices_under_answer: list[str] = []
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -1262,11 +1262,9 @@ class TUIApp(
         unit_ordinal = 0
         if self._printing_notice:
             entry_id = pager.append_notice(renderable, after=entry_id, position=position)
-            if self._answer_position == position:
+            if self._answer_position is not None:
                 # The answer above is not stored yet: its row is the anchor.
-                # shortcut: assumes no other row is stored mid-stream; key by row
-                # identity if the runtime starts storing rows during a stream.
-                self._notices_under_answer.append((entry_id, position))
+                self._notices_under_answer.append(entry_id)
         elif entry_id is None or entry_id == pager.endpoint_id:
             self._live_sequence += 1
             entry_id = f"live:{self._live_sequence}"
@@ -1286,22 +1284,35 @@ class TUIApp(
         self._transcript.end_history_entry()
 
     def _anchor_notices_under_answer(self) -> None:
-        """Anchor notices printed under a streamed answer to its row once stored."""
+        """Anchor notices printed under a streamed answer to its row once stored.
 
-        length = self.loop.store.active_branch_length()
-        stored = [item for item in self._notices_under_answer if item[1] < length]
-        if not stored:
+        Delivery turns store acknowledgement rows before the answer, so the answer
+        is the first assistant message at or after the recorded position.
+        """
+
+        position = self._answer_position
+        store = self.loop.store
+        if position is None or store.active_branch_length() <= position:
+            return
+        answer = next(
+            (
+                ref
+                for ref in store.branch_refs()[position:]
+                if ref.type == "message"
+                and store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
+            ),
+            None,
+        )
+        if answer is None:
             return
         pager = self._agent_navigation.transcript_control.history_pager
-        refs = self.loop.store.branch_refs()
-        for notice_id, position in stored:
-            pager.anchor_notice(notice_id, after=refs[position].id)
-        self._notices_under_answer = [
-            item for item in self._notices_under_answer if item[1] >= length
-        ]
+        for notice_id in self._notices_under_answer:
+            pager.anchor_notice(notice_id, after=answer.id)
+        self._notices_under_answer.clear()
+        self._answer_position = None
 
     def _end_answer_anchoring(self) -> None:
-        """At turn end: an answer row not stored by now never will be."""
+        """At a new answer or turn end: an answer row not stored by now never will be."""
 
         self._anchor_notices_under_answer()
         self._notices_under_answer.clear()

@@ -2376,30 +2376,34 @@ class _AnswerHeldMidStream(FakeBackend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn", ["prompt", "child completion wake"])
 async def test_a_notice_printed_mid_answer_stays_under_the_answer_after_a_reload(
-    root_home: RootHome,
+    root_home: RootHome, turn: str
 ) -> None:
     backend = _AnswerHeldMidStream()
     async with running_tui(root_home, backend) as driver:
         app = driver.app
-        await driver.send("prompt zz-mid" + ENTER)
+        if turn == "prompt":
+            await driver.send("prompt zz-mid" + ENTER)
+        else:
+            await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+            # A wake turn stores delivery rows between the stream and the answer row.
+            seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                            description="zzchild", status="completed", text="zz done")
+            app.loop.notify_background_persisted()
         await driver.until(lambda: "answer zz-mid" in driver.screen(), what="the streamed answer")
         # The answer is on screen but not stored yet.
         app._print_system("notice zz-mid")
         backend.release.set()
-        await driver.until(lambda: not app._streaming, what="the end of the answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
         await driver.settle("idle after the turn")
 
         def order() -> list[str]:
-            lines = _lines(driver)
-            return [
-                line
-                for line in lines
-                if line in {"prompt zz-mid", "answer zz-mid", "system · notice zz-mid"}
-            ]
+            marks = ("prompt zz-mid", "zzchild", "answer zz-mid", "notice zz-mid")
+            return [mark for line in _lines(driver) for mark in marks if mark in line]
 
         live = order()
-        assert live == ["prompt zz-mid", "answer zz-mid", "system · notice zz-mid"], driver.screen()
+        assert live.index("answer zz-mid") < live.index("notice zz-mid"), driver.screen()
         # The theme change path: a reset reload from the stored rows.
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
