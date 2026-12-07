@@ -39,7 +39,12 @@ from zeta.remote import transport as transport_module
 from zeta.remote.client import RemoteSessionClient
 from zeta.remote.discovery import split_target, validate_host
 from zeta.remote.transport import RemoteTransport, TransportItem, remote_bridge_command
-from zeta.remote.wire import BoundedLineDecoder, RemoteWireError, decode_line
+from zeta.remote.wire import (
+    SERVER_CLOSED,
+    BoundedLineDecoder,
+    RemoteWireError,
+    decode_line,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.server import event_contract
 from zeta.server.handlers.history import replay_history
@@ -165,7 +170,8 @@ async def test_every_server_event_frame_decodes_or_is_ignored_never_fatal() -> N
             events.append(event)
     finally:
         await client.detach()
-    assert event == "disconnected", f"a real server frame ended the remote view: {event}"
+    # the server_closing frame names why the link ends; no frame is fatal
+    assert event == SERVER_CLOSED, f"a real server frame ended the remote view: {event}"
     deltas = [item.delta for item in events if item.type is StreamEventType.TOOL_EXECUTION_UPDATE]
     assert deltas == ["chunk"], "tool_output.output must reach the view as the tool delta"
     assert {StreamEventType.TOOL_EXECUTION_START, StreamEventType.TOOL_EXECUTION_END, StreamEventType.MESSAGE_END} <= {
@@ -546,6 +552,22 @@ async def test_fatal_link_error_ends_the_remote_view_with_its_reason(tmp_path: P
         assert done, "the remote view kept waiting after a fatal link error"
         assert state.disconnected
         assert "invalid remote frame" in state.transcript.render(120)
+    finally:
+        await app.slash_detach("")
+
+
+@pytest.mark.asyncio
+async def test_remote_host_shutdown_ends_the_view_with_a_closing_notice(tmp_path: Path) -> None:
+    closing = bytes(FrameCodec().notification(
+        EventDescriptor.SERVER_CLOSING, None, data={"reason": "shutdown", "instance_id": "a" * 32}))
+    app = _remote_app(tmp_path, _scripted_transport([closing]))
+    try:
+        assert await app.slash_remote("home:abc123") == ""
+        state, task = app._remote_view, app._remote_event_task
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert done, "the remote view kept waiting after the host shut down"
+        assert state.disconnected
+        assert SERVER_CLOSED in state.transcript.render(120), "the view did not say the remote zeta shut down"
     finally:
         await app.slash_detach("")
 

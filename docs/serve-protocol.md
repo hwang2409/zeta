@@ -35,14 +35,35 @@ multi-controller grace, and defaults to `90`. Set
 served sessions must use a shared provider account store while all other state
 remains under `ZETA_HOME`.
 
-On shutdown, serve stops accepting requests and cancels outstanding reads.
+On shutdown, serve first queues one `server_closing` event on every connection
+that completed `hello`, with `data: {reason: "shutdown", instance_id: string}`;
+see [server instance identity](#server-instance-identity). It then stops
+accepting requests and cancels outstanding reads.
 It drops queued reads and discards late results from detached snapshot reads.
 It waits for reads that still use a live session, then settles approvals before
 closing the session runtime. Client transports and listeners close last.
 
+### Server instance identity
+
+Every serve start creates a random `instance_id` string, kept only in memory.
+The `hello` result and every discovery file (TCP and WebSocket) carry it. A
+live server's discovery `instance_id` equals its `hello` `instance_id`, and a
+restart always has a new one. A discovery file left behind by a crash keeps the
+old id, and its `pid` can name an unrelated process after pid reuse, so a client
+must not treat a live `pid` as proof that the file is current. When the `hello`
+`instance_id` differs from the one in the discovery file the client used, the
+file is stale: read discovery again, and give up if the new file still does not
+match. When the client last saw a different `instance_id` (for example after a
+reconnect), it is talking to a new server start: discard cached session and
+control state. `server_closing` is best effort: a peer that is not writable, or
+a crash, ends the connection with EOF and no event. Both additions are
+unconditional and need no feature; old clients ignore the unknown field and
+event. Servers before this change send neither, so treat a missing
+`instance_id` as unknown, not as a mismatch.
+
 ### TCP authentication
 
-`zeta serve --port N` publishes `port`, `pid`, and `token` in
+`zeta serve --port N` publishes `port`, `pid`, `token`, and `instance_id` in
 `$ZETA_HOME/run/serve.tcp.<port>.json` (default home: `~/.zeta`). Use the port
 that the client dials in the filename. If `N` is `0`, use the actual bound
 port, not `0`. Each listener replaces its file atomically with mode `0600`
@@ -89,7 +110,7 @@ The custom discovery file and lock use the same owner-only permissions,
 atomic writes, and clean-shutdown ownership check as the default files.
 
 ```json
-{"port":8765,"token":"<controller credential>","controller_token":"<controller credential>","observer_token":"<observer credential>","pid":12345,"origins":["http://127.0.0.1:5173"],"ws_auth":["subprotocol","query"]}
+{"port":8765,"token":"<controller credential>","controller_token":"<controller credential>","observer_token":"<observer credential>","pid":12345,"instance_id":"<server instance id>","origins":["http://127.0.0.1:5173"],"ws_auth":["subprotocol","query"]}
 ```
 
 A native launcher can read this file and deliver the connection details to its
@@ -133,7 +154,9 @@ The first request must be `hello`. `protocol_version` is required and must be
 `client_version: "1.2"` so old servers accept the handshake. A 1.2 server returns
 `1.2` for that request, or the requested version for an explicit `1.1` or `1.2`.
 A legacy hello without the extra field receives `1.0` and only the legacy
-capabilities. The result can also contain an optional `notices` array of startup
+capabilities. Every result has `instance_id`, the server start identity (see
+[server instance identity](#server-instance-identity)). The result can also
+contain an optional `notices` array of startup
 warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
@@ -426,7 +449,7 @@ Example request:
 Example response:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":"1.0","server":"zeta","capabilities":{"requests":["list_sessions","new_session","resume","send","steer","approve","deny","abort","status"],"notifications":["event"]},"instance_id":"9f1c2a7e4b5d6c8e0a1b2c3d4e5f6a7b","enforce_approvals":false,"default_approval_mode":"ask","persistent_approval_grants_allowed":true}}
 ```
 
 ## method table
@@ -3464,6 +3487,7 @@ Event fields are:
 | `background_task_updated` (feature `run_work`) | `event`, `session_id: string`, `task: BackgroundTaskRow` | none |
 | `todo_updated` (feature `run_work`) | `event`, `session_id: string`, `todo: array[TodoItem]` | none |
 | `zeta_updated` (feature `zeta_updated`) | `event`, `data: {old_revision: string, new_revision: string}` | `session_id: null` |
+| `server_closing` | `event`, `data: {reason: "shutdown", instance_id: string}`; sent once per connection at the start of a clean serve shutdown, best effort, never replayed | none |
 | `parked_session_changed` (feature `session_park`, controller only) | `event`, `session_id: string` (the parked session), `data: {session_id: string, state: "running"|"tool"|"idle"|"closed", pending_approvals: integer, last_turn_outcome: {turn_id: string, reason: string}|null}`; a parked session reports `running` for its whole turn, so `tool` is not sent while a turn runs | none |
 | `session_retention` (feature `session_retention`) | `event`, `data: {timestamp, mode, days, armed_by_zeta_version, preview_id, cutoff, root_ids, count, descendant_count, bytes, skip_counts, progress_counts, errors, disable_pending}` | `session_id` |
 

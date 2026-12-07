@@ -21,7 +21,7 @@ from ...remote.discovery import (
     configured_hosts,
     split_target,
 )
-from ...remote.wire import RemoteWireError
+from ...remote.wire import SERVER_CLOSED, RemoteWireError
 from .. import theme
 from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
@@ -272,6 +272,8 @@ class RemoteViewMixin:
                 # the client sends a string only when the link has ended.
                 if event.startswith("fatal: "):
                     state.presenter.print_unit(Text(event.removeprefix("fatal: "), style=theme.ERROR))
+                elif event == SERVER_CLOSED:
+                    state.presenter.print_unit(Text(event, style=theme.NOTICE))
                 state.show_disconnected()
                 self._invalidate_prompt()
                 return

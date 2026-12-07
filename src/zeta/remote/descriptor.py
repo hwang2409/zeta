@@ -91,6 +91,8 @@ class Descriptor:
     cwd: str = ""
     provider: str = ""
     model: str = ""
+    # the hosting server's start identity; empty when written by a zeta without one
+    instance_id: str = ""
 
     def payload(self) -> dict[str, object]:
         return {
@@ -101,6 +103,7 @@ class Descriptor:
             "cwd": self.cwd[:MAX_DISPLAY_BYTES],
             "provider": self.provider[:MAX_DISPLAY_BYTES],
             "model": self.model[:MAX_DISPLAY_BYTES],
+            "instance_id": self.instance_id,
         }
 
     def encode(self) -> bytes:
@@ -119,12 +122,12 @@ class Descriptor:
             raise DescriptorError("invalid observer descriptor") from exc
         if not isinstance(value, dict):
             raise DescriptorError("invalid observer descriptor")
-        allowed = ("socket", "session_id", "pid", "name", "cwd", "provider", "model")
+        allowed = ("socket", "session_id", "pid", "name", "cwd", "provider", "model", "instance_id")
         if any(key not in allowed for key in value):
             raise DescriptorError("unknown observer descriptor field")
         if not all(isinstance(value.get(key), str) for key in ("socket", "session_id")):
             raise DescriptorError("invalid observer descriptor")
-        if any(key in value and (not isinstance(value[key], str) or len(value[key].encode()) > MAX_DISPLAY_BYTES) for key in ("name", "cwd", "provider", "model")):
+        if any(key in value and (not isinstance(value[key], str) or len(value[key].encode()) > MAX_DISPLAY_BYTES) for key in ("name", "cwd", "provider", "model", "instance_id")):
             raise DescriptorError("invalid observer descriptor")
         if not isinstance(value.get("pid"), int) or isinstance(value["pid"], bool):
             raise DescriptorError("invalid observer descriptor")
@@ -132,6 +135,7 @@ class Descriptor:
             socket=value["socket"], session_id=value["session_id"], pid=value["pid"],
             name=value.get("name", ""), cwd=value.get("cwd", ""),
             provider=value.get("provider", ""), model=value.get("model", ""),
+            instance_id=value.get("instance_id", ""),
         )
 
 

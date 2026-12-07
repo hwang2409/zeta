@@ -202,9 +202,10 @@ MAX_TCP_HANDSHAKES = 32
 class TcpDiscovery:
     """Own the per-port lock, publish the token, and hold sockets until they present it."""
 
-    def __init__(self, home: Path, port: int, warn: Callable[[str], None]) -> None:
+    def __init__(self, home: Path, port: int, instance_id: str, warn: Callable[[str], None]) -> None:
         self._path = home / "run" / f"serve.tcp.{port}.json"
         self._port = port
+        self._instance_id = instance_id
         self._lock_fd: int | None = None
         self.token: str | None = None
         self._warn = warn
@@ -263,7 +264,7 @@ class TcpDiscovery:
         await await_joined_offload(
             write_connection_file,
             self._path,
-            payload={"port": self._port, "token": self.token, "pid": os.getpid()},
+            payload={"port": self._port, "token": self.token, "pid": os.getpid(), "instance_id": self._instance_id},
             transport="TCP",
         )
 
@@ -291,6 +292,7 @@ class WebSocketServer:
         lock_path: Path,
         secure_parent: bool,
         accept: Callable[[object, object], Awaitable[None]],
+        instance_id: str,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("ws_port must be between 0 and 65535")
@@ -300,6 +302,7 @@ class WebSocketServer:
         self.lock_path = lock_path
         self.secure_parent = secure_parent
         self.accept = accept
+        self.instance_id = instance_id
         self.token: str | None = None
         self.controller_token: str | None = None
         self.observer_token: str | None = None
@@ -341,6 +344,7 @@ class WebSocketServer:
                 "controller_token": self.controller_token,
                 "observer_token": self.observer_token,
                 "pid": os.getpid(),
+                "instance_id": self.instance_id,
                 "origins": list(self.origins),
                 "ws_auth": ["subprotocol", "query"],
             },

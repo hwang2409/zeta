@@ -277,6 +277,7 @@ class EventDescriptor(StrEnum):
     SESSION_RETENTION = "session_retention"
     TODO_UPDATED = "todo_updated"
     ZETA_UPDATED = "zeta_updated"
+    SERVER_CLOSING = "server_closing"
     PARKED_SESSION_CHANGED = "parked_session_changed"
 
 

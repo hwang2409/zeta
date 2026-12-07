@@ -1,0 +1,269 @@
+"""scripts/worktree.py against temporary repositories with real git and a fake `uv` first on PATH."""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "scripts/worktree.py"
+GUARD = 30
+
+# Stands in for `uv sync --locked`: builds the worktree's own .venv offline. STUB_MODE picks the behavior.
+STUB_SYNC = """\
+import os, pathlib, subprocess, sys
+mode, elsewhere = os.environ.get("STUB_MODE", "ok"), sys.argv[1]
+if mode == "stale-lock":
+    sys.exit("error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.")
+if mode in ("block", "hang"):
+    print("sync-started", flush=True)
+    sys.stdin.read()
+    if mode == "hang":
+        sys.exit(1)
+subprocess.run([sys.executable, "-m", "venv", "--without-pip", ".venv"], check=True)
+site = next(pathlib.Path(".venv/lib").glob("python*/site-packages"))
+source = pathlib.Path(elsewhere if mode == "wrong-import" else "src").resolve()
+(site / "editable.pth").write_text(f"{source}\\n")
+"""
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd, check=True, timeout=GUARD, capture_output=True, text=True,
+    ).stdout
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    (root / "src/zeta").mkdir(parents=True)
+    (root / "src/zeta/__init__.py").write_text("")
+    (root / "uv.lock").write_text("version = 1\n")
+    (root / ".gitignore").write_text(".venv/\n.worktrees/\n")
+    git(tmp_path, "init", "-q", "-b", "main", str(root))
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    (tmp_path / "stub_sync.py").write_text(STUB_SYNC)
+    (tmp_path / "bin").mkdir()
+    uv = tmp_path / "bin/uv"
+    uv.write_text(f'#!/bin/sh\nexec {sys.executable} {tmp_path / "stub_sync.py"} {tmp_path / "elsewhere"}\n')
+    uv.chmod(0o755)
+    (tmp_path / "elsewhere/zeta").mkdir(parents=True)
+    (tmp_path / "elsewhere/zeta/__init__.py").write_text("")
+    return root
+
+
+def env(repo: Path, mode: str = "ok") -> dict[str, str]:
+    return {**os.environ, "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}", "STUB_MODE": mode}
+
+
+def run(repo: Path, *args: str, mode: str = "ok") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args], cwd=repo, env=env(repo, mode),
+        capture_output=True, text=True, timeout=GUARD, check=False,
+    )
+
+
+def prepare(repo: Path, name: str = "w1", mode: str = "ok", owner: str = "lead-a") -> subprocess.CompletedProcess[str]:
+    return run(repo, "prepare", name, "--branch", f"b-{name}", "--base", "main", "--owner", owner, mode=mode)
+
+
+def start_blocked_prepare(repo: Path, mode: str) -> subprocess.Popen[str]:
+    """Start a prepare whose stub sync waits on stdin; return once the sync has started."""
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "prepare", "w1", "--branch", "b-w1", "--base", "main", "--owner", "lead-a"],
+        cwd=repo, env=env(repo, mode), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    ready, _, _ = select.select([proc.stdout], [], [], GUARD)
+    assert ready and proc.stdout.readline() == "sync-started\n", "stub sync never started"
+    return proc
+
+
+def receipt(repo: Path, name: str = "w1") -> Path:
+    return repo / ".git/worktree-receipts" / f"{name}.json"
+
+
+def listing(repo: Path) -> str:
+    result = run(repo, "list")
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_prepare_writes_receipt_and_exact_cleanup_removes_only_it(repo: Path) -> None:
+    result = prepare(repo)
+    assert result.returncode == 0, result.stderr
+    path = (repo / ".worktrees/w1").resolve()
+    data = json.loads(receipt(repo).read_text())
+    head = git(repo, "rev-parse", "main").strip()
+    assert data["path"] == str(path) and data["owner"] == "lead-a" and data["branch"] == "b-w1"
+    assert data["base"] == head and data["head"] == head and data["created_at"]
+    assert data["python"] == str(path / ".venv/bin/python")
+    assert len(data["lockfile_sha256"]) == 64
+    assert listing(repo).startswith("present ")
+
+    git(repo, "worktree", "add", "-q", "-b", "other", str(repo / ".worktrees/other"))
+    before = git(repo, "worktree", "list", "--porcelain")
+    dry = run(repo, "cleanup", "w1", "--owner", "lead-a")
+    assert dry.returncode == 0 and "dry run: would remove" in dry.stdout, dry.stderr
+    assert git(repo, "worktree", "list", "--porcelain") == before and path.is_dir() and receipt(repo).exists()
+
+    applied = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert not path.exists() and not receipt(repo).exists()
+    assert (repo / ".worktrees/other").is_dir() and git(repo, "branch", "--list", "b-w1")
+    assert listing(repo) == ""
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [("stale-lock", "failed (is uv.lock out of date"), ("wrong-import", "zeta does not import from")],
+)
+def test_failed_sync_or_wrong_import_writes_no_receipt_and_deletes_nothing(repo: Path, mode: str, message: str) -> None:
+    result = prepare(repo, mode=mode)
+    assert result.returncode == 1 and message in result.stderr, result.stderr
+    assert not receipt(repo).exists() and (repo / ".worktrees/w1").is_dir()
+    assert listing(repo).startswith("orphan ")
+    refused = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert refused.returncode == 1 and "has no receipt" in refused.stderr
+    assert (repo / ".worktrees/w1").is_dir()
+
+
+@pytest.mark.parametrize("change", ["tracked", "untracked"])
+def test_dirty_worktree_refused(repo: Path, change: str) -> None:
+    assert prepare(repo).returncode == 0
+    path = repo / ".worktrees/w1"
+    (path / ("uv.lock" if change == "tracked" else "notes.txt")).write_text("edit\n")
+    assert listing(repo).startswith("dirty ")
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "has tracked changes or untracked files" in result.stderr
+    assert path.is_dir() and receipt(repo).exists()
+
+
+def test_gone_worktree_drops_only_its_receipt(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    git(repo, "worktree", "move", ".worktrees/w1", ".worktrees/moved")
+    assert listing(repo).startswith("gone ")
+    dry = run(repo, "cleanup", "w1", "--owner", "lead-a")
+    assert dry.returncode == 0 and "would delete only its receipt" in dry.stdout, dry.stderr
+    assert receipt(repo).exists()
+    applied = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert applied.returncode == 0 and "deleted its receipt" in applied.stdout, applied.stderr
+    assert not receipt(repo).exists() and (repo / ".worktrees/moved").is_dir()
+    assert git(repo, "branch", "--list", "b-w1")
+
+
+def test_deleted_but_registered_worktree_is_missing_and_refused(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    shutil.rmtree(repo / ".worktrees/w1")
+    assert listing(repo).startswith("missing ")
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "is not a registered worktree directory" in result.stderr
+    assert receipt(repo).exists()
+
+
+def test_nested_worktree_blocks_cleanup(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    outer = repo / ".worktrees/w1"
+    git(outer, "worktree", "add", "-q", "-b", "nested", ".worktrees/inner")
+    (outer / ".worktrees/inner/work.txt").write_text("uncommitted\n")
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert (outer / ".worktrees/inner/work.txt").read_text() == "uncommitted\n", "nested worktree was deleted"
+    assert result.returncode == 1 and "contains other worktrees" in result.stderr, result.stderr
+    assert receipt(repo).exists()
+
+
+@pytest.mark.parametrize("text", ["{bad", "[]", json.dumps({"path": "/x", "owner": "lead-a"})])
+def test_invalid_receipt_is_listed_and_refused(repo: Path, text: str) -> None:
+    assert prepare(repo, name="good").returncode == 0
+    assert prepare(repo).returncode == 0
+    receipt(repo).write_text(text)
+    lines = listing(repo).splitlines()
+    assert lines[0].startswith("present ") and " good " in lines[0]
+    assert lines[1].startswith("invalid ") and " w1 " in lines[1]
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "is invalid" in result.stderr and "Traceback" not in result.stderr
+    assert (repo / ".worktrees/w1").is_dir() and receipt(repo).read_text() == text
+
+
+def test_missing_uv_refused_without_traceback(repo: Path) -> None:
+    (repo.parent / "gitonly").mkdir()
+    (repo.parent / "gitonly/git").symlink_to(shutil.which("git"))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "prepare", "w1", "--branch", "b-w1", "--base", "main", "--owner", "lead-a"],
+        cwd=repo, env={**os.environ, "PATH": str(repo.parent / "gitonly")},
+        capture_output=True, text=True, timeout=GUARD, check=False,
+    )
+    assert result.returncode == 1 and "uv is not on PATH" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr
+    assert (repo / ".worktrees/w1").is_dir() and not receipt(repo).exists()
+
+
+def test_mismatched_branch_or_receipt_path_refused(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    path = repo / ".worktrees/w1"
+    git(path, "switch", "-q", "-c", "elsewhere")
+    assert listing(repo).startswith("mismatched ")
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "is not on branch b-w1" in result.stderr
+
+    git(path, "switch", "-q", "b-w1")
+    data = json.loads(receipt(repo).read_text())
+    receipt(repo).write_text(json.dumps({**data, "path": str(repo / "src")}))
+    result = run(repo, "cleanup", "w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "receipt path" in result.stderr
+    assert path.is_dir() and (repo / "src").is_dir()
+
+
+def test_wrong_owner_and_missing_receipt_refused(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    result = run(repo, "cleanup", "w1", "--owner", "lead-b", "--apply")
+    assert result.returncode == 1 and "owned by 'lead-a'" in result.stderr
+    assert (repo / ".worktrees/w1").is_dir()
+
+    git(repo, "worktree", "add", "-q", "-b", "manual", str(repo / ".worktrees/manual"))
+    result = run(repo, "cleanup", "manual", "--owner", "lead-a", "--apply")
+    assert result.returncode == 1 and "has no receipt" in result.stderr
+    assert (repo / ".worktrees/manual").is_dir()
+    assert "manual" not in listing(repo)
+
+    result = run(repo, "cleanup", "../w1", "--owner", "lead-a", "--apply")
+    assert result.returncode == 2 and "bad worktree name" in result.stderr
+
+
+def test_concurrent_prepare_of_one_name_fails_cleanly(repo: Path) -> None:
+    first = start_blocked_prepare(repo, "block")
+    try:
+        second = run(repo, "prepare", "w1", "--branch", "b-w1-again", "--base", "main", "--owner", "lead-b")
+        assert second.returncode == 1 and "another prepare or cleanup of w1 is running" in second.stderr
+        assert not git(repo, "branch", "--list", "b-w1-again")
+    finally:
+        first.stdin.close()
+        first.wait(GUARD)
+    assert first.returncode == 0, first.stderr.read()
+    assert json.loads(receipt(repo).read_text())["owner"] == "lead-a"
+    again = prepare(repo, owner="lead-b")
+    assert again.returncode == 1 and "already has a receipt" in again.stderr
+
+
+def test_cancelled_prepare_leaves_orphan_and_deletes_nothing(repo: Path) -> None:
+    proc = start_blocked_prepare(repo, "hang")
+    try:
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(GUARD) == -signal.SIGTERM
+    finally:
+        proc.stdin.close()
+        proc.kill()
+        proc.wait(GUARD)
+    assert not receipt(repo).exists() and (repo / ".worktrees/w1").is_dir()
+    assert listing(repo).startswith("orphan ")
+    again = prepare(repo)
+    assert again.returncode == 1 and "already exists without a receipt" in again.stderr
+    assert (repo / ".worktrees/w1").is_dir()
