@@ -1121,6 +1121,18 @@ RANGE = "#24, #23, #22"  # c2..c4 below: macOS on c1 (#21) is the last own resul
     # the covering commit's verifier reruns its not-acquired shard: GitHub lists the old red until it ends
     ("covered waits for the covering rerun", ["success", None, None, "not acquired", None], "verify rerun", 0,
      {"macos_covered_by": 3}),
+    # a later push replaces a rerun of a non-tip commit in the macOS group: it gets none, a later green covers it
+    ("not acquired below the tip is never rerun", ["success", None, None, "not acquired", "success"],
+     "verify own fresh", 0, {"macos_covered_by": 4}),
+    ("covered skips a not-acquired red below the tip", ["success", None, None, "not acquired", "success"],
+     "verify fresh", 0, {"macos_covered_by": 4}),
+    # a rerun replaced by a later push ends cancelled and leaves the old red check: no result, not rerun forever
+    ("replaced rerun is covered by a later green", ["success", None, None, "not acquired", "success"],
+     "verify own replaced", 0, {"macos_covered_by": 4}),
+    ("covered by a replaced rerun is never red", ["success", None, None, "not acquired", "success"],
+     "verify replaced", 0, {"macos_covered_by": 4}),
+    ("not acquired at the tip is rerun once", ["success", None, None, None, "not acquired"], "verify tip fresh", 5,
+     {}),
 ])
 def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
     gate: Harness, case: str, macs: list, action: str, code: int, expect: dict
@@ -1142,8 +1154,17 @@ def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
     red = commits[3][:12]
     rng = expect.get("range", RANGE)
     if action.startswith("verify"):
-        target = commits[1]
-        put_receipt(gate, target, "verifying", 22)
+        index = 4 if "tip" in action else 3 if "own" in action else 1
+        target = commits[index]
+        put_receipt(gate, target, "verifying", 21 + index)
+        gate.set("rerun *", {})
+        if "fresh" in action:
+            gate.set("GET actions/runs/777", {"body": {"status": "completed", "run_attempt": 1, "conclusion": "failure"}})
+        if "replaced" in action:
+            gate.set("GET actions/runs/777", {"body": {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"}})
+            if "own" in action:  # its verifier reran it: the receipt names the red check it waits past
+                path = gate.state / "receipts" / f"{target}.json"
+                path.write_text(json.dumps({**json.loads(path.read_text()), "macos_rerun": 4}))
         if "rerun" in action:
             go = gate.tmp / "rerun-done"
             gate.set(f"GET commits/{commits[3]}/check-runs", {**ci("not acquired"), "until": str(go)}, ci("success"))
@@ -1159,6 +1180,10 @@ def test_main_macos_coalesces_to_a_later_commit_and_red_holds_overlapping_prs(
         for key, value in expect.items():
             assert receipt[key] == (commits[value] if isinstance(value, int) else value), (key, receipt)
         assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
+        reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
+        assert reruns == ([["run", "rerun", "777", "--failed"]] if "tip" in action else []), reruns
+        if "tip" in action:
+            assert receipt["macos_rerun"] == 4 and "rerun" in output, (receipt, output)
         if "suspects" in expect:
             assert f"macOS red range: {rng}" in output, output
         return
