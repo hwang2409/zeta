@@ -7370,7 +7370,7 @@ def test_read_card_header_and_truncation_footer() -> None:
     assert _screen_lines(rendered)[1:6] == [
         "read t.py · lines 1-3", "l1", "l2", "l3", "[truncated: 8 of 99999 bytes]",
     ]
-    header, body = rendered.renderable.renderables
+    _header, body = rendered.renderable.renderables
     assert isinstance(body.renderables[0], Syntax) and body.renderables[0].code == "l1\nl2\nl3"
 
 
