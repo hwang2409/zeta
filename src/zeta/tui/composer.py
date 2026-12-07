@@ -36,6 +36,7 @@ from ..protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    is_passive_harness_message,
     with_message_origin,
 )
 from ..submission.notification_retry import NotificationFailure, NotificationOutcome
@@ -431,12 +432,21 @@ class TurnConsumerMixin:
 
     def _failed_turn_stored(self, error: ErrorInfo | None) -> bool:
         """The loop stores a failed-turn row before it yields most, not all, turn errors."""
-        store = self.loop.store
-        ref = store.last_message_ref()
-        if error is None or ref is None:
+        if error is None:
             return False
-        metadata = Message.from_dict(store.entry(ref).data["message"]).metadata
-        return bool(metadata.get(FAILED_TURN_MARKER)) and metadata.get(FAILED_TURN_ERROR) == error.to_dict()
+        store = self.loop.store
+        for ref in reversed(store.branch_refs()):
+            if ref.type != "message":
+                continue
+            message = Message.from_dict(store.entry(ref).data["message"])
+            # Skip only the cancelled tool results and harness rows the loop appends after the failed row.
+            if message.role is MessageRole.TOOL_RESULT or (
+                message.role is MessageRole.SYSTEM and is_passive_harness_message(message)
+            ):
+                continue
+            metadata = message.metadata
+            return bool(metadata.get(FAILED_TURN_MARKER)) and metadata.get(FAILED_TURN_ERROR) == error.to_dict()
+        return False
 
     def _print_ui_error(self, exc: Exception, *, suppress: bool) -> None:
         if suppress:

@@ -66,6 +66,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
 from zeta.tui.cards.picker_card import SELECTED_MARKER
+from zeta.tui.render import render_event
 from zeta.tui.transcript.paged_history import (
     HistoryCursor,
     PagedTranscriptHistory,
@@ -2496,6 +2497,59 @@ async def test_a_turn_error_with_a_stored_row_shows_once_after_a_reload(root_hom
         before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zz provider down" in line)
         assert len(before) == 1, driver.screen()
         assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+class _ToolCallThenCutBackend(CompletionBackend):
+    """A stream cut after a tool call: the loop stores the failed row, then a cancelled tool result."""
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(MessageRole.ASSISTANT, [ToolUseContent(ToolCall("zzt1", "read", {"path": "x"}))]),
+            data={"truncated": True},
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_with_a_tool_call_shows_its_error_once_after_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _ToolCallThenCutBackend()) as driver:  # type: ignore[arg-type]
+        await driver.send("prompt zz-cut" + ENTER)
+        await driver.until(lambda: "stream_error" in driver.screen(), what="the error card")
+        store = driver.app.loop.store
+        assert store.entry(store.last_message_ref()).data["message"]["role"] == "tool_result"
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "stream_error" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the error card shown {len(after)} times after the reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_a_new_error_after_an_older_failed_row_survives_a_reload(root_home: RootHome) -> None:
+    async with running_tui(root_home, _FailingBackend()) as driver:  # type: ignore[arg-type]
+        app = driver.app
+        await driver.send("prompt zz-fail" + ENTER)
+        await driver.until(lambda: "zz provider down" in driver.screen(), what="the error card")
+        await driver.settle("idle after the failed turn")
+        # As after /retry: no new row, so the head is still the older failed row with another error.
+        event = StreamEvent(StreamEventType.ERROR, error=ErrorInfo("max_turns", "zz new error"))
+        await await_or_fail(
+            app._print_special_event(
+                event,
+                render_event(event),
+                suppress_errors=False,
+                user_text="",
+                retry_message=Message(MessageRole.USER, []),
+            ),
+            what="the new error row",
+        )
+        await driver.until(lambda: "zz new error" in driver.screen(), what="the new error card")
+        before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zz new error" in line)
+        assert len(before) == 1, driver.screen()
+        assert len(after) == 1, f"the new error shown {len(after)} times after the reload:\n{driver.screen()}"
 
 
 @pytest.mark.asyncio
