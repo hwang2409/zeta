@@ -1688,14 +1688,14 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     title = re.escape(child.description)
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
-        header = rf"{title} · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
+        header = rf"{title} \(agy\) · {seconds} · [0-9]+ turns · depth 1 · {_AGY_MODEL} · running"
         body = [_AGY_STEP, _AGY_PROGRESS, *user]
     else:
         _, separator, leaf = run_id.partition(":")
         if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
             return False
         short = f":{leaf}"
-        header = rf"{title} {short} · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
+        header = rf"{title} {short} \(agy\) · {state} · [0-9]+ turns · {seconds} · [0-9]+ tool calls · {_AGY_MODEL}"
         # The completed card shows the text production persisted, split as the card renderer splits it.
         body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() or [""])]
                 if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
@@ -1726,11 +1726,11 @@ async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state:
                 if _agy_card(obs, child, run_id, state, persisted):
                     return obs
                 titles = [card[0] for card in _cards(str(obs.value))]
-                ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} · ({'|'.join(Terminal)}) · .*", line))}
+                ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} \(agy\) · ({'|'.join(Terminal)}) · .*", line))}
                 if ended - {state}:
                     # The production card is terminal; waiting longer cannot produce the awaited card.
                     raise RunnerError(f"TUI shows the run terminal: {', '.join(sorted(ended))}")
-                if any(re.fullmatch(rf"{title}(?: :{leaf})? · .*", line) for line in titles):
+                if any(re.fullmatch(rf"{title}(?: :{leaf})? \(agy\) · .*", line) for line in titles):
                     shown = obs
                 await runtime.retry()
         except BaseException:

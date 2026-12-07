@@ -29,7 +29,13 @@ from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
 from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows, progress_age
-from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
+from ...protocol.types import (
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    bounded_child_harness,
+)
 from ...tools.agent import send_to_run
 from .. import theme
 from .agent_sync import (
@@ -314,9 +320,11 @@ class AgentCard:
         turns_used: int,
         depth: int = 1,
         switched_from: str | None = None,
+        harness: str | None = None,
     ) -> Text:
         agent_type = cls._agent_type(call)
-        fields = [cls._description(call)]
+        description = cls._description(call)
+        fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
         fields.extend(
@@ -346,6 +354,7 @@ class AgentCard:
         depth: int = 1,
         current_step: str | None = None,
         switched_from: str | None = None,
+        harness: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
@@ -360,6 +369,7 @@ class AgentCard:
                     turns_used=turns,
                     depth=depth,
                     switched_from=switched_from,
+                    harness=harness,
                 ),
                 body,
             ),
@@ -608,6 +618,8 @@ class AgentCard:
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
             lead[-1] += f" {handle}"
+        if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
+            lead[-1] += f" ({harness})"
         lead.append(receipt_status)
         details = [f"{turns} turns"]
         if elapsed is not None and elapsed > 0:
@@ -674,18 +686,20 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
-    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None]:
+    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None, str | None]:
+        """Return the live call, external step, provider switch note, and harness badge."""
         if self._child_session_path:
             lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
             if lifecycle is not None:
                 identity = resolve_recorded_child_model(lifecycle)
                 model = identity.model or "default"
                 call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
-                return call, lifecycle["current_step"] if identity.harness is not None else None, _switched_from(lifecycle)
-        return self.call, None, None
+                step = lifecycle["current_step"] if identity.harness is not None else None
+                return call, step, _switched_from(lifecycle), identity.harness
+        return self.call, None, None, None
 
     def _progress(self) -> Panel | None:
-        call, step, switched_from = self._live_presentation()
+        call, step, switched_from, harness = self._live_presentation()
         content = ""
         if step is None:
             live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
@@ -698,6 +712,7 @@ class AgentCard:
             depth=self._depth,
             current_step=step,
             switched_from=switched_from,
+            harness=harness,
         )
 
     def current(self) -> RenderableType | None:
@@ -924,7 +939,7 @@ class AgentCard:
         live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        call, step, switched_from = self._live_presentation()
+        call, step, switched_from, harness = self._live_presentation()
         return self._expanded_panel(
             self._header(
                 call,
@@ -932,6 +947,7 @@ class AgentCard:
                 turns_used=self._turns,
                 depth=self._depth,
                 switched_from=switched_from,
+                harness=harness,
             ),
             tail,
             current_step=step,
