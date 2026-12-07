@@ -1,4 +1,4 @@
-"""Refresh checked-in CI weights from a full-suite protocol timing TSV."""
+"""Refresh checked-in CI weights from full-suite protocol timing TSVs (one per run, averaged per nodeid)."""
 
 import argparse
 import csv
@@ -12,15 +12,22 @@ from statistics import mean
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "timings", type=Path, help="TSV with one row per nodeid and protocol_s (including setup/teardown)"
+        "timings",
+        type=Path,
+        nargs="+",
+        help="TSV per run with one row per nodeid and protocol_s (including setup/teardown)",
     )
     args = parser.parse_args()
     csv.field_size_limit(sys.maxsize)
-    with args.timings.open(encoding="utf-8", newline="") as source:
-        rows = list(csv.DictReader(source, delimiter="\t"))
-    timings = {row["nodeid"]: float(row["protocol_s"]) for row in rows}
-    if len(timings) != len(rows):
-        parser.error("timing TSV contains duplicate nodeids")
+    runs: dict[str, list[float]] = defaultdict(list)
+    for path in args.timings:
+        with path.open(encoding="utf-8", newline="") as source:
+            rows = list(csv.DictReader(source, delimiter="\t"))
+        if len({row["nodeid"] for row in rows}) != len(rows):
+            parser.error(f"{path} contains duplicate nodeids")
+        for row in rows:
+            runs[row["nodeid"]].append(float(row["protocol_s"]))
+    timings = {nodeid: mean(seconds) for nodeid, seconds in runs.items()}
     files: dict[str, float] = defaultdict(float)
     for nodeid, seconds in timings.items():
         files[nodeid.split("::")[0]] += seconds
