@@ -2425,6 +2425,10 @@ accept these models, including as preset or inherited defaults. The external
 child does not accept zeta tools, MCP servers, or explicit finish. The external process
 runs with the local user's authority; ACP does not sandbox it. Recoverable sessions reapply and verify the recorded model before work. ACP permission requests use the durable
 delegated approval flow described below.
+While a prompt runs, the external child's reply text reaches its child scope as
+`assistant_delta` events as the vendor sends it, then one `assistant_message`
+with the whole reply when the prompt ends, the same events a native child sends.
+The stored transcript and `final_result` keep the reply once.
 
 When a served session reaches the configured provider-turn limit, the
 terminal error event is:

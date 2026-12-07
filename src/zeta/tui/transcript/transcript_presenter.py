@@ -18,6 +18,7 @@ from ...agent.child_stream import (
 )
 from ...protocol.types import StreamEvent, StreamEventType
 from .. import theme
+from ..cards.agent import is_background_agent_start
 from ..cards.agent_message import AgentIdentityIndex
 from ..cards.agent_sync import refresh_agent_cards
 from ..cards.base import compact_tool_card
@@ -489,9 +490,7 @@ class TranscriptPresenter:
             if event.tool_result is not None
             else None
         )
-        is_background_start = (
-            structured is not None and structured.get("status") == "running"
-        )
+        is_background_start = is_background_agent_start(event)
         if event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
             if lifecycle_key is not None:

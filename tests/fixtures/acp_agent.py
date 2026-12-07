@@ -233,6 +233,16 @@ def run():
         while receive() is not None:
             pass
         return
+    if SCENARIO == "text-stream":
+        wait_release("release-text")
+        update(text="live ")
+        update(text="part")
+        wait_release("release-step")
+        update(text=" done")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
     if SCENARIO.startswith("controls-"):
         scenario = SCENARIO.removeprefix("controls-")
         options = [{"kind": kind, "optionId": oid, "name": name} for kind, oid, name in [
