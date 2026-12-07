@@ -237,7 +237,10 @@ async def test_background_terminal_card_reaches_each_stream_once(
         notification_id = held_ids[0]
         while _terminal([await _event(controller, "tool_end")], notification_id) == 0:
             pass
-        early_frames = await window.live(early)
+        # early's copy can follow the controller's: it queues behind the parent's pending
+        # publish-first assistant_message until that row installs, so wait on early's stream
+        early_frames = [await early.event("tool_end", {"data.notification_id": notification_id})]
+        early_frames += await window.live(early)
         late_frames = await window.live(late)
         late_count = sum(row["id"] == notification_id for row in history) + _terminal(
             late_frames, notification_id
