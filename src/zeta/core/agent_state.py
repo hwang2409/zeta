@@ -513,7 +513,7 @@ class AgentStateMixin:
         """Reserve the next child-agent directory number; the next state write persists it."""
 
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             candidate = self._agent_counter + 1
             with child_directory(self.directory_fd, "agents", create=True) as agents_fd:
                 # The directory is the reservation, so the counter need not be durable yet.
@@ -557,7 +557,7 @@ class AgentStateMixin:
             validate_child_resume(resume)
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             marker = {
                 "tool_call": tool_call.to_dict(),
                 "child_session_path": child_session_path,
@@ -596,7 +596,7 @@ class AgentStateMixin:
 
     def checkpoint_external_child(self, run_id: str, checkpoint: dict[str, Any]) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(run_id)
             if marker is None or "harness" not in marker.get("resume", {}):
                 raise ValueError("external child is no longer registered")
@@ -613,7 +613,7 @@ class AgentStateMixin:
 
     def select_child_accounts(self, marker_key: str, pins: dict[str, str]) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is None:
                 raise KeyError(marker_key)
@@ -632,7 +632,7 @@ class AgentStateMixin:
     ) -> None:
         """Move a recoverable marker to its provider-switch target; the one post-spawn model change."""
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is None:
                 raise KeyError(marker_key)
@@ -664,14 +664,14 @@ class AgentStateMixin:
 
     def persist_agent_child_turns(self, marker_key: str, turns: int) -> None:
         with self._append_lock():
-            self._load_session_state()
+            self._load_session_state_file()
             marker = self._child_markers.get(marker_key)
             if marker is not None and "resume" in marker and turns > marker["turns_used"]:
                 self._child_markers.put(marker_key, {**marker, "turns_used": turns})
                 self._write_session_state(self.bash_cwd, self._todo_items)
 
     def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
-        self._load_session_state()
+        self._load_session_state_file()
         if not self._child_markers.delete(marker_key):
             return False
         self._write_session_state(self.bash_cwd, self._todo_items)
@@ -696,7 +696,7 @@ class AgentStateMixin:
             raise ValueError("parent tool call id must be nonempty")
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             self._agent_parent = {"tool_call_id": parent_tool_call_id}
             self._agent_parent.update(_agent_type_metadata(agent_type))
             self._agent_canceled = None
@@ -707,7 +707,7 @@ class AgentStateMixin:
 
         with self._append_lock():
             self._load()
-            self._load_session_state()
+            self._load_session_state_file()
             if self._agent_parent is None:
                 return
             if "agent_type" in self._agent_parent:
