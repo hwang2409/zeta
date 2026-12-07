@@ -1,12 +1,17 @@
 import asyncio
+import fcntl
 import json
+import os
 import shlex
+import threading
+import time
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
+from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
@@ -67,6 +72,52 @@ async def test_relative_file_tools_follow_bash_cd(
         assert payload["tool_result"]["structured_content"]["path"] == str(sub_file)
     finally:
         await registry.close()
+
+
+@pytest.mark.asyncio
+async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
+    tmp_path: Path,
+) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+    # another holder of the session lock (a writer thread or another process)
+    lock_fd = os.open(store.session_dir / ".lock", os.O_RDWR)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    release = threading.Timer(1.0, fcntl.flock, (lock_fd, fcntl.LOCK_UN))
+    gaps: list[float] = []
+
+    async def tick() -> None:
+        while True:
+            before = time.monotonic()
+            await asyncio.sleep(0.01)
+            gaps.append(time.monotonic() - before)
+
+    ticker = asyncio.create_task(tick())
+    try:
+        started = time.monotonic()
+        release.start()
+        result = await await_or_fail(
+            registry.execute(ToolCall("cd", "bash", {"command": "cd sub"})),
+            what="bash cd",
+        )
+        assert time.monotonic() - started >= 0.9, "bash never waited for the held lock"
+        assert max(gaps) < 0.5, f"the loop stalled {max(gaps):.3f} s on the session lock"
+        assert result["structuredContent"]["cwd_after"] == str(sub)
+        assert registry.bash_cwd == str(sub)
+        fresh = ConversationStore(tmp_path / "sessions", session_id=store.session_id)
+        try:
+            assert fresh.bash_cwd == str(sub)
+        finally:
+            fresh.close()
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+        release.join(5)
+        os.close(lock_fd)
+        await registry.close()
+        store.close()
 
 
 @pytest.mark.asyncio
