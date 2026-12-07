@@ -994,6 +994,7 @@ class AsyncDurableWritesMixin:
         # The resident may have written session state, or published live lifecycle progress, since the writer read them.
         with writer._append_lock():
             writer._load_session_state_with_live_lifecycle()
+            cursor = _cursor(writer)  # the lock reloaded the log; keep the cursor of the rows below
         return CommittedDelta(
             generation_before=baseline.generation,
             generation_after=writer.conversation_generation,

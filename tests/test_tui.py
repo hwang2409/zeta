@@ -6,6 +6,7 @@ import base64
 import errno
 import fcntl
 import gc
+import io
 import json
 import multiprocessing
 import os
@@ -41,6 +42,7 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
@@ -53,6 +55,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import patch_stdout
+from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
@@ -183,6 +186,7 @@ from zeta.protocol.types import (
     ToolResult,
     ToolSchema,
     ToolUseContent,
+    flatten_tool_content,
     harness_notice,
     with_message_origin,
 )
@@ -211,6 +215,7 @@ from zeta.tui.render import (
     STREAM_EVENTS_RENDERED,
     EventRow,
     _render_tool_output,
+    _scan_tool_output,
     event_row,
     format_status,
     format_thought,
@@ -1126,6 +1131,77 @@ def test_background_agent_card_survives_parent_tool_completion() -> None:
     assert "completed" in Text.from_ansi(transcript.render(120)).plain
 
 
+@pytest.mark.parametrize(
+    ("call", "data", "expected"),
+    [
+        (
+            ToolCall("macro-1", "bash", {"command": "make"}),
+            {"macro": "build"},
+            "/build · running · log /tmp/build.log",
+        ),
+        (ToolCall("mcp-1", "mcp__jobs__submit", {}), {}, "job queued"),
+    ],
+)
+def test_non_agent_running_status_renders_result_and_closes_region(
+    call: ToolCall, data: dict[str, object], expected: str
+) -> None:
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.handle_tool_event(
+        StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call, data=data),
+        aborted=False,
+    )
+    presenter.handle_tool_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "job queued",
+                structured_content={"status": "running", "log_path": "/tmp/build.log"},
+            ),
+            data=data,
+        ),
+        aborted=False,
+    )
+
+    assert not presenter._background_tool_ids
+    assert presenter._tool_region is None
+    assert expected in "\n".join(renderable_plain(unit) for unit in output)
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "label"),
+    [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
+)
+def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
+    lifecycle: dict[str, object], label: str
+) -> None:
+    call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
+    output: list[object] = []
+    presenter = TranscriptPresenter(
+        TranscriptWidget(), _test_console(), lambda: False, output.append
+    )
+    presenter.replay_tool_result(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id,
+                "background agent started",
+                structured_content={"status": "running", "child_instance_id": "abc:3"},
+                lifecycle_projection=lifecycle,
+            ),
+        )
+    )
+
+    plain = "\n".join(renderable_plain(unit) for unit in output)
+    assert label in plain
+    assert "completed" not in plain
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "label"),
@@ -1907,6 +1983,8 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             "query": "sample",
             "prompt": "sample",
             "description": f"{name} sample",
+            # agent_status without a handle is the list view, which names no child.
+            **({"handle": "sample"} if name == "agent_status" else {}),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -2203,7 +2281,7 @@ def test_scrollback_stream_events_render() -> None:
         ),
         StreamEventType.CHILD_MESSAGE_DELIVERED: StreamEvent(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
-            data={"child_label": "root:1", "preview": "check the retry"},
+            data={"agent_instance_id": "root:1", "child_label": "root:1", "preview": "check the retry"},
         ),
         StreamEventType.ACCOUNT_LIMIT: StreamEvent(
             StreamEventType.ACCOUNT_LIMIT,
@@ -4308,7 +4386,9 @@ def test_render_event_shows_tool_result_truncation_metadata() -> None:
     )
 
     assert rendered is not None
-    assert "[truncated; full_size=8 bytes]" in renderable_plain(rendered)
+    plain = renderable_plain(rendered)
+    assert "[truncated: 4 of 8 bytes]" in plain
+    assert "[truncated; full_size" not in plain
 
 
 def test_render_event_shows_non_text_tool_block_placeholders() -> None:
@@ -4344,7 +4424,7 @@ def test_render_event_shows_non_text_tool_block_placeholders() -> None:
 
 def test_image_placeholders_use_dim_style() -> None:
     rendered = _render_tool_output(
-        "[image block] media_type=image/png bytes=70\nanswer"
+        _scan_tool_output("[image block] media_type=image/png bytes=70\nanswer")
     )
 
     assert any(span.start == 0 and span.style == DIM for span in rendered.spans)
@@ -4448,14 +4528,15 @@ def test_tool_card_renders_nested_arguments_without_json_escapes() -> None:
     assert r"\n" not in plain
 
 
-def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
+def test_tool_card_omits_empty_output_sections() -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-1", "bash", {"cmd": "true"}),
             tool_result=ToolResult(
                 "bash-1",
-                "exit_code: 0\nstdout:\nstderr:\n",
+                "stdout:\nstderr:\n",
+                structured_content={"exit_code": 0},
             ),
         )
     )
@@ -4465,19 +4546,19 @@ def test_tool_card_omits_empty_output_sections_and_exit_codes() -> None:
     assert "true" in plain
     assert "stdout:" not in plain
     assert "stderr:" not in plain
-    assert "exit_code:" not in plain
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_never_displays_exit_codes(exit_code: int) -> None:
+def test_bash_card_states_exit_code_once(exit_code: int) -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-2", "bash", {"command": "false"}),
             tool_result=ToolResult(
                 "bash-2",
-                f"exit_code: {exit_code}\nstdout:\nstderr:\nfailed",
+                "stdout:\nexit_code: 3\nstderr:\nfailed",
                 is_error=exit_code != 0,
+                structured_content={"exit_code": exit_code},
             ),
         )
     )
@@ -4485,7 +4566,25 @@ def test_tool_card_never_displays_exit_codes(exit_code: int) -> None:
     assert rendered is not None
     plain = renderable_plain(rendered)
     assert "failed" in plain
-    assert "exit_code:" not in plain
+    assert f"· exit {exit_code}" in plain
+    # Output lines that look like a receipt field are the command's own output.
+    assert "stdout:\nexit_code: 3" in plain
+
+
+def test_generic_tool_card_keeps_exit_code_lines() -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("task-1", "task_output", {"task_id": "t1"}),
+            tool_result=ToolResult(
+                "task-1",
+                "task_id: t1\ncursor: 5\nrunning: False\nexit_code: 3\nhello\n",
+            ),
+        )
+    )
+
+    assert rendered is not None
+    assert "running: False\nexit_code: 3\nhello" in renderable_plain(rendered)
 
 
 def _bash_card(exit_code: int) -> Panel:
@@ -4703,6 +4802,84 @@ def test_no_tui_card_uses_a_red_border() -> None:
         assert card.border_style == theme.CARD_BORDER
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "structured", "present", "absent"),
+    [
+        # 40 lines fit the bounded scan: the count is exact.
+        ("fetch", "\n".join(f"line{i}" for i in range(40)), None, ["… +25 lines"], ["… more lines"]),
+        # 500 lines exceed the scan: the total is unknown, never the scan size.
+        ("fetch", "\n".join(f"line{i}" for i in range(500)), None, ["… more lines"], ["… +45 lines"]),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["stdout:\no0", "… more lines", "stderr:\nBOOM"],
+            ["… +44 lines"],
+        ),
+        (
+            "bash",
+            "stdout:\n" + "\n".join(f"o{i}" for i in range(20)) + "\nstderr:\nBOOM\n",
+            {"exit_code": 1},
+            ["… +5 lines", "stderr:\nBOOM"],
+            [],
+        ),
+        # Repeated label lines (for example a cat of bash spill files) stay in the last section.
+        ("bash", "a\nstderr:\nb\n" * 20000, {"exit_code": 0}, ["a\n\nstderr:\nb"], []),
+    ],
+    ids=["generic-40", "generic-500", "bash-100-stderr", "bash-20-stderr", "bash-repeated-labels"],
+)
+def test_tool_card_counts_omitted_lines_from_the_whole_output(
+    name: str,
+    content: str,
+    structured: dict[str, object] | None,
+    present: list[str],
+    absent: list[str],
+) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("count-1", name, {"command": "run"}),
+            tool_result=ToolResult("count-1", content, structured_content=structured),
+        )
+    )
+
+    plain = renderable_plain(rendered)
+    for value in present:
+        assert value in plain
+    for value in absent:
+        assert value not in plain
+    assert plain.count("\n") < 80, "a tool card stays bounded"
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("fetch", "\n".join(f"line{i}" for i in range(30))),
+        # A cut stdout before a short stderr: the flattened note stays visible at the end.
+        ("bash", "stdout:\n" + "\n".join(f"o{i}" for i in range(100)) + "\nstderr:\nBOOM"),
+    ],
+    ids=["generic", "bash-cut-stdout"],
+)
+def test_tool_card_repeats_cut_truncation_note_once(name: str, text: str) -> None:
+    rendered = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=ToolCall("cut-1", name, {"command": "x"}),
+            tool_result=ToolResult(
+                "cut-1",
+                text,
+                content_blocks=[
+                    {"type": "text", "text": text, "truncated": True, "full_size": 9999}
+                ],
+            ),
+        )
+    )
+
+    plain = renderable_plain(rendered)
+    assert plain.count("truncated") == 1, plain[-200:]
+    assert plain.endswith("9999 bytes]")
+
+
 def test_tool_card_renders_only_nonempty_output_sections() -> None:
     rendered = render_event(
         StreamEvent(
@@ -4811,51 +4988,103 @@ def test_tool_card_keeps_trailing_text_in_active_section() -> None:
     assert "result:" not in plain
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_omits_exit_codes_in_any_section_position(
-    position: str, exit_code: int
-) -> None:
-    sections = {
-        "leading": f"exit_code: {exit_code}\nstdout:\nout",
-        "middle": f"stdout:\nout\nexit_code: {exit_code}\nstderr:\nerr",
-        "trailing": f"stdout:\nout\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
+def test_markdown_and_tool_headers_drop_non_sgr_terminal_controls() -> None:
+    evil = "hi\x1b]0;PWNED\x07 \x1b[2J\x1b]52;c;ZXZpbA==\x07 \x1b[31mred\x1b[0m end"
+    renderables = [
+        render_markdown(evil),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_START,
+                tool_call=ToolCall("evil-1", "bash", {"command": evil}),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-2", "fetch", {"url": evil}),
+                tool_result=ToolResult("evil-2", "line\n" * 5),
+            )
+        ),
+        render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("evil-3", "read", {"path": evil}),
+                tool_result=ToolResult("evil-3", "ok"),
+            )
+        ),
+    ]
+    for renderable in renderables:
+        output = io.StringIO()
+        Console(
+            file=output, force_terminal=True, color_system="truecolor", width=200
+        ).print(renderable)
+        # The full-screen transcript converts through prompt_toolkit ANSI(), which keeps SGR.
+        visible = "".join(text for _, text in to_formatted_text(ANSI(output.getvalue())))
+        assert "hi" in visible and "end" in visible
+        assert "PWNED" not in visible
+        assert "52;c" not in visible
+        assert "2J" not in visible
+
+    # The header cuts long arguments before stripping; a cut SGR sequence leaves no visible residue.
+    cut = render_event(
         StreamEvent(
-            StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-3", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-3", sections[position]),
+            StreamEventType.TOOL_EXECUTION_START,
+            tool_call=ToolCall("evil-4", "fetch", {"url": "a" * 131 + "\x1b[31m" + "b" * 50}),
         )
     )
-
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "exit_code:" not in plain
+    assert "a..." in renderable_plain(cut)
+    assert "[" not in renderable_plain(cut)
 
 
-@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_tool_card_preserves_unlabeled_output_around_exit_codes(
-    position: str, exit_code: int
-) -> None:
-    outputs = {
-        "leading": f"exit_code: {exit_code}\nbefore\nafter",
-        "middle": f"before\nexit_code: {exit_code}\nafter",
-        "trailing": f"before\nafter\nexit_code: {exit_code}",
-    }
-    rendered = render_event(
+def test_markdown_keeps_text_after_unterminated_escape_sequences() -> None:
+    # An unterminated OSC must not hide the paragraphs after it.
+    plain = renderable_plain(render_markdown("see\x1b]0;x\n\nimportant paragraph\n\nmore"))
+    assert "important paragraph" in plain and "more" in plain
+
+    # Many unterminated OSC starts strip in linear time and keep their text.
+    plain = renderable_plain(render_markdown("\x1b]x" * 5_000 + "\n\nthe end"))
+    assert "]x]x]x" in plain and "the end" in plain
+
+
+def test_tool_output_cut_inside_an_escape_shows_no_escape_tail() -> None:
+    # The 181-char line cut lands inside the color sequence.
+    lines, _ = _rendered_lines(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
-            tool_call=ToolCall("tool-4", "bash", {"command": "run"}),
-            tool_result=ToolResult("tool-4", outputs[position]),
-        )
+            tool_call=ToolCall("cut-1", "bash", {"cmd": "paint"}),
+            tool_result=ToolResult("cut-1", "x" * 175 + "\x1b[38;2;255;0;0mRED\nnext"),
+        ),
+        width=260,
     )
+    assert any("x" * 100 in line for line in lines)
+    assert not any("[38" in line for line in lines), lines
 
-    assert rendered is not None
-    plain = renderable_plain(rendered)
-    assert "before\nafter" in plain
-    assert "exit_code:" not in plain
+
+def test_long_command_header_is_capped_and_collapse_keeps_the_box() -> None:
+    original = theme.active_palette()
+    theme.set_active_palette(theme.GRUVBOX_DARK)
+    try:
+        heredoc = "cat <<'EOF' > notes.txt\n" + "".join(f"line {n}\n" for n in range(30)) + "EOF"
+        rendered = render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=ToolCall("long-1", "bash", {"cmd": heredoc}),
+                tool_result=ToolResult("long-1", "ok"),
+            )
+        )
+        compact = compact_tool_card(rendered)
+        console = _test_console(width=120)
+        expanded_lines = console.render_lines(rendered, pad=False)
+        compact_text = "\n".join(
+            "".join(segment.text for segment in line)
+            for line in console.render_lines(compact, pad=False)
+        )
+        assert len(expanded_lines) < 12
+        assert "… +29 lines" in compact_text
+        assert "line 0" in compact_text and "line 5" not in compact_text
+        assert compact.box is rendered.box is box.MINIMAL
+    finally:
+        theme.set_active_palette(original)
 
 
 def test_render_event_error_is_visible() -> None:
@@ -5803,7 +6032,7 @@ def test_agent_card_shows_durable_progress_age_and_unknown_for_old_records(tmp_p
     assert "last progress unknown" in rendered[1]
 
 
-def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
+def test_agent_running_card_counts_turns_used_like_its_receipt() -> None:
     call = ToolCall(
         "agent-running",
         "agent",
@@ -5815,9 +6044,19 @@ def test_agent_running_card_shows_step_elapsed_and_turns() -> None:
         'task research: turn 3: tool: read {"path":"README.md"}',
         elapsed_seconds=4.2,
     )
+    # The same child canceled during turn 3 has used two turns.
+    receipt = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, "canceled", is_canceled=True,
+            structured_content={"turns_used": 2, "status": "canceled", "child_session_path": ""},
+        ),
+    ))
 
     plain = renderable_plain(rendered)
-    assert "task research · 4.2s · 3 turns" in plain
+    assert "task research · 4.2s · 2 turns" in plain
+    assert "canceled · 2 turns" in renderable_plain(receipt)
     assert "tool: read" in plain
     assert "README.md" in plain
 
@@ -6042,13 +6281,13 @@ def test_child_message_delivered_background_event_renders_parent_receipt(
             StreamEventType.CHILD_MESSAGE_DELIVERED,
             data={
                 "agent_instance_id": "root:1",
-                "child_label": "worker",
+                "child_label": "root:1",
                 "preview": "check the retry",
             },
         )
     )
 
-    assert "delivered to worker: check the retry" in output.getvalue()
+    assert "delivered to child :1: check the retry" in output.getvalue()
 
 
 def test_nested_stalled_idle_background_event_renders_last_message(
@@ -6231,6 +6470,28 @@ def test_typed_agent_cards_and_receipts_show_type() -> None:
     )
     assert receipt is not None
     assert "explore · task research" in receipt.plain
+
+
+@pytest.mark.parametrize(("lifecycle", "lead"), [
+    # the card reads the same stored harness field the completion notification badges
+    ({"harness": "agy", "model": "gemini-4-neon-low"}, "task research :3 (agy) · completed"),
+    ({"model": "gpt-5"}, "task research :3 · completed"),
+    ({"harness": "other"}, "task research :3 · completed"),
+])
+def test_agent_card_receipt_shows_external_harness_badge(lifecycle, lead) -> None:
+    call = ToolCall("agy-agent", "agent", {"prompt": "inspect", "description": "task research"})
+    receipt = AgentCard.render_receipt(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "done", structured_content={"turns_used": 1, "child_instance_id": "root:3"},
+            ),
+        ),
+        lifecycle=lifecycle,
+    )
+    assert receipt is not None
+    assert renderable_plain(receipt).startswith(lead), renderable_plain(receipt)
 
 
 def test_nested_agent_card_shows_depth_and_reaches_grandchild_tail(
@@ -6582,8 +6843,8 @@ def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
     units = presenter._tool_region_units
     assert units[(None, "agent-1")].card._child_session_path == "/tmp/child-1"
     assert units[(None, "agent-2")].card._child_session_path == "/tmp/child-2"
-    assert "step-1" in "\n".join(units[(None, "agent-1")].output)
-    assert "step-2" in "\n".join(units[(None, "agent-2")].output)
+    assert "step-1" in units[(None, "agent-1")].output
+    assert "step-2" in units[(None, "agent-2")].output
 
     for index, call in enumerate(calls, start=1):
         presenter.handle_tool_event(
@@ -6627,7 +6888,7 @@ def test_running_agent_card_can_expand_and_read_live_tail(tmp_path: Path) -> Non
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "live tail" in rendered
-    assert "1 turns" in rendered
+    assert "0 turns" in rendered
 
 
 def test_background_agent_card_stores_path_at_start_and_expands(
@@ -6790,7 +7051,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     )
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "completed · 1 turns · 0.1s" in Text.from_ansi(transcript.render(120)).plain
+    assert "completed · 1 turn · 0.1s" in Text.from_ansi(transcript.render(120)).plain
     assert transcript.toggle_latest_agent()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
@@ -7361,6 +7622,123 @@ def test_receipt_mode_forces_errors_and_non_text_results_into_cards() -> None:
     assert "[image block]" in renderable_plain(render_event(mixed))
 
 
+def _completed_tool(
+    name: str,
+    arguments: dict[str, object],
+    content: str,
+    *,
+    blocks: list[dict[str, object]] | None = None,
+    structured: dict[str, object] | None = None,
+    is_error: bool = False,
+    is_canceled: bool = False,
+) -> StreamEvent:
+    call = ToolCall(f"{name}-1", name, arguments)
+    return StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id,
+            content,
+            is_error=is_error,
+            content_blocks=blocks,
+            structured_content=structured,
+            is_canceled=is_canceled,
+        ),
+    )
+
+
+def _screen_lines(renderable: object) -> list[str]:
+    console = Console(width=100, record=True, color_system=None, file=StringIO())
+    console.print(renderable)
+    return [line.strip(" │╭╮╰╯─") for line in console.export_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("payload", "blocks", "expected"),
+    [
+        # one long JSON answer line used to force the generic card
+        (
+            {"backend": "codex", "answer": "word " * 80, "sources": [{"url": "https://x"}]},
+            None,
+            '⏺ websearch "q" · codex · 1 results',
+        ),
+        # a truncated payload is not valid JSON and used to fall into the grep receipt
+        (
+            {"backend": "duckduckgo", "results": [{"title": "t", "url": "u"}] * 30},
+            "truncated",
+            '⏺ websearch "q" · duckduckgo · 30 results',
+        ),
+    ],
+)
+def test_websearch_receipt_uses_structured_content(payload, blocks, expected) -> None:
+    text = json.dumps(payload, indent=2)
+    if blocks == "truncated":
+        blocks = [{"type": "text", "text": text[:400], "truncated": True, "full_size": len(text)}]
+        text = flatten_tool_content(blocks)
+    event = _completed_tool("websearch", {"query": "q"}, text, blocks=blocks, structured=payload)
+
+    rendered = render_event(event)
+
+    assert isinstance(rendered, Text)
+    assert rendered.plain == expected
+
+
+def test_read_card_header_and_truncation_footer() -> None:
+    empty = _completed_tool("read", {"path": "e.txt"}, "", structured={"path": "e.txt", "line_count": 0})
+    image_blocks = [
+        {"type": "text", "text": "filename=p.png original=10x20", "truncated": False, "full_size": 29},
+        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+    ]
+    image = _completed_tool(
+        "read",
+        {"path": "p.png"},
+        "filename=p.png original=10x20\n[image]",
+        blocks=image_blocks,
+        structured={"path": "p.png", "format": "png", "original": {"width": 10, "height": 20}},
+    )
+    truncated_blocks = [{"type": "text", "text": "l1\nl2\nl3", "truncated": True, "full_size": 99999}]
+    truncated = _completed_tool(
+        "read",
+        {"path": "t.py"},
+        flatten_tool_content(truncated_blocks),
+        blocks=truncated_blocks,
+        structured={"path": "t.py", "line_count": 3},
+    )
+
+    assert _screen_lines(render_event(empty))[1] == "read e.txt · empty"
+    assert _screen_lines(render_event(image))[1] == "read p.png · image 10x20"
+    rendered = render_event(truncated)
+    assert _screen_lines(rendered)[1:6] == [
+        "read t.py · lines 1-3", "l1", "l2", "l3", "[truncated: 8 of 99999 bytes]",
+    ]
+    _header, body = rendered.renderable.renderables
+    assert isinstance(body.renderables[0], Syntax) and body.renderables[0].code == "l1\nl2\nl3"
+
+
+def test_handoff_code_and_todo_cards_show_status() -> None:
+    handoff = _completed_tool(
+        "agent_handoff", {"reason": "r", "outputs": "o"}, "handoff refused", is_error=True
+    )
+    code = _completed_tool(
+        "code", {"script": "a\n" * 200}, "tool execution canceled", is_error=True, is_canceled=True
+    )
+    todo = _completed_tool(
+        "todo",
+        {"items": []},
+        "todo list: 5 pending",
+        structured={
+            "counts": {"pending": 5, "in_progress": 0, "completed": 0},
+            "items": [{"content": "x", "status": "pending"}] * 5,
+        },
+    )
+
+    assert _screen_lines(render_event(handoff))[1].endswith("· error")
+    code_lines = _screen_lines(render_event(code))
+    assert code_lines[1] == "code · 200 lines · canceled"
+    assert len(code_lines) < 25 and "… +185 lines" in code_lines
+    assert _screen_lines(render_event(todo))[1] == "todo · 0 active · 5 pending · 0 done"
+
+
 def test_tool_card_truncates_at_fifteen_lines() -> None:
     call = ToolCall("long-1", "bash", {"cmd": "seq 30"})
     rendered = render_event(
@@ -7378,14 +7756,37 @@ def test_tool_card_truncates_at_fifteen_lines() -> None:
     assert "… +5 lines" in plain
 
 
-def test_live_tool_preview_reuses_the_fifteen_line_limit() -> None:
-    call = ToolCall("live-1", "bash", {"cmd": "seq 20"})
-    rendered = render_tool_progress(call, "\n".join(f"line-{i}" for i in range(20)))
-    plain = renderable_plain(rendered)
+def test_live_tool_preview_shows_the_latest_raw_output() -> None:
+    call = ToolCall("live-1", "bash", {"cmd": "seq 30"})
+    transcript = TranscriptWidget()
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    transcript.start_tool(call.id, call, render_event(start), start)
+    # Pipe chunks are not line aligned: one line arrives split across two chunks.
+    for delta in ["a1\na2\n", "b1 part", "ial\n", *(f"L{i}\n" for i in range(3))]:
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=delta,
+            data={"stream": "stdout"},
+        )
+        transcript.update_tool(call.id, render_event(update), update)
+    unit = transcript._tools[(None, call.id)]
+    assert renderable_plain(unit.renderable).splitlines()[-6:] == [
+        "a1", "a2", "b1 partial", "L0", "L1", "L2",
+    ]
 
-    assert "line-14" in plain
-    assert "line-15" not in plain
-    assert "… +5 lines" in plain
+    for index in range(3, 30):
+        update = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_UPDATE,
+            tool_call=call,
+            delta=f"L{index}\n",
+            data={"stream": "stdout"},
+        )
+        transcript.update_tool(call.id, render_event(update), update)
+    plain = renderable_plain(unit.renderable)
+    assert "L29" in plain and "L15" in plain
+    assert "L14" not in plain
+    assert "… earlier lines" in plain
 
 
 def test_thought_renders_full_trace_with_header_and_duration() -> None:
@@ -9926,6 +10327,44 @@ def test_startup_replay_coalesces_tool_updates_without_reordering_boundaries(
     ]
     assert queued[1].delta == "999"
     app.loop.store.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_replay_shows_root_notices_after_replay(tmp_path: Path) -> None:
+    output = StringIO()
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), output)
+    async with owned_app(app):
+        app._begin_startup_replay()
+        for event in (
+            StreamEvent(StreamEventType.ERROR, error=ErrorInfo("auth_error", "login expired")),
+            StreamEvent(
+                StreamEventType.CHILD_MESSAGE_DELIVERED,
+                data={
+                    "agent_instance_id": "root:1",
+                    "child_label": "worker",
+                    "preview": "check the retry",
+                },
+            ),
+            StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={
+                    "kind": "child_idle",
+                    "child_instance_id": "root:2",
+                    "description": "verifier",
+                    "status": "child_idle",
+                    "text": "verifier is waiting for review",
+                },
+            ),
+        ):
+            app._handle_background_event(event)
+        assert output.getvalue() == ""
+
+        app._finish_startup_replay(completed=True)
+
+        rendered = output.getvalue()
+        assert "login expired" in rendered
+        assert "delivered to child :1: check the retry" in rendered
+        assert "verifier is waiting for review" in rendered
 
 
 @pytest.mark.asyncio

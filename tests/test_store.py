@@ -3186,12 +3186,34 @@ def _checkpoint_records_dismissal(store: ConversationStore, _: object) -> None:
 
 
 # Every session_state writer. Each row: setup on the resident (its result goes to the write),
-# the write under test on the store instance production runs it on, and the other store
-# instance that first changes a field the write does not own.
-_TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
-_CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"})
-_TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO})
-_DISMISS_ON_WRITER = ("writer", lambda s: s.dismiss_todo(), {"todo_dismissed": True})
+# the write under test on the store instance production runs it on, the other store
+# instance that first changes a field the write does not own,
+# and the lifecycle progress the resident must end with.
+_TODO_ON_RESIDENT = ("resident", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO}, _LIVE)
+_CWD_ON_WRITER = ("writer", lambda s: s.set_bash_cwd("/var/tmp"), {"bash_cwd": "/var/tmp"}, _LIVE)
+_TODO_ON_WRITER = ("writer", lambda s: s.set_todo_items(_TODO), {"todo_items": _TODO}, _LIVE)
+_DISMISS_ON_WRITER = ("writer", lambda s: s.dismiss_todo(), {"todo_dismissed": True}, _LIVE)
+_FILE_PROGRESS = {"turns_used": 9, "tool_calls": 9}
+
+
+def _lifecycle_file(**fields: object) -> Callable[[ConversationStore], None]:
+    def write(store: ConversationStore) -> None:
+        with store._append_lock():
+            store._load_session_state()
+            assert store._agent_lifecycle is not None
+            store._agent_lifecycle.update(_FILE_PROGRESS, **fields)
+            store._write_agent_lifecycle()
+
+    return write
+
+
+# A lifecycle file behind the live marker; the marker must not reopen a finished
+# lifecycle or overlay another child's lifecycle.
+_LIFECYCLE_ON_RESIDENT = ("resident", _lifecycle_file(), {}, _LIVE)
+_FINISHED_ON_RESIDENT = (
+    "resident", _lifecycle_file(state="completed", finished_at="2026-12-07T00:02:00Z"), {}, _FILE_PROGRESS,
+)
+_OTHER_HANDLE_ON_RESIDENT = ("resident", _lifecycle_file(handle="other"), {}, _FILE_PROGRESS)
 
 
 @pytest.mark.asyncio
@@ -3244,20 +3266,23 @@ _DISMISS_ON_WRITER = ("writer", lambda s: s.dismiss_todo(), {"todo_dismissed": T
         (_no_setup, _checkpoint_records_dismissal, _DISMISS_ON_WRITER),
         (_no_setup, _append_behind_the_writer, _TODO_ON_RESIDENT),
         (_no_setup, lambda store, _: store.finish_agent_lifecycle("completed", final_result="done"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _LIFECYCLE_ON_RESIDENT),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _FINISHED_ON_RESIDENT),
+        (_no_setup, lambda store, _: store._refresh_off_loop(), _OTHER_HANDLE_ON_RESIDENT),
     ],
     ids=[
         "set_bash_cwd", "set_todo_items", "dismiss_todo", "allocate_agent_index", "register_agent_child",
         "checkpoint_external_child", "select_child_accounts", "switch_child_model", "persist_agent_child_turns",
         "finish_agent_child", "mark_agent_parent", "finish_agent_parent", "mark_agent_canceled",
         "append_fork", "switch_to_branch", "append_fork_async", "append_checkpoint", "writer_prelude",
-        "finish_agent_lifecycle",
+        "finish_agent_lifecycle", "refresh", "refresh_finished_file", "refresh_other_handle",
     ],
 )
 async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
     tmp_path: Path,
     setup: Callable[[ConversationStore], object],
     own: Callable[[ConversationStore, object], object],
-    other: tuple[str, Callable[[ConversationStore], None], dict[str, object]],
+    other: tuple[str, Callable[[ConversationStore], None], dict[str, object], dict[str, object]],
 ) -> None:
     store = ConversationStore(tmp_path, cwd=tmp_path)
     store.bind_owner_thread()
@@ -3269,7 +3294,7 @@ async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
         store.update_agent_lifecycle(**_LIVE)  # a live marker ahead of agent_lifecycle.json
         await store.set_bash_cwd_async("/tmp")  # opens the durable writer
         arg = setup(store)
-        other_instance, other_write, expected = other
+        other_instance, other_write, expected, progress = other
         other_write(store if other_instance == "resident" else _on_writer(store))
         written = own(store, arg)
         if asyncio.iscoroutine(written):
@@ -3282,7 +3307,7 @@ async def test_session_state_writer_loses_no_other_field_and_no_live_lifecycle(
         )
         lifecycle = store.agent_lifecycle()
         assert lifecycle is not None
-        assert {key: lifecycle.get(key) for key in _LIVE} == _LIVE
+        assert {key: lifecycle.get(key) for key in progress} == progress
     finally:
         store.close()
 

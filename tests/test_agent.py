@@ -17241,7 +17241,7 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
             from zeta.server.event_contract import notification_payload, tool_end
 
             handle = notification.data["child_instance_id"]
-            marker = f"[truncated] Ask this agent for the full report: agent action=output handle={handle}"
+            marker = f"[truncated] Ask this agent for the full report: agent_output handle={handle}"
             assert marker in rendered, "completion card cut the report without a visible marker"
             assert "cut here" not in rendered
             summary += f"\n\n{marker}"
@@ -22450,6 +22450,25 @@ async def test_tui_child_send_keeps_target_history_across_view_switch(
     assert commands._prompt_history.snapshot(child_a.session_dir) == ("message for a",)
     assert commands._prompt_history.snapshot(child_b.session_dir) == ()
     await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_grandchild_view_send_points_to_its_parent(tmp_path: Path) -> None:
+    parent = ConversationStore(tmp_path / "parent")
+    loop = AgentLoop(FakeBackend([]), parent, skill_catalog=SkillCatalog.empty())
+    commands = _RunCommands(loop)
+    commands._agent_navigation = SimpleNamespace(
+        child_view_active=True, child_instance_id=lambda: "parent:a:1"
+    )
+    printed: list[str] = []
+    commands._print_system = printed.append
+
+    try:
+        assert commands._send_to_child("message for grandchild") is False
+        assert printed == ["messages go to direct children only; open its parent"]
+    finally:
+        await loop.close()
+        parent.close()
 
 
 @pytest.mark.asyncio

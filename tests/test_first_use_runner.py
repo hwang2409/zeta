@@ -1014,16 +1014,16 @@ def agy_history(child, *, completed=False):
 
 
 def agy_card(child, state):
-    description = child.description
-    user = ["user: Run the one-shot offline task.", "user:", f"user: {child.task}"]
+    description = f"{runner._AGY_PRESET} · {child.description}"
+    user = ["user: Run the one-shot offline task.", f"user: {child.task}"]
     if state == "running":
-        lines = [f"{description} · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",
+        lines = [f"{description} (agy) · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",
                  "turn 1: thinking", "last progress 0s ago", *user]
     elif state == "completed":
-        lines = [f"{description} :1 · completed · 1 turns · 0.2s · 1 tool calls · gemini-4-neon-high",
+        lines = [f"{description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high",
                  *user, "assistant: offline agy result"]
     else:
-        lines = [f"{description} :2 · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",
+        lines = [f"{description} :2 (agy) · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",
                  "background child canceled", *user]
     return "  ╭─╮\n" + "".join(f"  │ {line} │\n" for line in lines) + "  ╰─╯\n"
 
@@ -1291,7 +1291,7 @@ def test_agy_rejects_invalid_child_history(mutation):
 @pytest.mark.parametrize(("state", "old", "new"), [
     ("running", "gemini-4-neon-high", "gemini-4-neon-low"), ("running", " · gemini-4-neon-high", ""),
     ("running", " · running", " · not running"), ("running", "0.2s", "0.0s"),
-    ("running", "0.2s", "NaNs"), ("running", " · 0.2s", ""),
+    ("running", "0.2s", "NaNs"), ("running", " · 0.2s", ""), ("running", " (agy)", ""),
     ("running", "agy complete", "agy complete extra"), ("running", "turn 1: thinking", "starting"),
     ("running", "first-use-agy-complete-task", "wrong task"), ("running", "╰─╯", "---"),
     ("completed", " · completed", " · canceled"), ("completed", " :1", " :10"),
@@ -1626,7 +1626,7 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
     turn = Mock(wraps=_child._turn)
     history = []
 
-    async def send_prompt(_text, _on_tool):
+    async def send_prompt(_text, _on_tool, _on_text):
         child_loop = turn.call_args.args[4]
         store = child_loop.store
         history.extend(store.entry(ref).data["message"] for ref in store.branch_refs() if ref.type == "message")

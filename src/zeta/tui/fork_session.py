@@ -13,6 +13,7 @@ from rich.panel import Panel
 
 from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from ..tools._shared.shell import trusted_macro_display
+from .cards.approval_card import approval_child_identity
 from .render import render_approval_card
 
 
@@ -176,7 +177,7 @@ class ForkRuntimeMixin:
 def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Panel:
     request = item.request
     if request.child_instance_id and request.harness:
-        identity = f"{request.child_instance_id} ({request.harness})"
+        identity = approval_child_identity(request.child_instance_id, request.harness)
         label = f"{identity} · {label}" if label else identity
     return render_approval_card(
         request.tool_call.name,

@@ -25,7 +25,7 @@ from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
-from .shared import MAX_CARD_LINES, MAX_TOOL_SCAN_BYTES, scan_tool_output
+from .shared import MAX_CARD_LINES, MAX_RESULT, MAX_TOOL_SCAN_BYTES, scan_tool_output
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +279,7 @@ def _render_ask_parent(
         or any(not isinstance(option, str) for option in options)
     ):
         return None
+    noun = "note" if call.arguments.get("kind") == "note" else "question"
     result = event.tool_result
     if running or result is None:
         state, receipt = "pending", None
@@ -293,9 +294,11 @@ def _render_ask_parent(
         receipt = (
             f"question {question_id}"
             if isinstance(question_id, str)
-            else "question sent"
+            else f"{noun} sent"
         )
-    header = Text("ask → parent", style=theme.AGENT_MAIN)
+    header = Text(
+        "note → parent" if noun == "note" else "ask → parent", style=theme.AGENT_MAIN
+    )
     header.append(f" · {state}", style=_state_style(state))
     return render_agent_message(
         header,
@@ -338,6 +341,12 @@ def _agent_status_row(
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:
         row = f"{row} — {reason}"
+    final_result = child.get("final_result")
+    if isinstance(final_result, str) and final_result.strip() and final_result != reason:
+        line = final_result.strip().split("\n", 1)[0]
+        if len(line) > MAX_RESULT:
+            line = line[: MAX_RESULT - 3] + "..."
+        row += f"\n  result: {line}"
     account = project_account_status(child.get("account_status"))
     if account is not None and account["held"]:
         row += "\n  " + account_status_text(account)
@@ -349,16 +358,15 @@ def _render_agent_status(
     running: bool,
     identities: AgentIdentityIndex,
 ) -> Panel | None:
-    call = event.tool_call
     result = event.tool_result
     structured = result.structured_content if result is not None else None
     children = structured.get("children") if isinstance(structured, dict) else None
-    if call is not None and call.arguments and not isinstance(children, list):
-        return None
     if running or not isinstance(children, list):
         state = "error" if result is not None and result.is_error else "running"
+        handle = _control_handle(event)
+        target = f" · {identities.resolve(handle).label}" if handle is not None else ""
         return render_agent_message(
-            Text(f"agent_status · {state}", style=_state_style(state)),
+            Text(f"agent_status{target} · {state}", style=_state_style(state)),
             result=result.content if result is not None and result.is_error else None,
             state=state,
         )
@@ -414,7 +422,8 @@ def _render_agent_output(
         "output", "←", identity, state="error" if result.is_error else None
     )
     if type(offset) is int and type(total) is int:
-        end = min(total, offset + len(result.content))
+        next_offset = structured.get("next_offset")
+        end = next_offset if type(next_offset) is int else total
         page = f"page {offset + 1}-{end} of {total}" if end > offset else f"page {offset} of {total}"
         header.append(f" · {page}", style=theme.NOTICE)
     return render_agent_message(
@@ -727,5 +736,5 @@ def _message_body(body: str) -> Text:
         total_lines = body.count("\n") + (0 if body.endswith("\n") else 1)
         scan = scan._replace(total_lines=total_lines)
     if scan.truncated or scan.total_lines is None or scan.total_lines > MAX_CARD_LINES:
-        return render_tool_output(body, scan=scan)
+        return render_tool_output(scan)
     return safe_text(body, style=theme.BODY, wrap=True)

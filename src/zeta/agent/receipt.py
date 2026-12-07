@@ -641,7 +641,7 @@ def build_agent_receipt(
 
 
 def agent_output_pointer(handle: str) -> str:
-    return f"agent action=output handle={handle}"
+    return f"agent_output handle={handle}"
 
 
 def finish_report_truncation_note(handle: str) -> str:

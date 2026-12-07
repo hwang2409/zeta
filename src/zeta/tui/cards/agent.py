@@ -29,7 +29,13 @@ from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
 from ...core.child_lifecycle import resolve_recorded_child_model
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows, progress_age
-from ...protocol.types import MessageOrigin, StreamEvent, StreamEventType, ToolCall
+from ...protocol.types import (
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    bounded_child_harness,
+)
 from ...tools.agent import send_to_run
 from .. import theme
 from .agent_sync import (
@@ -135,6 +141,10 @@ def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
     return [_TailLine(f"… +{omitted} lines"), *retained]
 
 
+def _count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _truncate(value: str, limit: int) -> str:
     if len(value) <= limit:
         return value
@@ -173,6 +183,27 @@ def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
     if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
         return f"switched from {strip_terminal_controls(source)}"
     return None
+
+
+def _receipt_status(
+    structured_status: object,
+    lifecycle: dict[str, Any] | None,
+    *,
+    error: bool,
+    canceled: bool,
+) -> str:
+    if structured_status == "running":
+        lifecycle_state = lifecycle.get("state") if lifecycle else None
+        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running"
+    return terminal_state(
+        error=error,
+        canceled=canceled,
+        status=(
+            structured_status
+            if structured_status in {"completed", "error", "canceled"}
+            else None
+        ),
+    )
 
 
 def _project_tool_result(
@@ -250,7 +281,7 @@ class AgentCard:
 
     @classmethod
     def _agent_type(cls, call: ToolCall) -> str:
-        value = call.arguments.get("agent_type")
+        value = call.arguments.get("agent_type") or call.arguments.get("preset")
         return value if isinstance(value, str) and value else ""
 
     @classmethod
@@ -267,11 +298,12 @@ class AgentCard:
 
     @classmethod
     def _turns_from_content(cls, content: str) -> int:
+        # Progress lines name the turn in progress; the turns used are the ones before it.
         turns = [
             int(match.group(1))
             for match in re.finditer(r"\bturn\s+(\d+)\b", content, re.IGNORECASE)
         ]
-        return max(turns, default=0)
+        return max(max(turns, default=1) - 1, 0)
 
     @classmethod
     def _step(cls, content: str) -> str:
@@ -293,13 +325,15 @@ class AgentCard:
         turns_used: int,
         depth: int = 1,
         switched_from: str | None = None,
+        harness: str | None = None,
     ) -> Text:
         agent_type = cls._agent_type(call)
-        fields = [cls._description(call)]
+        description = cls._description(call)
+        fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
         fields.extend(
-            (f"{elapsed_seconds:.1f}s", f"{turns_used} turns", f"depth {depth}")
+            (f"{elapsed_seconds:.1f}s", _count(turns_used, "turn"), f"depth {depth}")
         )
         model = cls._model(call)
         if model:
@@ -325,6 +359,7 @@ class AgentCard:
         depth: int = 1,
         current_step: str | None = None,
         switched_from: str | None = None,
+        harness: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
@@ -339,6 +374,7 @@ class AgentCard:
                     turns_used=turns,
                     depth=depth,
                     switched_from=switched_from,
+                    harness=harness,
                 ),
                 body,
             ),
@@ -395,7 +431,8 @@ class AgentCard:
                 ):
                     lines.extend(
                         _TailLine(f"{role}: {text_line}")
-                        for text_line in block["text"].splitlines() or [""]
+                        for text_line in block["text"].splitlines()
+                        if text_line.strip()
                     )
                 elif block_type == "tool_use" and isinstance(
                     block.get("tool_call"), dict
@@ -432,7 +469,7 @@ class AgentCard:
                     nested_tail = cls._tail_lines(
                         tree,
                         nested_path,
-                        max(1, limit - len(lines)),
+                        limit,
                         seen,
                         identities,
                     )
@@ -557,14 +594,11 @@ class AgentCard:
             ):
                 display_depth = value
         turns = turns or 0
-        receipt_status = terminal_state(
+        receipt_status = _receipt_status(
+            structured_status,
+            lifecycle,
             error=result.is_error,
             canceled=result.is_canceled,
-            status=(
-                structured_status
-                if structured_status in {"completed", "error", "canceled"}
-                else None
-            ),
         )
         canonical_receipt = has_agent_receipt_suffix(result.content)
         receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
@@ -581,23 +615,25 @@ class AgentCard:
                 if tool_calls_text.removesuffix(" tool calls").isdigit()
                 else None
             )
-        agent_type = cls._agent_type(call)
+        agent_type = cls._agent_type(call) or structured.get("agent_type")
         description = Text(str(structured.get("description", cls._description(call))))
         description.truncate(MAX_RECEIPT_DESCRIPTION, overflow="ellipsis")
         lead = [description.plain]
-        if agent_type:
+        if isinstance(agent_type, str) and agent_type:
             lead.insert(0, agent_type)
         handle = cls._short_handle(structured.get("child_instance_id"))
         if handle:
             lead[-1] += f" {handle}"
+        if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
+            lead[-1] += f" ({harness})"
         lead.append(receipt_status)
-        details = [f"{turns} turns"]
+        details = [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
             details.append(f"{elapsed:.1f}s")
         if display_depth > 1:
             details.append(f"depth {display_depth}")
         if tool_calls is not None:
-            details.append(f"{tool_calls} tool calls")
+            details.append(_count(tool_calls, "tool call"))
         model = structured.get("model", cls._model(call))
         if isinstance(model, str) and model:
             details.append(model)
@@ -656,18 +692,20 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
-    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None]:
+    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None, str | None]:
+        """Return the live call, external step, provider switch note, and harness badge."""
         if self._child_session_path:
             lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
             if lifecycle is not None:
                 identity = resolve_recorded_child_model(lifecycle)
                 model = identity.model or "default"
                 call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
-                return call, lifecycle["current_step"] if identity.harness is not None else None, _switched_from(lifecycle)
-        return self.call, None, None
+                step = lifecycle["current_step"] if identity.harness is not None else None
+                return call, step, _switched_from(lifecycle), identity.harness
+        return self.call, None, None, None
 
     def _progress(self) -> Panel | None:
-        call, step, switched_from = self._live_presentation()
+        call, step, switched_from, harness = self._live_presentation()
         content = ""
         if step is None:
             live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
@@ -680,6 +718,7 @@ class AgentCard:
             depth=self._depth,
             current_step=step,
             switched_from=switched_from,
+            harness=harness,
         )
 
     def current(self) -> RenderableType | None:
@@ -906,7 +945,7 @@ class AgentCard:
         live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        call, step, switched_from = self._live_presentation()
+        call, step, switched_from, harness = self._live_presentation()
         return self._expanded_panel(
             self._header(
                 call,
@@ -914,6 +953,7 @@ class AgentCard:
                 turns_used=self._turns,
                 depth=self._depth,
                 switched_from=switched_from,
+                harness=harness,
             ),
             tail,
             current_step=step,
@@ -931,6 +971,19 @@ class AgentCard:
         if self._finished:
             return self.terminal_render()
         return self._expanded_render() if self._expanded else self._progress()
+
+
+def is_background_agent_start(event: StreamEvent) -> bool:
+    """Return whether a tool result is the agent tool's background start."""
+
+    call = event.tool_call
+    result = event.tool_result
+    return (
+        call is not None
+        and call.name.casefold() == AGENT_TOOL_NAME
+        and result is not None
+        and (result.structured_content or {}).get("status") == "running"
+    )
 
 
 def render_agent_progress(
@@ -1016,7 +1069,9 @@ class AgentRunCommandMixin:
         )
         if not eligible:
             self._print_system(
-                "agent does not accept messages; press h to return to main"
+                "messages go to direct children only; open its parent"
+                if target is None
+                else "agent does not accept messages; press h to return to main"
             )
             return False
         sends = getattr(self, "_child_send_tasks", None)
@@ -1109,7 +1164,7 @@ class AgentRunCommandMixin:
             return "no live runs"
         return "\n".join(
             f"{row['run_id']}  {row['description']}  "
-            f"[{row['agent_type']}]  ({row['turns_used']} turns)"
+            f"[{row['agent_type']}]  ({_count(row['turns_used'], 'turn')})"
             for row in runs
         )
 
