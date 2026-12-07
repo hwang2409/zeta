@@ -571,7 +571,8 @@ def own_result(runs: list[dict], landed_age: float) -> str:
 
 
 def seconds_since(stamp: str) -> float:
-    return time.time() - datetime.datetime.fromisoformat(stamp).timestamp()
+    # fromisoformat parses "Z" only on py3.11+; the gate may run under /usr/bin/python3 (3.9)
+    return time.time() - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
 
 
 def workflow_of(check: str) -> str:

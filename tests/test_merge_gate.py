@@ -1310,6 +1310,9 @@ MAC_ONLY = runs_reply((MAC, "completed", "success"))
      [*STARTUP, listed("CI", 601, "completed", "failure", event="workflow_dispatch")], [GREEN, GREEN], 6, None),
     ("re-queued attempt with no jobs under 20 min since its start waits", MAC_ONLY,
      [listed("CI", 601, "queued", None, 60, created_age=105 * 60), STARTUP[1]], [GREEN, GREEN], 5, None),
+    ("own red with no own run left is never replaced by a later green", runs_reply(
+        ("ruff", "completed", "failure"), (MAC, "completed", "success"), (PY312, "completed", "success")),
+     [*STARTUP, listed("CI", 603, "queued", None, LONG)], [GREEN, GREEN], 6, None),
 ])
 def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate: Harness, case: str, own_checks: dict, own_runs: list, later: list, code: int, covered_by: int | None,
@@ -1321,6 +1324,7 @@ def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": own_runs}})
     gate.set("GET actions/runs/601/jobs", {"body": {"total_count": 2 if code == 6 else 0}})
     gate.set("GET actions/runs/602/jobs", {"body": {"total_count": 0}})
+    gate.set("GET actions/runs/603/jobs", {"body": {"total_count": 0}})
     put_receipt(gate, commits[0], "verifying", 21)
     got, output = gate.run("verify", commits[0], "--deadline-min", "0.02")
     receipt = gate.receipt(commits[0])
