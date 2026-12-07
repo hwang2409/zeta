@@ -47,11 +47,10 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.providers.completion import owned_completion
-from zeta.server import ZetaServer
+from zeta.server import ZetaServer, session_replay
 from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
-from zeta.server import session_replay
 from zeta.server.session_replay import DeferredFrame, rows
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -463,6 +462,9 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     ),
     EventDescriptor.CHILD_IDLE: lambda store: seed_child_idle(store,
         "child-idle", child_session_path="/tmp/child", description="child", text="idle"
+    ),
+    EventDescriptor.CHILD_HOLD: lambda store: store._append_row(
+        "notification", {**notification_payloads()["child_hold"], "child_instance_id": "child-hold"}
     ),
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
         task_id="task-1", command="true", exit_code=0

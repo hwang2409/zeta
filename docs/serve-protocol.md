@@ -3807,9 +3807,13 @@ error code and message. Provider status and origin remain internal.
   closes the connection instead (no event); the client reconnects and joins.
   Connections without `session_replay_seq` never receive the event. In every
   case the client sends a new join.
-  The server retains at most 64 records/1 MiB per scope and 256 records/4 MiB
-  globally, evicting the largest scope first; a scope holds at most two waiting
-  events (one `assistant_message`, one echo). they count in these limits until pressure eviction, then remain bounded at two without being charged. Older pages continue to use
+  The server retains at most 64 records/1 MiB of unwritten frames per stream
+  and 256 records/4 MiB globally. A stream over its own limit ends alone with
+  `evicted`; global pressure ends the largest holder first, so one slow
+  connection does not end the other streams of its session. A scope holds at
+  most two waiting events (one `assistant_message`, one echo). They count in
+  these limits as one holder per scope until pressure eviction, then remain
+  bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
 - `child_run_history`: takes `session_id` for the active top-level session and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires
