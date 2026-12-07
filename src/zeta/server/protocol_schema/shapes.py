@@ -1,7 +1,7 @@
-"""JSON Schema fragments for serve wire shapes; the protocol descriptors carry them.
+"""JSON Schema fragments for serve wire shapes.
 
-Pure data with no server imports, so ``protocol.py`` can attach each fragment
-to its descriptor at import. Schemas describe what the server sends today and
+Pure data with no server imports; ``protocol_schema.bundle()`` joins them with
+the protocol descriptors. Schemas describe what the server sends today and
 stay open (no ``additionalProperties: false``) so additive fields stay valid.
 ``$ref`` targets resolve against the bundle root, ``#/$defs/<name>``.
 """
@@ -23,7 +23,7 @@ def _nullable(schema: dict[str, object]) -> dict[str, object]:
     return {"anyOf": [schema, {"type": "null"}]}
 
 
-def _enum(*values: str) -> dict[str, object]:
+def _enum(*values: str | int) -> dict[str, object]:
     return {"enum": list(values)}
 
 
@@ -37,6 +37,10 @@ def _object(required: dict[str, object] | None = None, optional: dict[str, objec
 
 
 _CONTENT_PATH = {"path": STRING, "size": INTEGER}
+RELAY_AUTHORITY = {
+    **_enum("information", "trusted_assignment"),
+    "description": 'authority of relay messages delivered to this session; "information" by default',
+}
 
 DEFS: dict[str, dict[str, object]] = {
     "ToolCall": _object(
@@ -89,7 +93,7 @@ DEFS: dict[str, dict[str, object]] = {
             "vim_mode": BOOLEAN, "budget_pinned": BOOLEAN, "plan_mode": BOOLEAN, "name": STRING,
             "approval_mode": _nullable(STRING), "project_id": _nullable(STRING),
             "project_role": _nullable(STRING), "parent_session_id": _nullable(STRING),
-            "relay_authority": _enum("information", "trusted_assignment"),
+            "relay_authority": RELAY_AUTHORITY,
             "project_memory_offset": _nullable(INTEGER), "project_memory_length": _nullable(INTEGER),
             "project_memory_digest": _nullable(STRING), "prompt_recipe": _nullable(STRING),
             "prompt_components": OBJECT, "tool_allow": _nullable(STRINGS), "tool_deny": STRINGS,
@@ -97,7 +101,7 @@ DEFS: dict[str, dict[str, object]] = {
             "native_context_boundaries": OBJECT,
         },
         {
-            "relay_address": STRING,
+            "relay_address": {**STRING, "description": "relay address `<slug>/<project_id>/<name>`"},
             "tool_allow_layers": {"type": "array", "items": STRINGS},
             # list_sessions rows only; in_scope only with session_in_scope
             "first_message_preview": STRING, "in_use": BOOLEAN, "owner_pid": INTEGER,
@@ -112,6 +116,62 @@ DEFS: dict[str, dict[str, object]] = {
 }
 
 _DATA = {"data": OBJECT}
+
+
+def _notice(kind: str, required: dict[str, object], optional: dict[str, object] | None = None) -> dict[str, object]:
+    """One notification payload as the store validator for ``kind`` accepts it."""
+    # rows stored before origin existed omit it
+    return {"data": _object(
+        {"kind": {"const": kind}, **required},
+        {"origin": {"const": "notification"}, "harness": STRING, **(optional or {})},
+    )}
+
+
+_TEXT = {"type": "string", "minLength": 1}
+_CHILD_NOTICE = {"child_instance_id": _TEXT, "child_session_path": _TEXT, "description": _TEXT, "text": _TEXT}
+# agent_completion may omit origin and kind; serve adds the resolved model
+_AGENT_COMPLETION = {"data": _object(
+    {**_CHILD_NOTICE, "status": _enum("completed", "error", "canceled", "turn_limit")},
+    {
+        "origin": {"const": "notification"}, "kind": {"const": "agent_completion"}, "harness": STRING,
+        # a live turn_limit completion names the child's handoff file; it is never stored
+        "handoff_path": STRING,
+        "model": _nullable(STRING), "stats": OBJECT, "display_only": {"const": True},
+        "killed_task_ids": STRINGS, "killed_task_count": INTEGER, "killed_task_ids_truncated": BOOLEAN,
+        "report_status": _enum("done", "blocked", "failed"), "summary": STRING,
+        "head_sha": _nullable(STRING), "verdict": _nullable(_enum("pass", "fail", "inconclusive")),
+        "terminal_error": OBJECT,
+    },
+)}
+_RECOVERY = {**_CHILD_NOTICE, "display_only": {"const": True}, "episode": INTEGER, "logical_id": STRING}
+_QUESTION = {"child_instance_id": _TEXT, "question_id": _TEXT, "description": _TEXT, "text": _TEXT}
+NOTICES: dict[str, dict[str, object]] = {
+    "child_idle": _notice(
+        "child_idle", {**_CHILD_NOTICE, "status": {"const": "child_idle"}},
+        {"ask_parent_question_id": _TEXT, "display_only": {"const": True}},
+    ),
+    "child_recovered": _notice("child_recovered", _RECOVERY),
+    "child_suspended": _notice("child_suspended", _RECOVERY),
+    "child_hold": _notice("child_hold", {
+        **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum("rate_limit", "subscription_limit"),
+        "until": _TEXT, "provider": _TEXT, "account": _nullable(STRING), "retry_after": {"type": "number"},
+    }),
+    "task_exit_notification": _notice(
+        "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
+        {"output_tail": STRING},
+    ),
+    "project_inbox_notification": _notice("project_inbox", {
+        "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
+        "text": _TEXT,
+    }),
+    # a live health change; never stored, so it has no origin
+    "project_inbox_health": {"data": _object(
+        {"kind": {"const": "project_inbox_health"}, "state": _enum("healthy", "degraded"), "session_id": STRING},
+        {"reason": STRING},
+    )},
+    "child_question": _notice("child_question", {**_QUESTION, "status": {"const": "pending"}, "question": STRING}),
+    "child_question_withdrawn": _notice("child_question_withdrawn", {**_QUESTION, "status": {"const": "withdrawn"}}),
+}
 _CHILD_STREAM = {"agent_instance_id": STRING}  # child-run stream events name the child
 _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 
@@ -119,12 +179,13 @@ _CHILD_ROW = {"run_id": STRING, "child": OBJECT}
 _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "agent_start": (_DATA, {}),
     "turn_start": ({"data": _object(optional={"cause": _nullable({"type": "array"})})}, {}),
-    "compaction_start": (_DATA, {}),
-    "compaction_end": (_DATA, {}),
+    "compaction_start": ({"data": _object({"turn": INTEGER})}, {}),
+    "compaction_end": ({"data": _object({"turn": INTEGER, "token_count": INTEGER})}, {}),
     "message_start": (_DATA, {}),
     "assistant_delta": ({"delta": STRING, "kind": STRING}, _CHILD_STREAM),
     "assistant_message": ({"message": _ref("Message")}, _CHILD_STREAM),
-    "retry": (_DATA, {}),
+    # every retry builder sends display text; the rest depends on the retry kind
+    "retry": ({"data": _object({"text": STRING})}, {}),
     "assistant_reset": ({}, {**_DATA, **_CHILD_STREAM}),
     "approval_request": ({}, {}),
     "approval_end": (
@@ -137,20 +198,26 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"tool_call": _nullable(_ref("ToolCall")), "tool_result": _nullable(_ref("ToolResult")), "data": OBJECT},
         {},
     ),
-    "sub_agent_receipt": (_DATA, {}),
-    "child_idle": (_DATA, {}),
-    "child_recovered": (_DATA, {}),
-    "child_suspended": (_DATA, {}),
-    "child_hold": (_DATA, {}),
-    "task_exit_notification": (_DATA, {}),
-    "project_inbox_notification": (_DATA, {}),
-    "project_inbox_health": (_DATA, {}),
-    "child_question": (_DATA, {}),
-    "child_question_withdrawn": (_DATA, {}),
-    "child_message_delivered": (_DATA, {}),
-    "account_limit": (_DATA, {}),
+    # before protocol 1.2 every notification kind arrives as sub_agent_receipt
+    "sub_agent_receipt": ({"data": {"anyOf": [
+        _AGENT_COMPLETION["data"], *(notice["data"] for notice in NOTICES.values()),
+        # relay status notice (runtime/loop/relay.py)
+        _object({"kind": {"const": "harness_notice"}, "notification_id": STRING, "text": STRING}),
+        # unmapped kinds also ride this event (event_contract.notification_wire_event), so the set stays open
+        _object({"kind": STRING}),
+    ]}}, {}),
+    **{name: (notice, {}) for name, notice in NOTICES.items()},
+    "child_message_delivered": ({"data": _object({
+        "agent_instance_id": STRING, "child_session_id": STRING, "prompt_id": STRING, "child_label": STRING,
+        "preview": STRING,
+    })}, {}),
+    "account_limit": ({"data": _object({
+        "account": STRING, "resets_at": STRING, "window_minutes": INTEGER, "reset_local": STRING,
+        "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
+    })}, {}),
     "account_state_unknown": (_DATA, {}),
-    "turn_end": (_DATA, {}),
+    # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
+    "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live
     "served_turn_end": (
         {"data": _object({
@@ -186,7 +253,9 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"session_id": STRING, "stream_id": STRING, "reason": _enum("session_replaced", "evicted", "rejoined")},
         {},
     ),
-    "config_changed": (_DATA, {}),
+    "config_changed": ({"data": _object({
+        "changes": _object({"skills": OBJECT, "agents": OBJECT}), "diagnostics": STRINGS, "message": STRING,
+    })}, {}),
     "child_started": ({**_CHILD_ROW, "sequence": INTEGER}, {}),
     # sequence is null until the child_started row's sequence is known
     "child_progress": ({**_CHILD_ROW, "sequence": _nullable(INTEGER), "revision": INTEGER}, {}),
@@ -233,35 +302,51 @@ EVENT_PARAMS: dict[str, dict[str, object]] = {
     for name, (required, optional) in _EVENT_FIELDS.items()
 }
 
-# error data fields beyond ``code``, keyed by ErrorDescriptor name; every field is optional
-ERROR_DATA_FIELDS: dict[str, dict[str, object]] = {
-    "PROTOCOL_MISMATCH": {"requested": True, "supported": STRINGS},
-    "OPERATION_BUSY": {"reason": STRING, "parked": STRINGS},
-    "SESSION_CONTROLLED": {
-        "session_id": STRING, "holder": _object(optional={"client_version": STRING, "connected_for_ms": INTEGER}),
-    },
-    "CORRUPT_TRANSCRIPT": {
-        "kind": STRING, "row": INTEGER, "repairable": BOOLEAN, "session_id": STRING, "actions": {"type": "array"},
-    },
-    "TRANSCRIPT_REPAIR_REQUIRES_UPGRADE": {"home_epoch": INTEGER, "required_epoch": INTEGER},
-    "ACCOUNT_LOCK_TIMEOUT": {"retryable": BOOLEAN},
-    "PROJECT_REGISTRY_BUSY": {"retryable": BOOLEAN},
-    "STATE_READ_UNAVAILABLE": {"retryable": BOOLEAN},
-    "STALE_STATE_SNAPSHOT": {"retryable": BOOLEAN},
-    "TELEMETRY_OFF": {"retryable": BOOLEAN},
-    "SETTINGS_BUSY": {"retryable": BOOLEAN},
-    "OBSERVER_READ_ONLY": {"method": STRING},
-    "PROJECT_NOT_FOUND": {"project_id": STRING},
-    "SESSION_GRANT_NOT_FOUND": {"grant": STRING},
-    "SESSION_ID_AMBIGUOUS": {"session_id": STRING, "candidates": STRINGS},
-    "SESSION_MISMATCH": {"attached_session_id": _nullable(STRING), "session_id": STRING},
-    "SESSION_NOT_FOUND": {"session_id": STRING},
-    "SESSION_OUT_OF_SCOPE": {"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)},
-    "MCP_TOOL_REFRESH_FAILED": {"session_id": STRING, "server": STRING, "reason": STRING},
-    "CORRUPT_STATE": {"resource": STRING},
-    "TRACE_NOT_FOUND": {"id": STRING},
-    "STALE_REVISION": {"current_revision": STRING},
-    "TELEMETRY_UNAVAILABLE": {"detail": STRING},
+# error data fields beyond ``code``, keyed by ErrorDescriptor name: (always sent, sometimes sent)
+_RETRYABLE: tuple[dict[str, object], dict[str, object]] = ({}, {"retryable": BOOLEAN})
+ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "PROTOCOL_MISMATCH": ({}, {"requested": True, "supported": STRINGS}),
+    "OPERATION_BUSY": ({}, {
+        "reason": STRING, "parked": STRINGS, "session_id": STRING,
+        "owner": _object(optional={"surface": STRING, "pid": INTEGER}),
+    }),
+    "SESSION_CONTROLLED": (
+        {"session_id": STRING},
+        {"holder": _object(optional={"client_version": STRING, "connected_for_ms": INTEGER})},
+    ),
+    "CORRUPT_TRANSCRIPT": ({
+        "kind": STRING, "row": _nullable(INTEGER), "repairable": BOOLEAN, "session_id": STRING,
+        "actions": {"type": "array", "items": _object(
+            {"method": {"const": "repair_transcript"}, "session_id": STRING, "requires_confirmation": BOOLEAN},
+            {"child_run_id": STRING},
+        )},
+    }, {}),
+    "TRANSCRIPT_REPAIR_REQUIRES_UPGRADE": ({"home_epoch": INTEGER, "required_epoch": INTEGER}, {}),
+    "ACCOUNT_LOCK_TIMEOUT": _RETRYABLE,
+    "PROJECT_REGISTRY_BUSY": _RETRYABLE,
+    "STATE_READ_UNAVAILABLE": _RETRYABLE,
+    "STALE_STATE_SNAPSHOT": _RETRYABLE,
+    "TELEMETRY_OFF": _RETRYABLE,
+    "SETTINGS_BUSY": _RETRYABLE,
+    "OBSERVER_READ_ONLY": ({"method": STRING}, {"reason": {"const": "observer_read_only"}}),
+    "PROJECT_NOT_FOUND": ({"project_id": STRING}, {}),
+    "SESSION_GRANT_NOT_FOUND": ({"grant": STRING}, {}),
+    "SESSION_ID_AMBIGUOUS": ({"session_id": STRING, "candidates": STRINGS}, {}),
+    "SESSION_MISMATCH": ({}, {"attached_session_id": _nullable(STRING), "session_id": STRING}),
+    # session_id from resume and session visibility, id from the state_session selector
+    "SESSION_NOT_FOUND": ({}, {"session_id": STRING, "id": STRING}),
+    "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
+    "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
+    "CORRUPT_STATE": ({"resource": STRING}, {}),
+    "TRACE_NOT_FOUND": ({"id": STRING}, {}),
+    "STALE_REVISION": ({}, {"current_revision": STRING}),
+    "TELEMETRY_UNAVAILABLE": ({}, {"detail": STRING}),
+    # no declared data code: code and reason are both stale_<family>_revision
+    "STALE_RESOURCE_REVISION": (
+        {"code": {"type": "string", "pattern": "^stale_[a-z_]+_revision$"},
+         "reason": {"type": "string", "pattern": "^stale_[a-z_]+_revision$"}},
+        {},
+    ),
 }
 
 # protocol_version values are the bundle's protocol_versions
