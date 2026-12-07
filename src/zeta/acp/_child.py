@@ -81,8 +81,13 @@ class _ExternalChild:
         owner: ChildRunTransitionOwner, approval_policy: ChildApprovalPolicy | None,
         publish: Callable[[str, ToolCall], None],
     ) -> AsyncIterator[tuple[_ExternalTurn, dict[str, _IdleWake]]]:
-        from .client import ACPError
-        from .session import ACPSession
+        try:
+            from .client import ACPError
+            from .session import ACPSession
+        except ModuleNotFoundError as exc:
+            from .missing_dependency import missing_dependency_error
+
+            raise missing_dependency_error(exc) from exc
 
         async def checkpoint(**fields: object) -> None:
             await parent_store._commit_storage_command(_CheckpointExternalChildCommand(

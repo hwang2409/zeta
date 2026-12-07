@@ -2077,6 +2077,24 @@ async def test_a_page_whose_edge_moved_while_it_loaded_is_dropped() -> None:
         stale.cancel()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", ["newer", "older"])
+async def test_a_load_queued_behind_the_load_that_ended_its_edge_reads_nothing(
+    direction: str,
+) -> None:
+    # Quick presses: each saw an open edge, but this one's load runs after an
+    # earlier load reached the end. Its None cursor must not read the far end.
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(18 if direction == "newer" else 1))
+    await pager.load(direction)
+    ended = ["e18", "e19"] if direction == "newer" else ["e0", "e1"]
+    assert _resident(pager) == ended
+    assert not (pager.can_load_newer if direction == "newer" else pager.can_load_older)
+    assert not (await pager.load(direction)).segments, "a load past the ended edge read a page"
+    assert _resident(pager) == ended, "a load past the ended edge wrapped to the far end"
+
+
 async def _walk(
     pager: PagedTranscriptHistory, direction: str, what: str, seen: set[int]
 ) -> list[int]:

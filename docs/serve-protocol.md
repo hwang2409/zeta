@@ -2383,7 +2383,11 @@ field was introduced.
 
 `assistant_delta` carries `delta` (a bounded string) and `kind` (`assistant`,
 `thinking`, or another content type). `assistant_message` carries `message`,
-the committed message object with `role` and `content`.
+the committed message object with `role` and `content`. When the provider
+stream ended early, it also carries `data: {truncated: true,
+dropped_tool_calls?: integer}`: the reply is cut, and `dropped_tool_calls`
+counts incomplete tool calls left out of `message`. This field is additive and
+needs no feature negotiation; history rows do not carry it.
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"assistant_delta","session_id":"abc123","delta":"hello","kind":"assistant"}}
