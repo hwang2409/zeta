@@ -1271,7 +1271,10 @@ async def test_physical_limit_includes_unclaimed_sockets(
         clients.append(extra)
         with contextlib.suppress(ConnectionError):
             await extra.send(1, "hello", {"protocol_version": "1.1"})
-        assert await extra._read_or_eof(what="33rd socket must close without JSON") is None
+        assert await extra._read_or_eof(what="33rd socket gets a typed refusal") == {
+            "jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "connection limit reached"},
+        }
+        assert await extra._read_or_eof(what="33rd socket closes after its refusal") is None
         assert "result" in await negotiate(clients[0], replay=False)
     finally:
         await await_or_fail(_close_server(server, clients), what="close physical capacity server")
