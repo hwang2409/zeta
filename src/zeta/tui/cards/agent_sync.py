@@ -22,11 +22,13 @@ from ...core.checkpoints import (
     load_session_json,
 )
 from ...core.child_runs import child_run_path, read_child_lifecycle
+from ...core.session_execution import execution_owner_state
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
     open_session_file,
     session_directory,
+    session_root,
 )
 from ...core.store import (
     ConversationStore,
@@ -154,6 +156,12 @@ def agent_tree_signature(
     return path, selected_index, registration, tuple(lifecycles)
 
 
+def _has_owner(path: Path) -> bool:
+    # A live owner rules out crash projection, so only orphans pay for the parent store.
+    with session_root(path) as directory_fd:
+        return execution_owner_state(directory_fd) is not None
+
+
 def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
     try:
         lifecycle = read_agent_lifecycle(path / "agent_lifecycle.json")
@@ -162,7 +170,7 @@ def _read_agent_lifecycle(path: Path) -> dict[str, object] | None:
         root = path.absolute()
         while root.parent.name == "agents":
             root = root.parent.parent
-        if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "finishing"}:
+        if root != path.absolute() and lifecycle.get("state") in {"running", "idle", "finishing"} and not _has_owner(path):
             with ConversationStore(root.parent, session_id=root.name, _read_only=True, _must_exist=True) as parent:
                 durable, _ = read_child_lifecycle(parent, path.absolute())
                 if isinstance(durable, LoadedAgentLifecycle) and durable.value.get("state") == "suspended":
