@@ -2028,6 +2028,12 @@ may include a bounded `final_result` and a structured `terminal_error`. This ide
 metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
+A row includes `provider_switch` only when the child lifecycle records one. It
+is an object with a nonempty string `state` (`"pinned"` when the `agent` call
+passed `pin_provider: true`) and optional string-or-null fields such as
+`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+(at most 160 characters). Clients must accept a `state` or `reason` they do not
+know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
 with `child_instance_id`, `episode`, and `logical_id` (`child-recovered:<run_id>:<episode>`).
 A provider-suspended row includes `suspension_reason: "provider_unavailable"`,
@@ -3406,11 +3412,14 @@ registry with `uv run python -m zeta.server.protocol_schema --write`. It has:
 - `hello.params` and `hello.result`: the handshake.
 - `events.<name>.params`: each event's `params`, with its routing.
 - `errors.<name>.data`: each error's `data`, with its code and data code.
+- `methods.<name>.params` and `methods.<name>.result`: each method's request
+  params and successful result.
 - `methods` and `features`: the method and feature registry.
 
 `required` lists fields that always exist; other listed fields are optional.
-Schemas are open: a server can add fields, and clients must ignore fields they
-do not know.
+Results, events, and error data are open: a server can add fields, and clients
+must ignore fields they do not know. Method params are closed where the server
+rejects unknown params.
 
 `SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`

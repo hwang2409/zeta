@@ -548,6 +548,56 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
         await server.close()
 
 
+@pytest.mark.asyncio
+async def test_pinned_child_row_carries_provider_switch_over_serve(tmp_path: Path) -> None:
+    from zeta.core.agent_progress import publish_child_started
+    from zeta.core.store._async_writes import _RegisterAgentChildCommand
+
+    server = ZetaServer(
+        provider="codex", home=tmp_path / "home", cwd=tmp_path,
+        socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    client = await _start_client(server)
+    try:
+        await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["child_runs", "child_run_history", "child_run_events", "session_replay_seq"],
+        })
+        created = await client.request("new", "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        root = server.controllers.attached().runtime.opened.store
+        run_id = f"{session_id}:1"
+
+        def seed_child():
+            with ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease) as child:
+                child.record_agent_lifecycle_start(
+                    model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+                    agent_type="general", description="work", provider_switch={"state": "pinned"},
+                )
+                return str(child.session_dir), child.agent_lifecycle()
+
+        path, lifecycle = await asyncio.to_thread(seed_child)
+        assert lifecycle is not None
+        await root._commit_storage_command(_RegisterAgentChildCommand(
+            tool_call=ToolCall("agent-call", "agent", {"background": True, "pin_provider": True}),
+            child_session_path=path, child_instance_id=run_id, description="work", background=True,
+            agent_type="general", accepts_follow_ups=False, explicit_finish=False, turns_used=0,
+        ))
+        entry = await root.append_child_run_started_async(
+            run_id, None, "general", "work", "2026-11-08T00:00:00+00:00"
+        )
+        publish_child_started(run_id, entry.seq, entry.data, lifecycle=lifecycle, accepts_follow_ups=False)
+        listed = await client.request("list", "child_run_list", {"session_id": session_id})
+        [row] = listed["result"]["runs"]
+        assert row["model"] == "offline"
+        assert row["provider_switch"] == {"state": "pinned"}
+        history = await client.request("history", "child_run_events", {"session_id": session_id, "run_id": run_id})
+        assert history["result"]["child"]["provider_switch"] == {"state": "pinned"}
+    finally:
+        await client.close()
+        await server.close()
+
+
 async def _send_agrees_with_row(
     client: ServeClient, session_id: str, run_id: str, expected: bool, tag: str
 ) -> None:

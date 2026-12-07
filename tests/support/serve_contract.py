@@ -52,6 +52,12 @@ def check_schema(value: object, *pointers: str) -> None:
     )
 
 
+# error variants by (code, data.code); a frame whose data.code no variant declares matches the code's uncoded variants
+_ERROR_VARIANTS: dict[tuple[int, str | None], list[str]] = {}
+for _name, _item in SCHEMA_BUNDLE["errors"].items():
+    _ERROR_VARIANTS.setdefault((_item["code"], _item["data_code"]), []).append(_name)
+
+
 def validate_frame(frame: dict[str, Any]) -> None:
     """Check one received event or error frame against the committed schema bundle."""
     if frame.get("method") == "event":
@@ -63,21 +69,26 @@ def validate_frame(frame: dict[str, Any]) -> None:
     if error is None:
         return
     assert type(error.get("code")) is int and type(error.get("message")) is str, error
-    variants = {name: item for name, item in SCHEMA_BUNDLE["errors"].items() if item["code"] == error["code"]}
     data = error.get("data")
     coded = data.get("code") if isinstance(data, dict) else None
-    matching = [name for name, item in variants.items() if item["data_code"] is not None and item["data_code"] == coded]
-    matching = matching or [name for name, item in variants.items() if item["data_code"] is None]
+    matching = _ERROR_VARIANTS.get((error["code"], coded)) or _ERROR_VARIANTS.get((error["code"], None))
     assert matching, f"serve sent an undeclared error: {error!r}"
     if data is not None:
         check_schema(data, *(f"/errors/{name}/data" for name in matching))
 
 
-def validate_hello(params: dict[str, object], reply: dict[str, Any]) -> None:
-    if "result" in reply:
+def validate_reply(method: str, params: dict[str, object], reply: dict[str, Any]) -> None:
+    """Check the params of an accepted request and its result against the committed schema bundle."""
+    if "result" not in reply:
+        return
+    if method == "hello":
         check_schema(params, "/hello/params")
         check_schema(reply["result"], "/hello/result")
         assert reply["result"]["protocol_version"] in SCHEMA_BUNDLE["protocol_versions"]
+        return
+    assert method in SCHEMA_BUNDLE["methods"], f"serve answered an undeclared method: {method!r}"
+    check_schema(params, f"/methods/{method}/params")
+    check_schema(reply["result"], f"/methods/{method}/result")
 
 
 async def _run_cleanup(
@@ -140,8 +151,7 @@ class ServeClient:
             raw = await self._receive_raw()
             reply = json.loads(raw)
             if reply.get("id") == request_id:
-                if method == "hello":
-                    validate_hello(frame["params"], reply)
+                validate_reply(method, frame["params"], reply)
                 return raw
             self._events.append(reply)
 

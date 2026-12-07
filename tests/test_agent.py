@@ -10105,6 +10105,22 @@ def test_agent_model_policy_rejects_invalid_selection(harness, models, arguments
         assert arguments.get("model") not in condition["properties"]["model"]["enum"]
 
 
+@pytest.mark.parametrize(
+    ("harness", "pin", "error"),
+    [
+        ("agy", True, "pin_provider applies only to native children"),
+        ("agy", False, None),
+        (None, True, None),
+        (None, "yes", "pin_provider must be a boolean"),
+    ],
+)
+def test_agent_pin_provider_is_refused_for_external_presets(harness, pin, error):
+    preset = replace(GENERAL_PRESET, harness=harness, source="user")
+    policy = agent_model_policy(AgentCatalog((preset,)), inherited_model="gpt-5.4")
+    arguments = {"pin_provider": pin, **({"model": "gemini-4-neon-high"} if harness else {})}
+    assert policy.admit(arguments).error == error
+
+
 @pytest.mark.asyncio
 async def test_child_usage_is_counted_separately_from_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

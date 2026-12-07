@@ -90,6 +90,18 @@ def _validate_provider_retry(lifecycle: dict[str, Any]) -> None:
             raise ValueError("invalid provider retry step")
 
 
+def _validate_provider_switch(lifecycle: dict[str, Any]) -> None:
+    if "provider_switch" not in lifecycle:
+        return
+    record = lifecycle["provider_switch"]
+    # Types and bounds only: closed state and reason sets live in the writer, so a newer reason stays readable.
+    if type(record) is not dict or len(record) > 16 or type(record.get("state")) is not str or not 0 < len(record["state"]) <= 40:
+        raise ValueError("invalid provider switch")
+    for key, value in record.items():
+        if type(key) is not str or (value is not None and (type(value) is not str or len(value) > (160 if key == "detail" else 256))):
+            raise ValueError("invalid provider switch")
+
+
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
     if replacement_step is not None and lifecycle.get("suspension_reason") == "provider_unavailable":
         lifecycle["current_step"] = replacement_step
@@ -150,6 +162,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
             raise ValueError("invalid child suspension")
         datetime.fromisoformat(suspended_at)
     _validate_provider_retry(lifecycle)
+    _validate_provider_switch(lifecycle)
     blocked = lifecycle.get("recovery_blocked")
     if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
         raise ValueError("invalid child recovery reason")
@@ -788,6 +801,7 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
+        provider_switch: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
 
@@ -826,6 +840,7 @@ class AgentStateMixin:
                     if selected_accounts
                     else {}
                 ),
+                **({"provider_switch": provider_switch} if provider_switch is not None else {}),
             }
             self._write_agent_lifecycle()
 
