@@ -1331,9 +1331,6 @@ class AgentLoop(
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
             completion.commit()
-            if not calls and task_is_cancelling():
-                # The append deferred this cancel until the row was durable.
-                raise asyncio.CancelledError
             provider_retry_budget = None
             provider_budget_prompt_id = None
             self._turn_provider_retry_records = []
@@ -1437,9 +1434,6 @@ class AgentLoop(
                 host_environment=host_environment,
             )
             try:
-                if task_is_cancelling():
-                    # Deferred by the append: abort the durable approvals below.
-                    raise asyncio.CancelledError
                 async for event in dispatch:
                     recovery_state.record_event(event)
                     yield event

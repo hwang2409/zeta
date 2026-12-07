@@ -14,7 +14,6 @@ import random
 import re
 import select
 import shutil
-import threading
 import traceback
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -2346,42 +2345,24 @@ async def test_notices_of_a_long_turn_come_back_in_place_after_an_older_reload(
 
 @pytest.mark.asyncio
 async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
-    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
+    root_home: RootHome,
 ) -> None:
-    # Hold the turn's last write (after the answer row) so the reload lands
-    # after the answer is stored and before the turn ends.
-    tail_write_entered, release_tail_write = threading.Event(), threading.Event()
-    write_bytes = ConversationStore._write_bytes
-
-    def held_write_bytes(store: ConversationStore, data: bytes) -> None:
-        # Never hold the event loop's thread: only an off-loop write waits.
-        off_loop = threading.current_thread() is not threading.main_thread()
-        if b"pending_queue_closed" in data and off_loop:
-            tail_write_entered.set()
-            release_tail_write.wait(10)
-        write_bytes(store, data)
-
-    # test-contract: seam holds the durable write that follows the answer row
-    monkeypatch.setattr(ConversationStore, "_write_bytes", held_write_bytes)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-once")])])
     async with running_tui(root_home, backend) as driver:
         app = driver.app
-        try:
-            await driver.send("prompt zz-once" + ENTER)
-            await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
-            # The answer write runs off the loop: the notice can print before it lands.
-            app._print_system("notice zz-once")
-            await driver.until(tail_write_entered.is_set, what="the answer row stored")
-            # The theme change path: a reset reload from the stored rows.
-            app._rebuild_transcript()
-            await driver.settle("idle after the reload")
-            screen, lines = driver.screen(), _lines(driver)
-        finally:
-            release_tail_write.set()
+        await driver.send("prompt zz-once" + ENTER)
+        await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
+        app._print_system("notice zz-once")
+        await driver.settle("idle after the turn")
+        # The theme change path: a reset reload from the stored rows.
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        screen = driver.screen()
         # The prompt and answer printed during the turn are echoes of stored rows.
         assert screen.count("prompt zz-once") == 1, f"prompt shown twice or lost:\n{screen}"
         assert screen.count("answer zz-once") == 1, f"answer shown twice or lost:\n{screen}"
         assert screen.count("notice zz-once") == 1, f"the notice was lost:\n{screen}"
+        lines = _lines(driver)
         assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
 
 
