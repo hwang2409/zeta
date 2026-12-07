@@ -5,7 +5,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
@@ -518,14 +518,11 @@ class ContextAssembler(ContextMarkerMixin):
             and not prefix_has_uncompacted_items
             and any(item.fixed for item in items[:boundary])
         ):
-            truncated = truncate_tool_results(
-                committed_messages,
-                assembly_budget,
-                result_seqs,
-                self.token_counter,
+            fitted_tail = self._fit_tool_results(
+                committed_messages, assembly_budget, result_seqs
             )
-            if truncated is not None:
-                return self._save(truncated, False)
+            if fitted_tail is not None:
+                return fitted_tail
         # Every evicted user is either pinned at its source position or sent to the summary.
         candidates = [
             item
@@ -550,22 +547,32 @@ class ContextAssembler(ContextMarkerMixin):
         if evicted is not None:
             return evicted
         if emergency:
-            return self._save(all_messages, False)
-        if not candidates and adaptive_tail:
-            truncated = truncate_tool_results(
-                committed_messages,
-                assembly_budget,
-                result_seqs,
-                self.token_counter,
+            # overflow recovery stays deterministic: no summary, only truncation
+            fitted_all = self._fit_tool_results(
+                all_messages, assembly_budget, result_seqs
             )
-            if truncated is not None:
-                return self._save(truncated, False)
+            if fitted_all is None:
+                self._raise_over_budget(
+                    committed_tokens,
+                    assembly_budget,
+                    f"context ({preparation.context.token_count} tokens) exceeds "
+                    f"the token budget ({assembly_budget}) after tool-result truncation",
+                )
+            return fitted_all
+        if not candidates and adaptive_tail:
+            fitted_tail = self._fit_tool_results(
+                committed_messages, assembly_budget, result_seqs
+            )
+            if fitted_tail is not None:
+                return fitted_tail
         if not candidates and not (force and pinned_user is not None):
             if force:
                 return self._save(all_messages, False)
-            if committed_tokens > assembly_budget:
-                self._raise_committed_budget(committed_tokens)
-            raise BudgetExceeded("context exceeds budget and has no compactible range")
+            self._raise_over_budget(
+                committed_tokens,
+                assembly_budget,
+                "context exceeds budget and has no compactible range",
+            )
         # Manual compaction remains explicit even when pinning leaves no
         # eligible source. Summarizing an empty range preserves completion
         # errors and usage without duplicating the pinned user in prompt/replay.
@@ -606,11 +613,11 @@ class ContextAssembler(ContextMarkerMixin):
                 if truncated is not None:
                     proposed = self._context(truncated, True)
             if proposed.token_count > assembly_budget:
-                if committed_tokens > assembly_budget:
-                    self._raise_committed_budget(committed_tokens)
-                raise BudgetExceeded(
+                self._raise_over_budget(
+                    committed_tokens,
+                    assembly_budget,
                     f"compacted context ({proposed.token_count} tokens) exceeds "
-                    f"the token budget ({assembly_budget})"
+                    f"the token budget ({assembly_budget})",
                 )
             return proposed
 
@@ -1179,10 +1186,21 @@ class ContextAssembler(ContextMarkerMixin):
             None,
         )
 
-    def _raise_committed_budget(
-        self, committed_tokens: int, budget: int | None = None
-    ) -> None:
-        effective_budget = self.estimator_token_budget if budget is None else budget
+    def _fit_tool_results(
+        self, messages: list[Message], budget: int, result_seqs: Mapping[int, int]
+    ) -> AssembledContext | None:
+        """Save ``messages`` with tool results truncated to fit, or None if they cannot."""
+        truncated = truncate_tool_results(
+            messages, budget, result_seqs, self.token_counter
+        )
+        return None if truncated is None else self._save(truncated, False)
+
+    def _raise_over_budget(
+        self, committed_tokens: int, budget: int, overflow: str
+    ) -> NoReturn:
+        """Raise for a request over ``budget``, blaming the committed tail when it alone overflows."""
+        if committed_tokens <= budget:
+            raise BudgetExceeded(overflow)
         model_limit = ollama_model_window_guidance(self.backend, self.token_budget)
         if model_limit is not None:
             raise BudgetExceeded(
@@ -1192,7 +1210,7 @@ class ContextAssembler(ContextMarkerMixin):
         raise BudgetExceeded(
             "system prompt and retained tail "
             f"({committed_tokens} tokens) exceed the token budget "
-            f"({effective_budget}); raise it with --token-budget"
+            f"({budget}); raise it with --token-budget"
         )
 
     def _context(self, messages: list[Message], compacted: bool) -> AssembledContext:
