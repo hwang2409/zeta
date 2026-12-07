@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from ...agent.receipt import encode_json
 from .. import history_status, session_files
@@ -77,6 +78,14 @@ class IndexedHistoryPage:
     endpoint: str | None
     repair_generation: str | None
     nested_anchors: frozenset[str] = frozenset()
+
+
+class RebuildSource(NamedTuple):
+    """What a full rebuild needs: the facts before the commit and its rows."""
+
+    facts: Mapping[str, object]
+    refs: Callable[[], Sequence[object]]
+    rows: Callable[[Iterable[object]], Iterable[object]]
 
 
 class HistoryIndex:
@@ -803,7 +812,7 @@ class HistoryIndex:
         entries: tuple[object, ...] = (),
         *,
         catch_up: bool = True,
-        rebuild: tuple[Mapping[str, object], Callable[[], Sequence[object]], Callable[[Iterable[object]], Iterable[object]]] | None = None,
+        rebuild: RebuildSource | None = None,
     ) -> bool | None:
         """Bring the index to ``facts`` (captured under the append lock) after
         the lock is released.
@@ -824,15 +833,15 @@ class HistoryIndex:
                 if (log.st_dev, log.st_ino, log.st_size) != (
                     facts["st_dev"], facts["st_ino"], facts["byte_boundary"]
                 ):
-                    self._available = False  # the later append's update catches up
-                    return None
+                    return None  # the later append's update owns the index now
                 done = bool(entries) and (self._available or not catch_up) and self._apply_unlocked(facts, entries)
                 if not done and catch_up:
                     done = self._catch_up_unlocked(facts, branch)
                     if not done and rebuild is not None:
-                        before, refs, stream = rebuild
-                        rows = refs()
-                        self._sync_unlocked(before, rows, lambda: stream(rows))
+                        if self._stored_after(facts):
+                            return None  # a later writer won after the log check
+                        refs = rebuild.refs()
+                        self._sync_unlocked(rebuild.facts, refs, lambda: rebuild.rows(refs))
                         done = self._apply_unlocked(facts, entries)
             except HistoryIndexClosedError:
                 return False  # the store closed first; nothing to write
@@ -847,6 +856,16 @@ class HistoryIndex:
             if not done:
                 self._available = False
             return done
+
+    def _stored_after(self, facts: Mapping[str, object]) -> bool:
+        """Whether the sidecar already records rows past ``facts``."""
+        try:
+            with closing(self._connection(write=False)) as connection:
+                stored = history_status.stored_facts(connection)
+        except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        last_seq = stored.get("last_seq") if stored is not None else None
+        return isinstance(last_seq, int) and last_seq > facts["last_seq"]  # type: ignore[operator]
 
     def _apply_unlocked(self, facts: object, entries: tuple[object, ...]) -> bool:
         """Append a post-fsync delta; False when it does not follow the index."""

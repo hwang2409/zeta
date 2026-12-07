@@ -420,3 +420,61 @@ def test_mark_during_deferred_update_keeps_the_index_unavailable(
         assert not store._history_index.available, "a raced update left stale facts available"
     finally:
         store.close()
+
+
+def test_search_finds_rows_when_appends_race_the_reader_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search during an active turn retries a raced catch-up, not '()'."""
+    store = ConversationStore(tmp_path, session_id="s")
+    try:
+        store.append_message(_user("needle"))
+        store.append_message(_user("hay"))
+        catch_up = HistoryIndex._catch_up_unlocked
+        raced = [2]
+
+        def racing(index: HistoryIndex, *args: object) -> bool:
+            done = catch_up(index, *args)
+            if raced[0]:
+                raced[0] -= 1
+                index._mark_unavailable()  # what an on-loop append does meanwhile
+            return done
+
+        # test-contract: seam race an on-loop append against the reader catch-up
+        monkeypatch.setattr(HistoryIndex, "_catch_up_unlocked", racing)
+        store._history_index._mark_unavailable()
+        hits = store.tui_history_search("needle")
+        assert [hit[0] for hit in hits] == [store.branch_refs()[0].id], hits
+    finally:
+        store.close()
+
+
+def test_commit_after_another_writer_catches_up_the_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit whose delta does not follow the sidecar catches up, not rebuilds."""
+    first = ConversationStore(tmp_path, session_id="s")
+    second = ConversationStore(tmp_path, session_id="s", _must_exist=True)
+    try:
+        first.append_message(_user("one"))
+        # Another writer whose own update never ran (as if another process).
+        # test-contract: seam leave the sidecar one row behind the log
+        monkeypatch.setattr(second._history_index, "update_after_unlock", lambda *a, **k: None)
+        second.append_message(_user("other"))
+        assert first._history_index.available
+
+        def no_rebuild(*args: object, **kwargs: object) -> None:
+            raise AssertionError("fell back to a full rebuild")
+
+        # test-contract: seam the suffix catch-up must suffice
+        monkeypatch.setattr(HistoryIndex, "_sync_unlocked", no_rebuild)
+        first.append_message(_user("three"))
+        assert first._history_index.available
+        digest = first._entry_prefix_digest.hex()
+    finally:
+        second.close()
+        first.close()
+    with sqlite3.connect(tmp_path / "s" / _SIDECAR) as connection:
+        assert connection.execute("SELECT MAX(seq) FROM entries").fetchone()[0] == 3
+        stored = history_status.stored_facts(connection)
+        assert stored is not None and stored["prefix_digest"] == digest

@@ -21,6 +21,7 @@ from ._history_index import (
     HistoryIndexUnavailableError,
     IndexedHistoryPage,
     IndexedPendingApprovalPage,
+    RebuildSource,
     StaleHistorySnapshot,
     _tool_call_entry,
 )
@@ -82,19 +83,24 @@ def history_index_ready(store: ConversationStore) -> bool:
         if store._history_rebuild is not None or settled or store._closing or store._closed:
             return False
         if not store._read_only:
-            writer = store._new_persistent_durable_writer()
-            try:
-                with writer._append_lock():
-                    facts = store._history_index_facts()
-                    generation = index.generation
-                    branch = store._resident_rows.lazy_branch()
-            finally:
-                writer.close()
             # The catch-up runs after the lock, like a commit's derived update.
-            # A raced append (None) is retried by the next read, not rebuilt.
-            caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
-            if caught_up is not False:
-                return bool(caught_up)
+            # A raced append (None) retries; each retry adds only the new suffix.
+            for _attempt in range(_HISTORY_PAGE_ATTEMPTS):
+                writer = store._new_persistent_durable_writer()
+                try:
+                    with writer._append_lock():
+                        facts = store._history_index_facts()
+                        generation = index.generation
+                        branch = store._resident_rows.lazy_branch()
+                finally:
+                    writer.close()
+                caught_up = index.update_after_unlock(store.directory_fd, facts, generation, branch)
+                if caught_up is not None:
+                    break
+            else:
+                return False  # appends kept racing; readers use resident rows
+            if caught_up:
+                return True
         if store._history_rebuild_open:
             store._history_rebuild = threading.Thread(
                 target=_run,
@@ -298,7 +304,7 @@ class HistoryPageStoreMixin:
             catch_up=rebuild_unavailable,
             # Append only the rows an on-loop append left out; a fork, repair, or other writer rebuilds.
             rebuild=(
-                (before, lambda: tuple(rows[:count]), resident.stream_validated_rows)
+                RebuildSource(before, lambda: tuple(rows[:count]), resident.stream_validated_rows)
                 if rebuild_unavailable
                 else None
             ),
