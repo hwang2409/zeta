@@ -693,6 +693,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
     persisted_cwd.mkdir()
     root = tmp_path / "sessions"
     store = ConversationStore(root, cwd=session_cwd)
+    store.bind_owner_thread()  # production stores are bound to the loop thread
     registry = ToolRegistry(
         session_cwd, session_store=store, skill_catalog=SkillCatalog.empty()
     )
@@ -712,6 +713,7 @@ async def test_bash_restart_recovers_persisted_removed_cwd(tmp_path: Path) -> No
 
     persisted_cwd.rmdir()
     reopened = ConversationStore(root, session_id=session_id)
+    reopened.bind_owner_thread()
     restarted = ToolRegistry(
         session_cwd,
         session_store=reopened,

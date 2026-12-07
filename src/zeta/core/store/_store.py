@@ -352,6 +352,8 @@ class ConversationStore(
         if not resolved:
             raise ValueError("bash cwd must be a nonempty string")
         with self._append_lock():
+            # Another store instance (the durable writer or the resident) may have newer todos.
+            self._load_session_state()
             self._write_session_state(resolved, self._todo_items)
             self.bash_cwd = resolved
 

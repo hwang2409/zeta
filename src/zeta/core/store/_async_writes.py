@@ -356,6 +356,15 @@ class _ResolveApprovalCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _SetBashCwdCommand(_StoreMutationCommand):
+    patch_fields: ClassVar[tuple[str, ...]] = (*_PATCH_FIELDS, "bash_cwd")
+    cwd: str
+
+    def apply(self, store: Any) -> None:
+        store.set_bash_cwd(self.cwd)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _MarkAgentCanceledCommand(_StoreMutationCommand):
     tool_call_id: str
     current_step: str | None = None
@@ -1344,6 +1353,10 @@ class AsyncDurableWritesMixin:
                 request_id=request_id, decision=decision, reason=reason
             )
         )
+
+    async def set_bash_cwd_async(self: ConversationStore, cwd: str) -> None:
+        """Persist the shell cwd on the durable writer; the session flock never blocks the loop."""
+        await self._commit_storage_command(_SetBashCwdCommand(cwd=cwd))
 
     async def append_pending_prompt_async(self: ConversationStore, text: str) -> Any:
         return await self._commit_storage_command(

@@ -969,24 +969,21 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._approval_gate.hook = hook
 
     async def update_bash_cwd(self, cwd: str) -> None:
-        if (store := self._session_store) is not None:
-            try:
-                # The session flock can be held elsewhere for seconds; wait off-loop.
-                await store._to_thread_store(lambda: store.set_bash_cwd(cwd))
-            except asyncio.CancelledError:
-                # _to_thread_store raises a cancel only after the write succeeded.
-                self.bash_cwd = cwd
-                raise
-        self.bash_cwd = cwd
+        if (store := self._session_store) is None:
+            self.bash_cwd = cwd
+            return
+        try:
+            await store.set_bash_cwd_async(cwd)
+        finally:
+            # A cancel can arrive after the commit; mirror what the store holds.
+            self.bash_cwd = store.bash_cwd
 
     async def commit_cwd_recovery(self, removed_cwd: str, fallback: str) -> None:
         try:
             await self.update_bash_cwd(fallback)
-        except asyncio.CancelledError:
-            # A cancel arrives only after the fallback is committed; keep its notice.
-            self._cwd_recovery_notices.append((removed_cwd, fallback))
-            raise
-        self._cwd_recovery_notices.append((removed_cwd, fallback))
+        finally:
+            if self.bash_cwd == fallback:
+                self._cwd_recovery_notices.append((removed_cwd, fallback))
 
     def take_cwd_recovery_notices(self) -> tuple[tuple[str, str], ...]:
         notices = tuple(self._cwd_recovery_notices)

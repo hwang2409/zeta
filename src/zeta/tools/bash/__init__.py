@@ -17,7 +17,7 @@ from typing import Any, BinaryIO, TypedDict
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
-from ...core.thread_call import run_owned_thread_call
+from ...core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
 from .._shared import tool_process_record
@@ -569,7 +569,7 @@ async def _bash(
         # Closing a large unlinked tempfile frees its blocks; do it off-loop, last.
         files = (*(() if log_handle is None else (log_handle,)), *(captures or ()))
         if files:
-            await asyncio.to_thread(_close_files, files)
+            await run_must_complete_thread_call(lambda: _close_files(files))
 
 
 def register(registry: ToolRegistry) -> None:

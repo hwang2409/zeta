@@ -80,6 +80,7 @@ async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
     sub = tmp_path / "sub"
     sub.mkdir()
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
+    store.bind_owner_thread()  # production stores are bound to the loop thread
     registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
     # another holder of the session lock (a writer thread or another process)
     lock_fd = os.open(store.session_dir / ".lock", os.O_RDWR)
@@ -94,16 +95,18 @@ async def test_bash_cd_does_not_block_the_loop_on_the_session_lock(
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
     writing = threading.Event()
-    set_bash_cwd = store.set_bash_cwd
+    # The write starts either inline (set_bash_cwd) or on the durable writer (the mutation boundary).
+    for name in ("set_bash_cwd", "_run_committed_mutation"):
+        original = getattr(ConversationStore, name)
 
-    def tracked_set_bash_cwd(cwd: str) -> None:
-        writing.set()
-        set_bash_cwd(cwd)
+        def tracked(self: ConversationStore, *args: object, _original=original) -> object:
+            writing.set()
+            return _original(self, *args)
 
-    # test-contract: seam signals that the cwd write has reached the session lock
-    monkeypatch.setattr(store, "set_bash_cwd", tracked_set_bash_cwd)
+        # test-contract: seam signals that the cwd write is about to take the session lock
+        monkeypatch.setattr(ConversationStore, name, tracked)
     # hang guard: a write blocked on the loop can only be freed from another thread
-    guard = threading.Timer(5, release, ("hang guard",))
+    guard = threading.Timer(10, release, ("hang guard",))
     guard.start()
     call = asyncio.ensure_future(
         registry.execute(ToolCall("cd", "bash", {"command": "cd sub"}))
@@ -183,6 +186,7 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
     monkeypatch.chdir(process_cwd)
 
     parent_store = ConversationStore(tmp_path / "sessions", cwd=process_cwd)
+    parent_store.bind_owner_thread()
     parent = ToolRegistry(
         process_cwd,
         session_store=parent_store,
@@ -195,6 +199,7 @@ async def test_relative_cwd_override_uses_persisted_bash_cwd(
             session_id="1",
             cwd=process_cwd,
         )
+        child_store.bind_owner_thread()
         registry = parent.clone_for_session(child_store)
 
     try:
@@ -270,6 +275,8 @@ async def test_delegated_shell_approval_uses_persisted_bash_cwd(
     (persisted_cwd / "child").mkdir(parents=True)
     parent_store = ConversationStore(tmp_path / "parent", cwd=initial_cwd)
     child_store = ConversationStore(tmp_path / "child", cwd=initial_cwd)
+    parent_store.bind_owner_thread()
+    child_store.bind_owner_thread()
     parent_policy = ApprovalPolicy(store=parent_store)
     child_policy = ChildApprovalPolicy(
         parent_policy,
