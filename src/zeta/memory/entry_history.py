@@ -81,6 +81,22 @@ def logical_history(
     return tuple(logical)
 
 
+def _dangling_links(
+    entries: Mapping[str, MemoryEntry | MissingEntry],
+) -> dict[str, MissingEntry]:
+    """Return placeholders for links to entries that are not in ``entries``.
+
+    A kept entry can link across kinds to an entry a profile change resolves.
+    """
+    links = {
+        link
+        for entry in entries.values()
+        if isinstance(entry, MemoryEntry)
+        for link in (*entry.supersedes, *entry.superseded_by)
+    }
+    return {link: MissingEntry(link) for link in links - entries.keys()}
+
+
 def _format_two_capabilities() -> frozenset[str]:
     from zeta import project_memory_commands
     from zeta.core import project_context
@@ -631,14 +647,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         touched.append(entry_id)
                     elif entry.kind in resolve_kinds:
                         touched.append(entry_id)
-                # A kept entry can link across kinds to a resolved one.
-                for link in {
-                    link
-                    for entry in entries.values()
-                    if isinstance(entry, MemoryEntry)
-                    for link in (*entry.supersedes, *entry.superseded_by)
-                } - entries.keys():
-                    entries[link] = MissingEntry(link)
+                entries.update(_dangling_links(entries))
                 schema = dataclasses.replace(
                     selected, version=source_state.schema.version + 1
                 )
@@ -653,7 +662,11 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     operation_id,
                     "sync",
                     tuple(touched),
-                    tuple(entry_id for entry_id in touched if entry_id in entries),
+                    tuple(
+                        entry_id
+                        for entry_id in touched
+                        if isinstance(entries.get(entry_id), MemoryEntry)
+                    ),
                     f"set memory profile to {profile}",
                     None,
                     False,
@@ -1178,8 +1191,8 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         )
                     if target.get("kind") == "migrate":
                         raise ProjectRegistryError(
-                            "the format-1 migration cannot be undone; use "
-                            "`zeta project memory <project> rollback`"
+                            "the format-1 migration cannot be undone; it can "
+                            "only be rolled back, and only before it is finalized"
                         )
                     before, after = self._entry_states(blobs_fd, target)
                     later_receipts = tuple(

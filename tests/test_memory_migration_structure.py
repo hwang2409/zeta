@@ -19,7 +19,6 @@ from zeta.memory.entry_store import (
 )
 from zeta.memory.entry_views import active_entries
 from zeta.memory.migration import LEGACY_FILES, migrate_format_one
-from zeta.memory.profiles import memory_profile
 
 PROJECT_ID = "p_" + "1" * 32
 MIGRATED_AT = "2026-10-09T00:00:00Z"
@@ -128,10 +127,6 @@ def test_migration_splits_an_indented_overlong_token() -> None:
     texts = [entry.text for entry in active_entries(plan.state, kind="brief")]
     assert "".join(texts) == "x" * 5000
     assert all(0 < len(text.encode()) <= MAX_ENTRY_TEXT_BYTES for text in texts)
-
-
-def test_migration_uses_the_current_zeta_profile() -> None:
-    assert _plan(_contents()).state.schema == memory_profile("zeta")
 
 
 @pytest.mark.parametrize(

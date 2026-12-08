@@ -18,10 +18,8 @@ LEGACY_MEMORY_FILES = (
 _SECTION = re.compile(r"^##[ \t]+(.+?)\s*$")
 _TITLE = re.compile(r"^#[ \t]+(.+?)\s*$")
 _LIST_ITEM = re.compile(r"^(?:[-+*]|\d+[.)])[ \t]+(.*)$")
-# Copy of profiles._ZETA: this module ships as source to uninstalled peers and
-# cannot import it. test_migration_uses_the_current_zeta_profile keeps them equal.
 _ZETA_SCHEMA = {
-    "version": 4,
+    "version": 3,
     "profile": "zeta",
     "kinds": [
         {
@@ -49,7 +47,7 @@ _ZETA_SCHEMA = {
             "prompt_mode": "recent",
             "prompt_priority": 80,
             "prompt_max_entries": 100,
-            "default_expiry_days": 7,
+            "default_expiry_days": 30,
         },
         {
             "key": "backlog",

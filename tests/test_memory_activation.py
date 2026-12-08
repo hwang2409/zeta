@@ -361,6 +361,9 @@ def test_profile_change_resolves_a_kind_superseded_across_kinds(
     assert isinstance(decision, MemoryEntry)
     assert decision.kind == "preferences"
     assert changed.state.entries[state_id] == MissingEntry(state_id)
+    record, _, _ = registry._entry_memory_version(project_id, changed.version)
+    (receipt,) = registry._entry_receipts(record)
+    assert receipt.result_ids == (decision_id,)
     undone = registry._undo_entry_transaction(project_id, changed.version)
     assert undone.state.entries == superseded.state.entries
 
@@ -512,7 +515,7 @@ def test_migration_version_reads_as_entry_history_and_refuses_undo(
     assert record["kind"] == "migrate"
     assert before.entries == {}
     assert after.entries == migrated.state.entries
-    with pytest.raises(ProjectRegistryError, match="rollback"):
+    with pytest.raises(ProjectRegistryError, match="rolled back.*before it is finalized"):
         registry._undo_entry_transaction(project_id)
     assert registry._entry_memory_state(project_id).state == migrated.state
 
