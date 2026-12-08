@@ -903,6 +903,8 @@ def _run_keys(_session: SlashSession, _args: str) -> str:
 ctrl+f find transcript messages
 ctrl+up/down jump between user messages
 pageup/pagedown scroll transcript · end jump to the bottom
+click a card header to fold or open it · ctrl+x ctrl+o the lowest card on screen
+ctrl+x ctrl+w open all cards, or fold all when all are open
 enter submit · ctrl+j insert newline
 esc cancel popup · tab toggle finder preview"""
 

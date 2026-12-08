@@ -44,6 +44,7 @@ from .cards.agent_message import (
 from .cards.approval_card import render_approval_card as _render_approval_card
 from .cards.base import (
     MAX_TOOL_LINES,
+    fold_card,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -763,6 +764,15 @@ def render_agent_notification(
     return None if projected is NotificationDisposition.SUPPRESSED else projected
 
 
+def fold_tool_result(event: StreamEvent, card: RenderableType) -> RenderableType:
+    """Make a finished tool card foldable. Code cells start folded."""
+
+    assert event.tool_result is not None
+    code = event.tool_call is not None and event.tool_call.name == "code"
+    # The result id is the key: replay has no call when its row was paged out.
+    return fold_card(("tool", event.tool_result.tool_call_id), card, default_open=not code)
+
+
 def render_event(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -875,12 +885,12 @@ def render_event(
         if event.tool_call is not None:
             card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
             if card_renderer is not None:
-                return card_renderer(event, False)
+                return fold_tool_result(event, card_renderer(event, False))
         content = _tool_content(event)
         scan = _scan_tool_output(content)
         if tool_render_mode(event, scan=scan) == "receipt":
             return _tool_receipt(event, scan)
-        return _tool_card(event, scan=scan)
+        return fold_tool_result(event, _tool_card(event, scan=scan))
     if event.type is StreamEventType.ERROR:
         return render_error_card(event)
     if event.type in {
