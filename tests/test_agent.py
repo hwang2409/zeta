@@ -539,8 +539,9 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
 
 
 # provider/estimator ratio x provider count x real limit, with a configured window
-# of 1000; the floor is the request (40) plus one range stub (1), and at limit 200
-# 5x or 8x of that is above the limit, so no retry can fit (base fails them too)
+# of 1000; the first request is 13 rows (520), so ratio 1 at limit 1000 never
+# overflows and is left out; the floor is the request (40) plus one range stub (1),
+# and at limit 200 5x or 8x of that is above the limit, so no retry can fit
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ratio", "reports_count", "real_limit"),
@@ -549,7 +550,8 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
         for ratio in (1, 2, 3, 5, 8)
         for reports_count in (True, False)
         for real_limit in (1_000, 200)
-        if not (real_limit == 200 and ratio >= 5)
+        if not (real_limit == 1_000 and ratio == 1)
+        and not (real_limit == 200 and ratio >= 5)
     ],
 )
 async def test_overflow_retry_fits_the_limit_the_overflow_proved(
@@ -603,6 +605,7 @@ async def test_overflow_retry_fits_the_limit_the_overflow_proved(
             loop.run_turn("current request", origin=MessageOrigin.USER)
         )
 
+        assert backend.provider_tokens[0] > real_limit, backend.provider_tokens
         assert backend.provider_tokens[-1] <= real_limit, backend.provider_tokens
         assert not any(event.type is StreamEventType.ERROR for event in events)
     finally:
