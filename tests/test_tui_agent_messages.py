@@ -498,6 +498,7 @@ def test_completion_shows_the_reply_again_when_a_follow_up_pushes_it_off_the_car
 def test_completion_shows_the_reply_again_when_a_narrower_card_clips_it() -> None:
     reply = "RESULT " + "x" * 90 + " END"
     transcript, presenter, _ = _agent_card([_said("assistant", reply)])
+    transcript.create_content(120, 40)  # the screen is 120 cells wide when the completion arrives
     _print_completion(presenter, {"status": "completed", "text": reply})
     assert "│ complete ←" not in Text.from_ansi(transcript.render(120)).plain
 
