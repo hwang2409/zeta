@@ -2759,3 +2759,45 @@ async def test_delivery_only_range_advances_cursor_without_provider(tmp_path: Pa
     assert calls == 0
     await runner.close()
     await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_leading_delivery_row_is_covered_by_the_next_unit(tmp_path: Path) -> None:
+    calls = 0
+
+    def invoke(prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return _proposal(prompt, budget)
+
+    runner, _, _, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, transcript_count=0
+    )
+    path = runner.session_dir / "conversation.jsonl"
+    rows = [
+        {
+            "seq": 1,
+            "type": "client_delivery",
+            "data": {
+                "delivery_id": "private-id",
+                "method": "send",
+                "status": "queued",
+                "outcome": {"accepted": True},
+            },
+        },
+        {"seq": 2, "type": "message", "data": {"text": "user says remember X"}},
+        {"seq": 3, "type": "message", "data": {"text": "assistant ok"}},
+    ]
+    path.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    try:
+        runner.before_eviction(1, 3)
+        await runner.drain()
+
+        position = json.loads(runner.position_path.read_text(encoding="utf-8"))
+        assert calls == 1
+        assert position["seq"] == 3
+        assert position["completed_ranges"] == []
+    finally:
+        await runner.close()

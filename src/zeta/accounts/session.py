@@ -199,11 +199,11 @@ class SessionAccountContext:
         selected = self.store.resolve_account(provider)
         if self.store.contains(selected):
             with self.store.pin_guard({canonical: selected}):
-                self._pins[canonical] = selected
                 assert self.manager is not None
                 self.manager.record_account_selection(
                     self.metadata, selected, boundary=0
                 )
+                self._pins[canonical] = selected
         return selected
 
     def require_active_available(self, provider: str) -> None:

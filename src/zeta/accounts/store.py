@@ -57,7 +57,7 @@ from ..storage_format import (
 if TYPE_CHECKING:
     from ..providers.google import GoogleCredentialDriver
 
-from . import availability
+from . import availability, publication
 from .files import (
     exists as _exists,
 )
@@ -698,31 +698,32 @@ class AccountStore(_AccountRegistry):
         ):
             if self._registering_would_orphan(home_fd, account):
                 return
-            if not _exists_regular(home_fd, legacy_name):
-                self._recover_account(home_fd, account)
-                return
             try:
                 self._recover_account(home_fd, account)
             except AccountError:
-                pass  # an unreadable account file: choose_login keeps it
+                pass  # an unreadable account file: choose_login keeps it, a new login replaces it
+            if not _exists_regular(home_fd, legacy_name):
+                return
             try:
                 with _open_account_directory(home_fd, account) as account_fd:
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
             except FileNotFoundError:
                 account_tokens = None
-            keep = choose_login(
-                account_tokens, _tokens_or_unreadable(home_fd, legacy_name)
-            )
-            if keep is LoginToKeep.BOTH:
-                warnings.append(
+            keep = choose_login(account_tokens, _tokens_or_unreadable(home_fd, legacy_name))
+            # read before creating the account directory: a failed read leaves no trace
+            try:
+                tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
+            except AccountError:
+                problem = f"kept {legacy_path}: it is not a valid OAuth login; move it aside or delete it"
+            else:
+                problem = None if keep is not LoginToKeep.BOTH else (
                     f"kept {self.credential_path(account)} and {legacy_path}: "
-                    "could not tell which login is newer; delete the one you "
-                    "do not want, then restart zeta"
+                    "could not tell which login is newer; delete the one you do not want"
                 )
+            if problem is not None:
+                warnings.append(f"{problem}, then restart zeta")
                 logger.warning("%s", warnings[-1])
                 return
-            # read before creating the account directory: a failed read leaves no trace
-            tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
@@ -1125,11 +1126,14 @@ class AccountCredentials:
         self.store._check_reference_available(value, self.account, self.account.name)
         registered = str(self.account) in value["accounts"]
         if registered:
+            with _account_directory(home_fd, self.account) as account_fd:
+                publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
             self._write(home_fd, tokens)
             return
         _account_tokens(self.account, tokens)
         self.store._refuse_orphaning_registration(home_fd, self.account)
         with _account_directory(home_fd, self.account) as account_fd:
+            publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
             self.store._stage_account_tokens(account_fd, self.account, tokens)
         self.store._register_account(home_fd, self.account, value)
         with _open_account_directory(home_fd, self.account) as account_fd:

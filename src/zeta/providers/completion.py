@@ -19,6 +19,7 @@ import httpx
 from ..core.abort import AbortSignal
 from ..core.http_privacy import response_from_error
 from ..core.thread_call import run_must_complete_thread_call
+from ..oauth import ProviderLoginRequiredError
 from ..protocol.types import (
     Message,
     StreamEvent,
@@ -688,14 +689,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 raise error
             except BaseException as error:
                 if isinstance(error, asyncio.CancelledError):
-                    deadline = self._control.task_deadline
-                    if deadline is not None and self._clock.now() >= deadline:
-                        current = asyncio.current_task()
-                        if current is not None:
-                            current.uncancel()
-                        error = TaskDeadlineExceeded(
-                            "finish-gate task safety bound expired"
-                        )
+                    # the canceller owns the outcome: the finish gate's timeout_at
+                    # turns its own cancel into TimeoutError, an outside cancel stays
                     await self._finish_attempt(error)
                     self._closed = True
                     raise
@@ -964,6 +959,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._closed = True
                 raise ProviderAccountSwitched("session account changed during rate-limit hold")
             if credential != initial[0]:
+                # a re-login replaces any token this run refreshed before the hold
+                self._token = None
+                self._refreshed = False
                 return
             remaining -= step
 
@@ -1203,7 +1201,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     @staticmethod
     def _is_unauthorized(error: object) -> bool:
-        return getattr(error, "status_code", None) == 401
+        # a failed refresh already asks for a login; refreshing again cannot help
+        return getattr(error, "status_code", None) == 401 and not isinstance(
+            error, ProviderLoginRequiredError
+        )
 
 
 def complete(

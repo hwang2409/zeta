@@ -14,7 +14,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
-from zeta import attention_replies
+from zeta import attention_replies, project_inbox
 from zeta.attention_records import AttentionRecord, AttentionStore, Broken
 from zeta.attention_replies import AttentionReplies, ReplyOutcome
 from zeta.core.session import SessionManager
@@ -1180,4 +1180,32 @@ def test_record_broken_at_call_time_never_blocks_good_items(
     ]
     staged = fixture.attention_dir / "staged" / bad.id
     assert staged.exists() == (operation != "stage_and_flush")
+    _assert_no_live_journal(fixture)
+@pytest.mark.parametrize("journal", ["recorded-origin", "legacy-no-origin"])
+def test_crashed_agent_reply_never_resends_with_user_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    fixture = _fixture(tmp_path, count=1)
+    [record] = fixture.records
+    agent = AttentionReplies(
+        fixture.home, fixture.session_id, origin=project_inbox.AGENT_ORIGIN
+    )
+    def crash_after_seal(inbox: ProjectInbox, **kwargs: Any) -> str:
+        raise RuntimeError("crash after seal")
+
+    # test-contract: seam crash after the journal is sealed, before the inbox write
+    with monkeypatch.context() as patch:
+        patch.setattr(ProjectInbox, "send", crash_after_seal)
+        with pytest.raises(RuntimeError, match="crash after seal"):
+            agent.reply(record.id, "ship it", fixture.answerer_session_id)
+    [sealed] = fixture.attention_dir.glob("sending-*-*")
+    if journal == "legacy-no-origin":
+        # Builds before the origin was journaled wrote only `.sender`.
+        with suppress(FileNotFoundError):
+            (sealed / ".origin").unlink()
+    # The session-start hook recovers with the default (user) origin.
+    fixture.replies.recover()
+    [message] = fixture.inbox_messages()
+    assert message["origin"] == project_inbox.AGENT_ORIGIN
+    assert message["body"].startswith("Agent-authored attention decision")
     _assert_no_live_journal(fixture)

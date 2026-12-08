@@ -1493,6 +1493,23 @@ def test_migration_does_not_lose_a_legacy_login_that_expires_later_than_migrated
     assert not legacy.exists()
 
 
+def test_migration_keeps_a_corrupt_legacy_login_and_migrates_the_other_provider(
+    tmp_path: Path,
+) -> None:
+    codex_legacy = _write_legacy(tmp_path, "codex")
+    corrupt = tmp_path / "anthropic-oauth.json"
+    corrupt.write_text("{corrupt")
+    store = AccountStore(tmp_path)
+
+    warning = f"kept {corrupt}: it is not a valid OAuth login; move it aside or delete it, then restart zeta"
+    assert store.migrate() == (warning,)
+
+    assert corrupt.read_text() == "{corrupt"
+    assert not codex_legacy.exists()
+    assert json.loads(store.credential_path(AccountId("codex", "default")).read_text()) == tokens().to_dict()
+    assert store.migrate() == (warning,)
+
+
 # in-process: a headless start would try a network refresh of the 0-expiry account token
 @pytest.mark.parametrize("registry", [False, True], ids=("registry-missing", "registry-loaded"))
 @pytest.mark.parametrize("legacy_mtime_newer", [False, True], ids=("account-mtime-newer", "legacy-mtime-newer"))
@@ -2226,6 +2243,37 @@ def test_new_session_pins_global_default_in_meta(tmp_path: Path) -> None:
     opened.store.close()
 
 
+def test_failed_selection_record_leaves_session_unpinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    account = AccountId("codex", "work")
+    named_account_credentials(home, "codex", "work").save(tokens())
+    AccountStore(home).set_default(account)
+    manager = SessionManager(home)
+    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
+    try:
+        resolver = SessionAccountContext.load(
+            home, manager, opened.metadata, validate=False
+        )
+        record = manager.record_account_selection
+
+        def fail_once(*args: object, **kwargs: object) -> None:
+            monkeypatch.setattr(manager, "record_account_selection", record)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(manager, "record_account_selection", fail_once)
+        with pytest.raises(OSError, match="disk full"):
+            resolver.resolve("codex")
+
+        assert resolver.resolve("codex") == account
+        assert manager.read_metadata(opened.metadata.session_id).selected_accounts == {
+            "codex": "codex:work"
+        }
+    finally:
+        opened.store.close()
+
+
 def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) -> None:
     home = tmp_path / "home"
     manager = SessionManager(home)
@@ -2849,6 +2897,15 @@ async def test_tui_accounts_login_renders_the_registry_refusal(
         opened.store.close()
 
 
+def test_login_failure_names_the_storage_error() -> None:
+    from zeta.accounts.login import login_failure_message
+    from zeta.storage_format import StorageFormatError
+
+    message = login_failure_message(StorageFormatError("stored JSON is invalid: accounts.json"))
+
+    assert message == "login failed: stored JSON is invalid: accounts.json"
+
+
 def test_cli_login_with_unreadable_registry_is_refused_before_the_browser(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3319,6 +3376,23 @@ def test_save_keeps_email_when_replacement_has_no_email(tmp_path: Path) -> None:
         9_999_999_999.0,
         email="old@example.com",
     )
+
+
+@pytest.mark.parametrize("label", ["work", "default"])
+@pytest.mark.parametrize("identity", [{}, {"email": "new@example.com", "workspace": "Work"}], ids=("merge", "complete"))
+def test_save_replaces_a_corrupt_credential(tmp_path: Path, identity: dict[str, str], label: str) -> None:
+    credential = named_account_credentials(tmp_path, "codex", label)
+    credential.save(OAuthTokens("old-access", "old-refresh", 9_999_999_999.0, email="old@example.com"))
+    store = AccountStore(tmp_path)
+    path = store.credential_path(AccountId("codex", label))
+    path.write_text("{not json")
+    replacement = OAuthTokens("new-access", "new-refresh", 9_999_999_999.0, **identity)
+
+    store.migrate()  # login and TUI startup migrate first
+    credential.save(replacement)
+
+    assert credential.read() == replacement
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_save_replaces_email_when_replacement_has_one(tmp_path: Path) -> None:

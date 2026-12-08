@@ -16,7 +16,9 @@ from ..protocol.terminal_error import safe_provider_code
 STREAM_DIAGNOSTICS_MAX_BYTES = 1024 * 1024
 _TEXT_MAX_BYTES = 300
 Cause: TypeAlias = str | type[BaseException]
-_CAUSE_SENTINELS = frozenset({"clean-eof", "message_stop", "provider_stream_failure"})
+_CAUSE_SENTINELS = frozenset(
+    {"clean-eof", "codex_reassembly_mismatch", "message_stop", "provider_stream_failure"}
+)
 
 
 def fd_diagnostics() -> dict[str, int]:

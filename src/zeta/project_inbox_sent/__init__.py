@@ -520,7 +520,11 @@ class SentMessageTracker:
         *,
         _storage_lease: WriterLease | None = None,
     ) -> None:
-        """Durably remove terminal rows selected by the inbox owner."""
+        """Durably remove rows whose inbox record the inbox owner found terminal.
+
+        The inbox record is the authority: a ``done`` record the sender never
+        observed is still terminal, and retention deletes that record too.
+        """
         remove_ids = {_id(message_id) for message_id in message_ids}
         if not remove_ids:
             return
@@ -528,11 +532,6 @@ class SentMessageTracker:
             self._refresh()
             if isinstance(self._state, _Broken):
                 raise TypeError("sent-message tracking record is malformed")
-            selected = [
-                record for record in self._records if record["id"] in remove_ids
-            ]
-            if any("done" not in record["reported"] for record in selected):
-                raise ValueError("sent-message tracking record is not terminal")
             outcome = self._persist(
                 (), remove_ids, _storage_lease=_storage_lease
             )

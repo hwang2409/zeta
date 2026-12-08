@@ -1569,8 +1569,9 @@ async def test_completed_turn_refreshes_recency_off_loop_and_flushes_on_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancels", [1, 2])
 async def test_persist_metadata_change_converges_when_cancelled(
-    tmp_path: Path,
+    tmp_path: Path, cancels: int
 ) -> None:
     manager = SessionManager(tmp_path / "zeta-home")
     opened = await asyncio.to_thread(
@@ -1588,10 +1589,13 @@ async def test_persist_metadata_change_converges_when_cancelled(
         persist_metadata_change(manager, opened.metadata, change)
     )
     assert await asyncio.to_thread(started.wait, 1)
-    task.cancel()
+    for _ in range(cancels):
+        # a second cancel while the change still runs must not skip its result
+        task.cancel()
+        await await_or_fail(asyncio.sleep(0), what="cancel delivery")
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await await_or_fail(task, what="cancelled metadata change")
 
     assert opened.metadata.name == "persisted"
     persisted = await asyncio.to_thread(
@@ -3073,7 +3077,9 @@ async def test_resume_pending_tool_executes_and_persists_result(
         assert policy.deny(call.id)
 
     events = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
+    result = await loop.resume_pending_tool(
+        loop.prepare_resume_pending_tool(call), event_sink=events.append
+    )
 
     assert result is not None
     assert branch_messages(opened.store)[-1].tool_result == result
@@ -3162,7 +3168,9 @@ async def test_resumed_tool_direct_cancel_persists_canceled_result(
     policy.approve(call.id)
     events: list[StreamEvent] = []
     task = asyncio.create_task(
-        loop.resume_pending_tool(call.id, event_sink=events.append)
+        loop.resume_pending_tool(
+            loop.prepare_resume_pending_tool(call), event_sink=events.append
+        )
     )
     await asyncio.wait_for(started.wait(), timeout=10)
     task.cancel()
@@ -3205,9 +3213,10 @@ async def test_resumed_tool_immediate_abort_persists_canceled_result(
     )
     policy.approve(call.id)
 
-    assert loop.prepare_resume_pending_tool(call)
+    batch = loop.prepare_resume_pending_tool(call)
+    assert batch is not None
     loop.abort()
-    result = await loop.resume_pending_tool(call.id, prepared=True)
+    result = await loop.resume_pending_tool(batch)
 
     assert result is not None
     assert result.content == "tool execution canceled"
@@ -3292,6 +3301,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
         [(call.id, call)],
     )
     assert policy.approve(call.id)
+    batch = loop.prepare_resume_pending_tool(call)
     writer = store._new_persistent_durable_writer()
     ready = threading.Event()
     process = threading.Thread(
@@ -3301,7 +3311,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
     process.start()
     assert ready.wait(timeout=2)
 
-    result = await loop.resume_pending_tool(call.id)
+    result = await loop.resume_pending_tool(batch)
 
     process.join(timeout=2)
     writer.close()
@@ -3345,12 +3355,8 @@ async def test_resume_pending_tool_rejects_existing_result(tmp_path: Path) -> No
         )
     )
 
-    events: list[StreamEvent] = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
-
-    assert result == success
+    assert loop.prepare_resume_pending_tool(call) is None
     assert executed == []
-    assert events == []
 
 
 @pytest.mark.asyncio
@@ -4087,3 +4093,56 @@ def test_legacy_summary_session_setting_resumes_with_eviction(
 
     assert "recall_history" in resumed.loop.tool_registry.registered_names
     assert "session requested removed summary compaction; using eviction" in caplog.text
+
+
+def test_metadata_listing_skips_one_session_with_unknown_prompt_component_key(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session import list_session_metadata_read_only
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    broken = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    broken.store.close()
+    healthy = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    healthy.store.close()
+    meta = manager.sessions_dir / broken.metadata.session_id / "meta.json"
+    data = json.loads(meta.read_text())
+    data.update(system_prompt="x", context_files=[], prompt_recipe="default")
+    data["prompt_components"] = {
+        "identity": {
+            "offset": 0,
+            "length": 1,
+            "digest": hashlib.sha256(b"x").hexdigest(),
+            "unknown_future_key": 1,
+        }
+    }
+    meta.write_text(json.dumps(data))
+
+    listed = list_session_metadata_read_only(manager.sessions_dir)
+
+    assert [item.session_id for item in listed] == [healthy.metadata.session_id]
+
+
+def test_create_refused_by_reference_gate_leaves_no_claimed_directory(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session_files import SessionReferenceUnavailable
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    parent = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    parent.store.close()
+    reservation = (
+        manager.home / "session-trash" / "reservations"
+        / f"{parent.metadata.session_id}.json"
+    )
+    reservation.parent.mkdir(parents=True)
+    reservation.write_text("{}\n", encoding="utf-8")
+    child_id = uuid.uuid4().hex
+
+    with pytest.raises(SessionReferenceUnavailable):
+        manager.create(
+            provider="codex", model="offline", cwd=tmp_path,
+            parent_session_id=parent.metadata.session_id, _session_id=child_id,
+        )
+
+    assert not (manager.sessions_dir / child_id).exists()

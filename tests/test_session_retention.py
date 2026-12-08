@@ -1585,7 +1585,7 @@ def _registry(stack, home):
     return registry
 
 
-def _external_reference(stage, home, manager, stack, root, lease):
+def _external_reference(stage, home, manager, stack, root, lease, *, reported=True):
     registry = _registry(stack, home)
     project = registry.create_project(f"retention-{stage}", "test")
     if stage in {"projects", "indexes"}:
@@ -1650,7 +1650,8 @@ def _external_reference(stage, home, manager, stack, root, lease):
         )
         assert inbox.claim(project.project_id, message_id, root) is not None
         inbox.done(project.project_id, message_id, root, "done")
-        tracker.mark_reported(((message_id, "done"),))
+        if reported:
+            tracker.mark_reported(((message_id, "done"),))
         return inbox, tracker, message_id
     child = home / "sessions" / root / "agents" / "1"
     child.mkdir(parents=True)
@@ -1781,6 +1782,35 @@ def test_quarantine_cleanup_malformed_owner_record_does_not_advance(
         "cleanup advanced after its durable owner refused a malformed record"
     )
     assert result.reasons[0].reason is not None
+
+
+def test_cleanup_removes_done_record_its_sender_never_observed(tmp_path):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        stack.callback(manager._release_storage_lease)
+        root = _create_closed(manager, stack)
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        inbox, tracker, message_id = _external_reference(
+            "inbox", tmp_path, manager, stack, root, lease, reported=False
+        )
+        with session_root(tmp_path / "sessions" / tracker.session_id) as directory_fd:
+            write_retention_pin(directory_fd)
+        planner = _arm_and_quarantine(tmp_path, stack, root, lease)
+        reservation = tmp_path / "session-trash" / "reservations" / f"{root}.json"
+        for _ in range(200):
+            planner.run_pass(days=30)
+            if not reservation.exists():
+                break
+        project_id = inbox.registry.list_projects()[0].project_id
+        done = inbox.list(project_id)["done"]
+        sent = SentMessageTracker(
+            tmp_path / "sessions", tracker.session_id, observed_epoch=lease.observed_epoch
+        ).records()
+
+    assert not reservation.exists(), "retention stuck on a done record its sender never observed"
+    assert not (tmp_path / "sessions" / root).exists()
+    assert all(row["id"] != message_id for row in done)
+    assert all(row["id"] != message_id for row in sent)
 
 
 def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path):
