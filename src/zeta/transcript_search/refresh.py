@@ -22,6 +22,7 @@ from zeta.transcript_search.index import (
     TranscriptIndex,
     TranscriptIndexError,
     TranscriptSource,
+    advance_rebuild,
     open_project_index,
 )
 
@@ -100,6 +101,10 @@ async def _refresh_pending(
         rebuilding = await asyncio.to_thread(
             _refresh_sources, state.registry, key[1], pending
         )
+    except asyncio.CancelledError:
+        # The marks stay dirty, so the next refresh retries this batch.
+        _settle(waiters, None)
+        raise
     except (
         OSError,
         sqlite3.Error,
@@ -197,7 +202,7 @@ def _refresh_sources(
 
 
 def _continue_rebuild(registry: ProjectRegistry, project_id: str) -> bool:
-    index = open_project_index(registry, project_id)
+    more = advance_rebuild(registry, project_id)
     # After the last slice publishes, index what was appended during the rebuild.
-    index.index_dirty()
-    return index.rebuilding()
+    TranscriptIndex._reference(registry.root / project_id, project_id).index_dirty()
+    return more

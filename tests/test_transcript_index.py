@@ -1268,6 +1268,202 @@ def test_unusable_rebuild_staging_is_discarded_and_rebuilt(tmp_path: Path) -> No
     assert source.session_id in healed.status().cursors
 
 
+def _set_sanitizer(path: Path, version: int) -> None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(
+            "UPDATE metadata SET value = ? WHERE key = 'sanitizer_version'",
+            (str(version),),
+        )
+        connection.commit()
+
+
+def _unit_rows(path: Path, session_id: str) -> int:
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute(
+            "SELECT count(*) FROM units WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+
+
+def test_retention_removal_during_first_rebuild_never_publishes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    sources = {
+        number: _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+        )
+        for number in range(3)
+    }
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    index = index_module.open_project_index(registry, project.project_id)
+    # the first index of a project stages with no published file yet.
+    assert index.rebuilding() and not index.path.exists()
+    with closing(sqlite3.connect(index.staging_path)) as connection:
+        (staged,) = connection.execute("SELECT session_id FROM rebuild_done").fetchone()
+    removed = sources[int(staged[1:])]
+    assert _unit_rows(index.staging_path, staged) == 1
+
+    shutil.rmtree(removed.session_dir)
+    index_module.remove_indexed_sessions(
+        registry.root, (project.project_id,), (staged,), charge=lambda: None
+    )
+    registry.remove_session_links((project.project_id,), (staged,), charge=lambda: None)
+    for _ in range(10):
+        if not index_module.open_project_index(registry, project.project_id).rebuilding():
+            break
+
+    assert not index.rebuilding()
+    assert _unit_rows(index.path, staged) == 0
+    assert index.search(f"canary{staged[1:]}") == ()
+    assert len(index.status().cursors) == 2
+
+
+@pytest.mark.asyncio
+async def test_older_zeta_leaves_a_newer_index_alone_while_appends_succeed(
+    tmp_path: Path,
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+
+    def newer_project():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        _linked_source(registry, project.project_id, tmp_path, "old", "old canary")
+        index = index_module.open_project_index(registry, project.project_id)
+        assert index.status().generation == 1
+        # a newer zeta release rebuilt this index with stricter rules.
+        _set_sanitizer(index.path, SANITIZER_VERSION + 1)
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, index, fresh
+
+    project, index, fresh = await asyncio.to_thread(newer_project)
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
+    )
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    assert not index.rebuilding()
+    status = index.status()
+    assert status.generation == 1
+    assert status.sanitizer_version == SANITIZER_VERSION + 1
+    assert not status.ready
+    # older rules never write into it; the mark waits for the newer zeta.
+    assert _unit_rows(index.path, "fresh") == 0
+    assert "fresh" in index._read_dirty()
+    with pytest.raises(TranscriptIndexUnavailable, match="newer zeta"):
+        index.search("old canary")
+    assert status.detail == index_module.NEWER_INDEX
+
+
+def test_finished_staging_publishes_after_a_crash_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    _linked_source(registry, project.project_id, tmp_path, "one", "crash canary")
+    index = TranscriptIndex._reference(registry.root / project.project_id, project.project_id)
+    original_replace = os.replace
+
+    def crash_before_publish(source, target):
+        if Path(target) == index.path and Path(source) == index.staging_path:
+            raise OSError("simulated crash before publish")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(index_module.os, "replace", crash_before_publish)
+    with pytest.raises(index_module.TranscriptIndexError, match="simulated crash"):
+        index_module.open_project_index(registry, project.project_id)
+    monkeypatch.setattr(index_module.os, "replace", original_replace)
+    assert index.rebuilding()
+
+    published = index_module.open_project_index(registry, project.project_id)
+
+    assert not published.rebuilding()
+    assert published.search("crash canary")
+
+
+def test_rebuild_stops_when_the_registry_cannot_list_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.project_errors import ProjectRegistryError
+
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    for number in range(3):
+        _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+        )
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    index = index_module.open_project_index(registry, project.project_id)
+    assert index.rebuilding()
+
+    def unreadable(*args, **kwargs):
+        raise ProjectRegistryError("registry unreadable")
+
+    monkeypatch.setattr(registry, "list_session_links", unreadable)
+
+    # the drain loop would retry every pause forever on a True answer.
+    assert refresh_module._continue_rebuild(registry, project.project_id) is False
+    assert index.rebuilding()
+
+
+def test_open_removes_a_marker_left_by_a_pre_staging_zeta(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    _linked_source(registry, project.project_id, tmp_path, "one", "marker canary")
+    index = index_module.open_project_index(registry, project.project_id)
+    marker = index.path.with_name(f".{index.path.name}.building")
+    marker.touch()
+
+    index_module.open_project_index(registry, project.project_id)
+
+    assert not marker.exists()
+    assert index.search("marker canary")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_refresh_batch_settles_its_waiters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = await asyncio.to_thread(
+        registry.create_project, "demo", "demo", str(tmp_path)
+    )
+    source = await asyncio.to_thread(
+        _linked_source, registry, project.project_id, tmp_path, "one", "cancel canary"
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(10), "test did not release the refresh"
+        return False
+
+    # test-contract: seam hold the refresh worker so the batch is cancelled at its await
+    monkeypatch.setattr(refresh_module, "_refresh_sources", blocked)
+    caller = asyncio.create_task(
+        refresh_transcript_index(
+            registry, project.project_id, source.session_id, source.session_dir
+        )
+    )
+    try:
+        assert await await_or_fail(
+            asyncio.to_thread(entered.wait, 10), what="refresh batch start"
+        )
+        state = refresh_module._REFRESH_STATES[asyncio.get_running_loop()][
+            (registry.writer_root, project.project_id)
+        ]
+        state.task.cancel()
+        await await_or_fail(caller, what="cancelled refresh waiter")
+    finally:
+        release.set()
+        caller.cancel()
+
+
 def test_duplicate_append_never_regresses_cursor(tmp_path: Path) -> None:
     source = _source(
         tmp_path / "sessions",
@@ -1597,7 +1793,7 @@ async def test_stale_sanitizer_index_rebuilds_itself_off_loop_while_appends_cont
     event_loop_thread = threading.get_ident()
     slice_threads: list[int] = []
     published = threading.Event()
-    original_slice = getattr(TranscriptIndex, "rebuild_slice", None)
+    original_slice = TranscriptIndex.rebuild_slice
 
     def observed_slice(self, sources):
         slice_threads.append(threading.get_ident())
@@ -1606,11 +1802,10 @@ async def test_stale_sanitizer_index_rebuilds_itself_off_loop_while_appends_cont
             published.set()
         return remaining
 
-    if original_slice is not None:
-        # test-contract: seam observe each rebuild slice and its thread
-        monkeypatch.setattr(TranscriptIndex, "rebuild_slice", observed_slice)
-        monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
-        monkeypatch.setattr(refresh_module, "REBUILD_PAUSE_SECONDS", 0)
+    # test-contract: seam observe each rebuild slice and its thread
+    monkeypatch.setattr(TranscriptIndex, "rebuild_slice", observed_slice)
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+    monkeypatch.setattr(refresh_module, "REBUILD_PAUSE_SECONDS", 0)
 
     await refresh_transcript_index(
         registry, project.project_id, fresh.session_id, fresh.session_dir
@@ -1876,6 +2071,28 @@ def test_operator_cli_rebuild_status_and_search(
     output = capsys.readouterr().out
     assert "operator canary" in output
     assert '"generation": 1' in output
+
+
+def test_operator_cli_search_finishes_a_pending_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    registry = ProjectRegistry(home / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    for number in range(3):
+        _linked_source(
+            registry, project.project_id, tmp_path, f"s{number}", f"cli canary {number}"
+        )
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+
+    # no session runs, so the CLI itself drives every slice.
+    arguments = ["project", "index", "demo", "search", "cli", "canary", "2"]
+    assert run_project(build_parser().parse_args(arguments)) == 0
+
+    captured = capsys.readouterr()
+    assert "cli canary 2" in captured.out
+    assert "rebuilding transcript index" in captured.err
 
 
 def test_first_v5_search_backfills_linked_sessions_from_v4_index(

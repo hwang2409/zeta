@@ -372,6 +372,7 @@ def _run_index(
 ) -> int:
     from ..transcript_search.index import (
         TranscriptIndex,
+        advance_rebuild,
         linked_transcript_sources,
         open_project_index,
     )
@@ -391,6 +392,11 @@ def _run_index(
                 print(f"zeta: {message}", file=err)
             return 1
         return 0
+    # No session may be running to drive the rebuild, so finish it here.
+    if advance_rebuild(registry, project.project_id):
+        print("zeta: rebuilding transcript index", file=err)
+        while advance_rebuild(registry, project.project_id):
+            pass
     index = open_project_index(registry, project.project_id)
     if args.index_action == "search":
         value: object = [
