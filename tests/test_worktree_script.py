@@ -272,10 +272,11 @@ def test_cancelled_prepare_leaves_orphan_and_deletes_nothing(repo: Path) -> None
 def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: Path) -> None:
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait(GUARD)
+    recorded = {}
     for name in ("dead", "dirty", "unpushed", "busy", "live"):
         assert prepare(repo, name).returncode == 0
         data = json.loads(receipt(repo, name).read_text())
-        assert data["owner_pid"] == os.getpid(), "prepare records the calling process as owner"
+        recorded[name] = data.get("owner_pid")
         data["owner_pid"] = os.getpid() if name == "live" else ended.pid
         receipt(repo, name).write_text(json.dumps(data))
     git(repo, "update-ref", "refs/remotes/origin/main", "main")
@@ -284,7 +285,8 @@ def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: P
     busy = subprocess.Popen(["sleep", str(GUARD)], cwd=repo / ".worktrees/busy")
     try:
         dry = run(repo, "stale")
-        assert dry.returncode == 0 and "dry run: would remove" in dry.stdout, dry.stderr
+        assert f"dry run: would remove {(repo / '.worktrees/dead').resolve()} " in dry.stdout, dry.stderr
+        assert dry.stdout.count("dry run: would remove") == 1 and dry.returncode == 0
         assert (repo / ".worktrees/dead").is_dir()
         applied = run(repo, "stale", "--apply")
     finally:
@@ -298,3 +300,4 @@ def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: P
     assert "kept unpushed: refusing: HEAD" in applied.stdout
     assert "kept busy: refusing: " in applied.stdout and "cwd of a running process" in applied.stdout
     assert "kept live: refusing: live owner 'lead-a' is alive" in applied.stdout
+    assert set(recorded.values()) == {os.getpid()}, "prepare records the calling process as owner"
