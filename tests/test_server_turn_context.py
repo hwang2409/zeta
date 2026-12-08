@@ -654,3 +654,25 @@ async def test_set_turn_context_requires_negotiated_feature(tmp_path) -> None:
         assert "negotiated turn_context feature" in rejected[-1]["error"]["message"]
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_hello_advertises_set_turn_context_once_and_not_to_observers(tmp_path) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    controller = await _connect(server)
+    observer = None
+    try:
+        hello = await _request(
+            *controller, 1, "hello", {"protocol_version": "1.1", "features": [FEATURE]}
+        )
+        assert hello[-1]["result"]["capabilities"]["requests"].count("set_turn_context") == 1
+        observer = await open_serve_tcp(server)
+        hello = await _request(*observer, 1, "hello", {
+            "protocol_version": "1.1", "role": "observer", "features": [FEATURE, "serve_observers"],
+        })
+        assert "set_turn_context" not in hello[-1]["result"]["capabilities"]["requests"]
+    finally:
+        if observer is not None:
+            observer[1].close()
+            await observer[1].wait_closed()
+        await close_serve(server, controller[1])

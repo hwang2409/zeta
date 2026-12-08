@@ -500,7 +500,8 @@ async def slash_run(client, request_id, params, controller):
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):
         raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "a turn is already running")
-    return await slash_commands.run_command(
+    before = settings.settings(runtime, include_relay_authority=False)
+    result = await slash_commands.run_command(
         runtime,
         text,
         register_model_input=control.model_input_registrar(client.features),
@@ -509,6 +510,13 @@ async def slash_run(client, request_id, params, controller):
         busy=busy,
         registry=registry,
     )
+    applied = settings.settings(runtime, include_relay_authority=False)
+    if applied != before:  # /model publishes like set_settings
+        client.server.publish_session_event(
+            control.event_source(runtime.session_id),
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+        )
+    return result
 
 
 async def account_list(client, request_id, params, controller):

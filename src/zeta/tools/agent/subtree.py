@@ -456,6 +456,7 @@ def read_status_result(
                 item = _project_agent_status(
                     lifecycle,
                     handle,
+                    child_path,
                     notifications=notifications,
                     requested_handle=requested_handle,
                 )

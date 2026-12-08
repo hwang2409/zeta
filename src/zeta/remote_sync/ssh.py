@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlparse
 from .. import memory_migration_plan, project_schema, storage_format
 from ..core.process_env import subprocess_env
 from ..core.session_files import (
+    GENERATION_DOMAIN,
     REFERENCES_DOMAIN,
     SESSION_REFERENCE_GENERATION,
     quarantine_path,
@@ -301,6 +302,7 @@ _SESSION_REFERENCE_GATE = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
 _SESSION_RETENTION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_RETENTION]}
 _GENERATION_NAME = {SESSION_REFERENCE_GENERATION!r}
 _REFERENCE_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, REFERENCES_DOMAIN)!r}
+_GENERATION_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, GENERATION_DOMAIN)!r}
 _RETENTION_PIN_FILENAME = {RETENTION_PIN_FILENAME!r}
 _RESERVATION_RELATIVE = {_RESERVATION_RELATIVE!r}
 _QUARANTINE_RELATIVE = {_QUARANTINE_RELATIVE!r}
@@ -318,7 +320,21 @@ def _validate_reference_ids(home, ids):
         if reservation.exists() or quarantined.exists():
             _reference_unavailable(ident)
 
-def _bump_generation(home):
+def _bump_generation(home, lock_dir_fd):
+    fd = open_created(_GENERATION_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=lock_dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            _reject("session reference authority is unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            _bump_generation_locked(home)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+def _bump_generation_locked(home):
     path = home / _GENERATION_NAME
     try:
         raw = path.read_text(encoding="ascii")
@@ -334,11 +350,14 @@ def _bump_generation(home):
     temporary = path.with_name(f".{{path.name}}.{{secrets.token_hex(16)}}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, f"{{value}}\n".encode("ascii"))
-        os.fsync(fd)
+        try:
+            os.write(fd, f"{{value}}\n".encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)
     finally:
-        os.close(fd)
-    os.replace(temporary, path)
+        temporary.unlink(missing_ok=True)
     directory_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(directory_fd)
@@ -367,7 +386,7 @@ def _reference_gate(home, installed_ids, referenced_ids):
                 try:
                     _validate_reference_ids(home, (*installed_ids, *referenced_ids))
                     if installed_ids:
-                        _bump_generation(home)
+                        _bump_generation(home, lock_dir_fd)
                     yield
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)

@@ -161,6 +161,14 @@ class ChildMarkers:
             self._journal.update(changed)
         self._agent_children = merged
 
+    def note_divergence(self, owner: Mapping[str, Marker]) -> None:
+        """Writer side, on first load: journal each key where the file differs from the owner's view."""
+        assert self._journal is not None
+        current = self._agent_children
+        self._journal.update(
+            key for key in owner.keys() | current.keys() if owner.get(key) != current.get(key)
+        )
+
     def take_changes(self) -> dict[str, Marker | None]:
         """Writer side: the keys this copy changed since the last take; None means deleted."""
         if not self._journal:
