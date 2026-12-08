@@ -240,7 +240,10 @@ class TranscriptPresenter:
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""
 
-        if any(unit.value is printed for printed in self._assistant_message_printed):
+        if unit.value is not None and unit.value is self._thinking_stream:
+            self._thinking_unit = unit
+            self._assistant_message_region.append(unit)
+        elif any(unit.value is printed for printed in self._assistant_message_printed):
             self._assistant_message_units.append(unit)
             self._assistant_message_region.append(unit)
             if unit.value is self._assistant_stream:

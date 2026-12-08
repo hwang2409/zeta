@@ -670,8 +670,7 @@ class CheckpointTranscriptMixin:
         transcript = self._transcript if root else self._viewed_transcript()
         if reset:
             endpoint = self.loop.store.active_branch_head_id() if pager is self._root_pager else None
-            keep = self._pending_answer.units if pager is self._root_pager else frozenset()
-            pager.reset(endpoint_id=endpoint, keep=keep)
+            pager.reset(endpoint_id=endpoint)
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
         if root:

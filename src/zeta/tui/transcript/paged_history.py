@@ -206,20 +206,12 @@ class PagedTranscriptHistory:
         self.source = None
         await asyncio.sleep(0)
 
-    def reset(
-        self, *, endpoint_id: str | None = None, keep: frozenset[tuple[str, int]] = frozenset()
-    ) -> None:
-        """Drop every page; the printed units in ``keep`` stay, after the next page."""
-
+    def reset(self, *, endpoint_id: str | None = None) -> None:
         self.generation += 1
         for task in self._loads.values():
             task.cancel()
         self._loads.clear()
-        self._segments = deque(
-            descriptor
-            for descriptor in self._live_units_removed(self._printed_units() - keep)
-            if descriptor.key.startswith("live:")
-        )
+        self._segments.clear()
         self._older = self._newer = None
         self._unread_tail = 0
         self._frozen_endpoint = endpoint_id
@@ -315,21 +307,15 @@ class PagedTranscriptHistory:
             for unit in descriptor.page.units
         )
 
-    def _stored_resident(self) -> bool:
-        return any(not descriptor.key.startswith("live:") for descriptor in self._segments)
+    def prints(self, units: list[tuple[str, int]]) -> bool:
+        """True when every printed unit in ``units`` is still resident."""
 
-    def _printed_units(self) -> set[tuple[str, int]]:
         return {
             (unit.entry_id, unit.unit_ordinal)
             for descriptor in self._segments
             if descriptor.key.startswith("live:")
             for unit in descriptor.page.units
-        }
-
-    def prints(self, units: list[tuple[str, int]]) -> bool:
-        """True when every printed unit in ``units`` is still resident."""
-
-        return self._printed_units().issuperset(units)
+        }.issuperset(units)
 
     def mark_unread(self) -> None:
         """A stored row the resident pages miss: the newer edge reads it.
@@ -337,7 +323,7 @@ class PagedTranscriptHistory:
         With no stored page resident, the next page read starts at the tail.
         """
 
-        if self._stored_resident():
+        if any(not descriptor.key.startswith("live:") for descriptor in self._segments):
             self._unread_tail += 1
 
     def drop_live(self, units: list[tuple[str, int]]) -> None:
@@ -462,9 +448,8 @@ class PagedTranscriptHistory:
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
         cursor, reread = edge
-        if cursor is None and not reread and self._stored_resident():
+        if cursor is None and not reread and self._segments:
             # The edge ended after the caller saw it open; a None cursor reads the far end.
-            # With no stored page resident (a reset kept printed rows), it reads the tail.
             return TUIHistoryPage(())
         key = (
             self.generation,

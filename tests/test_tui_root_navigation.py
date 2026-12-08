@@ -2700,13 +2700,15 @@ class _AnswerWriteHold:
         ("retry row", "before the lock"),
         ("notice under the answer", "before the lock"),
         ("queued page load", "before the lock"),
+        ("finder reveal", "before the lock"),
     ],
 )
 async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
     root_home: RootHome, monkeypatch: pytest.MonkeyPatch, case: str, hold: str
 ) -> None:
-    # A reset reload (theme, branch, repair) can land after the answer is printed
-    # and before its row is stored: the printed answer must neither go nor double.
+    # A reset reload (theme, branch, repair) or a reveal (finder, ctrl+down) can land
+    # after the answer is printed and before its row is stored: the printed answer
+    # must neither go nor double.
     write = _AnswerWriteHold(monkeypatch, hold)
     if hold == "stream":
         backend: CompletionBackend = _AnswerHeldMidStream()
@@ -2736,7 +2738,22 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             await driver.until(write.entered.is_set, what="the answer write held")
             if case == "notice under the answer":
                 app._print_system("notice zz-held")
-            app._rebuild_transcript()
+            if case == "finder reveal":
+                # The finder previews an old match (a reveal), and Esc reveals the tail.
+                await driver.send(CTRL_F)
+                await driver.until(driver.finder_drawn, what="ctrl+f did not draw the finder")
+                await driver.send(OLD_WORDS[3])
+                await driver.until(
+                    lambda: _prompt(3) in driver.screen() and driver.idle(),
+                    what="the finder did not preview the old match",
+                )
+                # vi insert mode: the first Esc leaves insert mode, the second closes.
+                await driver.send(ESCAPE)
+                await driver.until(driver.idle, what="settled screen after the first Esc")
+                await driver.send(ESCAPE)
+                await driver.until(lambda: not driver.finder_drawn(), what="Esc did not close the finder")
+            else:
+                app._rebuild_transcript()
             if hold != "in the lock":
                 # A held write in the lock holds the reload's read too.
                 await driver.settle("idle after the reload")

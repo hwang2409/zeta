@@ -1275,7 +1275,7 @@ class TUIApp(
             after = UNSTORED_ANSWER if pending.active else entry_id
             entry_id = pager.append_notice(renderable, after=after, position=position)
             if pending.active:
-                pending.noticed(entry_id)
+                pending.noticed(entry_id, renderable)
         elif (
             entry_id is None
             or entry_id == pager.endpoint_id
@@ -1295,7 +1295,7 @@ class TUIApp(
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
         if not self._printing_notice:
-            pending.printed(entry_id, unit_ordinal)
+            pending.printed(entry_id, unit_ordinal, renderable)
         # The row names its place now, as a repaint would, so a reload restores the view to it.
         if not entry_id.startswith("live:"):
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
@@ -1303,7 +1303,7 @@ class TUIApp(
         self._transcript.end_history_entry()
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
-        """Settle the printed answer; repaint when a page already shows its stored row.
+        """Settle the printed answer; repaint when that changed the pager's printed rows.
 
         A reload can read the stored row before the loop learns of its write.
         """
