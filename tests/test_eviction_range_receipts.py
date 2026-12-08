@@ -1270,6 +1270,71 @@ def test_persisted_raw_call_eviction_respects_protection() -> None:
     )
 
 
+@pytest.mark.parametrize("stale_result", [False, True])
+def test_persisted_result_digest_names_the_source_call_path(stale_result: bool) -> None:
+    call = Message(
+        MessageRole.ASSISTANT,
+        [ToolUseContent(ToolCall("r1", "read", {"path": "src/deep/module.py"}))],
+    )
+    source = {
+        1: call,
+        2: Message(
+            MessageRole.TOOL_RESULT, tool_result=ToolResult("r1", "line of code\n" * 60)
+        ),
+        3: Message(MessageRole.ASSISTANT, [TextContent("ok")]),
+    }
+    # An earlier pass evicted the call row, and left the result raw or as an
+    # older-format receipt that the persisted pass must rebuild.
+    result_row = (
+        Message(
+            MessageRole.TOOL_RESULT,
+            tool_result=ToolResult("r1", "[old result receipt] " + "line of code\n" * 60),
+            metadata={"context_evicted": True, "source_seq": 2},
+        )
+        if stale_result
+        else source[2]
+    )
+    persisted = [(1, _tool_call_receipt(call, 1)), (2, result_row), (3, source[3])]
+
+    result = evict_messages(
+        persisted, fixed_tokens=0, target_tokens=200, source_messages=source
+    )
+
+    digest = result.messages[1].tool_result
+    assert digest is not None and result.messages[1].metadata.get("context_evicted")
+    assert "read src/deep/module.py;" in digest.content
+
+
+def test_persisted_raw_rows_stay_when_context_is_below_target() -> None:
+    records = [
+        (
+            1,
+            Message(
+                MessageRole.ASSISTANT,
+                [ToolUseContent(ToolCall("r1", "read", {"path": "a.py"}))],
+            ),
+        ),
+        (
+            2,
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=ToolResult("r1", "line of code\n" * 120),
+            ),
+        ),
+        (3, Message(MessageRole.ASSISTANT, [TextContent("My analysis: " * 50)])),
+        (4, Message(MessageRole.ASSISTANT, [TextContent("ok")])),
+    ]
+
+    result = evict_messages(
+        records, fixed_tokens=0, target_tokens=100_000, source_messages=dict(records)
+    )
+
+    assert [message.to_dict() for message in result.messages] == [
+        message.to_dict() for _, message in records
+    ]
+    assert result.items_evicted == 0
+
+
 def _persisted_hybrid(
     seq: int = 1, *, metadata: dict[str, object] | None = None, tool_result=None
 ) -> Message:
