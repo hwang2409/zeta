@@ -20,6 +20,7 @@ from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
 from zeta.project_errors import ProjectRegistryBusyError
+from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
 from zeta.server import ZetaServer, slash_commands
@@ -1635,3 +1636,39 @@ async def test_project_inbox_omits_large_unknown_structured_fields(
         assert json.loads(path.read_text())["future_metadata"] == field_value
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_resumed_serve_status_reports_stored_request_estimate(
+    tmp_path: Path,
+) -> None:
+    server = _server(tmp_path)
+    writers = []
+    try:
+        await server.start()
+        runtime = server.controllers.attached().runtime
+        first = await runtime.create_session()
+        runtime.loop.store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [TextContent("answer")],
+                metadata={"context_calibration_ratio": 1.0, "context_estimate_tokens": 4321},
+            )
+        )
+        await runtime.create_session()
+        await runtime.resume_session(first.session_id)
+        reader, writer = await open_serve_tcp(server)
+        writers.append(writer)
+        await _hello(reader, writer)
+        status = (
+            await _request(
+                reader,
+                writer,
+                2,
+                "slash_run",
+                {"session_id": first.session_id, "text": "/status"},
+            )
+        )[-1]["result"]
+        assert "tokens_in_current_context: 4321\n" in status["text"]
+    finally:
+        await close_serve(server, *writers)

@@ -532,7 +532,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         usage,
         app._partial,
         session_id=app.loop.store.session_id[:8],
-        token_count=app.loop.context_assembler.token_count,
+        token_count=app.loop.context_assembler.display_context_tokens,
         retained_tail=app.loop.context_assembler.retained_tail,
         streaming=app._streaming,
         width=width,
