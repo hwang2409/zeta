@@ -125,6 +125,84 @@ def test_restore_never_deletes_ignored_files(git_repo: Path, tmp_path: Path) -> 
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
 
 
+def test_undo_keeps_edits_to_tracked_files_that_gitignore_matches(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    (git_repo / ".gitignore").write_text("secret.cfg\n")
+    (git_repo / "secret.cfg").write_text("committed\n")
+    subprocess.run(["git", "add", "-f", ".gitignore", "secret.cfg"], cwd=git_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "force-add"], cwd=git_repo, check=True)
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "secret.cfg").write_text("uncommitted edit\n")
+        assert store.is_dirty(git_repo)
+        after = store.take(git_repo, label="after")
+
+        store.restore(before.id)
+        assert (git_repo / "secret.cfg").read_text() == "committed\n"
+        store.restore(after.id)
+        assert (git_repo / "secret.cfg").read_text() == "uncommitted edit\n"
+    finally:
+        store.close()
+
+
+def test_undo_leaves_excluded_files_and_nested_repos_alone(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    (git_repo / ".git" / "info" / "exclude").write_text("local.env\n")
+    (git_repo / "local.env").write_text("TOKEN=v1\n")
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "local.env").write_text("TOKEN=v2\n")
+        assert not store.is_dirty(git_repo)
+        nested = git_repo / "nested"
+        nested.mkdir()
+        _init_repo(nested)
+        (nested / "work.txt").write_text("committed\n")
+        _commit_all(nested, "nested")
+        (nested / "work.txt").write_text("uncommitted\n")
+        store.take(git_repo, label="after")
+
+        store.restore(before.id)
+        assert (git_repo / "local.env").read_text() == "TOKEN=v2\n"
+        assert (nested / "work.txt").read_text() == "uncommitted\n"
+    finally:
+        store.close()
+
+
+def test_failed_take_after_undo_keeps_redo_point(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_dir = tmp_path / "session"
+    store = WorkspaceSnapshotStore(session_dir, "session-1")
+    try:
+        first = store.take(git_repo, label="v1")
+        (git_repo / "tracked.txt").write_text("v2\n")
+        second = store.take(git_repo, label="v2")
+        store.restore(first.id)
+
+        def fail(*_args: object) -> None:
+            raise workspace_module.WorkspaceSnapshotError("git update-index failed")
+
+        with monkeypatch.context() as patch:
+            # test-contract: seam a failed shadow capture is the fault under test
+            patch.setattr(workspace_module, "_write_shadow_commit", fail)
+            with pytest.raises(workspace_module.WorkspaceSnapshotError):
+                store.take(git_repo, label="v3")
+        redo = store.redo_target()
+        assert redo is not None and redo.id == second.id
+    finally:
+        store.close()
+    reopened = WorkspaceSnapshotStore(session_dir, "session-1")
+    try:
+        reopened.restore(second.id)
+        assert (git_repo / "tracked.txt").read_text() == "v2\n"
+    finally:
+        reopened.close()
+
+
 def test_snapshot_and_restore_preserve_user_git_state(
     git_repo: Path, tmp_path: Path
 ) -> None:

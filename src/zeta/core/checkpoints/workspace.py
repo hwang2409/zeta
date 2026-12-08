@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import fcntl
 import os
-import shutil
 import subprocess
 import tempfile
 import uuid
@@ -307,7 +306,9 @@ def _write_shadow_commit(
     """
 
     _ensure_shadow_repo(scratch_dir)
-    entries = _tracked_and_untracked(repo_root)
+    commit_sha, tree_sha, entries = _write_current_shadow_commit(
+        scratch_dir, repo_root, message=f"zeta shadow checkpoint: {label}"
+    )
     total_size = 0
     for entry in entries:
         path = Path(repo_root) / entry
@@ -315,11 +316,41 @@ def _write_shadow_commit(
             total_size += path.stat().st_size
         except (FileNotFoundError, OSError):
             continue
-
-    commit_sha, tree_sha = _write_current_shadow_commit(
-        scratch_dir, repo_root, message=f"zeta shadow checkpoint: {label}"
-    )
     return commit_sha, tree_sha, total_size, len(entries)
+
+
+def _stage_workspace(
+    env: dict[str, str], repo_root: str, extra: Iterable[str] = ()
+) -> list[str]:
+    """Stage exactly the files the user's repo lists into the shadow index.
+
+    The list comes from the user's repo (`ls-files -co --exclude-standard`),
+    so tracked files that `.gitignore` matches are captured and files hidden
+    by `.git/info/exclude` are not. ``extra`` adds paths a restore will
+    overwrite, so their current content is saved first.
+    """
+
+    root = Path(repo_root)
+    listed = [
+        entry
+        for entry in _tracked_and_untracked(repo_root)
+        # "dir/" is an untracked nested repo; git cannot stage it as a file.
+        if not entry.endswith("/") and os.path.lexists(root / entry)
+    ]
+    overwritten = [
+        entry
+        for entry in extra
+        if os.path.lexists(root / entry)
+        and (os.path.islink(root / entry) or not os.path.isdir(root / entry))
+    ]
+    entries = list(dict.fromkeys([*listed, *overwritten]))
+    _run_git(
+        ["update-index", "--add", "--remove", "-z", "--stdin"],
+        cwd=repo_root,
+        env=env,
+        input_text="".join(f"{entry}\x00" for entry in entries),
+    )
+    return entries
 
 
 def _write_current_shadow_commit(
@@ -327,13 +358,14 @@ def _write_current_shadow_commit(
     repo_root: str,
     *,
     message: str,
-) -> tuple[str, str]:
-    """Snapshot the working tree into a shadow commit; return (commit, tree)."""
+    extra: Iterable[str] = (),
+) -> tuple[str, str, list[str]]:
+    """Snapshot the working tree into a shadow commit; return (commit, tree, files)."""
 
     index_path = _reserve_shadow_index_path(scratch_dir)
     try:
         env = {**_shadow_env(scratch_dir, repo_root), "GIT_INDEX_FILE": str(index_path)}
-        _run_git(["add", "--all"], cwd=repo_root, env=env)
+        entries = _stage_workspace(env, repo_root, extra)
         tree_result = _run_git(["write-tree"], cwd=repo_root, env=env)
         tree_sha = tree_result.stdout.strip()
         commit_result = _run_git(
@@ -346,7 +378,7 @@ def _write_current_shadow_commit(
         index_path.unlink(missing_ok=True)
     if not tree_sha or not commit_sha:
         raise WorkspaceSnapshotError("git produced empty tree or commit sha")
-    return commit_sha, tree_sha
+    return commit_sha, tree_sha, entries
 
 
 def _update_shadow_ref(scratch_dir: Path, ref: str, commit_sha: str) -> None:
@@ -388,15 +420,16 @@ def _restore_from_tree(
     """
 
     safety_ref = f"{SNAPSHOT_SAFETY_REF_NAMESPACE}/{uuid.uuid4().hex}"
-    safety_commit, _safety_tree = _write_current_shadow_commit(
-        scratch_dir, repo_root, message="zeta pre-restore safety"
+    target_entries = _tree_files(scratch_dir, repo_root, tree_sha)
+    safety_commit, _safety_tree, saved_entries = _write_current_shadow_commit(
+        scratch_dir, repo_root, message="zeta pre-restore safety", extra=target_entries
     )
     _update_shadow_ref(scratch_dir, safety_ref, safety_commit)
     persist_safety()
     committed = False
     try:
         _materialise_tree(scratch_dir, repo_root, tree_sha)
-        _prune_stale_entries(scratch_dir, repo_root, tree_sha)
+        _prune_stale_entries(repo_root, saved_entries, target_entries)
         committed = True
     finally:
         if committed:
@@ -417,18 +450,17 @@ def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
         index_path.unlink(missing_ok=True)
 
 
-def _prune_stale_entries(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
-    current_entries = set(_tracked_and_untracked(repo_root))
-    target_entries = set(_tree_files(scratch_dir, repo_root, tree_sha))
-    stale = current_entries - target_entries
+def _prune_stale_entries(
+    repo_root: str, saved_entries: Iterable[str], target_entries: Iterable[str]
+) -> None:
+    # Delete only files the safety commit saved; a directory (a nested repo's
+    # checkout) is never saved as content, so it is never deleted.
+    stale = set(saved_entries) - set(target_entries)
     for entry in stale:
         target = Path(repo_root) / entry
-        try:
-            target.unlink()
-        except FileNotFoundError:
+        if target.is_dir() and not target.is_symlink():
             continue
-        except IsADirectoryError:
-            shutil.rmtree(target, ignore_errors=True)
+        target.unlink(missing_ok=True)
     _prune_empty_parents(Path(repo_root), stale)
 
 
@@ -449,7 +481,7 @@ def _current_tree_sha(scratch_dir: Path, repo_root: str) -> str:
     index_path = _reserve_shadow_index_path(scratch_dir)
     try:
         env = {**_shadow_env(scratch_dir, repo_root), "GIT_INDEX_FILE": str(index_path)}
-        _run_git(["add", "--all"], cwd=repo_root, env=env)
+        _stage_workspace(env, repo_root)
         tree_result = _run_git(["write-tree"], cwd=repo_root, env=env)
     finally:
         index_path.unlink(missing_ok=True)
@@ -720,7 +752,6 @@ class WorkspaceSnapshotStore:
 
         if self._is_corrupt:
             raise WorkspaceSnapshotError(self.corruption_message)
-        self._truncate_tail_from_current()
         repo_root = git_repo_root(cwd)
         snapshot_id = uuid.uuid4().hex
         if repo_root is None:
@@ -754,10 +785,15 @@ class WorkspaceSnapshotStore:
                 label=label,
                 checkpoint_entry_id=checkpoint_entry_id,
             )
+        # Drop the redo tail only after the new snapshot is pinned, and its
+        # refs only after the manifest stops naming it.
+        dropped = self._truncate_tail_from_current()
         self._snapshots.append(snapshot)
         self._current_id = snapshot.id
-        self._enforce_cap()
+        dropped += self._enforce_cap()
         self._persist()
+        for old in dropped:
+            self._delete_snapshot_ref(old)
         return snapshot
 
     def restore(
@@ -849,11 +885,11 @@ class WorkspaceSnapshotStore:
             return None
         return self._snapshots[index + 1]
 
-    def _truncate_tail_from_current(self) -> None:
+    def _truncate_tail_from_current(self) -> list[WorkspaceSnapshot]:
         """Drop any snapshots after ``_current_id`` so /undo can't jump to them."""
 
         if self._current_id is None or not self._snapshots:
-            return
+            return []
         try:
             index = next(
                 i
@@ -861,28 +897,24 @@ class WorkspaceSnapshotStore:
                 if snap.id == self._current_id
             )
         except StopIteration:
-            return
+            return []
         tail = self._snapshots[index + 1 :]
-        if not tail:
-            return
         self._snapshots = self._snapshots[: index + 1]
-        for dropped in tail:
-            self._delete_snapshot_ref(dropped)
+        return tail
 
-    def _enforce_cap(self) -> None:
+    def _enforce_cap(self) -> list[WorkspaceSnapshot]:
         if len(self._snapshots) <= self._cap:
-            return
+            return []
         overflow = len(self._snapshots) - self._cap
         dropped = self._snapshots[:overflow]
         self._snapshots = self._snapshots[overflow:]
-        for old in dropped:
-            self._delete_snapshot_ref(old)
         if self._current_id is not None and not any(
             snap.id == self._current_id for snap in self._snapshots
         ):
             # The current snapshot was the one we dropped; anchor to the
             # oldest survivor so undo/redo remain coherent.
             self._current_id = self._snapshots[0].id if self._snapshots else None
+        return dropped
 
     def _delete_snapshot_ref(self, snapshot: WorkspaceSnapshot) -> None:
         if snapshot.mode != SNAPSHOT_MODE_GIT:
