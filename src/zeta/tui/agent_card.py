@@ -363,7 +363,7 @@ class AgentTranscriptControl(UIControl):
                 and self.transcript.follow_tail == follow_tail
             )
             if published and fresh != resident:
-                self.show_pages(fresh, None if follow_tail else anchor)
+                self.show_pages(fresh, anchor)
             if published and (follow_tail or not stale or anchor is not None):
                 self._source_revision = revision
         self.render_live_text()
@@ -380,11 +380,7 @@ class AgentTranscriptControl(UIControl):
         if path is None:
             return True
         transcript = self._root_transcript if path == self._root_path else self.transcript
-        anchor = (
-            transcript.durable_scroll_anchor
-            if transcript is not None and not transcript.follow_tail
-            else None
-        )
+        anchor = transcript.durable_scroll_anchor if transcript is not None else None
         state = capture_inactive_view(
             buffer=self._composer_buffer,
             prompt_history=self._prompt_history,
@@ -669,7 +665,6 @@ class AgentTranscriptControl(UIControl):
         return task is not None
     def render_pages(self, pages: tuple[Any, ...]) -> None:
         anchor = self.transcript.durable_scroll_anchor
-        follow_tail = self.transcript.follow_tail
         self.presenter.clear()
         self._live_text = ""
         self._live_unit = None
@@ -694,7 +689,7 @@ class AgentTranscriptControl(UIControl):
             finally:
                 self.transcript.end_history_entry()
         self.render_live_text()
-        if not follow_tail and anchor is not None:
+        if anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)
 
     def render_live_text(self) -> None:

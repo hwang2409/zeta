@@ -2996,6 +2996,81 @@ async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: 
         assert driver.top().strip() == top, f"the reload moved the view off {top!r}:\n{driver.screen()}"
 
 
+def _small_root_home(path: Path) -> RootHome:
+    path.mkdir()
+    store = ConversationStore(path / "sessions")
+    try:
+        store.append_message(
+            Message(
+                MessageRole.USER,
+                [TextContent("session start")],
+                metadata={MESSAGE_ORIGIN_METADATA: MessageOrigin.USER.value},
+            )
+        )
+        return RootHome(path, store.root_dir, store.session_id)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["back-at-tail", "turns-after-scroll", "mid-transcript"])
+async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(tmp_path: Path, case: str) -> None:
+    home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
+    # Blank lines keep each line of the two first answers its own row: 49 rows each.
+    long = [
+        ScriptedTurn(content=[TextContent("\n\n".join(f"zzanswer-{n} line {i}" for i in range(25)))])
+        for n in (1, 2)
+    ]
+    # A tool row printed live is shorter than the same row rebuilt from the store.
+    tool = ScriptedTurn(tool_calls=[ToolCall("zzt1", "nosuchtool", {})])
+    short = [ScriptedTurn(content=[TextContent(f"zzanswer-{n} line 24")]) for n in (3, 4, 5)]
+    backend = FakeBackend([*long, tool, *short])
+
+    async def turn(n: int) -> None:
+        await driver.settle("idle before the prompt")
+        await driver.send(f"zzprompt-{n}" + ENTER)
+        await driver.until(lambda: f"zzanswer-{n} line 24" in driver.screen(), what=f"answer {n}", seconds=30)
+        await driver.settle("idle after the answer")
+
+    async with running_tui(home, backend, painted=False) as driver:
+        transcript = driver.app._transcript
+        await turn(1)
+        await turn(2)
+        # Rows painted from the store name their stored entries, so a rebuild finds them.
+        driver.app._rebuild_transcript()
+        await driver.settle("idle after the first rebuild")
+        await turn(3)
+        for _press in range(2):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        assert not transcript.follow_tail, "PageUp never left the tail"
+        if case != "mid-transcript":
+            for _press in range(20):
+                if transcript.follow_tail:
+                    break
+                await driver.send(PAGE_DOWN)
+                await driver.settle("idle after PageDown")
+            assert transcript.follow_tail, "PageDown never reached the tail"
+        if case == "turns-after-scroll":
+            await turn(4)
+            await turn(5)
+        top = driver.top().strip()
+        # A theme change rebuilds the root transcript from stored rows.
+        driver.app._rebuild_transcript()
+        await driver.settle("idle after the rebuild")
+        if case == "mid-transcript":
+            assert not transcript.follow_tail, f"the rebuild left {top!r} for the tail:\n{driver.screen()}"
+            assert driver.top().strip() == top, f"the rebuild moved the view off {top!r}:\n{driver.screen()}"
+            # The first frame after the rebuild draws the restored line, not line 1.
+            status = transcript.position_indicator()
+            assert status in "\n".join(driver.all_rows()), f"the status row does not show {status}"
+        else:
+            newest = 5 if case == "turns-after-scroll" else 3
+            assert transcript.follow_tail and f"zzanswer-{newest} line 24" in driver.screen(), (
+                f"the rebuild left the tail: indicator={transcript.position_indicator()}\n{driver.screen()}"
+            )
+
+
 @pytest.mark.asyncio
 async def test_a_checkpoint_result_shows_once_after_a_reload(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:

@@ -686,6 +686,9 @@ class CheckpointTranscriptMixin:
         same_view = path == self._viewed_session_path() and pager is control.history_pager
         if not root and not same_view:
             return
+        if direction == "newer" and not reset:
+            # The newer page goes under the resident tail; the view stays on its rows.
+            transcript.stop_following_tail()
         self._paint_loaded_history(transcript, active=same_view)
         if then is not None:
             then()

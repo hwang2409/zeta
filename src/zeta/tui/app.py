@@ -303,8 +303,8 @@ class TUIApp(
         self._root_rebuild: object | None = None
         self._user_nav_presses: deque[str] = deque()
         self._user_nav_task: asyncio.Task[None] | None = None
-        # Root view from before the finder opened: (follow tail, top row, pages).
-        self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
+        # Root view from before the finder opened: (top row, None at the tail; pages).
+        self._finder_return: tuple[Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
         self._live_sequence = 0
@@ -858,11 +858,7 @@ class TUIApp(
         self._finder_return = (
             None
             if navigation is None
-            else (
-                transcript.follow_tail,
-                transcript.durable_scroll_anchor,
-                self._resident_page_keys(),
-            )
+            else (transcript.durable_scroll_anchor, self._resident_page_keys())
         )
         FinderRuntimeMixin._finder_open(self)
 
@@ -876,16 +872,16 @@ class TUIApp(
         owner = navigation.transcript_control
         if owner.search_task is not None:
             owner.search_task.cancel()
-        if saved is not None and saved[2] != self._resident_page_keys():
+        if saved is not None and saved[1] != self._resident_page_keys():
             # A durable preview replaced the pages: the line index no longer
             # points at the old rows, so load them back.
             owner.start_finder_return(
-                lambda: self._return_to_view(saved[0], saved[1])
+                lambda: self._return_to_view(saved[0])
             )
 
-    async def _return_to_view(self, follow_tail: bool, anchor: Any) -> None:
+    async def _return_to_view(self, anchor: Any) -> None:
         transcript = self._viewed_transcript()
-        tail = follow_tail or anchor is None
+        tail = anchor is None
         pager = self._agent_navigation.transcript_control.history_pager
         if not (await pager.reveal(None if tail else anchor[0])).segments:
             return
@@ -937,9 +933,9 @@ class TUIApp(
         # Pages an earlier query's search revealed do not belong to this query:
         # rank it over the view the finder opened on, as a burst of keys would.
         saved = getattr(self, "_finder_return", None)
-        if saved is None or saved[2] == self._resident_page_keys():
+        if saved is None or saved[1] == self._resident_page_keys():
             return
-        await self._return_to_view(saved[0], saved[1])
+        await self._return_to_view(saved[0])
         self._publish_history_search_target(transcript, None, query)
 
     def _navigate_history_search(self, delta: int) -> bool:
