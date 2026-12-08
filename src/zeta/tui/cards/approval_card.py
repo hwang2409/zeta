@@ -29,7 +29,7 @@ def render_approval_card(
     shortcut: bool = True,
     trusted_display: MacroDisplay | None = None,
     can_remember: bool = True,
-    execution_display: tuple[str | None, str | None] | None = None,
+    execution_display: tuple[str | None, str | None],
     session_cwd: str | None = None,
 ) -> Panel:
     """Render an inline permission-request card styled like Claude/Codex.
@@ -49,33 +49,45 @@ def render_approval_card(
     )
     if key is not None:
         header.append(f"  [{key}]", style=theme.DIM)
-    effective_cwd, resolved_path = execution_display or (None, None)
-    requested = arguments.get("path")
-    plain = resolved_path is not None and _plain_target(resolved_path, requested, session_cwd)
-    if plain:
-        # The cut one-line summary could drop the path, so it gets its own full line.
-        arguments = {name: value for name, value in arguments.items() if name != "path"}
+    arguments, before, after = _target_lines(arguments, execution_display, session_cwd)
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember,
     )
-    if plain:
-        details.insert(
-            0, Text(f"path={strip_terminal_controls(str(requested))}", style=theme.DIM, overflow="fold")
-        )
-    if effective_cwd is not None and effective_cwd != session_cwd:
-        details.append(Text(f"cwd={effective_cwd}", style=theme.DIM, overflow="fold"))
-    if resolved_path is not None and not plain:
-        details.append(
-            Text(f"resolved_path={resolved_path}", style=theme.DIM, overflow="fold")
-        )
     return Panel(
-        Group(header, *details, *controls),
+        Group(header, *before, *details, *after, *controls),
         border_style=theme.WARNING,
         style=theme.CARD_BG,
         padding=(0, 1),
         expand=True,
     )
+
+
+def _target_lines(
+    arguments: dict[str, object],
+    execution_display: tuple[str | None, str | None],
+    session_cwd: str | None,
+) -> tuple[dict[str, object], list[Text], list[Text]]:
+    """Own the hide rule: return the arguments left for the summary and the
+    target lines shown before and after it."""
+    effective_cwd, resolved_path = execution_display
+    after: list[Text] = []
+    if effective_cwd is not None and effective_cwd != session_cwd:
+        after.append(_target_line("cwd", effective_cwd))
+    requested = arguments.get("path")
+    if resolved_path is None or not _plain_target(resolved_path, requested, session_cwd):
+        if resolved_path is not None:
+            after.append(_target_line("resolved_path", resolved_path))
+        return arguments, [], after
+    # The cut one-line summary could drop the path, so it gets its own full line.
+    rest = {name: value for name, value in arguments.items() if name != "path"}
+    return rest, [_target_line("path", requested)], after
+
+
+def _target_line(name: str, value: object) -> Text:
+    # A line break in a path must not draw a fake extra line, such as a forged resolved_path=.
+    shown = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return Text(f"{name}={strip_terminal_controls(shown)}", style=theme.DIM, overflow="fold")
 
 
 def _plain_target(resolved: str, requested: object, session_cwd: str | None) -> bool:

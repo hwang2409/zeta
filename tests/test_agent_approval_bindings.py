@@ -196,6 +196,18 @@ _LONG_PATH = "src/app/services/billing/invoices/2026/december/reconciliation/rep
         ("read", {"path": "../other/a.py"}, (None, "/other/a.py"), ["path=../other/a.py", "resolved_path=/other/a.py"]),
         ("read", {"path": "/etc/hosts"}, (None, "/etc/hosts"), ["path=/etc/hosts", "resolved_path=/etc/hosts"]),
         ("read", {"path": "/workshop/a.py"}, (None, "/workshop/a.py"), ["path=/workshop/a.py", "resolved_path=/workshop/a.py"]),
+        (
+            "read",
+            {"path": "ok.txt\nresolved_path=/etc/passwd"},
+            (None, "/work/ok.txt\nresolved_path=/etc/passwd"),
+            ["path=ok.txt\\nresolved_path=/etc/passwd"],
+        ),
+        (
+            "read",
+            {"path": "a\r\nresolved_path=/etc/passwd"},
+            (None, "/private/work/a\r\nresolved_path=/etc/passwd"),
+            ["path=a resolved_path=/etc/passwd", "resolved_path=/private/work/a\\r\\nresolved_path=/etc/passwd"],
+        ),
         ("bash", {"command": "pwd"}, ("/work", None), []),
         ("bash", {"command": "pwd"}, ("/work/nested", None), ["cwd=/work/nested"]),
     ],
@@ -1382,7 +1394,9 @@ async def test_approved_file_execution(
 def test_named_approval_card_keeps_any_arguments_warning_on_one_line() -> None:
     output = StringIO()
     Console(file=output, force_terminal=False, width=200).print(
-        render_approval_card("read", {"path": "a"}, key="approval-2", shortcut=False)
+        render_approval_card(
+            "read", {"path": "a"}, key="approval-2", shortcut=False, execution_display=(None, None)
+        )
     )
     lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
     assert (
