@@ -33,6 +33,7 @@ from .oauth_store import MCPOAuthToken
 logger = logging.getLogger(__name__)
 
 OAUTH_LISTEN_TIMEOUT_SECONDS = 300.0
+_REDIRECT_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_CLIENT_NAME = "zeta"
 DEFAULT_REDIRECT_PATH = "/callback"
 _MAX_SERVER_TEXT_LENGTH = 256
@@ -434,6 +435,21 @@ def build_authorization_url(
 class _RedirectPayload:
     callback_url: str | None = None
     launch: tuple[str, str, float] | None = field(default=None, repr=False)
+    writers: set[asyncio.StreamWriter] = field(default_factory=set, repr=False)
+
+
+async def _close_redirect_listener(
+    server: asyncio.base_events.Server, payload: _RedirectPayload
+) -> None:
+    # wait_closed() waits for open connections, so close idle ones first.
+    payload.launch = None
+    server.close()
+    for writer in tuple(payload.writers):
+        writer.close()
+    try:
+        await server.wait_closed()
+    except (OSError, RuntimeError):
+        pass
 
 
 async def wait_for_redirect(
@@ -452,12 +468,7 @@ async def wait_for_redirect(
             f"MCP OAuth: no redirect received after {timeout:.0f}s"
         ) from exc
     finally:
-        payload.launch = None
-        server.close()
-        try:
-            await server.wait_closed()
-        except (OSError, RuntimeError):
-            pass
+        await _close_redirect_listener(server, payload)
     return payload
 
 
@@ -481,9 +492,22 @@ async def start_redirect_listener(
     async def handle(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        payload.writers.add(writer)
+        try:
+            await asyncio.wait_for(serve(reader, writer), _REDIRECT_REQUEST_TIMEOUT_SECONDS)
+        except TimeoutError:
+            writer.close()
+        finally:
+            payload.writers.discard(writer)
+
+    async def serve(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         try:
             request_line = await reader.readline()
         except (ConnectionError, asyncio.IncompleteReadError):
+            request_line = b""
+        if not request_line:
             writer.close()
             return
         try:
@@ -839,8 +863,7 @@ async def authorize(
             callback_url = await asyncio.to_thread(
                 input, "Paste the full callback URL: "
             )
-            listener.close()
-            await listener.wait_closed()
+            await _close_redirect_listener(listener, payload)
             listener = None
         else:
             if launch_ready is not None:
@@ -887,14 +910,8 @@ async def authorize(
         )
         return token
     finally:
-        if payload is not None:
-            payload.launch = None
-        if listener is not None:
-            listener.close()
-            try:
-                await listener.wait_closed()
-            except (OSError, RuntimeError):
-                pass
+        if listener is not None and payload is not None:
+            await _close_redirect_listener(listener, payload)
         if owns_client:
             await http_client.aclose()
 

@@ -23,6 +23,13 @@ def test_descriptor_rejects_missing_socket(tmp_path: Path) -> None:
         validate(path)
 
 
+def test_long_non_ascii_display_fields_round_trip() -> None:
+    descriptor = Descriptor("/tmp/a.sock", "session", 1, name="名" * 60, cwd="/" + "あ" * 200, model="模" * 100)
+    decoded = Descriptor.decode(descriptor.encode())
+    assert decoded.cwd and "/あ".startswith(decoded.cwd[:2])
+    assert all(len(value.encode()) <= 256 for value in (decoded.name, decoded.cwd, decoded.model))
+
+
 def test_descriptor_rejects_permissive_descriptor(tmp_path: Path) -> None:
     directory = tmp_path / "run" / "remote"
     directory.mkdir(parents=True)
@@ -523,5 +530,42 @@ async def test_tui_accepts_input_before_observer_host_starts(
         if not closed:
             await app.close()
         await host.close()
+        publisher.close()
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_observer_host_delivers_zeta_updated_to_observers(tmp_path: Path) -> None:
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.replay_transport import ReplayClient, negotiate
+    from zeta.remote.host import ObserverHost
+    from zeta.runtime.foreground_events import ForegroundEventPublisher
+    from zeta.server.runtime import ServerRuntime
+
+    runtime = ServerRuntime(
+        tmp_path,
+        provider="codex",
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    publisher = ForegroundEventPublisher()
+    host: ObserverHost | None = None
+    client: ReplayClient | None = None
+    try:
+        session_id = (await runtime.create_session(provider="codex")).session_id
+        host = ObserverHost(home=tmp_path, session_id=session_id, runtime=runtime, publisher=publisher)
+        await host.start()
+        reader, writer = await asyncio.open_unix_connection(str(host.socket))
+        client = ReplayClient(reader, writer, False)
+        assert "result" in await negotiate(client, observer=True, extra=("zeta_updated",), protocol_version="1.2")
+        await host.publish_update("old", "new")
+        await client.request(2, "status", {})
+        updates = [params for frame in client.wire_received
+                   if (params := frame.get("params", {})).get("event") == "zeta_updated"]
+        assert [update["data"] for update in updates] == [{"old_revision": "old", "new_revision": "new"}]
+    finally:
+        if client is not None:
+            await client.close()
+        if host is not None:
+            await host.close()
         publisher.close()
         await runtime.close()

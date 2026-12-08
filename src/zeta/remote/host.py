@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from ..runtime.foreground_events import ForegroundEventPublisher
-from ..server.protocol import EventDescriptor
 from ..server.runtime import ServerRuntime
 from ..server.server import ZetaServer
 from ..telemetry import Telemetry
@@ -52,7 +51,6 @@ class ObserverHost:
         self.publisher = publisher
         self.name, self.provider, self.model = name, provider, model
         self.cwd = "~" + cwd[len(str(home)):] if cwd == str(home) or cwd.startswith(str(home) + "/") else cwd
-        self.cwd = self.cwd[:256]
         self.socket = socket_path(home, session_id)
         self._server: ZetaServer | None = None
         self._socket_identity: tuple[int, int] | None = None
@@ -135,11 +133,7 @@ class ObserverHost:
 
     async def publish_update(self, old_revision: str, new_revision: str) -> None:
         if self._server is not None:
-            await self._server.controllers.attached().control._notify(
-                EventDescriptor.ZETA_UPDATED,
-                self.session_id,
-                data={"old_revision": old_revision, "new_revision": new_revision},
-            )
+            await self._server.publish_update(old_revision, new_revision)
 
     async def close(self) -> None:
         server, self._server = self._server, None

@@ -731,6 +731,8 @@ class CheckpointTranscriptMixin:
             transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
+        # An answer printed before its row was stored shows once: printed or stored.
+        self._pending_answer.settle(self.loop.store)
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
@@ -750,7 +752,9 @@ class CheckpointTranscriptMixin:
                 self._transcript.end_history_entry()
                 if not unit.entry_id.startswith("live:"):
                     self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
-                self._transcript.adopt_units((unit.value,))
+                (adopted,) = self._transcript.adopt_units((unit.value,))
+                # An answer still streaming writes on into its repainted row.
+                self._presenter.adopt_repainted_unit(adopted)
                 self._transcript.end_history_entry()
             for _ in rendered:
                 pass

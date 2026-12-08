@@ -640,6 +640,7 @@ class ReplayOutput:
                 content_read="content_read" in features,
                 served_turn_end="served_turn_end" in features,
                 child_runs="child_run_events" in features,
+                approval_origin="tool_approval_origin" in features,
                 **(
                     {"supplied_validator": history_validator}
                     if history_validator is not None

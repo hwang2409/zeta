@@ -81,7 +81,11 @@ DEFS: dict[str, dict[str, object]] = {
     # a status pending_approvals item has the live approval_request shape
     "StatusPendingApproval": _ref("Approval"),
     "Usage": {"type": "object", "description": "provider-defined JSON values"},
-    "Attachment": _object({"name": STRING, "mime_type": STRING, "size": _nullable(INTEGER)}),
+    # a content_read handle row (connections.py, history_projection.py) has no mime_type
+    "Attachment": _object(
+        {"name": STRING, "size": _nullable(INTEGER)},
+        {"mime_type": STRING, "type": {"const": "attachment"}, "handle": STRING},
+    ),
     "SessionMetadata": _object(
         {
             "version": INTEGER, "session_id": STRING, "created_at": STRING, "updated_at": STRING,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 import os
 from pathlib import Path
@@ -12,7 +11,6 @@ from zeta.memory.entry_store import EntryMemorySnapshot, receipt_to_dict
 from zeta.memory.entry_store import MemoryState as EntryMemoryState
 from zeta.memory.entry_views import (
     GENERATED_MIRROR_HEADER,
-    inspect_value,
     receipt_touches,
     redact_entry_state,
     render_all_kinds,
@@ -20,10 +18,6 @@ from zeta.memory.entry_views import (
 from zeta.project_errors import ProjectRegistryError
 
 _LOG = logging.getLogger(__name__)
-
-
-def _json_size(value: object) -> int:
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
 
 
 class EntryMemoryViewMixin:
@@ -124,27 +118,6 @@ class EntryMemoryViewMixin:
             raise ProjectRegistryError("unsupported project memory format")
         return value
 
-    def _entry_memory_view(
-        self, project_id: str, *, byte_cap: int | None = None
-    ) -> dict[str, object]:
-        snapshot = self._entry_memory_state(project_id)
-        value = {
-            **inspect_value(
-                snapshot.state,
-                byte_cap=None if byte_cap is None else max(1024, byte_cap - 256),
-            ),
-            "digest": snapshot.digest,
-            "version_id": snapshot.version,
-        }
-        entries = value["entries"]
-        assert isinstance(entries, list)
-        while byte_cap is not None and _json_size(value) > byte_cap and entries:
-            entries.pop()
-            value["entries_truncated"] = True
-        if byte_cap is not None and _json_size(value) > byte_cap:
-            raise ProjectRegistryError("memory view metadata exceeds byte cap")
-        return value
-
     def _entry_memory_mirrors(self, project_id: str) -> dict[str, str]:
         snapshot = self._entry_memory_state_for_context(project_id)
         return render_all_kinds(snapshot.state)
@@ -183,12 +156,7 @@ class EntryMemoryViewMixin:
                         receipts = self._entry_receipts(record)
                         operations = [receipt_to_dict(item) for item in receipts]
                         if kind is not None:
-                            after, _ = self._entry_blob(
-                                blobs_fd, record.get("snapshot")
-                            )
-                            before, _ = self._entry_blob(
-                                blobs_fd, record.get("before_snapshot")
-                            )
+                            before, after = self._entry_states(blobs_fd, record)
                             kind_ids = {
                                 entry.id
                                 for state in (before, after)
@@ -252,10 +220,7 @@ class EntryMemoryViewMixin:
                     record = self._manifest(versions_fd, version)
                     if record.get("format") != 2:
                         raise ProjectRegistryError("memory version is not format 2")
-                    after, _ = self._entry_blob(blobs_fd, record.get("snapshot"))
-                    before, _ = self._entry_blob(
-                        blobs_fd, record.get("before_snapshot")
-                    )
+                    before, after = self._entry_states(blobs_fd, record)
                     public = {
                         "version": version,
                         "created_at": record.get("created_at"),

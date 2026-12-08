@@ -404,6 +404,42 @@ async def test_trust_fingerprint_covers_every_security_field_and_untrusts(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_trust_fingerprint_covers_tool_filters_when_present(tmp_path):
+    baseline = {"transport": "stdio", "command": "cmd"}
+    # Pinned so adding the filter keys never untrusts existing records.
+    assert MCPManagementService.trust_fingerprint(baseline) == (
+        "55e9232520b430e18dad57d5c3f6bb0221657f947b28222a43d70d09dcf2c770"
+    )
+    for key in ("allowed_tools", "disallowed_tools"):
+        assert MCPManagementService.trust_fingerprint(
+            {**baseline, key: ["safe"]}
+        ) != MCPManagementService.trust_fingerprint(baseline), key
+
+    manager = service(tmp_path)
+    await manager.add("x", scope="project", command=sys.executable)
+    path = manager.path("project")
+    data = json.loads(path.read_text())
+    data["servers"]["x"]["allowed_tools"] = ["safe"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    await manager.set_trusted("x", trusted=True)
+    assert (await manager.resolve("x", scope="project")).trusted
+
+    del data["servers"]["x"]["allowed_tools"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    assert (await manager.resolve("x", scope="project")).status == "pending trust"
+
+
+def test_redact_masks_secret_between_env_references():
+    redacted = MCPManagementService.redact(
+        {"auth": {"token": "${A}sk-live-123${B}"}, "env": {"KEY": "${KEY}"}}
+    )
+
+    assert redacted == {"auth": {"token": "<redacted>"}, "env": {"KEY": "${KEY}"}}
+
+
+@pytest.mark.asyncio
 async def test_project_servers_of_every_transport_require_trust(tmp_path):
     manager = service(tmp_path)
     await manager.add("http", scope="project", url="https://example.test")
@@ -1486,6 +1522,31 @@ async def test_login_uses_the_explicit_scope_when_project_shadows_user(
 
 
 @pytest.mark.asyncio
+async def test_headless_login_passes_authorization_params(tmp_path, monkeypatch):
+    manager = service(tmp_path)
+    await manager.add("oauth", scope="user", url="https://example.test", oauth=True)
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["oauth"]["auth"]["authorization_params"] = {"audience": "api"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    async def fake_authorize(**kwargs):
+        calls.append(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr("zeta.mcp.oauth.authorize", fake_authorize)
+    with pytest.raises(_Stop):
+        await manager.login("oauth", scope="user", launch_ready=lambda _url: None)
+
+    assert calls[0]["authorization_params"] == {"audience": "api"}
+
+
+@pytest.mark.asyncio
 async def test_login_skips_oauth_flow_blocked_by_session_policy(tmp_path, monkeypatch):
     registry = ToolRegistry(
         tmp_path,
@@ -1600,6 +1661,35 @@ async def test_stdio_test_only_lists_tools_without_changing_definition_state(
     assert after_item.trusted is before_item.trusted
     if scope == "project":
         assert after_item.trusted is True
+
+
+@pytest.mark.asyncio
+async def test_management_test_reports_unusable_definitions_without_spawning(tmp_path):
+    marker = tmp_path / "SPAWNED"
+    manager = service(tmp_path)
+    await manager.add(
+        "noenv",
+        scope="user",
+        command=sys.executable,
+        args=("-c", f"open({str(marker)!r}, 'w').close()", "${ZV_MISSING_VAR}"),
+    )
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["bad"] = {"transport": "stdio"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+
+    bad = await manager.test("bad", scope="user")
+    noenv = await manager.test("noenv", scope="user")
+
+    assert (bad["status"], bad["tools"]) == ("malformed", [])
+    assert noenv == {
+        "name": "noenv",
+        "tools": [],
+        "status": "skipped-missing-env",
+        "detail": "missing environment variable(s): ZV_MISSING_VAR",
+    }
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio

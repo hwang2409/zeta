@@ -399,6 +399,49 @@ async def test_inline_dollar_skill_request_is_sent_and_persisted(tmp_path: Path)
     await app.close()
 
 
+@pytest.mark.asyncio
+async def test_failed_skill_slash_settle_cancels_its_entry_and_close_cancels_switch_wait(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    _write_skill(project / ".zeta" / "skills" / "review.md", "review", "review body")
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    store = ConversationStore(tmp_path / "sessions", cwd=project)
+    app = TUIApp(
+        AgentLoop(
+            backend, store, skill_catalog=discover_session_skills(project_dir=project)
+        ),
+        provider="codex",
+        model="offline",
+        zeta_home=tmp_path / "home",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    prepare = app._prepare_user_message
+
+    async def fail_prepare(*args: object, **kwargs: object) -> object:
+        raise OSError("staged attachment unlink failed")
+
+    try:
+        app._prepare_user_message = fail_prepare
+        failed = asyncio.create_task(app._submissions.submit_text("/review this"))
+        done, _ = await asyncio.wait({failed}, timeout=10)
+        assert failed in done, "a failed skill settle left its submission unacknowledged"
+        app._prepare_user_message = prepare
+        await asyncio.wait_for(app._submissions.submit_text("next prompt"), 10)
+        assert app._active_task is not None
+        await asyncio.wait_for(app._active_task, 10)
+        assert len(backend.calls) == 1
+
+        app._account_switch_pending = True
+        app._account_switch_finished.clear()
+        await asyncio.wait_for(app._submissions.submit_text("after switch"), 10)
+        waiter = app._submissions._account_switch_waiter
+        assert waiter is not None
+    finally:
+        await asyncio.wait_for(app.close(), 10)
+    assert waiter.done()
+
+
 def test_help_documents_both_skill_invocation_forms(tmp_path: Path) -> None:
     project = tmp_path / "project"
     _write_skill(project / ".zeta" / "skills" / "review.md", "review", "review body")

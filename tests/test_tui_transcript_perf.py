@@ -52,6 +52,8 @@ from zeta.tui.composer import TurnConsumerMixin
 from zeta.tui.key_bindings import FullScreenPromptSession
 from zeta.tui.render import render_markdown, render_thought_live
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
+from zeta.tui.transcript.paged_history import PagedTranscriptHistory
+from zeta.tui.transcript.pending_answer import PendingAnswer
 from zeta.tui.transcript.streaming_text import StreamingText
 from zeta.tui.transcript.transcript_search import find_matches
 
@@ -72,6 +74,7 @@ def _streaming_app() -> tuple[TUIApp, TranscriptWidget]:
     app = TUIApp.__new__(TUIApp)
     app.provider = "codex"
     app._presenter = presenter
+    app._pending_answer = PendingAnswer(PagedTranscriptHistory(None))
     app._stream_kind = app._stream_identity = None
     app._assistant_chunks = []
     app._thinking_chunks = []

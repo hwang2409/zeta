@@ -2475,13 +2475,20 @@ offered `options`. `approve` and `deny` return only the unambiguous offered
 `allow_once` and `reject_once` option IDs, respectively. Canceled requests and
 missing or ambiguous matches (including always-only offers) return `cancelled`;
 unknown option kinds fail validation. Zeta never infers vendor-always scope
-or remembers these decisions as Zeta rules. When the session's effective
-approval mode is `allow` (never under `enforce_approvals`), no deny or ask
-rule names `external_operation`, and the request offers one unambiguous
-`allow_once`, zeta selects it at once, like its own
-tools under that mode: no `approval_request` or `approval_end` is sent and no
-approval is stored. The operation shows as a child tool step instead. Otherwise
-the request is asked as in `ask` mode.
+or remembers these decisions as Zeta rules. Zeta decides the request without
+asking, like its own tools, in two cases. When a deny rule names
+`external_operation` (in every approval mode, including under
+`enforce_approvals`) or the session's effective approval mode is `deny` and no
+allow or ask rule names `external_operation` (such a rule makes it prompt), zeta
+selects the one unambiguous offered `reject_once`,
+or returns `cancelled` when there is none. When the session's effective
+approval mode is `allow` (never under `enforce_approvals`), no ask rule names
+`external_operation`, and the request offers one unambiguous `allow_once`,
+zeta selects it. In both cases no `approval_request` or `approval_end` is sent
+and no approval is stored. The operation shows as a child tool step instead
+(`child_progress` with `child.current_step`); a denied operation the vendor
+did not already announce shows once with ` (denied)` after its title, also
+when the user denied it or no `reject_once` was offered. Otherwise the request is asked as in `ask` mode.
 
 `server_restarted` is emitted only to a client that negotiated the
 `approval_restart_reason` feature. On start, before the server admits any
@@ -2959,6 +2966,9 @@ them or returning tool names, descriptions, or stdio stderr. It returns `{data:{
 One MCP call deadline covers initialization and listing. On timeout, the probe
 closes the transport, reaps any stdio child, and returns
 `{data:{status:"failed",tool_count:0}}`.
+A malformed definition returns `status:"malformed"` and a definition with a
+missing environment variable returns `status:"skipped-missing-env"`; neither
+connects or starts a process.
 Only the controller can run a test. A project definition of any transport must be trusted.
 
 `mcp_auth_start` starts a headless HTTP OAuth attempt. For a project server
@@ -3393,7 +3403,7 @@ Error descriptors are:
 | `child_run_not_found` | `-32012` | `child_run_not_found` | child run was not found |
 | `transcript_repair_requires_upgrade` | `-32013` | `transcript_repair_requires_upgrade` | transcript repair requires the stored-format upgrade |
 | `corrupt_transcript` | `-32000` | `corrupt_transcript` | transcript is corrupt or uses an unsupported format |
-| `active_session` | `-32005` | `active_session` | the active session cannot be deleted |
+| `active_session` | `-32005` | `active_session` | a session that is active or held by another controller cannot be deleted |
 | `account_lock_timeout` | `-32008` | `account_lock_timeout` | another process holds the selected account lock |
 | `approval_persistence_failed` | `-32000` | `approval_persistence_failed` | approval state could not be persisted |
 | `host_binding_required` | `-32003` | `host_binding_required` | the session requires a host binding |
@@ -4295,7 +4305,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
-| `multi_controller` | none | none | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->
 
