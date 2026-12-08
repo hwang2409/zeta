@@ -409,10 +409,11 @@ def _restore_from_tree(
     """Restore the working tree to ``tree_sha`` without losing pre-restore blobs.
 
     Ordering guarantees atomicity: before any mutation we pin the current
-    tree under a safety ref; then we materialise target files (writes and
-    overwrites only); the destructive prune of stale files is the last step.
-    Any interruption leaves the pre-restore blobs pinned in the shadow repo,
-    so nothing is permanently lost.
+    tree under a safety ref. Then we prune stale files while the tree is
+    still the one git just listed (a listed path has no symlinked parent and
+    aliases no file checkout will write), and only then materialise the
+    target files. Any interruption leaves the pre-restore blobs pinned in the
+    shadow repo, so nothing is permanently lost.
     """
 
     safety_ref = f"{SNAPSHOT_SAFETY_REF_NAMESPACE}/{uuid.uuid4().hex}"
@@ -424,8 +425,8 @@ def _restore_from_tree(
     persist_safety()
     committed = False
     try:
-        _materialise_tree(scratch_dir, repo_root, tree_sha)
         _prune_stale_entries(repo_root, saved_entries, target_entries)
+        _materialise_tree(scratch_dir, repo_root, tree_sha)
         committed = True
     finally:
         if committed:
@@ -449,20 +450,19 @@ def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
 def _prune_stale_entries(
     repo_root: str, saved_entries: Iterable[str], target_entries: Iterable[str]
 ) -> None:
-    # Delete only files the safety commit saved. checkout-index may already
-    # have swapped a saved file for a target directory (skip it, never delete
-    # a directory) or a saved file's parent directory for a target file (the
-    # file is gone).
-    stale = set(saved_entries) - set(target_entries)
-    for entry in stale:
-        target = Path(repo_root) / entry
-        if target.is_dir() and not target.is_symlink():
-            continue
-        try:
-            target.unlink()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    _prune_empty_parents(Path(repo_root), stale)
+    # Delete only files and symlinks the safety commit saved, before
+    # checkout changes the tree. unlink never follows the last component;
+    # an entry whose parent became a symlink since git listed it is skipped,
+    # so prune never reaches through a link out of its path.
+    root = Path(repo_root)
+    pruned = [
+        entry
+        for entry in set(saved_entries) - set(target_entries)
+        if not any((root / parent).is_symlink() for parent in Path(entry).parents[:-1])
+    ]
+    for entry in pruned:
+        (root / entry).unlink(missing_ok=True)
+    _prune_empty_parents(root, pruned)
 
 
 def _prune_empty_parents(repo_root: Path, entries: Iterable[str]) -> None:

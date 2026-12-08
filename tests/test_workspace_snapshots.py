@@ -222,6 +222,48 @@ def test_undo_keeps_a_directory_that_replaced_a_tracked_file(
         store.close()
 
 
+def test_undo_keeps_files_behind_a_restored_directory_symlink(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b").write_text("outside work\n")
+    (git_repo / "a").symlink_to(outside)
+    _commit_all(git_repo, "link")
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "a").unlink()
+        (git_repo / "a").mkdir()
+        (git_repo / "a" / "b").write_text("repo work\n")
+        store.take(git_repo, label="after")
+
+        store.restore(before.id)
+        assert (outside / "b").read_text() == "outside work\n"
+        assert (git_repo / "a").is_symlink()
+    finally:
+        store.close()
+
+
+def test_undo_restores_an_untracked_file_after_a_case_only_rename(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    (git_repo / "Foo.txt").write_text("user work\n")
+    if not (git_repo / "foo.txt").exists():
+        pytest.skip("case-sensitive filesystem")
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "Foo.txt").rename(git_repo / "foo.txt")
+        store.take(git_repo, label="after")
+
+        store.restore(before.id)
+        assert "Foo.txt" in os.listdir(git_repo)
+        assert (git_repo / "Foo.txt").read_text() == "user work\n"
+    finally:
+        store.close()
+
+
 def test_failed_take_after_undo_keeps_redo_point(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
