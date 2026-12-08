@@ -815,6 +815,60 @@ def test_incomplete_turn_uses_only_bounded_active_tail(tmp_path: Path) -> None:
     assert index.search("completed answer")
 
 
+def test_refresh_while_tools_run_still_indexes_the_final_answer(
+    tmp_path: Path,
+) -> None:
+    tool_call = _row(2, "assistant", "let me check", state="completed")
+    tool_call["data"]["message"]["content"].append(
+        {"type": "tool_use", "tool_call": {"id": "c1", "name": "bash", "arguments": {}}}
+    )
+    tool_result = _row(3, "tool_result", "")
+    tool_result["data"]["message"]["content"] = []
+    tool_result["data"]["message"]["tool_result"] = {
+        "tool_call_id": "c1",
+        "content": "listing",
+        "is_error": False,
+    }
+    rows = [_row(1, "user", "question"), tool_call]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    _write_rows(
+        source,
+        [*rows, tool_result, _row(4, "assistant", "zebrafinal answer", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    assert _result_ids(index, "zebrafinal") == _result_ids(rebuilt, "zebrafinal")
+    assert _result_ids(index, "zebrafinal")
+
+
+def test_rewind_after_linear_row_in_one_batch_drops_the_dead_branch(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(1, "user", "alphaq"),
+        _row(2, "assistant", "alphaa", state="completed"),
+        _row(3, "user", "bravoq"),
+        _row(4, "assistant", "bravoa", state="completed"),
+    ]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    rewind = _row(6, "user", "charlieq")
+    rewind["parent_id"] = "r-2"
+    _write_rows(
+        source,
+        [*rows, _row(5, "user", "deltaq"), rewind, _row(7, "assistant", "charliea", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    for query in ("bravoa", "charliea", "deltaq"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+
+
 def test_equal_length_same_inode_rewrite_forces_full_reread(tmp_path: Path) -> None:
     old_rows = [
         _row(1, "user", "oldcanary"),

@@ -156,6 +156,9 @@ def _is_human(message: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
 
 
 def _completed_assistant(message: Mapping[str, Any]) -> bool:
+    # Tool calls are persisted as completed before they run; their results follow.
+    if _tool_calls(message):
+        return False
     metadata = message.get("metadata")
     metadata = metadata if isinstance(metadata, Mapping) else {}
     state = metadata.get("response_state")

@@ -645,11 +645,8 @@ class TranscriptIndex:
             None if force_full else source.append_receipts,
             session_id=source.session_id,
         )
-        if (
-            not read.full
-            and read.rows
-            and cursor is not None
-            and read.rows[0].get("parent_id") != cursor.last_entry_id
+        if not read.full and cursor is not None and not _extends_linearly(
+            cursor.last_entry_id, read.rows
         ):
             read = _read_transcript(
                 source.conversation_path, None, session_id=source.session_id
@@ -1193,6 +1190,18 @@ def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...
     if turn_start is None or completed:
         return ()
     return tuple(active[turn_start:])
+
+
+def _extends_linearly(
+    last_entry_id: str | None, rows: Sequence[Mapping[str, Any]]
+) -> bool:
+    """Return whether appended rows only extend the indexed branch (no rewind)."""
+
+    for row in rows:
+        if row.get("parent_id") != last_entry_id:
+            return False
+        last_entry_id = row.get("id")
+    return True
 
 
 def _remove_sqlite_sidecars(path: Path) -> None:
