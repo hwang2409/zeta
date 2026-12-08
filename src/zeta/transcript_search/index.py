@@ -45,7 +45,7 @@ from zeta.transcript_search.render import (
 )
 
 SCHEMA_VERSION = 6
-SANITIZER_VERSION = 3
+SANITIZER_VERSION = 4
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_META_BYTES = 1024 * 1024
 _MAX_APPEND_PREPARE_ATTEMPTS = 3

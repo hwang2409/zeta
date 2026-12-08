@@ -681,6 +681,53 @@ def test_secret_detector_assignments_and_token_lookalikes(
     assert redact_secrets(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"api_key": "fake_value_one"}', '{"[secret omitted]}'),
+        ("{'password': 'fakepass'}", "{'[secret omitted]}"),
+        ('{"access_token":"tok_fake1234567890"}', '{"[secret omitted]}'),
+        ('{"client_secret": "fake-secret-9999"}', '{"[secret omitted]}'),
+        ("export AWS_SECRET_ACCESS_KEY=fakeAWSsecret", "export [secret omitted]"),
+        ("secret_key=fake next", "[secret omitted] next"),
+        ("gho_" + "f" * 36, "[secret omitted]"),
+        ("token ghs_" + "0" * 36 + ".", "token [secret omitted]."),
+        ("ASIA" + "FAKE" * 4 + " expires", "[secret omitted] expires"),
+    ],
+)
+def test_quoted_keys_key_suffixes_and_session_tokens_are_secrets(
+    text: str, expected: str
+) -> None:
+    from zeta.memory.safety import contains_secret, redact_secrets
+
+    assert contains_secret(text)
+    assert redact_secrets(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the token_count is 5",
+        "api_key_name = 'x'",
+        "access_token_count = 5",
+        "client_secret_name = 'x'",
+        "secretary = 'x'",
+        "password_hint: required",
+        "secrets: inherit",
+        "the secret key: rotate it",
+        'case "password":\n    pass',
+        'headers = {"password_field": name}',
+        "ghost_writer_function_name_here",
+        "ASIAN_FOOD_CATEGORY_LONG",
+    ],
+)
+def test_key_name_lookalikes_are_not_secrets(text: str) -> None:
+    from zeta.memory.safety import contains_secret, redact_secrets
+
+    assert not contains_secret(text)
+    assert redact_secrets(text) == text
+
+
 _JWT = (
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
     ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ"
