@@ -263,10 +263,10 @@ class PagedTranscriptHistory:
 
         if direction == "older":
             return self._older, False
-        if self._newer is None and self._unread_tail:
-            newest_durable = next(
-                d for d in reversed(self._segments) if not d.key.startswith("live:")
-            )
+        newest_durable = next(
+            (d for d in reversed(self._segments) if not d.key.startswith("live:")), None
+        )
+        if self._newer is None and self._unread_tail and newest_durable is not None:
             return newest_durable.page.older, True
         return self._newer, False
 
@@ -322,10 +322,12 @@ class PagedTranscriptHistory:
     def mark_unread(self) -> None:
         """A stored row the resident pages miss: the newer edge reads it.
 
-        With no stored page resident, the next page read starts at the tail.
+        With no stored page resident and no read in flight, the next page read
+        starts at the tail. A read in flight may have read before the row was
+        stored, so the row counts as unread once its page lands.
         """
 
-        if any(not descriptor.key.startswith("live:") for descriptor in self._segments):
+        if self._loads or any(not descriptor.key.startswith("live:") for descriptor in self._segments):
             self._unread_tail += 1
 
     def drop_live(self, units: list[tuple[str, int]]) -> None:
@@ -502,8 +504,9 @@ class PagedTranscriptHistory:
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
         cursor, reread = edge
-        if cursor is None and not reread and self._segments:
-            # The edge ended after the caller saw it open; a None cursor reads the far end.
+        if cursor is None and not reread and (self._segments or direction == "newer"):
+            # The edge ended after the caller saw it open, or no stored page is
+            # resident yet to read forward from; a None cursor reads the far end.
             return TUIHistoryPage(())
         key = (
             self.generation,
