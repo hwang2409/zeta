@@ -478,8 +478,9 @@ def _attention_reference(other_fd, root_id, scan) -> bool:
             return False
         with scan.iter_entries(attention_fd) as records:
             for entry in records:
+                # records are <id>.json; the attention writers' locks and staged/ dir are not records
                 if not entry.name.endswith(".json"):
-                    raise PlannerError("malformed attention record")
+                    continue
                 value = _read_json(attention_fd, entry.name, scan)
                 try:
                     record = AttentionRecord.from_dict(value)
