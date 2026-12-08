@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.approval_seed import seed_approval_request
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path as _socket_path
@@ -38,7 +37,7 @@ async def _open(tmp_path: Path, features: list[str]):
 
 def _seed_restart_end(server: ZetaServer) -> None:
     store = server.controllers.attached().runtime.opened.store
-    seed_approval_request(store, "call-r", ToolCall("call-r", "bash", {"command": "true"}))
+    store.append_approval_request("call-r", ToolCall("call-r", "bash", {"command": "true"}))
     store.resolve_approval("call-r", "abort", reason="server_restarted")
 
 

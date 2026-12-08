@@ -69,8 +69,6 @@ class _StoreMutationCommand:
     )
     patch_fields: ClassVar[tuple[str, ...]] = _PATCH_FIELDS
     accept_external_generation: bool = False
-    # The caller delivers a deferred cancel itself, after its committed follow-up.
-    return_committed_on_cancel: bool = False
 
     def apply(self, store: Any) -> Any:
         raise NotImplementedError
@@ -114,17 +112,6 @@ class _AppendMessageCommand(_StoreMutationCommand):
     def after_persisted(self) -> None:
         if self.callback is not None:
             self.callback()
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _AppendMessageWithApprovalsCommand(_StoreMutationCommand):
-    message: Any
-    approval_requests: tuple[Any, ...]
-
-    def apply(self, store: Any) -> Any:
-        return store.append_message_with_approval_requests(
-            self.message, self.approval_requests
-        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -265,6 +252,7 @@ class _WarmStepDeliveryCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _CommitDeliveryInputCommand(_StoreMutationCommand):
     item: Any
+    return_committed_on_cancel: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._commit_delivery_input(self.item)
@@ -1196,7 +1184,7 @@ class AsyncDurableWritesMixin:
             worker_context=baseline,
             submission_failed=self._mutation_submission_failed,
             cancelled=self._submitted_mutation_cancelled,
-            return_committed_on_cancel=isinstance(command, _StoreMutationCommand)
+            return_committed_on_cancel=isinstance(command, _CommitDeliveryInputCommand)
             and command.return_committed_on_cancel,
         )
 

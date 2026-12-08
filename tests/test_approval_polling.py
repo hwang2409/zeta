@@ -204,10 +204,10 @@ async def test_authorize_polling_interleavings(
     task: asyncio.Task[ApprovalDecision | None] | None = None
     try:
         if case == "decision_before_wait":
-            append = harness.store.append_message_with_approval_requests_async
+            append = harness.store.append_message_with_approval_requests
 
-            async def persist_winner(*args: object, **kwargs: object) -> object:
-                result = await append(*args, **kwargs)  # type: ignore[arg-type]
+            def persist_winner(*args: object, **kwargs: object) -> object:
+                result = append(*args, **kwargs)  # type: ignore[arg-type]
                 assert harness.resolve("allow")
                 return result
 
@@ -215,9 +215,7 @@ async def test_authorize_polling_interleavings(
                 pytest.fail("terminal approval must be read before abort arbitration")
 
             monkeypatch.setattr(
-                harness.store,
-                "append_message_with_approval_requests_async",
-                persist_winner,
+                harness.store, "append_message_with_approval_requests", persist_winner
             )
             # test-contract: seam prove current-state read precedes abort arbitration
             monkeypatch.setattr(harness.policy, "_resolve_abort_or_winner", reject_abort)

@@ -32,7 +32,7 @@ from ...locking import shape_lock
 from ...protocol.types import (
     Message,
     MessageRole,
-    ToolCall,  # noqa: F401 - re-exported by the store facade
+    ToolCall,
     ToolResult,
     ToolUseContent,
     require_new_message_origin,
@@ -73,11 +73,7 @@ from ..transcript_recovery import (
 from ..transcript_recovery.stream import TranscriptObservation
 from ._approval_display import ApprovalAuditRequest, normalize_approval_requests
 from ._approval_history import ApprovalHistoryStoreMixin
-from ._async_writes import (
-    AsyncDurableWritesMixin,
-    _AppendMessageCommand,
-    _AppendMessageWithApprovalsCommand,
-)
+from ._async_writes import AsyncDurableWritesMixin, _AppendMessageCommand
 from ._child_runs import ChildRunStoreMixin
 from ._client_delivery import ClientDeliveryMixin
 from ._delivery_fold import DeliveryFold
@@ -1000,24 +996,6 @@ class ConversationStore(
             data["pinned_message"] = pinned_message.to_dict()
         return data
 
-    async def append_message_with_approval_requests_async(
-        self,
-        message: Message,
-        approval_requests: Iterable[ApprovalAuditRequest] = (),
-    ) -> ConversationEntry:
-        """Append off-loop; a cancel during the write returns the committed entry.
-
-        The caller owns delivering that deferred cancel after its follow-up
-        work for the committed row (receipts, aborts).
-        """
-        return await self._commit_storage_command(
-            _AppendMessageWithApprovalsCommand(
-                message=message,
-                approval_requests=tuple(approval_requests),
-                return_committed_on_cancel=True,
-            )
-        )
-
     def append_message_with_approval_requests(
         self,
         message: Message,
@@ -1128,6 +1106,23 @@ class ConversationStore(
                 else None
             )
         return list(self._resident_rows.stream_rows(reversed(branch)))
+
+    def append_approval_request(
+        self,
+        request_id: str,
+        tool_call: ToolCall,
+        *,
+        parent_id: str | None = None,
+    ) -> ConversationEntry:
+        return self.append_message_with_approval_requests(
+            Message(
+                MessageRole.ASSISTANT,
+                [ToolUseContent(tool_call)],
+                metadata={"response_state": "synthetic"},
+            ),
+            [(request_id, tool_call)],
+            parent_id=parent_id,
+        )
 
     def append_approval_resolution(
         self,

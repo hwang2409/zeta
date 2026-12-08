@@ -12,7 +12,6 @@ import httpx
 import pytest
 from rich.console import Console
 
-from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
@@ -443,7 +442,7 @@ async def test_restart_does_not_resume_inner_call(tmp_path):
     inner = ToolCall("outer:code:1", "write", {"path": "never", "content": "changed"})
     try:
         store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(outer)]))
-        seed_approval_request(store, inner.id, inner)
+        store.append_approval_request(inner.id, inner)
     finally:
         store.close()
     store = ConversationStore(root, session_id="interrupted")

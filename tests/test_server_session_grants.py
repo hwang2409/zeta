@@ -18,7 +18,6 @@ from websockets.asyncio.client import connect
 
 import zeta.agent.pending_delivery as pending_delivery_module
 from tests.support import server_client
-from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -1497,7 +1496,7 @@ async def test_duplicate_grant_emits_no_event_before_positive_fifo_sentinel(
         )
         await _frames_until_event(reader, "turn_end")
         assert server.controllers.attached().runtime.opened is not None
-        seed_approval_request(server.controllers.attached().runtime.opened.store, "call-2", calls[1])
+        server.controllers.attached().runtime.opened.store.append_approval_request("call-2", calls[1])
         await _request(
             reader,
             writer,
@@ -2778,10 +2777,8 @@ async def test_session_grant_lifecycle_table_over_real_transports(
                     duplicate_call = ToolCall(
                         "call-2", "bash", {"command": "true"}
                     )
-                    seed_approval_request(
-                        server.controllers.attached().runtime.opened.store,
-                        "call-2",
-                        duplicate_call,
+                    server.controllers.attached().runtime.opened.store.append_approval_request(
+                        "call-2", duplicate_call
                     )
                     before = (await request(5, "session_grants", {}))[-1]
                     assert before["result"]["session_grants"] == ["bash"]
