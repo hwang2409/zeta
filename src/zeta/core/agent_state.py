@@ -1190,11 +1190,7 @@ class AgentStateMixin:
         )
 
         transferred: list[str] = []
-        if canceled_tool_call_id is not None:
-            await self._commit_storage_command(
-                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
-            )
-        else:
+        if canceled_tool_call_id is None:
             for marker_key, marker in self.agent_children().items():
                 tool_call, registration_values = _agent_child_registration_values(
                     marker
@@ -1224,6 +1220,11 @@ class AgentStateMixin:
                 terminal_error=terminal_error,
             )
         )
+        if canceled_tool_call_id is not None:
+            # After the lifecycle is terminal, the marker leaves the caller's result fields in place.
+            await self._commit_storage_command(
+                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
+            )
         return tuple(transferred)
 
     def _load_session_state_with_live_lifecycle(self) -> None:
