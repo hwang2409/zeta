@@ -110,7 +110,7 @@ async def rename(
         await asyncio.to_thread(normalize_session_name, name)
     session_id = await asyncio.to_thread(runtime.manager.resolve_id, session_id)
     await require_stored_visible(runtime, session_id)
-    # The resident owner's lease writes, and its in-memory metadata follows.
+    # The resident owner's in-memory metadata follows the stored rename.
     resident = controllers.resident(session_id)
     metadata = await rename_session(runtime if resident is None else resident.runtime, session_id, name)
     return {"session": metadata.to_dict()}

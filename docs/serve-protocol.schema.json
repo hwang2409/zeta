@@ -1115,7 +1115,7 @@
         "type": "object"
       },
       "data_code": "active_session",
-      "meaning": "the active session cannot be deleted"
+      "meaning": "a session that is active or held by another controller cannot be deleted"
     },
     "approval_mode_enforced": {
       "code": -32602,

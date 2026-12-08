@@ -3393,7 +3393,7 @@ Error descriptors are:
 | `child_run_not_found` | `-32012` | `child_run_not_found` | child run was not found |
 | `transcript_repair_requires_upgrade` | `-32013` | `transcript_repair_requires_upgrade` | transcript repair requires the stored-format upgrade |
 | `corrupt_transcript` | `-32000` | `corrupt_transcript` | transcript is corrupt or uses an unsupported format |
-| `active_session` | `-32005` | `active_session` | the active session cannot be deleted |
+| `active_session` | `-32005` | `active_session` | a session that is active or held by another controller cannot be deleted |
 | `account_lock_timeout` | `-32008` | `account_lock_timeout` | another process holds the selected account lock |
 | `approval_persistence_failed` | `-32000` | `approval_persistence_failed` | approval state could not be persisted |
 | `host_binding_required` | `-32003` | `host_binding_required` | the session requires a host binding |

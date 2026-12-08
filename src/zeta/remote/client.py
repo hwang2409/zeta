@@ -50,23 +50,23 @@ def _list_row(line: bytes) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def _session_row(value: dict[str, object], display: str, machine_id: str) -> RemoteSession | None:
+    session_id, name, state = (value.get(key) for key in _ROW_FIELDS)
+    try:
+        return RemoteSession(
+            display, validate_host(str(session_id)), str(name or ""),
+            state if isinstance(state, str) else None, machine_id,
+        )
+    except ValueError:
+        return None
+
+
 def _session_rows(output: bytes, display: str) -> tuple[RemoteSession, ...]:
     """Session rows of one bridge listing, stamped with its host line's machine id."""
     values = [value for line in output.splitlines() if (value := _list_row(line)) is not None]
     machine_id = next((str(value.get("machine_id") or "") for value in values if value.get("kind") == "host"), "")
-    rows = []
-    for value in values:
-        if value.get("kind") != "session":
-            continue
-        session_id, name, state = (value.get(key) for key in _ROW_FIELDS)
-        try:
-            rows.append(RemoteSession(
-                display, validate_host(str(session_id)), str(name or ""),
-                state if isinstance(state, str) else None, machine_id,
-            ))
-        except ValueError:
-            continue
-    return tuple(rows)
+    rows = (_session_row(value, display, machine_id) for value in values if value.get("kind") == "session")
+    return tuple(row for row in rows if row is not None)
 
 
 class RemoteSessionClient:

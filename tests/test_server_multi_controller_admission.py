@@ -20,6 +20,7 @@ from tests.support.replay_transport import (
 from tests.test_server_in_flight_replay import HOLD, GatedBackend
 from tests.test_server_replay_table import _backend_factory
 from tests.test_server_session_park import _until
+from zeta.core.session import SessionManager
 from zeta.protocol.types import TextContent
 from zeta.server import connections as connection_module
 from zeta.server.handlers import lifecycle
@@ -169,6 +170,40 @@ async def test_session_mutations_by_id_see_another_controllers_resident_session(
         assert renamed["result"]["session"]["name"] == "renamed", renamed
         resident = server.controllers.resident(session_id)
         assert resident is not None and resident.runtime.metadata.name == "renamed"
+    finally:
+        await _close_server(server, (owner, other))
+
+
+@pytest.mark.asyncio
+async def test_rename_of_another_controllers_session_holds_its_own_lock_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    await server.start()
+    owner = await connect_replay(server, "unix")
+    other = await connect_replay(server, "unix")
+    try:
+        for client in (owner, other):
+            assert "result" in await negotiate(client, replay=False, extra=("multi_controller",))
+        session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        assert "result" in await other.request(2, "new_session", {})
+        lock = server.controllers.resident(session_id).runtime.opened.store.execution_lease._owned
+        owner_refs = lock.refs
+        write_refs: list[int] = []
+        touch = SessionManager._touch
+
+        def record_refs_during_write(metadata):
+            if metadata.name == "renamed":
+                write_refs.append(lock.refs)
+            return touch(metadata)
+
+        monkeypatch.setattr(SessionManager, "_touch", staticmethod(record_refs_during_write))
+        renamed = await other.request(4, "rename_session", {"session_id": session_id, "name": "renamed"})
+        assert renamed["result"]["session"]["name"] == "renamed", renamed
+        # the write holds its own reference, so the owner closing all of its
+        # references mid-write cannot release the session lock under it
+        assert write_refs == [owner_refs + 1], "rename wrote on the owner's references only"
+        assert lock.refs == owner_refs
     finally:
         await _close_server(server, (owner, other))
 
