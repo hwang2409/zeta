@@ -197,6 +197,7 @@ async def test_rename_of_another_controllers_session_holds_its_own_lock_referenc
                 write_refs.append(lock.refs)
             return touch(metadata)
 
+        # test-contract: seam observe the lock reference count inside the rename write.
         monkeypatch.setattr(SessionManager, "_touch", staticmethod(record_refs_during_write))
         renamed = await other.request(4, "rename_session", {"session_id": session_id, "name": "renamed"})
         assert renamed["result"]["session"]["name"] == "renamed", renamed
