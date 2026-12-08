@@ -313,3 +313,79 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             assert opened[0].directory_fd == -1
         finally:
             await await_or_fail(loop.close(), what="close root after test")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("entry", "point"), [
+    ("tool", "append_child_run_started_async"), ("spawn", "append_child_run_started_async"),
+    ("tool", "failed_state_write"), ("spawn", "build_child_loop"),
+])
+async def test_child_setup_failure_after_marker_records_failed_and_finishes_marker(
+    tmp_path, monkeypatch, entry, point,
+):
+    marker_write = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        owner = loop._background_owner
+        if point == "build_child_loop":
+            original_commit = store._commit_storage_command
+
+            async def commit(command):
+                if type(command).__name__ == "_FinishAgentChildCommand":
+                    marker_write.set()
+                    await await_or_fail(release.wait(), what="release marker finish")
+                return await original_commit(command)
+
+            # test-contract: seam fail loop construction after setup binds the child store.
+            monkeypatch.setattr(runner, "_build_child_loop", fail)
+            # test-contract: seam hold the marker finish so a cancel lands during it.
+            monkeypatch.setattr(store, "_commit_storage_command", commit)
+        else:
+            monkeypatch.setattr(store, "append_child_run_started_async", fail)
+        if point == "failed_state_write":
+            async def fail_cleanup(*args, **kwargs):
+                raise RuntimeError("cleanup write failed")
+
+            monkeypatch.setattr(ChildRunTransitionOwner, "complete_foreground", fail_cleanup)
+        try:
+            if entry == "tool":
+                call = ToolCall("agent-1", "agent", {
+                    "prompt": "inspect the task", "description": "test child", "background": True,
+                })
+                with pytest.raises(OSError, match="disk unavailable"):
+                    await asyncio.wait_for(loop._run_agent_tool(
+                        call, call.arguments, AbortGenerationRegistry().new_generation(), None,
+                    ), 10)
+            elif point == "build_child_loop":
+                task = asyncio.create_task(
+                    runner.spawn_child(loop, agent_type="general", task="test child", cwd=None)
+                )
+                await await_or_fail(marker_write.wait(), what="failed spawn finishes its marker")
+                setup, = owner._setup_tasks
+                setup.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 10)
+            else:
+                with pytest.raises(OSError, match="disk unavailable"):
+                    await asyncio.wait_for(
+                        runner.spawn_child(loop, agent_type="general", task="test child", cwd=None), 10
+                    )
+            assert not owner.active_instance_ids
+            assert not owner._stores, "failed setup kept its child store"
+            if point == "failed_state_write":
+                return
+            assert not store.agent_children(), "failed setup left its child marker"
+            child_dir, = (store.session_dir / "agents").iterdir()
+            lifecycle, _ = read_child_lifecycle(store, child_dir.absolute())
+            assert isinstance(lifecycle, LoadedAgentLifecycle)
+            assert lifecycle.value["state"] == "failed"
+        finally:
+            release.set()
+            await await_or_fail(loop.close(), what="close root after test")
