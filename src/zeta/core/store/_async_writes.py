@@ -636,6 +636,25 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _UpdateAgentLifecycleResultCommand(_StoreMutationCommand):
+    final_result: str
+    turns_used: int
+    killed_task_ids: list[str] | None
+    killed_task_count: int | None
+    killed_task_ids_truncated: bool
+
+    def apply(self, store: Any) -> None:
+        store.update_agent_lifecycle_result(
+            self.final_result,
+            turns_used=self.turns_used,
+            killed_task_ids=self.killed_task_ids,
+            killed_task_count=self.killed_task_count,
+            killed_task_ids_truncated=self.killed_task_ids_truncated,
+            canonical_receipt=True,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendPendingPromptCommand(_StoreMutationCommand):
     text: str
 

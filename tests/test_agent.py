@@ -3274,6 +3274,11 @@ async def test_parent_abort_cancels_background_agent(tmp_path: Path) -> None:
         "tool_call_id": call.id,
         "content": "tool execution canceled",
     }
+    lifecycle = child_store.agent_lifecycle()
+    assert lifecycle is not None
+    assert lifecycle["state"] == "canceled"
+    assert lifecycle["final_result"] == notification.data["text"]
+    assert lifecycle.get("final_result_is_receipt") is True
     await loop.close()
 
 
@@ -16218,7 +16223,20 @@ async def test_parent_abort_cancels_child_waiting_on_task_output_cleanly(
             session_id=child_store.session_id,
         )
         try:
-            assert refreshed_child.agent_lifecycle()["state"] == "canceled"
+            lifecycle = refreshed_child.agent_lifecycle()
+            assert lifecycle["state"] == "canceled"
+            # the canceled lifecycle keeps the receipt the parent saw, not the cancel marker's text
+            assert {key: lifecycle.get(key) for key in (
+                "final_result", "final_result_is_receipt", "turns_used",
+                "killed_task_ids", "killed_task_count",
+            )} == {
+                "final_result": notification.data["text"],
+                "final_result_is_receipt": True,
+                "turns_used": notification.data["stats"]["turns_used"],
+                "killed_task_ids": notification.data["killed_task_ids"],
+                "killed_task_count": 1,
+            }
+            assert lifecycle["turns_used"] > 0
         finally:
             refreshed_child.close()
     finally:
@@ -21057,6 +21075,17 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
         assert all(thread != loop_thread for thread in cancellation_write_threads)
 
         await asyncio.wait_for(loop._background_owner.wait(), 10)
+        canceled_store = ConversationStore(
+            child_path.parent, session_id=child_path.name, _read_only=True
+        )
+        try:
+            canceled_lifecycle = canceled_store.agent_lifecycle() or {}
+        finally:
+            canceled_store.close()
+        receipt = store.agent_notifications(pending_only=False)[-1].data
+        assert canceled_lifecycle.get("final_result_is_receipt") is True
+        assert canceled_lifecycle["final_result"] == receipt["text"]
+        assert canceled_lifecycle["turns_used"] == receipt["stats"]["turns_used"] > 0
         if grandchild_path is not None:
             grandchild_store = ConversationStore(
                 grandchild_path.parent,

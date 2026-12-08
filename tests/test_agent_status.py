@@ -515,42 +515,6 @@ def test_agent_lifecycle_read_distinguishes_loaded_broken_and_missing(
 
 
 @pytest.mark.asyncio
-async def test_canceled_finalize_keeps_caller_result_fields(tmp_path: Path) -> None:
-    parent = ConversationStore(tmp_path / "parent")
-    child = ConversationStore(tmp_path / "child")
-    try:
-        child.mark_agent_parent("call-1", agent_type="worker")
-        child.start_agent_lifecycle(
-            model="offline", handle="parent:1", started_at="2026-09-30T00:00:00+00:00",
-            depth=1, agent_type="worker", description="child",
-        )
-        result = "Agent canceled after 3 turns; killed 2 background tasks: t1, t2"
-        await child.finalize_background_agent(
-            parent_store=parent, terminal_state="canceled", final_result=result,
-            turns_used=3, killed_task_ids=["t1", "t2"], killed_task_count=2,
-            killed_task_ids_truncated=False, canceled_tool_call_id="call-1",
-        )
-
-        lifecycle = child.agent_lifecycle()
-        assert lifecycle is not None
-        assert {key: lifecycle.get(key) for key in (
-            "state", "final_result", "turns_used", "killed_task_ids",
-            "killed_task_count", "final_result_is_receipt",
-        )} == {
-            "state": "canceled", "final_result": result, "turns_used": 3,
-            "killed_task_ids": ["t1", "t2"], "killed_task_count": 2,
-            "final_result_is_receipt": True,
-        }
-        assert child.agent_canceled() == {
-            "tool_call_id": "call-1", "content": "tool execution canceled", "agent_type": "worker",
-        }
-        assert agent_tools._project_agent_status(lifecycle, "parent:1", child.session_dir, notifications=[])["turns_used"] == 3
-    finally:
-        child.close()
-        parent.close()
-
-
-@pytest.mark.asyncio
 async def test_agent_status_projects_running_lifecycle_after_owner_is_killed(
     tmp_path: Path,
 ) -> None:

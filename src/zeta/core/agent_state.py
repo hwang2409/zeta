@@ -1187,26 +1187,41 @@ class AgentStateMixin:
             _FinishAgentParentCommand,
             _MarkAgentCanceledCommand,
             _RegisterAgentChildCommand,
+            _UpdateAgentLifecycleResultCommand,
         )
 
+        if canceled_tool_call_id is not None:
+            await self._commit_storage_command(
+                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
+            )
+            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
+            await self._commit_storage_command(
+                _UpdateAgentLifecycleResultCommand(
+                    final_result=final_result,
+                    turns_used=turns_used,
+                    killed_task_ids=killed_task_ids,
+                    killed_task_count=killed_task_count,
+                    killed_task_ids_truncated=killed_task_ids_truncated,
+                )
+            )
+            return ()
         transferred: list[str] = []
-        if canceled_tool_call_id is None:
-            for marker_key, marker in self.agent_children().items():
-                tool_call, registration_values = _agent_child_registration_values(
-                    marker
+        for marker_key, marker in self.agent_children().items():
+            tool_call, registration_values = _agent_child_registration_values(
+                marker
+            )
+            await parent_store._commit_storage_command(
+                _RegisterAgentChildCommand(
+                    tool_call=tool_call, **registration_values
                 )
-                await parent_store._commit_storage_command(
-                    _RegisterAgentChildCommand(
-                        tool_call=tool_call, **registration_values
-                    )
-                )
-                await self._commit_storage_command(
-                    _FinishAgentChildCommand(marker_key=marker_key)
-                )
-                child_instance_id = marker.get("child_instance_id")
-                if type(child_instance_id) is str:
-                    transferred.append(child_instance_id)
-            await self._commit_storage_command(_FinishAgentParentCommand())
+            )
+            await self._commit_storage_command(
+                _FinishAgentChildCommand(marker_key=marker_key)
+            )
+            child_instance_id = marker.get("child_instance_id")
+            if type(child_instance_id) is str:
+                transferred.append(child_instance_id)
+        await self._commit_storage_command(_FinishAgentParentCommand())
         await self._commit_storage_command(
             _FinishAgentLifecycleCommand(
                 state=terminal_state,
@@ -1220,11 +1235,6 @@ class AgentStateMixin:
                 terminal_error=terminal_error,
             )
         )
-        if canceled_tool_call_id is not None:
-            # After the lifecycle is terminal, the marker leaves the caller's result fields in place.
-            await self._commit_storage_command(
-                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
-            )
         return tuple(transferred)
 
     def _load_session_state_with_live_lifecycle(self) -> None:
