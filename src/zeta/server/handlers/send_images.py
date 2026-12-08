@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import errno
 import os
 import shutil
 import unicodedata
@@ -163,7 +164,7 @@ def prepare_image_delivery(
             for directory in directories:
                 shutil.rmtree(directory, dir_fd=attachments_fd)
             if not attachments_existed:
-                os.rmdir("attachments", dir_fd=store.directory_fd)
+                _remove_attachments_root(store.directory_fd)
             raise
     message = with_message_origin(Message(MessageRole.USER, blocks), MessageOrigin.USER)
     return PreparedImageDelivery(
@@ -185,7 +186,18 @@ def cleanup_image_delivery(
             if isinstance(block, ImageContent) and block.path is not None:
                 shutil.rmtree(Path(block.path).parent.name, dir_fd=attachments_fd)
     if prepared.created_attachments_root:
-        os.rmdir("attachments", dir_fd=store.directory_fd)
+        _remove_attachments_root(store.directory_fd)
+
+
+def _remove_attachments_root(directory_fd: int) -> None:
+    """Remove the root this delivery created unless another delivery now uses it."""
+    try:
+        os.rmdir("attachments", dir_fd=directory_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno != errno.ENOTEMPTY:
+            raise
 
 
 def attachment_summary(message: Message) -> list[dict[str, object]]:
