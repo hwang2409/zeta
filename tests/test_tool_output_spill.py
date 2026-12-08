@@ -847,6 +847,50 @@ async def test_bash_large_output_spills(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_bash_output_over_spill_budget_keeps_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(spill_module, "SPILL_SESSION_MAX_BYTES", 64 * 1024, raising=False)
+    with _store(tmp_path) as store:
+        registry = ToolRegistry(
+            store.cwd,
+            session_store=store,
+            max_output_chars=2_000,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        registry.spills.max_bytes = 16 * 1024
+        try:
+            # 4096 bytes is each stream's saved limit: stdout fits exactly, stderr is one byte over.
+            source = (
+                "import sys; sys.stdout.write('o' * 200003); "
+                "sys.stderr.write('e' * 4097); sys.exit(3)"
+            )
+            result = await registry.execute(
+                ToolCall("bash-huge", "bash", {"command": _python_command(source), "max_output": 1000})
+            )
+            assert result.get("structuredContent", {}).get("exit_code") == 3, result["content"]
+            block = result["content"][0]
+            assert block["text"].rstrip().endswith("[saved file keeps only the first 4096 bytes of each stream]")
+            saved = Path(block["spill_path"]).read_text()
+            assert saved == (
+                "stdout:\n" + "o" * 4096 + "\n[195907 later bytes not saved]"
+                + "\nstderr:\n" + "e" * 4096 + "\n[1 later bytes not saved]"
+            )
+
+            source = "import sys; sys.stdout.write('o' * 4096); sys.stderr.write('e' * 4096)"
+            result = await registry.execute(
+                ToolCall("bash-at-limit", "bash", {"command": _python_command(source), "max_output": 1000})
+            )
+            block = result["content"][0]
+            assert "saved file keeps only" not in block["text"]
+            assert Path(block["spill_path"]).read_text() == (
+                "stdout:\n" + "o" * 4096 + "\nstderr:\n" + "e" * 4096
+            )
+        finally:
+            await registry.close()
+
+
+@pytest.mark.asyncio
 async def test_closed_child_spills_are_reclaimed_for_a_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
