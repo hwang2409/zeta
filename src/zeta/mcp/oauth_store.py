@@ -17,6 +17,7 @@ from typing import Literal, TypedDict
 
 from ..core.fsio import write_all
 from ..core.session import env_home
+from ..locking import open_created
 from ..storage_format import WriterLease, mapping_mutations, open_writer
 from .client import MCPError
 from .filename import encode_mcp_filename
@@ -233,7 +234,7 @@ class MCPCredentialStore:
                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
             )
             try:
-                fd = os.open(lock_name, flags, 0o600, dir_fd=directory_fd)
+                fd = open_created(lock_name, flags, 0o600, dir_fd=directory_fd)
             finally:
                 os.close(directory_fd)
             try:
