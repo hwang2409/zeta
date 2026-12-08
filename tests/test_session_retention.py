@@ -4,6 +4,7 @@ import ast
 import errno
 import hashlib
 import inspect
+import io
 import json
 import os
 import shutil
@@ -24,7 +25,13 @@ from zeta.core.transcript_recovery import EvidenceManifest, RecoveryRecord, Repa
 from zeta.project_inbox import ProjectInbox
 from zeta.project_inbox_sent import SentMessageTracker
 from zeta.project_registry import ProjectRegistry
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
 from zeta.session_retention import (
     RetentionBounds,
     RetentionPlanner,
@@ -750,6 +757,96 @@ def test_isolated_partial_second_sweep_keeps_complete_preview(tmp_path):
         planner.run_pass(days=30)
         state = json.loads((tmp_path / "retention-state.json").read_text())
     assert state["preview"]["preview_id"] == preview_id
+
+
+def _attention_side_files(home, session_id):
+    """The lock files and staged directory the attention writers leave in a session."""
+    attention = home / "sessions" / session_id / "attention"
+    (attention / "staged").mkdir(parents=True)
+    for name in (".resolution.lock", ".fork-allocation.lock"):
+        (attention / name).write_bytes(b"")
+
+
+def test_attention_lock_files_do_not_reject_other_roots(tmp_path):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        roots = [_create_closed(manager, stack) for _ in range(2)]
+        for root in roots:
+            _age_tree(tmp_path / "sessions" / root)
+        _attention_side_files(tmp_path, _create_closed(manager, stack))
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        _, reasons = _run_sweep(_planner(stack, tmp_path, lease, now_ns=time.time_ns))
+    assert [reasons[root] for root in roots] == [(True, None), (True, None)]
+
+
+@pytest.mark.parametrize("request_kind", ["user", "stop"])
+def test_user_request_during_sweep_yields_without_committing(tmp_path, request_kind):
+    manager = _manager(tmp_path)
+    with ExitStack() as stack:
+        _age_tree(tmp_path / "sessions" / _create_closed(manager, stack))
+        lease = stack.enter_context(_opened_lease(tmp_path))
+        planner = _planner(stack, tmp_path, lease, now_ns=_future_ns)
+        requested = []
+
+        def yield_check():
+            # the marker grows past one item once the sweep (not the transaction) is running
+            if len(planner.progress_marker()) > 1:
+                requested.append(request_kind)
+            return requested[0] if requested else False
+
+        result = planner.run_pass(days=30, yield_check=yield_check)
+    assert result == session_retention.Yielded(request_kind)
+    assert not (tmp_path / "retention-state.json").exists()
+
+
+def _home_snapshot(home):
+    files, listing = {}, []
+    for directory, dirs, names in os.walk(home):
+        for name in sorted(dirs + names):
+            path = Path(directory, name)
+            info = path.lstat()
+            listing.append((str(path.relative_to(home)), info.st_mode, info.st_mtime_ns))
+            if stat.S_ISREG(info.st_mode):
+                files[str(path.relative_to(home))] = (
+                    info.st_size, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+    return files, sorted(listing), home.stat().st_mtime_ns
+
+
+def test_retention_dry_run_lists_candidates_and_writes_nothing(tmp_path, monkeypatch):
+    from zeta.cli.main import build_parser
+    from zeta.cli.session import run
+
+    home = tmp_path / "home"
+    initialize_storage_home(home)
+    (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
+    manager = SessionManager(home)
+    old = []
+    for text in ("first old question", "second old question"):
+        opened = manager.create(
+            provider="codex", model="gpt-5.6-sol", cwd=str(home), auto_project=False,
+        )
+        opened.store.append_message(
+            with_message_origin(Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER)
+        )
+        opened.store.close()
+        old.append(opened.metadata.session_id)
+        _age_tree(home / "sessions" / old[-1], days=100)
+    _attention_side_files(home, _create_closed(manager, None, name="young"))
+    del manager
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    before = _home_snapshot(home)
+    out = io.StringIO()
+    code = run(build_parser().parse_args(["session", "list", "--retention-dry-run"]), stdout=out)
+    assert _home_snapshot(home) == before
+    assert code == 0, out.getvalue()
+    lines = out.getvalue().splitlines()
+    assert lines[0] == "retention dry run: days=30, 2 sessions would be deleted"
+    rows = sorted(line.split(None, 2) for line in lines[2:])
+    assert rows == sorted(
+        [session_id, "100.0", text]
+        for session_id, text in zip(old, ("first old question", "second old question"))
+    )
 
 
 @pytest.mark.parametrize(
