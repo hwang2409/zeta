@@ -588,6 +588,7 @@ def _journal(tmp_path):
 
 _YOLO = "yolo = true\n"
 _ENFORCED = "yolo = true\nenforce_approvals = true\n"
+_DENY_RULE = '[approval]\ndeny = ["external_operation"]\n'
 
 
 @pytest.mark.asyncio
@@ -601,11 +602,17 @@ _ENFORCED = "yolo = true\nenforce_approvals = true\n"
     ("always", "approve", None, None),
     ("unknown", None, None, None),
     # allow mode answers the one offered allow_once like a zeta tool: no prompt, no approval record
-    ("reordered", None, "odd-allow", _YOLO),
+    ("reordered", "auto", "odd-allow", _YOLO),
     # enforcement forces ask; without a usable allow_once, allow mode prompts and cancels as before
     ("reordered", "approve", "odd-allow", _ENFORCED),
-    # an explicit deny or ask rule wins over allow mode, as it does for zeta's own tools
-    ("reordered", "approve", "odd-allow", _YOLO + '[approval]\ndeny = ["external_operation"]\n'),
+    # a deny rule answers the one offered reject_once in every mode, like a zeta tool: no prompt
+    ("reordered", "auto", "odd-deny", _DENY_RULE),
+    ("reordered", "auto", "odd-deny", _YOLO + _DENY_RULE),
+    ("reordered", "auto", "odd-deny", _ENFORCED + _DENY_RULE),
+    # without one unambiguous reject_once, a denied request is cancelled, still without a prompt
+    ("absent", "auto", None, _DENY_RULE),
+    ("always", "auto", None, _YOLO + _DENY_RULE),
+    # an ask rule still asks, even in allow mode
     ("reordered", "deny", "odd-deny", _YOLO + '[approval]\nask = ["external_operation"]\n'),
     # an allow rule never auto-allows outside allow mode
     ("reordered", "approve", "odd-allow", '[approval]\nallow = ["external_operation"]\n'),
@@ -618,12 +625,15 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
         server, client, _scope, run_id, _output, _tui,
     ):
         await client.event("child_started", {"run_id": run_id})
-        if settings == _YOLO and scenario == "reordered":
-            await client.event("child_ended", {"run_id": run_id})
-            assert not [frame for frame in client.buffered if frame["params"].get("event") == "approval_request"]
+        if action == "auto":
+            while (event := await client.event())["event"] not in {"approval_request", "child_ended"}:
+                pass
+            assert event["event"] == "child_ended", "the operation was decided by the user, not by mode or rule"
             assert not await server.controllers.attached().runtime.loop.tool_registry.approval_policy.pending_requests()
             reply, = [entry["frame"] for entry in _journal(tmp_path) if entry.get("frame", {}).get("id") == 19]
-            assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": selection}
+            assert reply["result"]["outcome"] == (
+                {"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"}
+            )
             return
         if scenario != "unknown":
             approval = await client.event("approval_request")
@@ -728,11 +738,17 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
     ("tool-start", None, "turn 1: tool: external_operation Held inspection"),
     # an auto-allowed operation the vendor never announced still shows once
     ("controls-reordered", _YOLO, "turn 1: tool: external_operation Inspect workspace"),
+    # an operation a deny rule rejected without a prompt still shows, marked denied
+    ("controls-reordered", _DENY_RULE, "turn 1: tool: external_operation Inspect workspace (denied)"),
+    ("controls-absent", _DENY_RULE, "turn 1: tool: external_operation Inspect workspace (denied)"),
 ])
 async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
     (tmp_path / "hold-step").touch()
     async with _watched_agy_child(tmp_path, monkeypatch, scenario, settings) as (_server, client, _scope, run_id, wait_card):
-        progress = await client.event("child_progress", {"run_id": run_id, "child.current_step": step})
+        progress = await await_or_fail(
+            client.event("child_progress", {"run_id": run_id, "child.current_step": step}),
+            what=lambda: f"child step {step!r}; buffered events {[f['params'].get('event') for f in client.buffered]}",
+        )
         assert progress["child"]["tool_count"] == 1
         await wait_card(step)
         (tmp_path / "release-step").touch()
