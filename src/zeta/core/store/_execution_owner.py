@@ -86,7 +86,12 @@ class ExecutionOwnerStoreMixin:
                     started = True
                     try:
                         self._load()
-                        yield True
+                        synced = self._log_sync_point()
+                        try:
+                            yield True
+                        except BaseException:
+                            self._resync_after_failed_append(synced)
+                            raise
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 if after_shape is not None:
