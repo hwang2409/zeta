@@ -6313,6 +6313,13 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
         receipts = _named_events(frames, "sub_agent_receipt")
         assert receipts[0]["data"]["child_instance_id"] == "child-1"
         assert len(backend.calls) == 1
+        events = [frame.get("params", {}).get("event") for frame in frames]
+        # the receipt comes at acceptance: after the turn starts, before its answer
+        assert (
+            events.index("turn_start")
+            < events.index("sub_agent_receipt")
+            < events.index("message_start")
+        ), events
     finally:
         await close_serve(server, writer)
 
