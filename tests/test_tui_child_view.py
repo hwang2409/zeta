@@ -612,7 +612,10 @@ async def _run_root_paint_case(
                                 notice(f"fixture output {batch}/{index}")
                             await asyncio.sleep(0)  # let the runtime publish this batch
                         rows_now = sum(unit is not None for unit in app._transcript.units)
-                        assert rows_now == initial_units + 1500, "live output must not evict painted rows"
+                        # At the tail the widget drops what the pager evicted: printed-only rows past it are gone.
+                        assert initial_units < rows_now <= app._root_pager.max_pages * app._root_pager.max_segment_rows, (
+                            f"live output grew the widget past the pager: {rows_now} rows"
+                        )
                         assert app._transcript.follow_tail
                         assert 0 < len(app._root_pager.descriptors) <= 4
                         if hidden:
@@ -726,7 +729,8 @@ async def _visit_discussion_fork(app, run_task, home, publish_root_notice) -> No
 
 async def _check_sustained_scrollback(app, pipe) -> None:
     assert "fixture output 19/74" in await _terminal_text(app), "sustained tail sentinel is missing"
-    for sentinel in ("fixture output 10/36", "fixture output 0/0"):
+    # The oldest notices left with the pager's evicted segments; rows the pager still holds come back.
+    for sentinel in ("fixture output 16/0",):
         for _ in range(60):
             previous = await _terminal_text(app)
             if sentinel in previous:

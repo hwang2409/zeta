@@ -1266,6 +1266,7 @@ class TUIApp(
         pager = self._root_pager
         pending = self._pending_answer
         self._settle_pending_answer()
+        front = pager.descriptors[0].key if pager.descriptors else None
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
         position = self.loop.store.active_branch_length()
@@ -1302,6 +1303,9 @@ class TUIApp(
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
+        if front is not None and pager.descriptors[0].key != front:
+            # The pager evicted its oldest segment: the widget drops what it showed.
+            self._transcript.drop_older_than(pager.descriptors[0].page.units)
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
         """Settle the printed answer; repaint when that changed the pager's printed rows."""
