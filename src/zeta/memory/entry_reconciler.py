@@ -285,15 +285,12 @@ def _temporal(value: object, label: str, index: int) -> str | None:
     candidate = f"{value}T00:00:00.000000Z" if len(value) == 10 else value
     try:
         parsed = datetime.fromisoformat(candidate)
-    except ValueError as exc:
+        utc = parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError) as exc:
         raise _ProposalError((f"operations[{index}].{label} is invalid",)) from exc
-    if parsed.tzinfo is None:
+    if utc is None:
         raise _ProposalError((f"operations[{index}].{label} requires a timezone",))
-    return (
-        parsed.astimezone(UTC)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+    return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _operation_expiry(

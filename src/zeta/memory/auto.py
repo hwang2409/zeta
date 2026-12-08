@@ -735,8 +735,14 @@ class AutoMemoryReconciler:
                     else:
                         self._pending.append(item)
                         self._pending.sort(key=lambda pending: pending.start)
+                    # Each conflict costs paid model calls, so persistent contention
+                    # backs off to the failure-retry pace; the capped exponent keeps
+                    # the delay finite however long the contention lasts.
                     await asyncio.sleep(
-                        min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
+                        min(
+                            0.05 * 2 ** min(self._conflict_retries - 1, 16),
+                            self.config.retry_backoff_seconds,
+                        )
                     )
             except _TranscriptScanError:
                 await self._scan_state()

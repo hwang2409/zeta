@@ -2636,3 +2636,84 @@ async def test_exhausted_format_two_cas_retries_without_failure_record(
     assert [
         entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
     ] == ["The project uses SQLite."]
+
+
+@pytest.mark.asyncio
+async def test_persistent_cas_contention_backs_off_to_retry_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def invoke(_prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, _ = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    runner.config = replace(runner.config, retry_backoff_seconds=60)
+
+    def compare_and_swap(*args, **kwargs):
+        raise ProjectRegistryError("project memory digest mismatch")
+
+    # test-contract: seam every registry write conflicts, as under another committing session
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    real_sleep = asyncio.sleep
+    slept = 0.0
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal slept
+        slept += delay
+        await real_sleep(0)
+
+    # test-contract: seam fake clock for the conflict backoff sleeps
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    window = 600.0
+
+    async def window_elapsed() -> None:
+        while slept < window and calls <= 300:
+            await real_sleep(0)
+
+    try:
+        runner.before_eviction(1, 1)
+        await asyncio.wait_for(window_elapsed(), 10)
+    finally:
+        monkeypatch.setattr(asyncio, "sleep", real_sleep)
+        await runner.close()
+
+    # 11 doubling waits reach 60 s after ~102 s; then one cycle of
+    # cas_retries paid calls per 60 s: 20 cycles start inside 600 s.
+    assert calls <= 20 * runner.config.cas_retries
+    assert not runner.failure_log_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_long_cas_contention_streak_does_not_kill_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def invoke(_prompt: str, budget) -> str:
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    original = registry._compare_and_swap_entries
+    conflicts = 0
+
+    def compare_and_swap(*args, **kwargs):
+        nonlocal conflicts
+        if conflicts < runner.config.cas_retries:
+            conflicts += 1
+            raise ProjectRegistryError("project memory digest mismatch")
+        return original(*args, **kwargs)
+
+    # test-contract: seam forced CAS contention at the registry write
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    runner._conflict_retries = 5000
+    try:
+        runner.before_eviction(1, 1)
+        await asyncio.wait_for(runner.drain(), 10)
+    finally:
+        await runner.close()
+
+    assert runner.last_reconciled_seq == 1
+    assert [
+        entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
+    ] == ["The project uses SQLite."]
