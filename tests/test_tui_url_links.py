@@ -22,7 +22,13 @@ from tests.support.terminal_links import written_links
 from zeta.attention_decisions import DecisionItem
 from zeta.attention_records import AttentionRecord
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
@@ -124,6 +130,31 @@ async def test_long_url_is_one_link_in_the_decisions_popup(tmp_path: Path) -> No
                 # 68-column popup; every row of both links to the whole URL.
                 assert written_links(_frame(session)) == {URL: URL + URL}, (
                     "the wrapped URL is not one OSC 8 link on every popup row"
+                )
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_user_band_margins_never_extend_a_link(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    # The URL ends exactly at the band's right edge, which the margins copy.
+    store.append_message(
+        with_message_origin(
+            Message(MessageRole.USER, [TextContent(f"see {URL} now")]),
+            MessageOrigin.USER,
+        )
+    )
+    app = _app(store)
+    try:
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=_output()):
+            async with owned_app(app):
+                session = app._make_session()
+                app._active_session = session
+                app._install_full_screen_layout(session)
+                await app._rebuild_transcript_async()
+                assert written_links(_frame(session)) == {URL: URL}, (
+                    "the user band's margin cells were written inside the link"
                 )
     finally:
         store.close()

@@ -102,6 +102,12 @@ def link_style(style: str, url: str | None) -> str:
     return f"{style} [link:{url}]" if url else style
 
 
+def without_link(style: str) -> str:
+    """Drop the link token, for cells that copy a linked cell's look only."""
+
+    return _TOKEN.sub("", style) if "[link:" in style else style
+
+
 def ansi_lines(ansi: str) -> list[StyleAndTextTuples]:
     """Split rich's ANSI output into fragment lines, keeping OSC 8 links."""
 
@@ -334,4 +340,5 @@ __all__ = [
     "linkify",
     "safe_url",
     "url_spans",
+    "without_link",
 ]
