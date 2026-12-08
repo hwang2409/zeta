@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Self
 if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry
 
-from zeta.core.checkpoints import ConversationEntry, active_branch
 from zeta.core.session_files import (
     read_session_file,
     unlink_session_file,
@@ -42,9 +41,7 @@ logger = logging.getLogger(__name__)
 from zeta.transcript_search.render import (
     MAX_UNIT_BYTES,  # noqa: F401 - compatibility re-export
     TranscriptUnit,
-    _completed_assistant,
-    _message,
-    render_transcript_units,
+    render_transcript,
 )
 
 SCHEMA_VERSION = 6
@@ -651,8 +648,8 @@ class TranscriptIndex:
             read = _read_transcript(
                 source.conversation_path, None, session_id=source.session_id
             )
-        units = render_transcript_units(self.project_id, source.session_id, read.rows)
-        tail_seq = _active_turn_seq(read.rows)
+        rendered = render_transcript(self.project_id, source.session_id, read.rows)
+        tail_seq = rendered.open_turn_seq
         if tail_seq is None:
             tail_offset, tail_seq = read.byte_offset, read.last_seq
         else:
@@ -662,7 +659,7 @@ class TranscriptIndex:
             source=source,
             expected_cursor=snapshot.expected,
             full=read.full,
-            units=units,
+            units=rendered.units,
             next_cursor=_StoredCursor(
                 byte_offset=read.byte_offset,
                 last_seq=read.last_seq,
@@ -1158,30 +1155,6 @@ def delete_indexed_session(
             f"{session_id} ({exc}); run zeta project index {project_id} rebuild"
         )
     return None
-
-
-def _active_turn_seq(rows: Sequence[Mapping[str, Any]]) -> int | None:
-    """Return the seq of the open turn's first row, which the next append re-reads."""
-
-    entries = [
-        ConversationEntry.from_dict(row)
-        for row in rows
-        if type(row.get("seq")) is int and row.get("type") != "header"
-    ]
-    turn_start: int | None = None
-    completed = False
-    for entry in active_branch(entries):
-        message = _message(entry.to_dict())
-        if message is None:
-            continue
-        role = message.get("role")
-        if role == "user":
-            if turn_start is None or completed:
-                turn_start = entry.seq
-                completed = False
-        elif role == "assistant" and turn_start is not None:
-            completed = _completed_assistant(message)
-    return None if turn_start is None or completed else turn_start
 
 
 def _extends_linearly(

@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 import queue
+import random
 import selectors
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ import tarfile
 import threading
 import time
 import traceback
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -800,9 +802,8 @@ def _tool_step(seq: int, text: str) -> list[dict]:
     return [call, result]
 
 
-@pytest.mark.parametrize("steps", [20, 300])
 def test_long_open_tool_turn_keeps_cursor_small_and_rereads_only_the_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steps: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     filler = "padding " * 512
     rows: list[dict] = []
@@ -813,7 +814,7 @@ def test_long_open_tool_turn_keeps_cursor_small_and_rereads_only_the_turn(
         ]
     prefix_rows = len(rows)
     rows.append(_row(len(rows) + 1, "user", "openturnq"))
-    for _ in range(steps):
+    for _ in range(300):
         rows += _tool_step(len(rows) + 1, f"working {filler}")
     source = _source(tmp_path / "sessions", "one", rows)
     prefix_bytes = sum(len(json.dumps(row)) + 1 for row in rows[:prefix_rows])
@@ -908,6 +909,66 @@ def test_rewind_after_linear_row_in_one_batch_drops_the_dead_branch(
     rebuilt.rebuild((source,))
     for query in ("bravoa", "charliea", "deltaq"):
         assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+
+
+def _session_rows(seed: int) -> list[dict]:
+    """Seeded orchestrator-like rows: steers, child reports, nudge-started turns."""
+
+    rng = random.Random(seed)
+    rows: list[dict] = []
+
+    def add(row: dict) -> None:
+        row.update(seq=len(rows) + 1, id=f"r-{len(rows) + 1}", parent_id=f"r-{len(rows)}")
+        rows.append(row)
+
+    for turn in range(12):
+        if turn and rng.random() < 0.6:
+            for _ in range(rng.randrange(2)):
+                add(
+                    {
+                        "lane": "main",
+                        "type": "notification",
+                        "data": {"kind": "agent_completion", "text": f"report{seed}x{turn}"},
+                    }
+                )
+            nudge = _row(0, "system", f"[zeta] background update {turn}")
+            nudge["data"]["message"]["metadata"] = {"zeta.origin": "harness_nudge"}
+            add(nudge)
+        else:
+            add(_row(0, "user", f"question{seed}x{turn}"))
+        for step in range(rng.randrange(4)):
+            if rng.random() < 0.3:
+                add(_row(0, "user", f"steer{seed}x{turn}x{step}"))
+            for row in _tool_step(0, f"work{seed}x{turn}x{step}"):
+                add(row)
+        add(_row(0, "assistant", f"answer{seed}x{turn}", state="completed"))
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_incremental_units_equal_a_fresh_index_with_nudge_started_turns(
+    tmp_path: Path, seed: int
+) -> None:
+    rows = _session_rows(seed)
+    rng = random.Random(seed)
+    source = _source(tmp_path / "sessions", "one", rows[:1])
+    index = TranscriptIndex(tmp_path / "incremental", PROJECT_A)
+    end = 1
+    while end < len(rows):
+        index.append(source)
+        end = min(len(rows), end + rng.randrange(1, 6))
+        _write_rows(source, rows[:end])
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+
+    def units(target: TranscriptIndex) -> list[tuple]:
+        with closing(sqlite3.connect(target.path)) as connection:
+            return connection.execute(
+                "SELECT unit_id, seq_start, seq_end, text FROM units ORDER BY unit_id"
+            ).fetchall()
+
+    assert units(index) == units(rebuilt)
 
 
 def test_equal_length_same_inode_rewrite_forces_full_reread(tmp_path: Path) -> None:
@@ -1050,7 +1111,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
     )
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -1061,7 +1122,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
             assert release.wait(10), "test did not release version backfill"
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     errors: list[BaseException] = []
 
     def backfill() -> None:
@@ -1216,7 +1277,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -1227,7 +1288,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
             assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     rebuild = threading.Thread(target=index.rebuild, args=((source,),))
     rebuild.start()
     assert entered.wait(5)
@@ -1265,14 +1326,14 @@ def test_inflight_refresh_cannot_repopulate_unbound_project(
     index = TranscriptIndex(tmp_path / "projects" / PROJECT_A, PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
 
     def controlled(*args):
         entered.set()
         assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     refresh = threading.Thread(target=index.append, args=(bound,))
     refresh.start()
     assert entered.wait(5)
@@ -1312,7 +1373,7 @@ def test_search_progresses_while_append_projects_source(
     projection_entered = threading.Event()
     release_projection = threading.Event()
     search_done = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     hits = ()
 
     def controlled(*args):
@@ -1326,7 +1387,7 @@ def test_search_progresses_while_append_projects_source(
         hits = search_index.search("old searchable canary")
         search_done.set()
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     append = threading.Thread(target=index.append, args=(source,))
     search_thread = threading.Thread(target=search)
     try:
@@ -1354,7 +1415,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
     winner = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = [threading.Event() for _ in range(3)]
     releases = [threading.Event() for _ in range(3)]
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     stale_thread_id: int | None = None
     attempts = 0
     error: BaseException | None = None
@@ -1377,7 +1438,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
         except index_module.TranscriptIndexError as exc:
             error = exc
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     thread = threading.Thread(target=append_stale)
     try:
         thread.start()
