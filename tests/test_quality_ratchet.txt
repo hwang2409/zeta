@@ -50,7 +50,6 @@ tests/test_agent.py::reject_confirmation
 tests/test_agent.py::reserve
 tests/test_agent.py::reserve_idle_nudge
 tests/test_agent.py::stalled_dispatch
-tests/test_agent.py::test_aborted_notification_wake_commits_durable_notifications
 tests/test_agent.py::test_agent_cancel_propagates_caller_cancellation
 tests/test_agent.py::test_agent_cancel_reports_failed_confirmation_and_allows_retry
 tests/test_agent.py::test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_success
