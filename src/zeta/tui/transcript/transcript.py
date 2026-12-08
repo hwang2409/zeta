@@ -725,6 +725,11 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._virtual_start = None
         self._pending_virtual_scroll = 0
         self._bump_revision()
+        if not self._uses_virtual_history():
+            # The status row reads the offset before the next frame resolves the anchor.
+            index = self._anchor_index(self._locations(self._content_width), self._anchor)
+            if index is not None:
+                self._scroll_offset = index
 
     def restore_durable_scroll_anchor(
         self, anchor: tuple[str, int, int]
@@ -749,10 +754,17 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         line_count = len(self._parsed_lines(self._content_width))
         tail = max(0, line_count - self._viewport_height)
         self._scroll_offset = min(max(0, value), tail)
-        self._follow_tail = allow_follow_tail and self._scroll_offset >= tail
+        self._set_follow_tail(allow_follow_tail and self._scroll_offset >= tail)
         locations = self._locations(self._content_width)
-        if locations:
+        if locations and not self._follow_tail:
             self._anchor = locations[min(self._scroll_offset, len(locations) - 1)]
+
+    def _set_follow_tail(self, value: bool) -> None:
+        # A view that follows the tail has no anchor: a rebuild would restore
+        # an old tail top and leave the newest rows hidden (ZETA-356).
+        self._follow_tail = value
+        if value:
+            self._anchor = None
 
     def _scroll_by(self, amount: int) -> None:
         if self._follow_tail and amount >= 0:
@@ -799,11 +811,23 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return
         self._set_scroll_offset(0, allow_follow_tail=False)
 
+    def stop_following_tail(self) -> None:
+        """Anchor the top row shown now, so rows added below do not move the view."""
+
+        if not self._follow_tail:
+            return
+        if self._uses_virtual_history():
+            if self._line_locations:
+                self._follow_tail = False
+                self._anchor = self._line_locations[0]
+            return
+        self._materialize_for_interaction()
+        self._set_scroll_offset(self._scroll_offset, allow_follow_tail=False)
+
     def scroll_to_bottom(self) -> None:
         """Resume following the live transcript tail."""
 
-        self._follow_tail = True
-        self._anchor = None
+        self._set_follow_tail(True)
         self._pending_virtual_scroll = 0
         self._virtual_start = None
         if not self._uses_virtual_history():
@@ -842,7 +866,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return
         line_count = len(self._parsed_lines(self._content_width))
         tail = max(0, line_count - self._viewport_height)
-        self._follow_tail = self._scroll_offset >= tail
+        self._set_follow_tail(self._scroll_offset >= tail)
 
     def _base_render(self, width: int) -> str:
         rendered_units: list[str] = []
@@ -1318,7 +1342,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             and not self._follow_tail
             and self._scroll_offset >= tail
         ):
-            self._follow_tail = True
+            self._set_follow_tail(True)
         if self._follow_tail:
             self._scroll_offset = tail
         if need_locations:

@@ -605,7 +605,7 @@ class TranscriptVirtualMixin:
         candidate = (index, min(max(0, start[1]), len(lines) - 1))
         if candidate >= tail:
             if not self._search_active:
-                self._follow_tail = True
+                self._set_follow_tail(True)
             return tail
         return candidate
 
@@ -725,7 +725,7 @@ class TranscriptVirtualMixin:
         self._lazy_viewport = True
         self._line_locations = locations
         self._locations_revision = self._revision
-        self._anchor = locations[0] if locations else None
+        self._anchor = locations[0] if locations and not self._follow_tail else None
         base = self._estimated_prefix(width, *start)
         self._scroll_offset = base
 

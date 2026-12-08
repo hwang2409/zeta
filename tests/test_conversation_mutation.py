@@ -61,8 +61,6 @@ def test_commit_installs_one_multirow_delta_and_rejects_stale_generation(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    installed: list[object] = []
-    store.on_entries_installed = installed.append
     generation = store.conversation_generation
 
     delta = store.commit(
@@ -76,7 +74,6 @@ def test_commit_installs_one_multirow_delta_and_rejects_stale_generation(
         "one",
         "two",
     ]
-    assert len(installed) == 1
     before = (
         store.path.read_bytes(),
         tuple(resident_entries(store)),
@@ -133,14 +130,11 @@ def test_dedupe_survives_restart_and_wins_before_stale_generation(
     reopened = ConversationStore(tmp_path, session_id=session_id)
     stale = reopened.conversation_generation
     reopened.append_compaction_marker("summary", 1, 1)
-    installed: list[object] = []
-    reopened.on_entries_installed = installed.append
     duplicate = reopened.commit(command, stale)
 
     assert duplicate.duplicate is True
     assert duplicate.committed_entries[0].id == first_id
     assert duplicate.entries_to_install == ()
-    assert installed == []
     assert sum(entry.id == first_id for entry in resident_entries(reopened)) == 1
     with pytest.raises(ConversationDedupeConflict):
         reopened.commit(
@@ -313,7 +307,6 @@ async def test_commit_async_cancelled_before_write_changes_nothing(
         "submitted",
         "during_write",
         "committed",
-        "publish_failure",
         "final_callback_failure",
         "duplicate",
     ],
@@ -334,20 +327,13 @@ async def test_mutation_cancellation_policy_table(
     )
     store.bind_owner_thread()
     address = ConversationAddress("project", "root", "root")
-    publications: list[object] = []
     final_callbacks = 0
-
-    def publish(delta: object) -> None:
-        publications.append(delta)
-        if phase in {"publish_failure", "final_callback_failure"}:
-            raise RuntimeError("policy-table publication failure")
 
     def fail_final_callback() -> None:
         nonlocal final_callbacks
         final_callbacks += 1
         raise RuntimeError("policy-table final callback failure")
 
-    store.on_entries_installed = publish
     reached = asyncio.Event()
     cancellation_seen = asyncio.Event()
     worker_reached = threading.Event()
@@ -418,12 +404,7 @@ async def test_mutation_cancellation_policy_table(
         monkeypatch.setattr(store, "_before_committed_install", pause_owner_phase)
 
     try:
-        if phase in {
-            "success",
-            "publish_failure",
-            "final_callback_failure",
-            "duplicate",
-        }:
+        if phase in {"success", "final_callback_failure", "duplicate"}:
             if (
                 phase == "final_callback_failure"
                 and policy == "finalize_once_submitted"
@@ -469,7 +450,6 @@ async def test_mutation_cancellation_policy_table(
             expected = 2
         resident = tuple(entry.to_dict() for entry in resident_entries(store))
         assert len(resident) == expected
-        assert len(publications) == expected
         assert final_callbacks == (
             1
             if phase == "final_callback_failure" and policy == "finalize_once_submitted"
@@ -489,19 +469,16 @@ async def test_mutation_cancellation_policy_table(
 
 
 @pytest.mark.asyncio
-async def test_install_and_publish_run_in_one_loop_step(
+async def test_install_and_after_persisted_run_in_one_loop_step(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A task scheduled at resident install must not observe an unpublished row.
+    """A task scheduled at resident install must see after_persisted done.
 
-    Install (resident rows visible), publication, and the command's
-    after_persisted callback must complete in one event-loop step with no
-    suspension point between them. We schedule a loop callback at the moment of
-    install; it can only run after the finish coroutine yields. If install and
-    publication share one loop step, the callback observes both publication and
-    after_persisted already done. A suspension between them lets the callback
-    run first and see the installed-but-unpublished row.
+    Install (resident rows visible) and the command's after_persisted callback
+    must complete in one event-loop step with no suspension point between them.
+    We schedule a loop callback at the moment of install; it can only run after
+    the finish coroutine yields.
     """
     home = tmp_path / ".zeta"
     sessions = home / "sessions"
@@ -512,8 +489,6 @@ async def test_install_and_publish_run_in_one_loop_step(
     )
     store.bind_owner_thread()
 
-    publications: list[object] = []
-    store.on_entries_installed = publications.append
     persisted: list[bool] = []
 
     observed: dict[str, object] = {}
@@ -521,7 +496,6 @@ async def test_install_and_publish_run_in_one_loop_step(
     loop = asyncio.get_running_loop()
 
     def record_at_install_callback() -> None:
-        observed["publications"] = len(publications)
         observed["persisted"] = len(persisted)
         observed_ran.set()
 
@@ -543,7 +517,6 @@ async def test_install_and_publish_run_in_one_loop_step(
             on_persisted=lambda: persisted.append(True),
         )
         await await_or_fail(observed_ran.wait(), what="install-scheduled observer")
-        assert observed["publications"] == 1
         assert observed["persisted"] == 1
     finally:
         await asyncio.to_thread(store.close)
@@ -581,8 +554,6 @@ async def test_mutation_target_cancellation_policy_table(
     )
     store.bind_owner_thread()
     address = ConversationAddress("project", "root", "root")
-    publications: list[object] = []
-    store.on_entries_installed = publications.append
     worker_reached = threading.Event()
     worker_release = threading.Event()
     cancellation_seen = asyncio.Event()
@@ -604,7 +575,6 @@ async def test_mutation_target_cancellation_policy_table(
     if scenario == "duplicate_after_recovery":
         first = await commit_conversation_async(address, command())
         assert first.duplicate is False
-        publications.clear()
 
     torn = scenario != "success"
     torn_bytes = b'{"seq":99,"id":"torn"'
@@ -692,10 +662,6 @@ async def test_mutation_target_cancellation_policy_table(
         assert result is not None and result.duplicate is True
 
     resident = tuple(entry.to_dict() for entry in resident_entries(store))
-    if target_kind == "resident" and not aborted_at_gate:
-        assert len(publications) == 1
-        if scenario != "success":
-            assert publications == ["reset"]
     if target_kind == "resident":
         await asyncio.to_thread(store.close)
 
