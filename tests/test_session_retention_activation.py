@@ -469,6 +469,9 @@ async def test_owner_publish_failure_does_not_stop_owner(tmp_path: Path) -> None
     home = tmp_path / "home"
     initialize_storage_home(home)
     (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
+    # one old session, so the preview has a card to publish
+    session_id = await asyncio.to_thread(_create_closed, SessionManager(home), [], name="old")
+    _age_tree(home / "sessions" / session_id, days=100)
     lease = await asyncio.to_thread(open_writer, home)
     try:
         owner = make_retention_owner(home, lease, lambda: 30)
