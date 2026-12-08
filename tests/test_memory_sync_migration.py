@@ -1465,6 +1465,37 @@ def test_new_explicit_resolution_supersedes_pending_choice_or_fails_clearly(
     assert _active_texts(remote, project_id) == {"remote post-publish choice"}
 
 
+def test_repeated_explicit_resolution_applies_to_changed_conflicts(
+    tmp_path: Path,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    local, remote, project_id, entry_id = _create_entry_conflict(first, second)
+    with pytest.raises(RemoteSyncError, match="after remote publish"):
+        resolve_project_memory(
+            first,
+            _FailingPublishTransport(second, after_publish=True),
+            project_id=project_id,
+            accept="local",
+        )
+    before = remote._entry_memory_state(project_id)
+    remote._compare_and_swap_entries(
+        project_id,
+        expected_digest=before.digest,
+        operations=(
+            UpdateOperation(entry_id, _source(4), text="remote post-publish choice"),
+        ),
+        reconciliation_key=None,
+    )
+
+    result = resolve_project_memory(
+        first, LocalTransport(second), project_id=project_id, accept="local"
+    )
+
+    assert result.conflicts == ()
+    assert _active_texts(local, project_id) == {"local edit"}
+    assert _active_texts(remote, project_id) == {"local edit"}
+
+
 def test_sync_failure_before_remote_publish_is_no_op(tmp_path: Path) -> None:
     first, second = tmp_path / "first", tmp_path / "second"
     local, project_id = _fixture(first, tmp_path / "workspace")

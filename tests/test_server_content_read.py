@@ -84,7 +84,7 @@ def test_forged_locators_have_one_unknown_handle_reply(monkeypatch: pytest.Monke
     store, projection, _ = _store()
     monkeypatch.setattr(content, "history_projection", lambda store: projection)
     entry_id = next(iter(projection.entry_index))
-    handles = (f"r1.{entry_id}.mc.9", f"r1.{entry_id}.tc.0", "r1.22222222-2222-4222-8222-222222222222.mc.0", f"r1.{entry_id}.mc.-1", f"r1.{entry_id}.mc.0.extra")
+    handles = (f"r1.{entry_id}.mc.9", f"r1.{entry_id}.tc.0", "r1.22222222-2222-4222-8222-222222222222.mc.0", f"r1.{entry_id}.mc.-1", f"r1.{entry_id}.mc.0.extra", f"r1.{entry_id}.mc.²")
     errors = []
     for handle in handles:
         with pytest.raises(ProtocolError) as raised:

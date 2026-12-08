@@ -52,7 +52,9 @@ from zeta.mcp.oauth import (
 )
 from zeta.mcp.oauth_store import (
     CredentialSnapshot,
+    CredentialStoreErrorReason,
     MCPCredentialStore,
+    MCPCredentialStoreError,
     MCPOAuthToken,
     SaveIfCurrentResult,
     redact_token,
@@ -282,6 +284,24 @@ async def test_new_token_bundle_does_not_persist_client_secret(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_symlinked_token_directory_is_unsafe_for_load_and_save(
+    tmp_path: Path,
+) -> None:
+    home = initialize_storage_home(tmp_path / "home")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    token_store_path("srv", home).parent.symlink_to(outside)
+    token = _write_token("other", tmp_path / "token-home")
+    store = MCPCredentialStore(home=home)
+
+    for operation in (lambda: store.load("srv"), lambda: store.save_login("srv", token)):
+        with pytest.raises(MCPCredentialStoreError) as caught:
+            await asyncio.wait_for(operation(), 10)
+        assert caught.value.reason is CredentialStoreErrorReason.UNSAFE_FILE
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_delete_token_commits_tombstone(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_token("srv", home)
@@ -369,6 +389,48 @@ async def test_full_browser_flow_round_trip(
     )
     assert auth.token_requests[1]["grant_type"] == "refresh_token"
     assert auth.token_requests[1]["resource"] == auth.resource
+
+
+@pytest.mark.asyncio
+async def test_authorize_finishes_while_an_idle_socket_holds_the_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _monkey_home(monkeypatch, tmp_path)
+    auth = _FakeAuthServer()
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(auth.handle))
+    idle: list[asyncio.StreamWriter] = []
+
+    async def _do_redirect(url: str) -> None:
+        params = parse_qs(urlparse(url).query)
+        redirect_uri = params["redirect_uri"][0]
+        parsed = urlparse(redirect_uri)
+        # A browser preconnect: open a socket and never send a request.
+        _reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
+        idle.append(writer)
+        await _fire_redirect(f"{redirect_uri}?code=auth-code&state={params['state'][0]}")
+
+    loop = asyncio.get_running_loop()
+
+    def open_browser(url: str) -> None:
+        asyncio.run_coroutine_threadsafe(_do_redirect(url), loop)
+
+    flow = asyncio.create_task(
+        authorize(
+            server_name="live",
+            server_url=auth.server_url,
+            http_client=http_client,
+            browser_opener=open_browser,
+        )
+    )
+    try:
+        await asyncio.wait({flow}, timeout=8)
+        assert flow.done(), "authorize hung while an idle socket stayed open"
+        assert flow.result().access_token == "access-token-1"
+    finally:
+        for writer in idle:
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(flow, return_exceptions=True), 10)
+        await http_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -1557,13 +1619,13 @@ async def test_resources_list_and_attach_round_trip(
     from tests.test_mcp import _FakeClient
 
     class _ResourceClient(_FakeClient):
-        async def list_resources(self) -> list[MCPResource]:
+        async def list_resources(self, abort_signal=None) -> list[MCPResource]:
             return [
                 MCPResource(uri="mcp://doc/1", name="doc1", mime_type="text/plain"),
                 MCPResource(uri="mcp://doc/2", name="doc2"),
             ]
 
-        async def read_resource(self, uri: str) -> str:
+        async def read_resource(self, uri: str, abort_signal=None) -> str:
             return f"payload for {uri}"
 
     home = tmp_path / "home"

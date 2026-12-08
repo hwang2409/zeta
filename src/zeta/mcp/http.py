@@ -744,6 +744,8 @@ class StreamableHTTPMCPClient(MCPClient):
             oauth_token,
             accept="text/event-stream",
             extra_headers=extra_headers,
+            # A quiet stream is healthy: only connect and write are bounded.
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, read=None),
         ) as response:
             started = asyncio.get_running_loop().time()
             delivered = False
@@ -991,7 +993,14 @@ async def _iter_sse_event_records(
 
     async def parse_event() -> _SSEEvent:
         nonlocal envelope, event_id, has_data_line
-        value = await envelope.finish_json()
+        try:
+            value = await envelope.finish_json()
+        except ValueError:
+            # A call result must parse; a non-JSON notification frame (a ping) is skipped.
+            if aggregate_call:
+                raise
+            logger.debug("MCP HTTP notification stream: skipped a non-JSON event")
+            value = None
         await envelope.close()
         parsed = _SSEEvent(value, event_id)
         envelope = MCPCallEnvelope(limits, spill_store)
@@ -1021,7 +1030,7 @@ async def _iter_sse_event_records(
 
     def feed_id(data: bytes) -> None:
         nonlocal id_at_start, id_valid
-        if id_at_start:
+        if id_at_start and data:
             id_at_start = False
             if data.startswith(b" "):
                 data = data[1:]
@@ -1127,7 +1136,7 @@ async def _iter_sse_event_records(
             if has_data_line:
                 yield await parse_event()
             event_wire_bytes = 0
-        if line_prefix or line_is_data or line_ignored:
+        if line_prefix or line_is_data or line_is_id or line_ignored:
             await feed_line(b"", end_line=True)
         if has_data_line:
             yield await parse_event()

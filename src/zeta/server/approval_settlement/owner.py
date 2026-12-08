@@ -14,6 +14,7 @@ from typing import Any
 ApprovalKey = str | tuple[str, str]
 
 logger = logging.getLogger(__name__)
+_CANCELLED_CLEANUP_TIMEOUT = 1.0
 
 
 _log_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
@@ -115,5 +116,5 @@ class TaskOwner:
         )
         for task in stuck:
             task.cancel()
-        if (remaining := deadline - loop.time()) > 0:
-            await asyncio.wait(stuck, timeout=remaining)
+        # The deadline is spent; give cancelled tasks their own bound to run cleanup.
+        await asyncio.wait(stuck, timeout=_CANCELLED_CLEANUP_TIMEOUT)

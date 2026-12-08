@@ -708,6 +708,108 @@ def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(
     imported.store.close()
 
 
+@contextmanager
+def _ssh_deadline(monkeypatch: pytest.MonkeyPatch, seconds: float = 20):
+    # a hung fetch is killed with its whole process group, so the test fails
+    # instead of blocking the suite
+    popen = ssh_module.subprocess.Popen
+    timers: list[threading.Timer] = []
+
+    def kill(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            os.killpg(process.pid, 9)
+
+    def bounded(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        process = popen(*args, start_new_session=True, **kwargs)
+        timer = threading.Timer(seconds, kill, (process,))
+        timer.daemon = True
+        timer.start()
+        timers.append(timer)
+        return process
+
+    monkeypatch.setattr(ssh_module.subprocess, "Popen", bounded)
+    try:
+        yield
+    finally:
+        for timer in timers:
+            timer.cancel()
+
+
+def test_ssh_pull_of_a_locked_session_does_not_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    remote = tmp_path / "remote"
+    repo = tmp_path / "repo"
+    _install_ssh_shim(tmp_path, monkeypatch)
+    _git_repo(repo)
+    _, opened = _session(source, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+    transport = SshTransport("fake", str(remote), name="cloud")
+    push_session(source, transport, session_id=session_id)
+    # every session that ran on the remote has its append lock
+    (remote / "sessions" / session_id / ".lock").touch()
+
+    pulled = tmp_path / "pulled"
+    with _ssh_deadline(monkeypatch):
+        pull_session(pulled, transport, session_id=session_id)
+
+    SessionManager(pulled).open(session_id).store.close()
+
+
+def test_ssh_fetch_survives_stderr_larger_than_a_pipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_ssh_shim(tmp_path, monkeypatch)
+    script = "import sys; sys.stderr.write('x' * 1_000_000); sys.exit(46)"
+    # test-contract: seam no shipped script fails with this much stderr
+    monkeypatch.setattr(ssh_module, "_SESSION_FETCH_SCRIPT", script)
+    transport = SshTransport("fake", str(tmp_path / "remote"), name="cloud")
+
+    with _ssh_deadline(monkeypatch), pytest.raises(RemoteSyncError) as raised:
+        pull_session(tmp_path / "pulled", transport, session_id="s_missing")
+
+    assert "(exit 46)" in str(raised.value)
+
+
+def test_pull_session_stages_on_the_destination_filesystem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    remote = tmp_path / "remote"
+    destination = tmp_path / "destination"
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    _, opened = _session(source, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+    transport = LocalTransport(remote)
+    push_session(source, transport, session_id=session_id)
+    # the system temp dir is another filesystem: renames out of it fail
+    other_filesystem = tmp_path / "tmpfs"
+    other_filesystem.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(other_filesystem))
+    rename = os.rename
+
+    def cross_device_rename(src: object, dst: object, **kwargs: object) -> None:
+        if Path(src).is_relative_to(other_filesystem) and not Path(
+            dst
+        ).is_relative_to(other_filesystem):
+            raise OSError(18, "Invalid cross-device link")
+        rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", cross_device_rename)
+
+    pull_session(destination, transport, session_id=session_id)
+
+    SessionManager(destination).open(session_id).store.close()
+    assert not list((destination / "sessions").glob(f".{session_id}.pull-staging-*"))
+
+
 def test_ssh_pull_rejects_member_bomb_and_cleans_local_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1888,6 +1990,40 @@ def test_memory_conflict_retry_stays_unresolved_and_preserves_destination(
         hashlib.sha256(b"local edit\n").hexdigest(),
         hashlib.sha256(b"remote edit\n").hexdigest(),
     }
+
+
+def test_memory_pull_conflict_keeps_remote_readable_mirror(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    remote = tmp_path / "remote"
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    project, opened = _session(local, repo)
+    opened.store.close()
+    transport = LocalTransport(remote)
+    push_session(local, transport, session_id=opened.metadata.session_id)
+    push_project_memory(local, transport, project_id=project.project_id)
+    ProjectRegistry(local / "projects").update_memory(
+        project.project_id, {"brief.md": "local edit\n"}
+    )
+    ProjectRegistry(remote / "projects").update_memory(
+        project.project_id, {"brief.md": "remote edit\n"}
+    )
+
+    mirrors = remote / "projects" / project.project_id / "memory"
+
+    assert pull_project_memory(
+        local, transport, project_id=project.project_id
+    ).conflicts == ("brief.md",)
+    assert (mirrors / "brief.md").read_text().endswith("\nremote edit\n")
+
+    # a local edit not yet pushed must not reach the remote mirror either
+    ProjectRegistry(local / "projects").update_memory(
+        project.project_id, {"state.md": "local only\n"}
+    )
+    resolve_project_memory(
+        local, transport, project_id=project.project_id, accept="remote"
+    )
+    assert "local only" not in (mirrors / "state.md").read_text()
 
 
 def test_memory_conflict_requires_explicit_resolution(tmp_path: Path) -> None:

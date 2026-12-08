@@ -327,11 +327,20 @@ def test_cli_require_tools_rejects_exact_name_removed_by_resume_policy(
     assert "definitely_missing_tool" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("pattern", ["*", "*__click", "c*"])
+@pytest.mark.parametrize("pattern", ["*", "*__click", "unr*"])
 def test_ambiguous_allow_pattern_keeps_mcp_server_eligible(pattern: str) -> None:
     from zeta.config.tool_policy import ToolPolicy
 
     assert ToolPolicy.create((pattern,)).allows_mcp_server("unrelated")
+
+
+def test_glob_allow_with_other_fixed_prefix_excludes_mcp_server() -> None:
+    from zeta.config.tool_policy import ToolPolicy
+
+    policy = ToolPolicy.create(("read_*", "bash"))
+
+    assert not policy.allows_mcp_server("github")
+    assert ToolPolicy.create(("git*",)).allows_mcp_server("github")
 
 
 def test_mcp_server_must_satisfy_every_allow_layer() -> None:

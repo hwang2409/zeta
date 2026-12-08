@@ -90,6 +90,7 @@ _RAW_PUBLICATION = {
     ("accounts/publication.py", "atomic_publish", "os.replace"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "os.replace"),
     ("transcript_search/index.py", "_replacement_database", "os.replace"),
+    ("transcript_search/index.py", "_rebuild_slice_locked", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
@@ -181,7 +182,8 @@ _RAW_DELETION = {
     ("tools/_spill.py", "_unlink_if_safe", "unlink"),
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
     ("transcript_search/index.py", "_replacement_database", "unlink"),
-    ("transcript_search/index.py", "_clear_building_path", "unlink"),
+    ("transcript_search/index.py", "_discard_staging", "unlink"),
+    ("transcript_search/index.py", "_clear_legacy_build_marker", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),

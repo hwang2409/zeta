@@ -446,3 +446,25 @@ async def test_nested_close_reports_a_failure_no_waiter_received_once(
     reports = [r.getMessage() for r in caplog.records if r.exc_info and r.exc_info[1] is error]
     assert (outcomes, reports) == (expected_outcomes, [message] * expected_reports)
     assert unretrieved == [], "a close failure reached no owner (never retrieved)"
+
+
+@pytest.mark.asyncio
+async def test_settlement_drain_returns_after_cancelled_task_cleanup() -> None:
+    owner = TaskOwner()
+    started, cleaned = asyncio.Event(), []
+
+    async def stuck() -> None:
+        started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+        finally:
+            cleaned.append("finally ran")
+
+    task = owner.start("stuck", stuck(), "settlement")
+    try:
+        await await_or_fail(started.wait(), what="settlement task start")
+        await asyncio.wait_for(owner.drain(0.05), 10)
+        assert cleaned == ["finally ran"], "drain returned before the cancelled task cleaned up"
+    finally:
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)

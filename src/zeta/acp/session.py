@@ -365,6 +365,9 @@ class ACPSession:
             return cancelled
         kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(decision)
         option_id = offered_option_id(operation["options"], kind)
+        if decision is ApprovalDecision.DENY:
+            # A denied operation the vendor never announced is still shown once, marked denied.
+            self._tool_seen(tool_call.tool_call_id, f"{_title(tool_call.title)} (denied)")
         if option_id is None:
             return cancelled
         if decision is ApprovalDecision.ALLOW:
