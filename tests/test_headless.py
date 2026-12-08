@@ -788,7 +788,7 @@ async def test_headless_denies_ask_tool_and_writes_stderr_note(tmp_path: Path) -
     assert code == 0
     assert "recovered" in out
     assert "denied tool call 'danger'" in err
-    assert "--yolo" in err
+    assert "headless cannot ask for approval" in err
     tool_results = [message.tool_result for message in branch_messages(store) if message.tool_result]
     assert tool_results[0].content == DENIAL_MARKER
 
