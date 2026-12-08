@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.text import Text
 
@@ -26,6 +26,9 @@ from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
 from .shared import MAX_CARD_LINES, MAX_RESULT, MAX_TOOL_SCAN_BYTES, scan_tool_output
+
+if TYPE_CHECKING:
+    from ..transcript.transcript import _ToolUnit
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,12 +470,11 @@ def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
     *,
-    shown_on_card: Callable[[str], bool] | None = None,
-) -> Panel | Text | None:
+    card_units: Sequence[_ToolUnit] = (),
+) -> RenderableType | None:
     """Render child notification kinds owned by the shared agent card.
 
-    ``shown_on_card`` tells whether the child's agent card in this transcript
-    already shows a text in full; a completion then omits that text.
+    ``card_units``: the child's agent cards in this transcript; see ``AgentCompletion``.
     """
 
     kind = event.data.get("kind", "agent_completion")
@@ -484,7 +486,7 @@ def render_agent_notification_message(
     if kind == "child_hold":
         return _render_child_hold(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities, shown_on_card)
+        return _render_child_completion(event, identities, card_units)
     return None
 
 
@@ -661,11 +663,35 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
     return ("failed" if conflict else state), conflict
 
 
+class AgentCompletion:
+    """A completed child's notice whose result shows once in the transcript.
+
+    While one of the child's agent cards shows the result in full at the render
+    width, this is a one-line receipt; otherwise it is the full box. It is decided
+    at each render, and ``revision`` follows the cards, so a tail update, a fold, or
+    a resize repaints it.
+    """
+
+    def __init__(self, line: Text, box: Panel, result: str, card_units: Sequence[_ToolUnit]) -> None:
+        self._line = line
+        self._box = box
+        self._result = result
+        self._card_units = card_units
+
+    @property
+    def revision(self) -> int:
+        return sum(unit.revision for unit in self._card_units)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        shown = any(unit.card.shows_in_full(self._result, options.max_width) for unit in self._card_units)
+        yield self._line if shown else self._box
+
+
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
-    shown_on_card: Callable[[str], bool] | None,
-) -> Panel | Text:
+    card_units: Sequence[_ToolUnit],
+) -> RenderableType:
     try:
         identity = _notification_identity(event, identities)
         if identity is None:
@@ -676,23 +702,12 @@ def _render_child_completion(
     header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
+    line = Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
     verdict = event.data.get("verdict")
     summary = event.data.get("summary")
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
         text = text.rsplit(" · ", 5)[0]
-    result = summary if isinstance(summary, str) and summary else text
-    if (
-        state == "completed"
-        and shown_on_card is not None
-        and isinstance(result, str)
-        and result
-        and shown_on_card(result)
-    ):
-        # The result shows once: the agent card above already shows it in full.
-        if isinstance(verdict, str) and verdict:
-            header.append(f" · verdict: {verdict}", style=theme.NOTICE)
-        return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
     header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
     if state in {"failed", "canceled"}:
         error = read_terminal_error(event.data.get("terminal_error"))
@@ -721,7 +736,11 @@ def _render_child_completion(
             # The agent_output pointer is for the model; the user sees the child view.
             body = body.removesuffix(truncation).rstrip()
             note = "[truncated]"
-    return render_agent_message(header, body=body, result=note, state=state)
+    box = render_agent_message(header, body=body, result=note, state=state)
+    result = summary if isinstance(summary, str) and summary else text
+    if card_units and state == "completed" and not verdict and isinstance(result, str) and result:
+        return AgentCompletion(line, box, result, card_units)
+    return box
 
 
 def render_agent_message(

@@ -1140,9 +1140,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         value = unit.value
         if value is None:
             return ""
-        revision = (
-            value.revision if isinstance(value, (_StreamingText, _ToolUnit)) else 0
-        )
+        revision = self._unit_revision(unit)
         key = unit.key
         cached = self._render_cache.get(key)
         if cached is not None and cached[0] == width and cached[1] == revision:

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
@@ -86,6 +86,9 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY
+
+if TYPE_CHECKING:
+    from .transcript.transcript import _ToolUnit
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -647,7 +650,7 @@ def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
     *,
-    shown_on_card: Callable[[str], bool] | None = None,
+    card_units: Sequence[_ToolUnit] = (),
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
     if event.data.get("tui_presented") is True:
@@ -699,7 +702,7 @@ def project_agent_notification(
         ):
             return NotificationDisposition.SUPPRESSED
         return (
-            render_agent_notification_message(event, identity_index, shown_on_card=shown_on_card)
+            render_agent_notification_message(event, identity_index, card_units=card_units)
             or _unavailable_notification()
         )
 
