@@ -397,10 +397,23 @@ class TranscriptPresenter:
         return stop
 
     def project_agent_notification(
-        self, event: StreamEvent, *, stored: bool = False
+        self, event: StreamEvent
     ) -> RenderableType | NotificationDisposition | None:
         self._agent_identities.observe(event)
-        return project_agent_notification(event, self._agent_identities, stored=stored)
+        path = event.data.get("child_session_path")
+        if self._full_screen_active():
+            units, width = self.transcript._card_units.values(), self.transcript._content_width
+        else:
+            units, width = self._tool_region_units.values(), self.console.width - 2 * CONTENT_MARGIN
+
+        def shown_on_card(text: str) -> bool:
+            return isinstance(path, str) and any(
+                unit.card.shows_in_full(path, text, width) for unit in units
+            )
+
+        return project_agent_notification(
+            event, self._agent_identities, shown_on_card=shown_on_card
+        )
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)

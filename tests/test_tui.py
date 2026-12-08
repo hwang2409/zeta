@@ -784,13 +784,10 @@ async def test_live_notification_presentation_survives_tui_resume(
     try:
         await resumed_app._rebuild_transcript_async()
         # Shown once live, and once by the resume from its presentation marker.
-        # The reply shows once: live the agent card has it, so the completion is one
-        # line; a history agent card has no reply, so the stored completion keeps it.
-        live, resumed = output.getvalue(), resumed_output.getvalue()
-        assert live.count("⏺ complete ← child child-presentation · completed") == 1
-        assert "child presentation done" not in live
-        assert resumed.count("│ complete ← child child-presentation · completed") == 1
-        assert "child presentation done" in resumed
+        assert output.getvalue().count("child child-presentation · completed") == 1
+        assert resumed_output.getvalue().count("child child-presentation · completed") == 1
+        # No agent card here shows the reply, so the stored completion keeps it.
+        assert "child presentation done" in resumed_output.getvalue()
     finally:
         await resumed_app.loop.close()
         reopened.close()
@@ -1991,13 +1988,13 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
             **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
-        }, "verdict: pass", id="explicit-finish"),
+        }, "summary: checks passed", id="explicit-finish"),
         pytest.param({
             **_COMPLETION, "status": "canceled", "text": "background child canceled",
             "stats": {**_COMPLETION_STATS, "canceled": True, "turns_used": 0},
         }, "reason: background child canceled", id="canceled"),
         pytest.param({
-            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS, "verdict": "fail",
+            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS,
             "handoff_path": "/sessions/root/agents/1/turn-limit-handoff.md",
         }, "handoff: /sessions/root/agents/1/turn-limit-handoff.md", id="turn-limit"),
         pytest.param({

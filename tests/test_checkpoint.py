@@ -34,7 +34,7 @@ from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tui.app import TUIApp
 from zeta.tui.checkpoints import render_replayed_message, session_replay_provider
-from zeta.tui.render import project_agent_notification, render_markdown
+from zeta.tui.render import render_event, render_markdown
 from zeta.tui.theme import RICH_THEME
 
 
@@ -612,8 +612,7 @@ def test_live_and_replay_agent_notification_bytes_match(
         color_system="truecolor",
         theme=RICH_THEME,
         width=120,
-        # The stored card is the replay's reference: a live completed card is one line by design.
-    ).print(project_agent_notification(event, stored=True))
+    ).print(render_event(event))
     live_bytes = live_output.getvalue().rstrip("\n").encode()
 
     app = TUIApp(
@@ -651,9 +650,9 @@ def test_tui_replay_neutralizes_legacy_inbox_wake_text(tmp_path: Path) -> None:
         presented: list[dict] = []
         project_notification = app._presenter.project_agent_notification
 
-        def capture(event, **kwargs):
+        def capture(event):
             presented.append(dict(event.data))
-            return project_notification(event, **kwargs)
+            return project_notification(event)
 
         app._presenter.project_agent_notification = capture
         app._rebuild_transcript()
@@ -700,7 +699,7 @@ async def test_display_only_notice_settles_without_scrollback_across_restart(
             entries = [
                 seed_completion(
                     store, handle, child_session_path=f"/tmp/{handle}", description=description,
-                    status="completed", text="child reply", display_only=display_only,
+                    status="completed", text=description, display_only=display_only,
                 )
                 for handle, description, display_only in (
                     ("root:1", "first waking child", False),
@@ -791,7 +790,7 @@ def test_padded_agent_notification_keeps_live_and_replay_bytes_equal(
     )
     live_app._active_session = live_app._make_session()
     live_app._print_unit(render_markdown("pr link"))
-    live_app._print_unit(project_agent_notification(event, stored=True), blank_before=True)
+    live_app._print_unit(render_event(event), blank_before=True)
     live_bytes = live_app._transcript.render(120).encode()
 
     replay_app = TUIApp(

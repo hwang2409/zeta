@@ -26,7 +26,7 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
 from zeta.tui.checkpoints import render_replayed_message
-from zeta.tui.render import render_event
+from zeta.tui.render import NotificationDisposition, render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
 
 HANDLE = "86e3d775a40b42ceaa76ca571e27ff1b:159"
@@ -271,11 +271,11 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
     failed_output = _render(failed, width, markers=_markers())
     idle_output = _render(idle, width, markers=_markers())
 
-    # One line: the reply is already on the agent card, so only the verdict stays.
-    assert "╭" not in completion_output
-    assert " ".join(completion_output.split()) == (
-        f"⏺ complete ← {DESCRIPTION} :159 · completed · 42.1s · 3 turns · verdict: merge-ready"
+    assert all(
+        value in completion_output
+        for value in (DESCRIPTION, ":159", "completed", "3 turns", summary)
     )
+    assert "verdict: merge-ready" in completion_output
     assert all(
         value in failed_output
         for value in (DESCRIPTION, ":159", "failed", failure_reason)
@@ -349,28 +349,122 @@ def test_waking_hold_and_non_subagent_notices_still_render(
     assert expected in _render(notice, 100)
 
 
-def test_turn_limit_completion_keeps_its_box_with_verdict_reason_and_handoff() -> None:
+def _completion_below_card(
+    completion: dict[str, object],
+    child_messages: list[dict[str, object]] | None,
+    width: int = 120,
+) -> str:
+    """Render a background agent card, then its completion, as the live TUI does.
+
+    ``child_messages`` None is a card replayed from history, which has no tail.
+    """
+    from zeta.tui.cards.agent_sync import AgentTailSnapshot, AgentTranscriptTreeSnapshot
+
+    child_path = Path("/sessions/root/agents/159")
+    transcript = TranscriptWidget()
+    console = Console(
+        file=StringIO(), width=width, force_terminal=True, color_system="truecolor",
+        theme=theme.RICH_THEME,
+    )
+    presenter = TranscriptPresenter(transcript, console, lambda: True, transcript.append, _markers)
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    presenter.replay_tool_start(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call))
+    if child_messages is not None:
+        transcript.set_tool_child_session_path(call.id, str(child_path))
+        unit = transcript._tools[(None, call.id)]
+        ids = tuple(f"m{index}" for index in range(len(child_messages)))
+        snapshot = AgentTranscriptTreeSnapshot(
+            child_path, ((child_path, AgentTailSnapshot(ids, tuple(zip(ids, child_messages)))),)
+        )
+        unit.card.apply_transcript_snapshot(snapshot)
+        unit.refresh()
     event = StreamEvent(
         StreamEventType.AGENT_NOTIFICATION,
         data={
-            "kind": "agent_completion",
-            "child_instance_id": HANDLE,
-            "description": DESCRIPTION,
-            "status": "turn_limit",
-            "text": "stopped at the 50 turn limit",
-            "verdict": "inconclusive",
-            "handoff_path": "/tmp/turn-limit-handoff.md",
+            "kind": "agent_completion", "child_instance_id": HANDLE, "description": DESCRIPTION,
+            "child_session_path": str(child_path), "stats": {"elapsed": 0.8, "turns_used": 1},
+            **completion,
         },
     )
+    projected = presenter.project_agent_notification(event)
+    assert projected is not None and not isinstance(projected, NotificationDisposition)
+    presenter.print_unit(projected, blank_before=True)
+    return Text.from_ansi(transcript.render(width)).plain
 
-    output = _render(event, 160, markers=_markers())
 
-    assert "╭" in output
-    for value in (
-        "complete ←", "turn_limit", "verdict: inconclusive",
-        "stopped at the 50 turn limit", "handoff: /tmp/turn-limit-handoff.md",
-    ):
-        assert value in output
+def _said(role: str, text: str) -> dict[str, object]:
+    return {"role": role, "content": [{"type": "text", "text": text}]}
+
+
+def test_completion_is_one_line_when_its_agent_card_shows_the_reply() -> None:
+    output = _completion_below_card(
+        {"status": "completed", "text": "the sky is blue today."},
+        [_said("user", "Reply with exactly: the sky is blue today."),
+         _said("assistant", "the sky is blue today.")],
+    )
+
+    assert output.count("the sky is blue today.") == 2  # the prompt and the card's reply
+    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn" in output
+
+
+def test_completion_keeps_a_reply_the_agent_card_clips() -> None:
+    reply = "the sky is blue today " * 8
+    output = _completion_below_card(
+        {"status": "completed", "text": reply.strip()},
+        [_said("assistant", reply.strip())],
+        width=80,
+    )
+
+    assert "│ complete ←" in output
+    assert all(word in output.split("complete ←")[1] for word in reply.split())
+
+
+def test_explicit_finish_completion_shows_its_summary() -> None:
+    summary = "checks passed on head abc123; " + "no blocking findings " * 10
+    finish = ToolCall("finish-1", "finish", {"status": "done", "summary": summary, "verdict": "pass"})
+    output = _completion_below_card(
+        {"status": "completed", "text": "done", "report_status": "done",
+         "summary": summary, "verdict": "pass"},
+        [_said("assistant", "done"),
+         {"role": "assistant", "content": [{"type": "tool_use", "tool_call": finish.to_dict()}]}],
+    )
+
+    completion = output.split("complete ←")[1]
+    assert "verdict: pass" in completion
+    assert all(word in completion for word in summary.split())
+
+
+def test_completion_after_a_resume_while_running_shows_the_reply() -> None:
+    output = _completion_below_card(
+        {"status": "completed", "text": "the sky is blue today."}, None
+    )
+
+    assert "the sky is blue today." in output.split("complete ←")[1]
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        pytest.param(
+            {"status": "error", "text": "the sky is blue today.",
+             "stats": {"elapsed": 0.8, "turns_used": 1, "error": True, "canceled": False}},
+            ["reason: the sky is blue today."], id="failed",
+        ),
+        pytest.param(
+            {"status": "turn_limit", "text": "the sky is blue today.", "verdict": "inconclusive",
+             "handoff_path": "/tmp/turn-limit-handoff.md"},
+            ["verdict: inconclusive", "the sky is blue today.", "handoff: /tmp/turn-limit-handoff.md"],
+            id="turn-limit",
+        ),
+    ],
+)
+def test_unfinished_completions_keep_their_box(
+    completion: dict[str, object], expected: list[str]
+) -> None:
+    output = _completion_below_card(completion, [_said("assistant", "the sky is blue today.")])
+
+    box = output.split("complete ←")[1]
+    assert all(value in box for value in expected)
 
 
 @pytest.mark.parametrize("width", [80, 160])
@@ -382,7 +476,7 @@ def test_completion_summary_is_bounded(width: int) -> None:
             "kind": "agent_completion",
             "child_instance_id": HANDLE,
             "description": DESCRIPTION,
-            "status": "turn_limit",
+            "status": "completed",
             "text": "done",
             "summary": summary,
             "verdict": "pass",
@@ -501,7 +595,8 @@ def test_completion_without_handle_uses_description(width: int) -> None:
 
     output = _render(event, width)
 
-    assert output.strip() == "⏺ complete ← legacy worker · completed"
+    assert "complete ← legacy worker · completed" in output
+    assert "done" in output
     assert "unavailable" not in output
 
 

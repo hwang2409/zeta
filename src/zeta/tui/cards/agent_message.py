@@ -467,9 +467,13 @@ def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
     *,
-    stored: bool = False,
+    shown_on_card: Callable[[str], bool] | None = None,
 ) -> Panel | Text | None:
-    """Render child notification kinds owned by the shared agent card."""
+    """Render child notification kinds owned by the shared agent card.
+
+    ``shown_on_card`` tells whether the child's agent card in this transcript
+    already shows a text in full; a completion then omits that text.
+    """
 
     kind = event.data.get("kind", "agent_completion")
     identities = identity_index or AgentIdentityIndex()
@@ -480,7 +484,7 @@ def render_agent_notification_message(
     if kind == "child_hold":
         return _render_child_hold(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities, stored)
+        return _render_child_completion(event, identities, shown_on_card)
     return None
 
 
@@ -660,7 +664,7 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
-    stored: bool,
+    shown_on_card: Callable[[str], bool] | None,
 ) -> Panel | Text:
     try:
         identity = _notification_identity(event, identities)
@@ -673,15 +677,23 @@ def _render_child_completion(
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
     verdict = event.data.get("verdict")
-    if state == "completed" and not stored:
-        # Live, the agent card already shows the reply; a history agent card does not.
+    summary = event.data.get("summary")
+    text = event.data.get("text")
+    if isinstance(text, str) and has_agent_receipt_suffix(text):
+        text = text.rsplit(" · ", 5)[0]
+    result = summary if isinstance(summary, str) and summary else text
+    if (
+        state == "completed"
+        and shown_on_card is not None
+        and isinstance(result, str)
+        and result
+        and shown_on_card(result)
+    ):
+        # The result shows once: the agent card above already shows it in full.
         if isinstance(verdict, str) and verdict:
             header.append(f" · verdict: {verdict}", style=theme.NOTICE)
         return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
     header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
-    text = event.data.get("text")
-    if isinstance(text, str) and has_agent_receipt_suffix(text):
-        text = text.rsplit(" · ", 5)[0]
     if state in {"failed", "canceled"}:
         error = read_terminal_error(event.data.get("terminal_error"))
         reason = "conflicting completion state" if state_conflict else error["message"] if error else text
@@ -691,7 +703,6 @@ def _render_child_completion(
         body = f"reason: {reason}" if isinstance(reason, str) and reason else None
     else:
         lines: list[str] = []
-        summary = event.data.get("summary")
         if isinstance(verdict, str) and verdict:
             lines.append(f"verdict: {verdict}")
         if isinstance(summary, str) and summary:
@@ -699,7 +710,7 @@ def _render_child_completion(
         elif isinstance(text, str) and text:
             lines.append(text)
         handoff_path = event.data.get("handoff_path")
-        if isinstance(handoff_path, str):
+        if state == "turn_limit" and isinstance(handoff_path, str):
             lines.append(f"handoff: {handoff_path}")
         body = "\n".join(lines) or None
     note = None
