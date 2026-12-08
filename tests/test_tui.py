@@ -821,6 +821,41 @@ async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_a_card_whose_marker_write_fails_still_prints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session")
+    seed_completion(store, "child-failed-marker", child_session_path="/tmp/child-failed-marker",
+                    description="child", status="completed", text="child marker done")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+
+    async def failed_write(notification_ids: list[str]) -> list[str]:
+        raise OSError("disk full")
+
+    # test-contract: seam fails the presentation marker write
+    monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", failed_write)
+    try:
+        flow = await loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = loop._delivery_publication_events(flow.active_publications)[0]
+        printed = []
+        # test-contract: seam records whether the card printed as an echo or a notice
+        monkeypatch.setattr(app, "_print_event_row", lambda *args, **kwargs: printed.append(kwargs))
+        with pytest.raises(OSError, match="disk full"):
+            await await_or_fail(
+                app._present_agent_notification(event, blank_before=True), what="presentation"
+            )
+        # The card still prints, as a notice: no stored row echoes it.
+        assert [kwargs["stored"] for kwargs in printed] == [False]
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_canceled_live_notification_marks_presentation_before_resume(
     tmp_path: Path
 ) -> None:

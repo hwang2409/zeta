@@ -399,14 +399,15 @@ class TurnConsumerMixin:
             # Off the loop; a cancel waits for the write, so the card is never lost.
             while not marker.done():
                 try:
-                    await asyncio.shield(marker)
+                    # wait, unlike await, never raises the write's own error here.
+                    await asyncio.wait((marker,))
                 except asyncio.CancelledError:
                     cancelled = True
-            if marker.exception() is None and not marker.result():
-                # Another presentation wrote the marker first and printed the card.
-                visible = False
+        stored = marker is not None and not marker.cancelled() and marker.exception() is None
+        if stored and not marker.result():
+            # Another presentation wrote the marker first and printed the card.
+            visible = False
         if visible:
-            stored = marker is not None and marker.exception() is None
             self._print_event_row(event, projected, blank_before=blank_before, stored=stored)
         if marker is not None:
             marker.result()
