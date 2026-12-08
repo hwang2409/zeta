@@ -939,6 +939,8 @@ Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
 or `state_background_tasks` with a `session_id`, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
+`slash_run` of `/repair-transcript` runs the same checks as `repair_transcript`
+and returns the same errors as a `slash_run` error response.
 `delete_session` still deletes a session whose `meta.json` bytes are corrupt
 (not JSON, not an object, or without a non-empty string `cwd` and without a
 `project_id` the registry knows), because its project cannot be known and
@@ -4023,6 +4025,7 @@ error code and message. Provider status and origin remain internal.
   or a joined participant emits the same live `session_settings_changed` event
   to the owner and session subscribers, including all joined participants. Its
   `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
+  A `slash_run` of `/model <name>` that changes the model emits the same event.
   When enforcement is on, the owner must omit `approval_mode` to change only
   the model. Supplying `approval_mode` returns
   `-32602`; the home policy remains in force.

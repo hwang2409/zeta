@@ -537,6 +537,29 @@ async def test_repair_with_a_malformed_id_is_invalid_params(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_slash_repair_transcript_has_the_request_checks(tmp_path: Path) -> None:
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    try:
+        other = await asyncio.to_thread(harness.session, harness.other_project, 1)
+        await harness.server.start()
+        controller = await connect(harness)
+        active = (await controller.request("new", "new_session", {}))["result"]["session"]["session_id"]
+        before = await asyncio.to_thread(_files, harness.server.home, other)
+        reply = await controller.request(
+            "slash-other", "slash_run", {"session_id": active, "text": f"/repair-transcript {other} confirm"},
+        )
+        assert reply.get("error") == out_of_scope(other, harness.project), reply
+        assert await asyncio.to_thread(_files, harness.server.home, other) == before
+        reply = await controller.request(
+            "slash-malformed", "slash_run", {"session_id": active, "text": "/repair-transcript ../x confirm"},
+        )
+        assert reply.get("error", {}).get("code") == -32602, reply
+        assert "invalid session id" in reply["error"]["message"]
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
 async def test_resume_rechecks_when_the_grace_ends_after_the_resident_exemption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
