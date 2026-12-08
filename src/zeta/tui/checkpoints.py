@@ -18,6 +18,7 @@ from ..core.checkpoints import BranchInfo, ConversationIntegrityError, load_sess
 from ..core.checkpoints.workspace import (
     SIZE_NOTICE_THRESHOLD_BYTES,
     SNAPSHOT_MODE_GIT,
+    WorkspaceRestoreRefused,
     WorkspaceSnapshot,
     WorkspaceSnapshotError,
     WorkspaceSnapshotStore,
@@ -1183,6 +1184,9 @@ def _restore_workspace(
         return False, f"workspace restore failed: {resolution.reason}"
     try:
         restored = snapshots.restore(target.id, force=forced)
+    except WorkspaceRestoreRefused as exc:
+        # The dirty guard passed: a forced run needs --force again, a clean one does not.
+        return False, f"{exc}, then run the command again{' with --force' if forced else ''}"
     except WorkspaceSnapshotError as exc:
         return False, f"workspace restore failed: {exc}"
     return True, (

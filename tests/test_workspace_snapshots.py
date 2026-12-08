@@ -206,7 +206,7 @@ def test_undo_refuses_to_destroy_unsnapshotted_content(
         except workspace_module.WorkspaceSnapshotError as exc:
             refusal = str(exc)
         assert kept.is_file() and kept.read_text() == content, "unsnapshotted work lost"
-        assert "restore refused" in refusal
+        assert "no snapshot holds" in refusal
         assert str(kept.relative_to(git_repo)) in refusal
         assert store.current_id == after.id
         assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []

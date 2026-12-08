@@ -3046,13 +3046,9 @@ def test_edit_card_finds_a_late_change_before_capping_the_diff() -> None:
     assert "+changed-29" in plain
 
 
-@pytest.mark.parametrize(
-    ("changed_line", "expected_header"),
-    [(29, "@@ -27,7 +27,7 @@"), (149, "@@ -147,7 +147,7 @@")],
-)
-def test_edit_card_preserves_bounded_diff_coordinates(
-    changed_line: int, expected_header: str
-) -> None:
+@pytest.mark.parametrize("changed_line", [1, 149])
+def test_edit_card_shows_no_old_string_line_numbers(changed_line: int) -> None:
+    # old_string starts anywhere in the file, so its own line numbers are not file lines.
     old = "\n".join(f"line-{index}" for index in range(200))
     new_lines = old.splitlines()
     new_lines[changed_line] = "changed"
@@ -3074,7 +3070,9 @@ def test_edit_card_preserves_bounded_diff_coordinates(
     )
 
     assert rendered is not None
-    assert expected_header in renderable_plain(rendered)
+    plain = renderable_plain(rendered)
+    assert f"-line-{changed_line}" in plain and "+changed" in plain
+    assert re.search(r"@@ -\d", plain) is None, f"the edit card shows old_string line numbers:\n{plain}"
 
 
 def test_edit_card_omits_identical_input_diff() -> None:
@@ -8175,7 +8173,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\napproval enforcement: off\n"
+        "checkpoint_count: 2\nenforce_approvals (ask locked by policy): off\n"
         "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"

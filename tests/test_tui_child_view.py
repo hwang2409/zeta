@@ -390,6 +390,66 @@ async def test_running_child_streams_text_in_real_tui(
             await await_or_fail(task, what="live child TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child_streaming, parent_streaming, release = (asyncio.Event() for _ in range(3))
+    run_turn = AgentLoop.run_turn
+
+    async def gated_turn(loop, *args, **kwargs):
+        async with aclosing(run_turn(loop, *args, **kwargs)) as events:
+            async for event in events:
+                yield event
+                if event.content == TextContent("child-working"):
+                    child_streaming.set()
+                    await await_or_fail(release.wait(), what="release child")
+                elif event.content == TextContent("parent-working"):
+                    parent_streaming.set()
+                    await await_or_fail(release.wait(), what="release parent")
+
+    monkeypatch.setattr(AgentLoop, "run_turn", gated_turn)
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[ToolCall("spawn", "agent", {
+            "prompt": "child task", "description": "bar child", "background": True,
+        })]), ScriptedTurn(content=[TextContent("delegated")]),
+         ScriptedTurn(content=[TextContent("parent-working")])],
+        {"child task": [ScriptedTurn(content=[TextContent("child-working")])]},
+        parent_prompt=("start child", "keep going"),
+        parent_waits_for_children=False, gated_child_prompts=(),
+    )
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="claude", model="claude-haiku-4-5", zeta_home=tmp_path,
+    )
+    root_id = store.session_id[:8]
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await await_or_fail(child_streaming.wait(), what="child streaming")
+            assert app._submit_input("keep going")
+            await await_or_fail(parent_streaming.wait(), what="parent streaming")
+            await _enter_child(app, pipe, child_id="1")
+            bar = (await _terminal_text(app)).splitlines()[-1]
+            # The child records the fake backend's model; the root shows its own.
+            assert f"{root_id}:1" in bar, bar
+            assert " offline " in bar, bar
+            assert "claude-haiku-4-5" not in bar, bar
+            assert "running  parent: streaming" in bar, bar
+        finally:
+            release.set()
+            app.request_exit()
+            await await_or_fail(task, what="child bar TUI shutdown")
+
+
 @pytest.mark.parametrize(
     ("instance_id", "recorded_tail", "registered"),
     [

@@ -23,6 +23,7 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Literal, Self
 
+from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import (
     SessionError,
     SessionNotFoundError,
@@ -34,12 +35,15 @@ from ..core.session_files import (
     read_reference_generation,
     unlink_session_file,
 )
+from ..core.store.preview import first_user_message_at
 from ..locking import RETENTION_HOME_ID, domain_authority
+from ..session_display import preview_text
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
     WriterLease,
     feature_enabled,
+    open_reader,
     validate_retention_arm,
     validate_retention_history,
     validate_retention_state,
@@ -124,6 +128,8 @@ class RootOutcome:
     closed: bool
     reason: str | None
     bytes: int = 0
+    # the walk's last transcript activity (ns) of a closed root; the age the sweep judged
+    activity_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -922,9 +928,7 @@ class RetentionPlanner:
         if transaction_result is not None:
             return transaction_result
         if outcome.yielded:
-            self.close()
-            reason = yield_check() if yield_check is not None else "user"
-            return Yielded("stop" if reason == "stop" else "user")
+            return self._yielded(yield_check)
         budget = _Budget(
             self.bounds, self._now_ns, self._now_ns() + self.bounds.worker_ns,
             yield_check=yield_check or (lambda: planner_request_pending(self.home)),
@@ -933,7 +937,10 @@ class RetentionPlanner:
         if sweep is None or sweep.days != days:
             self.close()
             sweep = self._sweep = _Sweep(days, self._now_ns())
-        reasons = self._advance(home_fd, sweep, budget)
+        try:
+            reasons = self._advance(home_fd, sweep, budget)
+        except _UserYield:
+            return self._yielded(yield_check)
         complete = (
             sweep.discovery_done
             and not sweep.discovery_blocked
@@ -966,6 +973,12 @@ class RetentionPlanner:
             expected_generation=expected_generation,
             skip_counts=dict(sweep.skips), errors=tuple(sweep.errors),
         )
+
+    def _yielded(self, yield_check: Callable[[], bool | str] | None) -> Yielded:
+        """Release every lease at once and commit nothing: the user's open goes first."""
+        self.close()
+        reason = yield_check() if yield_check is not None else "user"
+        return Yielded("stop" if reason == "stop" else "user")
 
     def commit_state(self, token: CoordinatorToken) -> bool:
         token.require_active()
@@ -1099,6 +1112,8 @@ class RetentionPlanner:
                         if sweep.current_root is None:
                             break
                     outcome = self._decide(home_fd, sessions_fd, sweep, budget)
+                except _UserYield:
+                    raise
                 except _Deferred:
                     break
                 if outcome is None:
@@ -1123,6 +1138,8 @@ class RetentionPlanner:
             if not self._walk(flight, budget):
                 return None
             reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan)
+        except _UserYield:
+            raise
         except _Deferred:
             if self._flight is None:
                 reason = "references not fully scanned"
@@ -1133,9 +1150,13 @@ class RetentionPlanner:
                 reason = "references not fully scanned"
         except (OSError, SessionError, RetentionPlannerError) as exc:
             reason = _failure_reason(exc)
-        bytes_ = self._flight.walk.bytes if reason is None else 0
+        if reason is None:
+            walk = self._flight.walk
+            outcome = RootOutcome(root_id, True, None, walk.bytes, walk.max_activity)
+        else:
+            outcome = RootOutcome(root_id, False, reason)
         self._close_flight()
-        return RootOutcome(root_id, reason is None, reason, bytes_)
+        return outcome
 
     def _hold(self, sessions_fd, root_id, scan) -> _InFlight:
         """Return the held lease set for ``root_id``, taking it when needed."""
@@ -1317,6 +1338,62 @@ class _ClosureAuthority:
 
 
 PlannerError = RetentionPlannerError
+
+
+@dataclass(frozen=True)
+class DryRunCandidate:
+    """One root the sweep would select for deletion."""
+
+    session_id: str
+    age_days: float
+    preview: str
+
+
+def retention_dry_run(
+    home: str | Path, *, days: int, bounds: RetentionBounds | None = None, now_ns=_now_ns,
+) -> tuple[DryRunCandidate, ...]:
+    """Run the sweep's candidate selection and nothing else.
+
+    It takes no lease, coordinator, or state; it only reads and holds the same
+    non-blocking session flocks the sweep holds, so it writes nothing to the home.
+    """
+    if type(days) is not int or days <= 0 or days > 3650:
+        raise RetentionPlannerError("retention days must be in 1..3650")
+    root = Path(home)
+    with open_reader(root) as epoch:
+        if not feature_enabled(epoch, StorageFeature.SESSION_RETENTION):
+            raise RetentionPlannerError(_UPGRADE_HINT)
+    planner = RetentionPlanner(root, None, bounds=bounds, now_ns=now_ns)  # type: ignore[arg-type]
+    sweep = planner._sweep = _Sweep(days, now_ns())
+    selected: list[RootOutcome] = []
+    home_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while not (sweep.discovery_done and sweep.current_root is None):
+            if sweep.discovery_blocked:
+                raise RetentionPlannerError("unsafe session root entry")
+            budget = _Budget(planner.bounds, now_ns, now_ns() + planner.bounds.worker_ns)
+            selected += [outcome for outcome in planner._advance(home_fd, sweep, budget) if outcome.closed]
+        with child_directory(home_fd, "sessions") as sessions_fd:
+            return tuple(
+                DryRunCandidate(
+                    outcome.root_id,
+                    (sweep.anchor - min(outcome.activity_ns, sweep.anchor)) / _NS_PER_DAY,
+                    _dry_run_preview(sessions_fd, outcome.root_id),
+                )
+                for outcome in selected
+            )
+    finally:
+        planner.close()
+        os.close(home_fd)
+
+
+def _dry_run_preview(sessions_fd: int, session_id: str) -> str:
+    """The session list's preview text, read without the list's session lease."""
+    try:
+        with child_directory(sessions_fd, session_id) as session_fd:
+            return preview_text(first_user_message_at(session_fd))
+    except (OSError, SessionError, ConversationIntegrityError):
+        return ""
 
 from ._helpers import (
     _authority_dependents,

@@ -87,6 +87,7 @@ UP = "\x1b[A"
 DOWN = "\x1b[B"
 PAGE_UP = "\x1b[5~"
 PAGE_DOWN = "\x1b[6~"
+END = "\x1b[F"
 CTRL_F = "\x06"
 CTRL_R = "\x12"
 ENTER = "\r"
@@ -3198,10 +3199,8 @@ async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome)
         pager = app._agent_navigation.transcript_control.history_pager
         assert pager.can_load_newer, "the resident pages reach the session tail"
         keys = tuple(descriptor.key for descriptor in pager.descriptors)
-        # What End and G do in a child view (and an answer end at root): go to the
-        # bottom, then load the newer page past the resident tail.
-        app._viewed_transcript().scroll_to_bottom()
-        app._request_history_edge("newer")
+        # End in the empty composer goes to the bottom and reads the session tail page.
+        await driver.send(END)
         await driver.until(
             lambda: tuple(descriptor.key for descriptor in pager.descriptors) != keys,
             what="End loaded the newer page",
@@ -3210,6 +3209,7 @@ async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome)
         assert app._viewed_transcript().follow_tail, (
             f"End left the view off the tail; top={driver.top()!r}\n{driver.screen()}"
         )
+        assert _answer(TURNS - 1) in driver.screen(), f"End did not show the last answer:\n{driver.screen()}"
 
 
 @pytest.mark.asyncio
@@ -3794,3 +3794,57 @@ async def test_a_write_to_the_root_home_is_gone_for_the_next_case(tmp_path: Path
     assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
         "the next case saw the earlier case's draft or child"
     )
+
+
+class _AnswerResumedAfterHold(FakeBackend):
+    """Streams part of an answer, waits for ``release``, then streams the rest."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.release = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent("answer zz-head"))
+        await await_or_fail(self.release.wait(), what="the test released the answer")
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent(" zz-tail"))
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(role=MessageRole.ASSISTANT, content=[TextContent("answer zz-head zz-tail")]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_reset_mid_stream_keeps_the_answer_above_a_later_notice(root_home: RootHome) -> None:
+    # A theme change reloads the pages while the answer streams: the streamed part
+    # stays in place, keeps streaming, and a notice printed under it stays under it.
+    backend = _AnswerResumedAfterHold()
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        try:
+            await driver.send("prompt zz-reset" + ENTER)
+            await driver.until(lambda: "answer zz-head" in driver.screen(), what="the streamed answer")
+            app._print_system("notice zz-reset")
+
+            def order() -> list[str]:
+                marks = ("prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset")
+                return [mark for line in _lines(driver) for mark in marks if mark in line]
+
+            app._rebuild_transcript()
+            await driver.settle("idle after the reset")
+            assert order() == ["prompt zz-reset", "answer zz-head", "notice zz-reset"], (
+                f"the reset moved the streamed answer:\n{driver.screen()}"
+            )
+        finally:
+            backend.release.set()
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+        assert order() == ["prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset"], (
+            f"the answer moved below the notice:\n{driver.screen()}"
+        )
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order() == ["prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset"], driver.screen()
