@@ -10,7 +10,7 @@ from zeta.tools.bash import _OutputCapture
 
 
 def test_capture_keeps_later_chunk_when_split_character_does_not_fit() -> None:
-    capture = _OutputCapture(3)
+    capture = _OutputCapture(3, 7)
     try:
         chunks = [b'a\xe2\x98', b'\x83x', b'b', b'\xff\xe2']
         for chunk in chunks:
@@ -20,8 +20,10 @@ def test_capture_keeps_later_chunk_when_split_character_does_not_fit() -> None:
         assert capture.truncated
         assert capture.full_size == len(b''.join(chunks))
         assert capture.tail_text == 'a☃xb��'
+        # The saved copy stops exactly at its limit, inside the last chunk.
         capture.full_output.seek(0)
-        assert capture.full_output.read() == b''.join(chunks)
+        assert capture.full_output.read() == b''.join(chunks)[:7]
+        assert capture.saved_size == 7
     finally:
         capture.close()
     assert capture.full_output.closed
