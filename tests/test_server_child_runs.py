@@ -310,7 +310,7 @@ async def test_session_list_read_holds_its_record_until_the_worker_returns(
         release.set()
         if listing is not None:
             listing.cancel()
-            await asyncio.gather(listing, return_exceptions=True)
+            await asyncio.wait_for(asyncio.gather(listing, return_exceptions=True), 10)
         await client.close()
         if closing is None:
             await server.close()
