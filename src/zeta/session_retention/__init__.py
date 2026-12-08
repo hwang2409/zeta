@@ -878,9 +878,10 @@ class RetentionPlanner:
         self._prepared_commit = None
         self._commit_baseline = _load_state(home_fd)
         if self._latest is _UNLOADED or self._reload_latest:
-            # other processes can write state; a removal step clears its preview, so keep ours
-            # then, but a removed state (disarm) drops it
-            stored = self._commit_baseline["preview"] if self._commit_baseline is not None else None
+            # other processes can write state; a removal state's preview only binds the arm's days,
+            # so keep ours then, but a removed state (disarm) drops it
+            baseline = self._commit_baseline
+            stored = baseline["preview"] if baseline is not None and baseline["phase"] != "removing" else None
             if type(stored) is dict and stored.get("days") == days:
                 self._latest = stored
             elif self._latest is _UNLOADED or self._commit_baseline is None:
@@ -907,6 +908,7 @@ class RetentionPlanner:
         deadline_ns = self._now_ns() + self.bounds.worker_ns
         transaction.prepare()
         with _coordinator_authority(self.home) as token:
+            self._disarm_if_days_changed(token, home_fd, days)
             outcome = transaction.advance(
                 days=days,
                 preview=candidates,
@@ -948,6 +950,11 @@ class RetentionPlanner:
                 sweep.root_scan.close()
             self._sweep = None
         prepared = copy.deepcopy(self._state_payload())
+        carried = self._commit_baseline["preview"] if self._commit_baseline is not None else None
+        if prepared["preview"] is None and type(carried) is dict and carried.get("days") == days:
+            # a planner that started mid-removal has no preview of its own; keep the stored
+            # same-days preview so the arm still binds its days (it never picks deletions here)
+            prepared["preview"] = copy.deepcopy(carried)
         self._prepared_commit = (copy.deepcopy(self._commit_baseline), prepared)
         with _coordinator_authority(self.home) as token:
             if commit_state:
@@ -976,6 +983,20 @@ class RetentionPlanner:
             return True
         finally:
             os.close(home_fd)
+
+    def _disarm_if_days_changed(self, token: CoordinatorToken, home_fd: int, days: int) -> None:
+        """An arm covers only the days of the preview it armed; other days need a fresh arm."""
+        try:
+            os.stat(_ARM_FILENAME, dir_fd=home_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        # the state keeps the armed days' preview, also through a removal; anything else disarms
+        state = _load_state(home_fd)
+        preview = state.get("preview") if state is not None else None
+        if type(preview) is dict and preview.get("days") == days:
+            return
+        _disarm_locked(token, self.home, self.lease, lambda: datetime.now(UTC).isoformat())
+        self._commit_baseline = None
 
     def _transaction_result(self, outcome: TransactionOutcome, expected_generation: RetentionGeneration) -> PassResult | None:
         if not outcome.advanced and outcome.blocked is None:
