@@ -1303,10 +1303,7 @@ class TUIApp(
         self._transcript.end_history_entry()
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
-        """Settle the printed answer; repaint when that changed the pager's printed rows.
-
-        A reload can read the stored row before the loop learns of its write.
-        """
+        """Settle the printed answer; repaint when that changed the pager's printed rows."""
 
         store = self.loop.store
         if self._pending_answer.end(store) if end else self._pending_answer.settle(store):

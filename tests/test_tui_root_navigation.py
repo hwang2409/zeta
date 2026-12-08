@@ -44,6 +44,7 @@ from zeta.accounts.registry import AccountId
 from zeta.accounts.session import AccountListSnapshot
 from zeta.accounts.usage import UsageState
 from zeta.core.store import ConversationStore
+from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     CompletionBackend,
@@ -2729,6 +2730,17 @@ class _AnswerWriteHold:
 
             # test-contract: seam holds the loop's install of the answer write
             monkeypatch.setattr(ConversationStore, "_before_committed_install", held_install)
+            update_index = HistoryIndex.update_after_unlock
+            self.index_updated = threading.Event()
+
+            def observed_update(index: HistoryIndex, *args: object, **kwargs: object) -> object:
+                updated = update_index(index, *args, **kwargs)
+                if self.release.is_set():
+                    self.index_updated.set()
+                return updated
+
+            # test-contract: seam observes the writer's index update after the answer write
+            monkeypatch.setattr(HistoryIndex, "update_after_unlock", observed_update)
         else:
             # The backend holds the stream or its retry wait: the answer is not written.
             self.entered.set()
@@ -2820,6 +2832,12 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
                 write.release.set()
                 await driver.settle("idle after the reload")
                 assert_once_in_order("the reload painted before the loop installed the answer write")
+                # The writer updates the history index before the loop installs the row;
+                # a page read then still shows only rows the loop has installed.
+                await driver.until(write.index_updated.is_set, what="the index took the answer row")
+                app._rebuild_transcript()
+                await driver.settle("idle after a reload with the index ahead of the loop")
+                assert_once_in_order("reloaded with the answer in the index before the loop installed it")
                 write.install_release.set()
                 await driver.until(write.tail_entered.is_set, what="the turn's last write held")
                 await driver.settle("idle after the install")
