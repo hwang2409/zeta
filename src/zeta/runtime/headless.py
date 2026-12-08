@@ -94,12 +94,8 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 for notice in policy.notices:
                     print(f"zeta: {notice}", file=sys.stderr)
             if policy is not None:
-                # Headless has no UI to answer ASK prompts: ask rules deny,
-                # under yolo too.
-                if policy.default is not ApprovalDecision.ALLOW:
-                    policy.default = ApprovalDecision.DENY
-                policy.always_deny |= policy.always_ask
-                policy.always_ask = frozenset()
+                # Headless has no UI to answer prompts: every ask settles as deny.
+                policy.asks_deny = True
 
             # Detach the TUI sinks the create_app path wired up; without a running
             # prompt_toolkit app they call into ``get_app()`` and raise.

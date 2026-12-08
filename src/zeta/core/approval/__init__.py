@@ -350,6 +350,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self.always_deny = always_deny
         self.always_ask = always_ask
         self.default = _decision(default)
+        # Set when no user can answer (headless): an ask settles as deny.
+        self.asks_deny = False
         self._store = store
         self._delegated: dict[
             tuple[str, str], tuple[ApprovalRequest, ConversationStore]
@@ -1257,6 +1259,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         *, key: ApprovalKey, rule_cwd: str | None, target_cwd: Callable[[], str | None],
         label: str | None = None,
     ) -> ApprovalRequest | None:
+        if self.asks_deny:
+            return None
         state = await store.approval_state(tool_call.id)
         if state is None:
             authorization = await self.authorize_capability(
@@ -1394,6 +1398,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         current_decision: Callable[[str], ApprovalDecision | None],
     ) -> ApprovalDecision | None:
+        if self.asks_deny:
+            return ApprovalDecision.DENY
         request_id = request.request_id
         delegated = isinstance(key, tuple)
 
