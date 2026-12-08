@@ -532,11 +532,13 @@ skill_catalog=SkillCatalog.empty(),
     assert f"compaction_marker_count: {store.compaction_marker_count()}" in output
     assert "compaction_marker_count: 2" in output
     assert "live_pending_approvals: 2" in output
-    assert "prompt_cache_read: 50" in output
-    assert "prompt_cache_write: 25" in output
-    assert "prompt_cache_uncached_input: 25" in output
-    assert "prompt_cache_hit_rate: 50.0%" in output
-    assert "output_tokens_this_session: 4" in output
+    assert "  cache_read_tokens: 50" in output
+    assert "  cache_write_tokens: 25" in output
+    assert "  input_tokens: 25" in output
+    assert "  cache_hit_rate: 50.0%" in output
+    assert "  output_tokens: 4" in output
+    assert "prompt_cache_" not in output
+    assert "child_" not in output
 
 
 
@@ -1185,7 +1187,7 @@ def test_status_renders_cache_hit_rate_as_na_without_usage() -> None:
     output = create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch(empty_session, "/status")
 
     assert output is not None
-    assert "prompt_cache_hit_rate: n/a" in output
+    assert "  cache_hit_rate: n/a" in output
 
 
 def test_status_includes_child_usage_without_misattributing_cost() -> None:
@@ -1203,12 +1205,12 @@ def test_status_includes_child_usage_without_misattributing_cost() -> None:
     )
 
     assert output is not None
-    assert "prompt_cache_read: 120" in output
-    assert "prompt_cache_write: 35" in output
-    assert "prompt_cache_uncached_input: 55" in output
-    assert "prompt_cache_hit_rate: 57.1%" in output
+    assert "  cache_read_tokens: 120" in output
+    assert "  cache_write_tokens: 35" in output
+    assert "  input_tokens: 55" in output
+    assert "  cache_hit_rate: 57.1%" in output
     assert "tokens_used_this_session: 236" in output
-    assert "output_tokens_this_session: 7" in output
+    assert "  output_tokens: 7" in output
     assert "child_output_tokens: 3" in output
     assert "child_cache_hit_rate: 63.6%" in output
     assert "cache_hit_trend: none (parent turns only)" in output

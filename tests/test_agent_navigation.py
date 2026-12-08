@@ -1637,8 +1637,9 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
 
     navigation = AgentNavigation(store)
 
+    # the root records no state; its row takes the live turn state (entry_state)
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Explore", "running"),
     ]
 
@@ -1646,7 +1647,7 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
     navigation.open_selected()
     assert "".join(text for _, text in navigation._breadcrumb_fragments()) == "main > Explore · model: default"
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Inspect", "running"),
     ]
 
