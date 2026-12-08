@@ -24,6 +24,7 @@ import pytest
 import zeta.transcript_search.index as index_module
 import zeta.transcript_search.refresh as refresh_module
 from tests.support.branch_reads import branch_entries
+from tests.support.owned import await_or_fail
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, reap_process, wait_readable
 from zeta.cli.main import build_parser
 from zeta.cli.project import run as run_project
@@ -82,6 +83,32 @@ def _write_rows(source: TranscriptSource, rows: list[dict]) -> None:
     source.conversation_path.write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
+
+
+def _linked_source(
+    registry: ProjectRegistry, project_id: str, root: Path, session_id: str, text: str
+) -> TranscriptSource:
+    source = _source(
+        root / "sessions",
+        session_id,
+        [_row(1, "user", text), _row(2, "assistant", "answer", state="completed")],
+    )
+    (source.session_dir / "meta.json").write_text(
+        json.dumps({"project_id": project_id}), encoding="utf-8"
+    )
+    registry.record_session(
+        project_id, session_id=session_id, transcript_path=str(source.session_dir)
+    )
+    return source
+
+
+def _age_sanitizer(index: TranscriptIndex) -> None:
+    with closing(sqlite3.connect(index.path)) as connection:
+        connection.execute(
+            "UPDATE metadata SET value = ? WHERE key = 'sanitizer_version'",
+            (str(SANITIZER_VERSION - 1),),
+        )
+        connection.commit()
 
 
 def _construct_index_process(child_index: int, project_dir: str, start, results) -> None:
@@ -1139,8 +1166,8 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
         building = index_module.open_project_index(registry, project.project_id)
         status = building.status()
         assert not status.ready
-        assert status.detail == "index building"
-        with pytest.raises(TranscriptIndexUnavailable, match="index building"):
+        assert status.detail == "index rebuilding"
+        with pytest.raises(TranscriptIndexUnavailable, match="index rebuilding"):
             building.search("historical")
 
         active = _source(
@@ -1222,26 +1249,23 @@ def test_concurrent_processes_backfill_the_version_once(tmp_path: Path) -> None:
     assert all(index.search(f"backfill canary {number}") for number in range(4))
 
 
-def test_stale_building_marker_from_crashed_backfill_is_recovered(
-    tmp_path: Path,
-) -> None:
-    source = _source(
-        tmp_path / "sessions",
-        "one",
-        [
-            _row(1, "user", "stale marker canary"),
-            _row(2, "assistant", "answer", state="completed"),
-        ],
-    )
-    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
-    index.append(source)
-    assert index.search("stale marker canary")
-    # a backfill killed mid-run leaves the marker behind with no live write lock.
-    index.building_path.touch()
-    assert index.status().ready
-    assert index.status().detail != "index building"
-    assert index.search("stale marker canary")
-    assert not index.building_path.exists()
+def test_unusable_rebuild_staging_is_discarded_and_rebuilt(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "demo", str(tmp_path))
+    source = _linked_source(registry, project.project_id, tmp_path, "one", "staging canary")
+    index = index_module.open_project_index(registry, project.project_id)
+    assert index.search("staging canary")
+    # a crash or disk fault left a staging file sqlite cannot use.
+    index.staging_path.write_bytes(b"not a database")
+    assert index.status().detail == index_module.REBUILDING
+
+    with pytest.raises(index_module.TranscriptIndexError, match="rebuild"):
+        index_module.open_project_index(registry, project.project_id)
+    healed = index_module.open_project_index(registry, project.project_id)
+
+    assert not healed.rebuilding()
+    assert healed.search("staging canary")
+    assert source.session_id in healed.status().cursors
 
 
 def test_duplicate_append_never_regresses_cursor(tmp_path: Path) -> None:
@@ -1548,6 +1572,139 @@ def test_legacy_generation_zero_empty_file_backfills_bound_source_once(
 
     second = index_module.open_project_index(registry, project.project_id)
     assert second.status().generation == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_sanitizer_index_rebuilds_itself_off_loop_while_appends_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+
+    def stale_project():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        for number in range(3):
+            _linked_source(
+                registry, project.project_id, tmp_path, f"old-{number}", f"old canary {number}"
+            )
+        _age_sanitizer(index_module.open_project_index(registry, project.project_id))
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, fresh
+
+    # registry writes take file locks, which refuse the event-loop thread.
+    project, fresh = await asyncio.to_thread(stale_project)
+    event_loop_thread = threading.get_ident()
+    slice_threads: list[int] = []
+    published = threading.Event()
+    original_slice = getattr(TranscriptIndex, "rebuild_slice", None)
+
+    def observed_slice(self, sources):
+        slice_threads.append(threading.get_ident())
+        remaining = original_slice(self, sources)
+        if not remaining:
+            published.set()
+        return remaining
+
+    if original_slice is not None:
+        # test-contract: seam observe each rebuild slice and its thread
+        monkeypatch.setattr(TranscriptIndex, "rebuild_slice", observed_slice)
+        monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+        monkeypatch.setattr(refresh_module, "REBUILD_PAUSE_SECONDS", 0)
+
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
+    )
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    index = TranscriptIndex._reference(
+        registry.root / project.project_id, project.project_id
+    )
+    with pytest.raises(TranscriptIndexUnavailable, match="index rebuilding"):
+        index.search("fresh canary")
+    assert await await_or_fail(
+        asyncio.to_thread(published.wait, 10), what="background index rebuild"
+    )
+    assert len(slice_threads) >= 4
+    assert event_loop_thread not in slice_threads
+    for number in range(3):
+        assert index.search(f"old canary {number}")
+    assert index.search("fresh canary")
+    assert index.status().sanitizer_version == SANITIZER_VERSION
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_writing_and_indexing_when_index_goes_stale(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    registry = ProjectRegistry(tmp_path / "projects")
+    store = ConversationStore(tmp_path / "sessions", session_id="live")
+    store.enable_persisted_append_tracking()
+    try:
+
+        def link_session():
+            project = registry.create_project("demo", "demo", str(tmp_path))
+            (store.session_dir / "meta.json").write_text(
+                json.dumps({"project_id": project.project_id}), encoding="utf-8"
+            )
+            registry.record_session(
+                project.project_id,
+                session_id=store.session_id,
+                transcript_path=str(store.session_dir),
+            )
+            return project
+
+        # registry writes take file locks, which refuse the event-loop thread.
+        project = await asyncio.to_thread(link_session)
+
+        async def turn(question: str) -> None:
+            await store.append_message_async(
+                Message(MessageRole.USER, [TextContent(question)], metadata={"zeta.origin": "user"})
+            )
+            await store.append_message_async(
+                Message(
+                    MessageRole.ASSISTANT,
+                    [TextContent("answer")],
+                    metadata={"response_state": "completed"},
+                )
+            )
+            await refresh_transcript_index(
+                registry,
+                project.project_id,
+                store.session_id,
+                store.session_dir,
+                store.take_persisted_appends(),
+            )
+
+        await turn("before stale canary")
+        index = TranscriptIndex._reference(
+            registry.root / project.project_id, project.project_id
+        )
+        assert index.search("before stale canary")
+        # the next release bumps the sanitizer while this session runs.
+        _age_sanitizer(index)
+
+        await turn("after stale canary")
+
+        assert any(
+            entry.data["message"]["content"][0]["text"] == "after stale canary"
+            for entry in branch_entries(store)
+            if entry.type == "message"
+        )
+        assert (
+            transcript_index_refresh_failure(registry, project.project_id, store.session_id)
+            is None
+        )
+        assert index.search("before stale canary")
+        assert index.search("after stale canary")
+    finally:
+        store.close()
 
 
 def test_version_mismatch_refuses_old_rows_and_rebuild_restores(tmp_path: Path) -> None:
