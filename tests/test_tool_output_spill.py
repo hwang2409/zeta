@@ -863,18 +863,24 @@ async def test_bash_output_over_spill_budget_keeps_result(
             # 4096 bytes is each stream's saved limit: stdout fits exactly, stderr is one byte over.
             source = (
                 "import sys; sys.stdout.write('o' * 200003); "
-                "sys.stderr.write('e' * 4097); sys.exit(3)"
+                "sys.stderr.write('e' * 4094 + 'END'); sys.exit(3)"
             )
             result = await registry.execute(
                 ToolCall("bash-huge", "bash", {"command": _python_command(source), "max_output": 1000})
             )
             assert result.get("structuredContent", {}).get("exit_code") == 3, result["content"]
             block = result["content"][0]
-            assert block["text"].rstrip().endswith("[saved file keeps only the first 4096 bytes of each stream]")
-            saved = Path(block["spill_path"]).read_text()
+            saved_path = block["spill_path"]
+            assert (
+                f"[output truncated: 204117 bytes total; output saved to {saved_path} "
+                "(partial: first 4096 bytes of each stream). Read it with read using offset/limit.]"
+            ) in block["text"]
+            # The preview tail still shows the last stderr bytes, past the saved prefix.
+            assert block["text"].rstrip().endswith("eeeEND")
+            saved = Path(saved_path).read_text()
             assert saved == (
                 "stdout:\n" + "o" * 4096 + "\n[195907 later bytes not saved]"
-                + "\nstderr:\n" + "e" * 4096 + "\n[1 later bytes not saved]"
+                + "\nstderr:\n" + "e" * 4094 + "EN" + "\n[1 later bytes not saved]"
             )
 
             source = "import sys; sys.stdout.write('o' * 4096); sys.stderr.write('e' * 4096)"
@@ -882,7 +888,10 @@ async def test_bash_output_over_spill_budget_keeps_result(
                 ToolCall("bash-at-limit", "bash", {"command": _python_command(source), "max_output": 1000})
             )
             block = result["content"][0]
-            assert "saved file keeps only" not in block["text"]
+            assert (
+                f"[output truncated: 8209 bytes total; full output saved to {block['spill_path']}. "
+                "Read it with read using offset/limit.]"
+            ) in block["text"]
             assert Path(block["spill_path"]).read_text() == (
                 "stdout:\n" + "o" * 4096 + "\nstderr:\n" + "e" * 4096
             )

@@ -74,6 +74,11 @@ class _OutputCapture:
         return self._full
 
     @property
+    def unsaved_note(self) -> bytes:
+        dropped = self.full_size - self.saved_size
+        return f"\n[{dropped} later bytes not saved]".encode() if dropped else b""
+
+    @property
     def tail_text(self) -> str:
         return self._tail.decode("utf-8", errors="replace")
 
@@ -475,14 +480,8 @@ async def _bash(
                 if execution_context is not None
                 else "bash"
             )
-            dropped = (
-                stdout_capture.full_size - stdout_capture.saved_size,
-                stderr_capture.full_size - stderr_capture.saved_size,
-            )
-            stdout_note, stderr_note = (
-                f"\n[{count} later bytes not saved]".encode() if count else b""
-                for count in dropped
-            )
+            stdout_note = stdout_capture.unsaved_note
+            stderr_note = stderr_capture.unsaved_note
             spill_path = await registry.spills.awrite_parts(
                 "bash",
                 call_id,
@@ -497,11 +496,6 @@ async def _bash(
                     stderr_note,
                 ),
             )
-            if any(dropped):
-                hint_suffix = (
-                    f"\n[saved file keeps only the first {save_limit} bytes "
-                    "of each stream]" + hint_suffix
-                )
             combined_tail = (
                 "stdout:\n"
                 + stdout_capture.tail_text
@@ -514,6 +508,11 @@ async def _bash(
                 combined_full_size,
                 output_limit,
                 tail=combined_tail,
+                partial=(
+                    f"partial: first {save_limit} bytes of each stream"
+                    if stdout_note or stderr_note
+                    else None
+                ),
             )
             content = text_block(
                 shown + hint_suffix,
