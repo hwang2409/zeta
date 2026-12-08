@@ -541,6 +541,7 @@ async def _run_root_paint_case(
                         with monkeypatch.context() as held_clock:
                             # Hold the agent-list refresh, so the first read sees the new layout itself.
                             held_at = navigation._last_refresh_at
+                            # test-contract: seam the 1 s refresh clock is the only way to order the read before the refresh
                             held_clock.setattr("zeta.tui.agent_card._monotonic", lambda: held_at)
                             session = app._make_session()
 
