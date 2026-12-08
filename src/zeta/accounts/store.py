@@ -57,7 +57,7 @@ from ..storage_format import (
 if TYPE_CHECKING:
     from ..providers.google import GoogleCredentialDriver
 
-from . import availability
+from . import availability, publication
 from .files import (
     exists as _exists,
 )
@@ -709,25 +709,19 @@ class AccountStore(_AccountRegistry):
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
             except FileNotFoundError:
                 account_tokens = None
-            keep = choose_login(
-                account_tokens, _tokens_or_unreadable(home_fd, legacy_name)
-            )
-            if keep is LoginToKeep.BOTH:
-                warnings.append(
-                    f"kept {self.credential_path(account)} and {legacy_path}: "
-                    "could not tell which login is newer; delete the one you "
-                    "do not want, then restart zeta"
-                )
-                logger.warning("%s", warnings[-1])
-                return
+            keep = choose_login(account_tokens, _tokens_or_unreadable(home_fd, legacy_name))
             # read before creating the account directory: a failed read leaves no trace
             try:
                 tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
             except AccountError:
-                warnings.append(
-                    f"kept {legacy_path}: it is not a valid OAuth login; "
-                    "move it aside or delete it, then restart zeta"
+                problem = f"kept {legacy_path}: it is not a valid OAuth login; move it aside or delete it"
+            else:
+                problem = None if keep is not LoginToKeep.BOTH else (
+                    f"kept {self.credential_path(account)} and {legacy_path}: "
+                    "could not tell which login is newer; delete the one you do not want"
                 )
+            if problem is not None:
+                warnings.append(f"{problem}, then restart zeta")
                 logger.warning("%s", warnings[-1])
                 return
             with _account_directory(home_fd, account) as account_fd:
@@ -1133,13 +1127,13 @@ class AccountCredentials:
         registered = str(self.account) in value["accounts"]
         if registered:
             with _account_directory(home_fd, self.account) as account_fd:
-                _discard_unparseable_credential(account_fd)
+                publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
             self._write(home_fd, tokens)
             return
         _account_tokens(self.account, tokens)
         self.store._refuse_orphaning_registration(home_fd, self.account)
         with _account_directory(home_fd, self.account) as account_fd:
-            _discard_unparseable_credential(account_fd)
+            publication.discard_unparseable_credential(account_fd, _tokens_from_bytes)
             self.store._stage_account_tokens(account_fd, self.account, tokens)
         self.store._register_account(home_fd, self.account, value)
         with _open_account_directory(home_fd, self.account) as account_fd:
@@ -1366,20 +1360,6 @@ def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens
                 provider_state=previous.provider_state,
             )
     return _account_tokens(account, tokens)
-
-
-def _discard_unparseable_credential(directory_fd: int) -> None:
-    """A new login replaces a credential that does not parse: no field of it can be kept.
-
-    Only a new login or import publication calls this; a refresh over a bad file still fails closed.
-    """
-    credential = _read_optional_bytes(directory_fd, "oauth.json")
-    if credential is None:
-        return
-    try:
-        _tokens_from_bytes(credential)
-    except AccountError:
-        os.unlink("oauth.json", dir_fd=directory_fd)
 
 
 def _publish_tokens(home: Path, directory_fd: int, tokens: OAuthTokens) -> None:
