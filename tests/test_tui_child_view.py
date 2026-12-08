@@ -659,7 +659,7 @@ async def _run_root_paint_case(
                     if hidden:
                         await _enter_child(app, pipe, child_id="1")
                     if producer == "stale-page":
-                        await _exercise_stale_page(app, pipe, monkeypatch)
+                        await _exercise_stale_page(app, pipe)
                         return []
                     if producer == "shutdown":
                         app.request_exit()
@@ -938,31 +938,34 @@ async def _rebuild_during_child_view(app, pipe, monkeypatch) -> None:
         theme.set_active_palette(previous)
 
 
-async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
+async def _exercise_stale_page(app, pipe) -> None:
     pager = app._agent_navigation.transcript_control.history_pager
-    source = pager.source
-    original_page = source.page
     started, release = asyncio.Event(), asyncio.Event()
-    reads = 0
 
-    async def stale_then_delayed(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            raise StaleHistorySnapshot("fixture moved")
-        page = await original_page(*args, **kwargs)
-        if reads > 2:
-            # A child refresh read (1 s timer, reached on a slow runner) is not the held recovery read.
+    class HeldSource:
+        """The pager's own handle: child-view refresh reads use the real source and are never held."""
+
+        def __init__(self, source) -> None:
+            self.source = source
+            self.reads = 0
+
+        def __getattr__(self, name):
+            return getattr(self.source, name)
+
+        async def page(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads == 1:
+                raise StaleHistorySnapshot("fixture moved")
+            page = await self.source.page(*args, **kwargs)
+            started.set()
+            try:
+                await await_or_fail(release.wait(), what="release stale recovery")
+            except asyncio.CancelledError:
+                # Model a read that finished just as cancellation arrived.
+                pass
             return page
-        started.set()
-        try:
-            await await_or_fail(release.wait(), what="release stale recovery")
-        except asyncio.CancelledError:
-            # Model a read that finished just as cancellation arrived.
-            pass
-        return page
 
-    monkeypatch.setattr(source, "page", stale_then_delayed)
+    pager.source = HeldSource(pager.source)
     # A reload's first read: the resident page holds the whole child, so no edge is open.
     pager.reset()
     task = asyncio.create_task(pager.load())
