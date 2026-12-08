@@ -2992,13 +2992,9 @@ def test_edit_card_finds_a_late_change_before_capping_the_diff() -> None:
     assert "+changed-29" in plain
 
 
-@pytest.mark.parametrize(
-    ("changed_line", "expected_header"),
-    [(29, "@@ -27,7 +27,7 @@"), (149, "@@ -147,7 +147,7 @@")],
-)
-def test_edit_card_preserves_bounded_diff_coordinates(
-    changed_line: int, expected_header: str
-) -> None:
+@pytest.mark.parametrize("changed_line", [1, 149])
+def test_edit_card_shows_no_old_string_line_numbers(changed_line: int) -> None:
+    # old_string starts anywhere in the file, so its own line numbers are not file lines.
     old = "\n".join(f"line-{index}" for index in range(200))
     new_lines = old.splitlines()
     new_lines[changed_line] = "changed"
@@ -3020,7 +3016,9 @@ def test_edit_card_preserves_bounded_diff_coordinates(
     )
 
     assert rendered is not None
-    assert expected_header in renderable_plain(rendered)
+    plain = renderable_plain(rendered)
+    assert f"-line-{changed_line}" in plain and "+changed" in plain
+    assert re.search(r"@@ -\d", plain) is None, f"the edit card shows old_string line numbers:\n{plain}"
 
 
 def test_edit_card_omits_identical_input_diff() -> None:
