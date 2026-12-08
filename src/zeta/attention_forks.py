@@ -406,9 +406,6 @@ def create_discussion_fork(
                 reference_authorities=reference_authorities,
             )
             authority = reference_authorities[0]
-            bound_record = AttentionRecord.from_dict(
-                {**record.to_dict(), "fork_session_id": fork_id}
-            )
             try:
                 reopened_source = manager.open(
                     source_session_id,
@@ -416,15 +413,12 @@ def create_discussion_fork(
                     _reference_authority=authority,
                 )
                 try:
-                    current = attention_store.get(attention_id)
                     if (
                         reopened_source.metadata != source_metadata
                         or [reopened_source.store.entry(ref) for ref in reopened_source.store.branch_refs()] != branch
-                        or current != record
-                        or current.status == "resolved"
                     ):
                         raise ValueError("source changed during fork allocation")
-                    attention_store.replace(bound_record)
+                    attention_store.bind_fork(record, fork_id)
                 finally:
                     reopened_source.store.close()
             except BaseException:
