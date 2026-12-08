@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -424,6 +426,28 @@ async def test_restricted_read_rejects_leaf_symlink_out_of_cwd(
     assert inside["content"][0]["text"] == "inside"
 
 
+@pytest.mark.asyncio
+async def test_restricted_read_allows_differently_cased_cwd(
+    tmp_path: Path,
+) -> None:
+    sandbox = tmp_path / "Proj"
+    sandbox.mkdir()
+    (sandbox / "f.txt").write_text("inside", encoding="utf-8")
+    spelled = tmp_path / "PROJ"
+    if not spelled.exists():
+        pytest.skip("temp filesystem is case-sensitive")
+    registry = ToolRegistry(
+        spelled, skill_catalog=SkillCatalog.empty(), tool_allow=("read", "write")
+    )
+    try:
+        result = await registry.execute(ToolCall("f", "read", {"path": "f.txt"}))
+    finally:
+        await registry.close()
+
+    assert result["isError"] is False, result["content"][0]["text"]
+    assert result["content"][0]["text"] == "inside"
+
+
 _FIFO_PROBE = """
 import asyncio, os, sys
 from pathlib import Path
@@ -452,9 +476,6 @@ asyncio.run(main())
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
 def test_fifo_read_and_write_fail_fast(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     os.mkfifo(sandbox / "pipe")
@@ -464,14 +485,16 @@ def test_fifo_read_and_write_fail_fast(tmp_path: Path) -> None:
     # A subprocess with a timeout: a regression blocks open(2) forever.
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", _FIFO_PROBE, str(sandbox), str(outside)],
+            [sys.executable, "-u", "-c", _FIFO_PROBE, str(sandbox), str(outside)],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        pytest.fail(f"FIFO tool call blocked: {exc.stdout!r}")
+        done = (exc.stdout or "").splitlines()
+        hung = ["read in cwd", "write in cwd", "read outside"][len(done)]
+        pytest.fail(f"FIFO tool call blocked: {hung}; finished: {done!r}")
 
     assert completed.returncode == 0, completed.stderr
     lines = completed.stdout.splitlines()

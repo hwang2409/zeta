@@ -224,7 +224,7 @@ def _open_parent_in_cwd(
     absolute: Path,
     *,
     create_parents: bool,
-) -> Iterator[tuple[int, Path]]:
+) -> Iterator[tuple[int, Path, int]]:
     policy = registry.policy
     sandbox_fd = registry._open_cwd()
     parent_fd = sandbox_fd
@@ -269,7 +269,7 @@ def _open_parent_in_cwd(
             parent_fd = child_fd
 
         _verify_ancestry(parent_fd, registry._cwd_identity, policy)
-        yield parent_fd, absolute
+        yield parent_fd, absolute, sandbox_fd
     finally:
         if parent_fd != sandbox_fd:
             os.close(parent_fd)
@@ -294,7 +294,7 @@ def _open_target_in_cwd(
         components,
         resolved.absolute,
         create_parents=create_parents,
-    ) as (parent_fd, fallback_path):
+    ) as (parent_fd, fallback_path, cwd_fd):
         parent_identity = _fd_identity(parent_fd, policy)
         try:
             # O_NONBLOCK: a FIFO must fail at fstat below, not block in open(2).
@@ -324,13 +324,15 @@ def _open_target_in_cwd(
                 )
             try:
                 resolved_path = Path(_path_from_fd(target_fd))
+                # Kernel paths on both sides: case, firmlinks, Unicode form.
+                cwd_path = _path_from_fd(cwd_fd)
             except OSError as exc:
                 raise ValueError(
                     f"could not resolve path: {fallback_path}: {exc}"
                 ) from exc
             # A leaf symlink is followed; restricted sessions must stay in cwd.
             if not policy.allow_outside and not resolved_path.is_relative_to(
-                os.path.realpath(registry.cwd)
+                cwd_path
             ):
                 raise _escape_error(policy)
             yield target_fd, resolved_path
@@ -532,7 +534,7 @@ def open_parent(
             components,
             resolved.absolute,
             create_parents=create_parents,
-        ) as (parent_fd, absolute):
+        ) as (parent_fd, absolute, _cwd_fd):
             yield parent_fd, components[-1], absolute
         return
 
