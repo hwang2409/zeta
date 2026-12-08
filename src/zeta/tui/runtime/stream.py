@@ -287,6 +287,7 @@ class StreamEventMixin:
             return
         if event.type is StreamEventType.ASSISTANT_RESET:
             self._presenter.discard_assistant_message()
+            self._pending_answer.discard()
             self._reset_stream_state()
             self._reset_stream_buffers()
             return

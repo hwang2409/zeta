@@ -29,8 +29,7 @@ class PendingAnswer:
 
     def __init__(self, pager: PagedTranscriptHistory) -> None:
         self._pager = pager
-        # Branch length at the first delta: the answer is the first assistant
-        # row stored at or after it (delivery turns store rows before it).
+        # Branch length at the first delta, where ``_stored_answer`` looks.
         self._position: int | None = None
         self._answer_id: str | None = None
         # The answer's printed rows and the notices under it, in print order.
@@ -68,17 +67,7 @@ class PendingAnswer:
             position = self._position
             if position is None:
                 return False
-            answer = None
-            if store.active_branch_length() > position:
-                answer = next(
-                    (
-                        ref
-                        for ref in store.branch_refs()[position:]
-                        if ref.type == "message"
-                        and store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
-                    ),
-                    None,
-                )
+            answer = _stored_answer(store, position)
             if answer is None:
                 return self._restore(position)
             # Rows printed from now on follow the stored answer: none is its copy.
@@ -93,6 +82,15 @@ class PendingAnswer:
         self._pager.drop_live(self._ids())
         self._rows.clear()
         return True
+
+    def discard(self) -> None:
+        """The attempt was reset for a retry: its printed rows go, notices stay."""
+
+        answer_rows = [
+            (row.entry_id, row.unit_ordinal) for row in self._rows if row.entry_id not in self._notices
+        ]
+        self._pager.drop_live(answer_rows)
+        self._rows = [row for row in self._rows if row.entry_id in self._notices]
 
     def _restore(self, position: int) -> bool:
         """Put the printed rows back after pages that reached the tail without them."""
@@ -132,3 +130,22 @@ class PendingAnswer:
             changed = True
         self._notices.clear()
         return changed
+
+
+def _stored_answer(store: ConversationStore, position: int) -> Any:
+    """The answer's stored row: the first assistant row at or after ``position``.
+
+    Delivery turns store acknowledgement rows before the answer.
+    """
+
+    if store.active_branch_length() <= position:
+        return None
+    return next(
+        (
+            ref
+            for ref in store.branch_refs()[position:]
+            if ref.type == "message"
+            and store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
+        ),
+        None,
+    )
