@@ -2718,6 +2718,17 @@ class _AnswerWriteHold:
 
             # test-contract: seam holds the answer write while it holds the store lock
             monkeypatch.setattr(ConversationStore, "_write_bytes", held_write_bytes)
+            install = ConversationStore._before_committed_install
+            self.install_release = asyncio.Event()
+
+            async def held_install(store: ConversationStore) -> None:
+                # The loop learns of the answer write only after the reload painted its page.
+                if self.release.is_set() and not self.install_release.is_set():
+                    await await_or_fail(self.install_release.wait(), what="the answer install released")
+                await install(store)
+
+            # test-contract: seam holds the loop's install of the answer write
+            monkeypatch.setattr(ConversationStore, "_before_committed_install", held_install)
         else:
             # The backend holds the stream or its retry wait: the answer is not written.
             self.entered.set()
@@ -2803,12 +2814,16 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             else:
                 app._rebuild_transcript()
             if hold == "in the lock":
-                # The held write holds the reload's read too; the read then gets the answer
-                # row while its printed copy is shown, and the turn is not over yet.
+                # The held write holds the reload's read too. Its page lands before the loop
+                # installs the answer write; the answer shows once then and after the
+                # install, before the turn ends.
                 write.release.set()
-                await driver.until(write.tail_entered.is_set, what="the turn's last write held")
                 await driver.settle("idle after the reload")
-                assert_once_in_order("the reload read the answer row before the turn ended")
+                assert_once_in_order("the reload painted before the loop installed the answer write")
+                write.install_release.set()
+                await driver.until(write.tail_entered.is_set, what="the turn's last write held")
+                await driver.settle("idle after the install")
+                assert_once_in_order("the loop installed the answer write before the turn ended")
             else:
                 await driver.settle("idle after the reload")
                 assert_once_in_order("reloaded before the answer row is stored")
@@ -2819,6 +2834,8 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
         finally:
             write.release.set()
             write.tail_release.set()
+            if hold == "in the lock":
+                write.install_release.set()
             if isinstance(backend, (_AnswerHeldMidStream, _PartialThenRetryBackend)):
                 backend.release.set()
         answer_due = True
