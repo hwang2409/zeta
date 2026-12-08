@@ -85,7 +85,7 @@ class PendingAnswer:
             for notice_id in self._notices:
                 self._pager.anchor_notice(notice_id, after=answer.id)
             self._notices.clear()
-        if not self._printed or not self._pager.holds(self._answer_id):
+        if not self._printed or not self._pager.stores(self._answer_id):
             return False
         self._pager.drop_live(self._printed)
         self._printed.clear()

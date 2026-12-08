@@ -274,7 +274,7 @@ class PagedTranscriptHistory:
             ),
         )
 
-    def holds(self, entry_id: str) -> bool:
+    def _holds(self, entry_id: str) -> bool:
         """True when a resident page shows the row ``entry_id``."""
 
         return any(unit.entry_id == entry_id for page in self.pages for unit in page.units)
@@ -301,6 +301,19 @@ class PagedTranscriptHistory:
                 self._notice_bytes -= self._notices.popleft()[2]
         self.append_live(entry_id, value, position=position)
         return entry_id
+
+    def stores(self, entry_id: str) -> bool:
+        """True when a resident stored page holds the row ``entry_id``.
+
+        A printed row can carry a stored row's id (it follows it) without its text.
+        """
+
+        return any(
+            unit.entry_id == entry_id
+            for descriptor in self._segments
+            if not descriptor.key.startswith("live:")
+            for unit in descriptor.page.units
+        )
 
     def _stored_resident(self) -> bool:
         return any(not descriptor.key.startswith("live:") for descriptor in self._segments)
@@ -351,7 +364,7 @@ class PagedTranscriptHistory:
         the page before the oldest resident row would not touch the view.
         """
 
-        if direction == "older" and edge_row is not None and not self.holds(edge_row):
+        if direction == "older" and edge_row is not None and not self._holds(edge_row):
             page = await self.reveal(edge_row)
             if page.segments:
                 return page
