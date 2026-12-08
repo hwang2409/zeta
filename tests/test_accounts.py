@@ -2253,9 +2253,7 @@ def test_failed_selection_record_leaves_session_unpinned(
     manager = SessionManager(home)
     opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
     try:
-        resolver = SessionAccountContext.load(
-            home, manager, opened.metadata, validate=False
-        )
+        resolver = SessionAccountContext.load(home, manager, opened.metadata)
         record = manager.record_account_selection
 
         def fail_once(*args: object, **kwargs: object) -> None:
@@ -2303,9 +2301,34 @@ def test_session_with_missing_pinned_account_fails_naming_accounts(
         opened.metadata, AccountId("codex", "deleted"), boundary=0
     )
 
-    with pytest.raises(AccountError, match=r"codex:deleted.*?/accounts"):
-        SessionAccountContext.load(home, manager, opened.metadata)
+    resolver = SessionAccountContext.load(home, manager, opened.metadata)
+
+    # Resume fails before the session opens, so the advice must be a shell command.
+    with pytest.raises(AccountError, match=r"codex:deleted.*`zeta accounts login codex deleted`"):
+        resolver.backend_kwargs("codex")
     opened.store.close()
+
+
+def test_stale_pin_for_provider_resume_does_not_use_does_not_block_it(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    account = AccountId("codex", "work")
+    named_account_credentials(home, "codex", "work").save(tokens())
+    manager = SessionManager(home)
+    # A claude session whose anthropic account was removed, resumed with codex.
+    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
+    try:
+        manager.record_account_selection(
+            opened.metadata, AccountId("anthropic", "deleted"), boundary=0
+        )
+        manager.record_account_selection(opened.metadata, account, boundary=0)
+
+        resolver = SessionAccountContext.load(home, manager, opened.metadata)
+
+        assert resolver.backend_kwargs("codex")["account"] == account
+    finally:
+        opened.store.close()
 
 
 @pytest.mark.asyncio
@@ -2335,6 +2358,9 @@ async def test_switch_changes_only_current_session_not_other_sessions_or_live_ch
     other_resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, other.metadata
     )
+    # Composition resolves the active provider right after load, which pins it.
+    await asyncio.to_thread(current_resolver.resolve, "codex")
+    await asyncio.to_thread(other_resolver.resolve, "codex")
     child_accounts = current_resolver.snapshot()
     loop = SimpleNamespace(backend=None)
     loop.current_backend_state = lambda: loop.backend
