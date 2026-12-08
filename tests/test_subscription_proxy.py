@@ -148,6 +148,13 @@ async def test_envelope_and_descriptor(fake_home, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_home_with_dotdot_publishes_under_the_normalized_home(fake_home):
+    (fake_home / "sub").mkdir(mode=0o700)
+    async with launched(fake_home / "sub" / "..") as (path, _):
+        assert path.parent == fake_home / "run"
+
+
+@pytest.mark.asyncio
 async def test_cancelled_startup_rolls_back_descriptor(fake_home, monkeypatch):
     loop = asyncio.get_running_loop()
     published = asyncio.Event()

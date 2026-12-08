@@ -48,8 +48,13 @@ from zeta.core.store._history_index import (
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
 )
+from zeta.core.store._pending_prompts import PendingPromptsClosedError
 from zeta.core.store._rows import ResidentRows
-from zeta.core.store._step_delivery import PromptInput
+from zeta.core.store._step_delivery import (
+    NotificationInput,
+    PromptInput,
+    TerminalTargetSealedError,
+)
 from zeta.core.store._validation import (
     NOTIFICATION_KINDS,
     NOTIFICATION_VALIDATORS,
@@ -1915,6 +1920,47 @@ async def test_async_appends_encode_only_new_rows(
         )
 
     assert encoded_rows == 25
+
+
+def _late_completion(index: int) -> NotificationInput:
+    data = {**notification_payloads()["agent_completion"], "child_instance_id": f"root:{index}"}
+    return NotificationInput("agent_completion", data)
+
+
+async def _replace_durable_writer(store: ConversationStore) -> None:
+    writer = store._durable_writer
+    assert writer is not None
+    # Any failed write closes and drops the durable writer; the next commit opens a new one.
+    with pytest.raises(ValueError):
+        await store.commit_delivery_input(NotificationInput("agent_completion", {}))
+    assert store._durable_writer is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_seal_survives_durable_writer_replacement(tmp_path: Path) -> None:
+    drained = ConversationStore(tmp_path, session_id="drained")
+    ended = ConversationStore(tmp_path, session_id="ended")
+    drained.bind_owner_thread()
+    ended.bind_owner_thread()
+    try:
+        await drained.drain_step_delivery_terminal()
+        await _replace_durable_writer(drained)
+        for index in range(3):
+            with pytest.raises(TerminalTargetSealedError):
+                await drained.commit_delivery_input(_late_completion(index))
+        assert "notification" not in {entry.type for entry in resident_entries(drained)}
+
+        await ended.commit_delivery_input(_late_completion(9))
+        ended.pending_prompt_queue.end_run()
+        await _replace_durable_writer(ended)
+        with pytest.raises(PendingPromptsClosedError):
+            await ended.commit_delivery_input(
+                PromptInput("late", MessageOrigin.USER, None)
+            )
+        assert "pending_prompt" not in {entry.type for entry in resident_entries(ended)}
+    finally:
+        drained.close()
+        ended.close()
 
 
 def test_installed_hook_emits_batch_in_log_order(tmp_path: Path) -> None:

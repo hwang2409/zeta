@@ -88,6 +88,9 @@ def prepare_socket_directory(parent: Path) -> None:
     advice = "choose or create a private owner-only directory (mode 0700, no macOS ACL)"
     if not parent.is_absolute():
         raise ValueError(f"socket directory {parent} must be absolute; {advice}")
+    # The ancestor walk is lexical: `private/../public` would borrow `private`'s 0700.
+    if ".." in parent.parts:
+        raise ValueError(f"socket directory {parent} must not contain '..'; {advice}")
     private = False
     try:
         make_private_directory(parent)

@@ -27,7 +27,7 @@ from zeta.attention_forks import (
     release_discussion_fork,
     validate_attention_fork,
 )
-from zeta.attention_records import AttentionStore
+from zeta.attention_records import AttentionStore, remove_fork_session_links
 from zeta.attention_replies import AttentionReplies, ReplyConflict
 from zeta.config.tool_policy import ToolPolicy
 from zeta.core.project_context import ProjectContext, load_project_context
@@ -565,7 +565,7 @@ def test_concurrent_fork_creators_reuse_one_usable_session(
     }
     assert {
         path.name for path in (opened.store.session_dir / "attention").glob("*.lock")
-    } == {".fork-allocation.lock"}
+    } == {".fork-allocation.lock", ".resolution.lock"}
     fork = manager.open(fork_ids[0], _read_only=True)
     validated = validate_attention_fork(
         home=tmp_path,
@@ -657,14 +657,105 @@ def test_failed_fork_binding_removes_created_session(
     manager = SessionManager(tmp_path)
     sessions_before = {path.name for path in manager.sessions_dir.iterdir()}
 
-    def fail_replace(self, record, *, create_directory=False):
+    def fail_bind(self, expected, fork_session_id):
         raise OSError("binding publication failed")
 
-    monkeypatch.setattr(AttentionStore, "replace", fail_replace)
+    monkeypatch.setattr(AttentionStore, "bind_fork", fail_bind)
     with pytest.raises(OSError, match="binding publication failed"):
         create_discussion_fork(tmp_path, opened.store.session_id, attention.id)
 
     assert {path.name for path in manager.sessions_dir.iterdir()} == sessions_before
+    opened.store.close()
+
+
+def _resolve_when_unlocked_before_fork_write(monkeypatch, home, session_id, attention_id):
+    """Seam: a resolver arrives just before a fork-link write; it runs at once only if `.resolution.lock` is free."""
+    from zeta import attention_records
+
+    real_write = attention_records.write_session_file
+    deferred = []
+
+    def write(directory_fd, name, data, *args, **kwargs):
+        if name == f"{attention_id}.json" and not deferred:
+            deferred.append(True)
+            lock_fd = os.open(
+                home / "sessions" / session_id / "attention" / ".resolution.lock",
+                os.O_RDWR | os.O_CREAT,
+                0o600,
+            )
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                deferred.pop()
+                AttentionReplies(home, session_id).resolve_local(attention_id, "done")
+                deferred.append(False)
+            finally:
+                os.close(lock_fd)
+        return real_write(directory_fd, name, data, *args, **kwargs)
+
+    monkeypatch.setattr(attention_records, "write_session_file", write)
+
+    def finish_resolver():
+        monkeypatch.setattr(attention_records, "write_session_file", real_write)
+        if deferred == [True]:
+            AttentionReplies(home, session_id).resolve_local(attention_id, "done")
+
+    return finish_resolver
+
+
+def _open_attention(home: Path):
+    opened = _session(home)
+    anchor = opened.store.append_message(
+        Message(MessageRole.ASSISTANT, [TextContent("Choose")])
+    )
+    attention = AttentionStore(opened.store.session_dir, writer_epoch=5).request(
+        session_id=opened.store.session_id,
+        project_id=None,
+        entry_id=anchor.id,
+        entry_seq=anchor.seq,
+        title="Question",
+        why="Need a choice.",
+    )
+    return opened, attention
+
+
+def test_resolve_racing_fork_binding_stays_resolved(tmp_path: Path, monkeypatch) -> None:
+    opened, attention = _open_attention(tmp_path)
+    session_id = opened.store.session_id
+    finish_resolver = _resolve_when_unlocked_before_fork_write(
+        monkeypatch, tmp_path, session_id, attention.id
+    )
+    try:
+        create_discussion_fork(tmp_path, session_id, attention.id)
+    except ValueError:
+        pass
+    finish_resolver()
+
+    record = AttentionStore(opened.store.session_dir, writer_epoch=5).get(attention.id)
+    assert record.status == "resolved", "a racing fork binding reopened a resolved record"
+    assert record.decision == "done"
+    opened.store.close()
+
+
+def test_resolve_racing_fork_link_cleanup_stays_resolved(tmp_path: Path, monkeypatch) -> None:
+    opened, attention = _open_attention(tmp_path)
+    session_id = opened.store.session_id
+    fork_id = create_discussion_fork(tmp_path, session_id, attention.id)
+    finish_resolver = _resolve_when_unlocked_before_fork_write(
+        monkeypatch, tmp_path, session_id, attention.id
+    )
+    remove_fork_session_links(
+        tmp_path / "sessions", (fork_id,), writer_epoch=5, charge=lambda: None
+    )
+    finish_resolver()
+
+    record = AttentionStore(opened.store.session_dir, writer_epoch=5).get(attention.id)
+    assert record.status == "resolved", "fork link cleanup reopened a resolved record"
+    assert record.decision == "done"
+    assert record.fork_session_id is None
     opened.store.close()
 
 
