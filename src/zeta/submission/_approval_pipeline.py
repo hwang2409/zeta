@@ -15,6 +15,11 @@ from .messages import _ApprovalAction, _ApprovalLifecycle, _DurableToolDone
 from .model import SubmissionState, _Entry
 
 
+def _request_label(request: ApprovalRequest) -> str:
+    """Name a request the way its approval card does, never by its raw key."""
+    return request.label or request.tool_call.name
+
+
 class ApprovalPipelineMixin:
     """Consumer-side approval handlers for ``SubmissionPipeline``."""
 
@@ -68,7 +73,7 @@ class ApprovalPipelineMixin:
                     rule = policy.remember_allow(request)
                 except ValueError as exc:
                     self._host._print_system(
-                        f"approval · cannot always allow {request.key}: {exc}"
+                        f"approval · cannot always allow {_request_label(request)}: {exc}"
                     )
                     self._ack_action(message)
                     return
@@ -83,7 +88,7 @@ class ApprovalPipelineMixin:
             if entry is not None:
                 entry.denied = True
                 entry.state = SubmissionState.DENIED
-        self._host._print_system(f"approval · {verb} {request.key}")
+        self._host._print_system(f"approval · {verb} {_request_label(request)}")
         self._host._present_pending_approvals()
         self._host._invalidate_prompt()
         batch = (

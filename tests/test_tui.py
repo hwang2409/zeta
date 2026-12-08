@@ -1174,9 +1174,9 @@ def test_non_agent_running_status_renders_result_and_closes_region(
 
 @pytest.mark.parametrize(
     ("lifecycle", "label"),
-    [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
+    [({"state": "idle"}, "fix bug :3 · idle · 0 turns"), ({}, "fix bug :3 · started")],
 )
-def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
+def test_replayed_background_start_shows_live_state_or_started_without_handoff_text(
     lifecycle: dict[str, object], label: str
 ) -> None:
     call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
@@ -1200,6 +1200,9 @@ def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
     plain = "\n".join(renderable_plain(unit) for unit in output)
     assert label in plain
     assert "completed" not in plain
+    assert "background agent started" not in plain
+    if not lifecycle:
+        assert "turns" not in plain
 
 
 @pytest.mark.asyncio
@@ -11474,6 +11477,12 @@ def test_status_includes_provider_state_and_usage() -> None:
 
     assert "streaming" in status.plain
     assert "2 (0%)" in status.plain
+
+
+def test_status_keeps_the_thousands_unit_on_whole_context_sizes() -> None:
+    status = format_status("openai", "gpt-5.4", "idle", token_count=4_000, model_window=200_000)
+
+    assert "idle  4K (2%)" in status.plain
 
 
 def test_footer_builder_formats_context_usage_and_hints() -> None:
