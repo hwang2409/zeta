@@ -180,7 +180,7 @@ class ProxyRuntime:
         _google_driver: GoogleCredentialDriver | None = None,
         _codex_account: AccountId | None = None, _codex_client=None,
     ) -> None:
-        self._home = home.absolute()
+        self._home = home.resolve()
         self._port = port
         self._factory = factory
         self._google_driver = _google_driver

@@ -2,8 +2,8 @@
 
 Retry is durable: the project index marks each source dirty before a refresh
 and clears the mark only after commit. This module batches requests, remembers
-the last failure for status, and drives a pending index rebuild one bounded
-slice at a time after the waiting refreshes settle.
+each session's last failure for status, and drives a pending index rebuild one
+bounded slice at a time after the waiting refreshes settle.
 """
 
 from __future__ import annotations
@@ -39,8 +39,7 @@ class _RefreshState:
     pending: dict[str, TranscriptSource] = field(default_factory=dict)
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
     task: asyncio.Task[None] | None = None
-    failure: str | None = None
-    failed_sessions: set[str] = field(default_factory=set)
+    failures: dict[str, str] = field(default_factory=dict)
     registry: ProjectRegistry | None = None
 
 
@@ -58,9 +57,7 @@ def transcript_index_refresh_failure(
     except RuntimeError:
         return None
     state = states.get((registry.writer_root, project_id))
-    if state is None or session_id not in state.failed_sessions:
-        return None
-    return state.failure
+    return None if state is None else state.failures.get(session_id)
 
 
 async def refresh_transcript_index(
@@ -91,7 +88,7 @@ async def refresh_transcript_index(
 
 async def _refresh_pending(
     key: tuple[Path, str], state: _RefreshState
-) -> tuple[TranscriptIndexError | None, bool]:
+) -> bool:
     """Refresh this batch and settle its waiters; report a still-pending rebuild."""
 
     pending = tuple(state.pending.values())
@@ -113,17 +110,15 @@ async def _refresh_pending(
         ValueError,
     ) as exc:
         logger.warning("could not refresh transcript index: %s", exc)
-        state.failed_sessions.update(source.session_id for source in pending)
-        state.failure = (
-            f"{exc}; pending changes will retry on the next transcript refresh or search"
-        )
+        message = f"{exc}; pending changes will retry on the next transcript refresh or search"
+        state.failures.update((source.session_id, message) for source in pending)
         failure = TranscriptIndexError(f"could not refresh transcript index: {exc}")
         _settle(waiters, failure)
-        return failure, False
-    state.failed_sessions.clear()
-    state.failure = None
+        return False
+    for source in pending:
+        state.failures.pop(source.session_id, None)
     _settle(waiters, None)
-    return None, bool(rebuilding)
+    return bool(rebuilding)
 
 
 async def _rebuild_slice(key: tuple[Path, str], state: _RefreshState) -> bool:
@@ -140,14 +135,13 @@ async def _drain_refreshes(
     state: _RefreshState,
     states: dict[tuple[Path, str], _RefreshState],
 ) -> None:
-    failure: TranscriptIndexError | None = None
     rebuilding = False
     try:
+        # A failed batch settles its own waiters and does not stop the drain:
+        # sources queued behind it still get marked dirty and indexed.
         while state.pending or rebuilding:
             if state.pending:
-                failure, rebuilding = await _refresh_pending(key, state)
-                if failure is not None:
-                    break
+                rebuilding = await _refresh_pending(key, state)
                 continue
             await asyncio.sleep(REBUILD_PAUSE_SECONDS)
             if not state.pending:
@@ -155,9 +149,11 @@ async def _drain_refreshes(
     finally:
         waiters, state.waiters = state.waiters, []
         state.task = None
-        if not state.pending and state.failure is None:
+        if not state.pending and not state.failures:
             states.pop(key, None)
-        _settle(waiters, failure)
+        # Only reached with waiters on cancellation or an unexpected error; the
+        # dirty marks stay, so the next refresh retries their sources.
+        _settle(waiters, None)
 
 
 def _settle(

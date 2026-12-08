@@ -12,6 +12,7 @@ from textwrap import dedent
 import pytest
 
 from tests.support.processes import SPAWN_DEADLINE_SECONDS
+from zeta._unix_permissions import prepare_socket_directory
 
 
 def _add_inherited_acl(directory: Path) -> None:
@@ -148,3 +149,18 @@ def test_unix_socket_privacy(
         assert stat.S_IMODE(parent.stat().st_mode) == (0o700 if mode is None else mode)
         if metadata is not None and not private:
             assert parent.stat().st_ctime_ns == metadata.st_ctime_ns
+
+
+def test_socket_directory_dotdot_cannot_borrow_a_private_ancestor() -> None:
+    with tempfile.TemporaryDirectory(prefix="zeta-", dir="/tmp") as root:
+        base = Path(root).resolve()
+        base.chmod(0o755)
+        (base / "private").mkdir(mode=0o700)
+        public = base / "public"
+        public.mkdir()
+        public.chmod(0o755)
+
+        with pytest.raises(ValueError, match="private owner-only directory"):
+            prepare_socket_directory(public)
+        with pytest.raises(ValueError, match="private owner-only directory"):
+            prepare_socket_directory(base / "private" / ".." / "public")

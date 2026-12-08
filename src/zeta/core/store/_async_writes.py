@@ -25,7 +25,11 @@ from ..checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
-from ._pending_prompts import PendingPromptWriterReloadedError
+from ._pending_prompts import (
+    PendingPromptsClosedError,
+    PendingPromptWriterReloadedError,
+)
+from ._step_delivery import TerminalTargetSealedError
 from ._validation import _ValidatedAgentNotification
 
 if TYPE_CHECKING:
@@ -1073,7 +1077,13 @@ class AsyncDurableWritesMixin:
                 writer.take_persisted_appends(),
                 writer._child_markers.take_changes(),
             )
-        except (ConversationGenerationConflict, PendingPromptWriterReloadedError):
+        except (
+            ConversationGenerationConflict,
+            PendingPromptWriterReloadedError,
+            # A seal refusal writes nothing, so the writer stays valid.
+            TerminalTargetSealedError,
+            PendingPromptsClosedError,
+        ):
             raise
         except BaseException:
             if writer is not None:
