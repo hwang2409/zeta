@@ -56,7 +56,7 @@ from zeta.tools import ToolRegistry
 from zeta.tui.checkpoints import CheckpointTranscriptMixin
 from zeta.tui.render import render_event
 from zeta.tui.session_prompt_history import SessionPromptHistory
-from zeta.tui.transcript.root_history_source import _project_entry
+from zeta.tui.transcript.root_history_source import project_entry
 
 LEGACY_IMAGE_SIZE = 4 * 1024 * 1024
 OPENAI_IMAGE_URL_MAX_LENGTH = 20_971_520
@@ -708,7 +708,7 @@ def test_tui_resume_renders_receipt_for_corrupt_stored_image(tmp_path: Path) -> 
 
     list(
         app._render_history_entries(
-            [_project_entry(entry) for entry in branch_entries(reopened)], []
+            [project_entry(entry) for entry in branch_entries(reopened)], []
         )
     )
 

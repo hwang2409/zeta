@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...protocol.types import MessageRole
 from .paged_history import TUIHistoryUnit
-from .root_history_source import _project_entry
+from .root_history_source import project_entry
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -107,7 +107,7 @@ class PendingAnswer:
         changed = False
         if rows and self._pager.prints(rows):
             # The screen already shows the message: only later paints read the stored row.
-            self._pager.collapse_live(rows, TUIHistoryUnit(answer.id, _project_entry(store.entry(answer))))
+            self._pager.collapse_live(rows, TUIHistoryUnit(answer.id, project_entry(store.entry(answer))))
         elif rows:
             # Printed behind the tail or evicted: the stored row replaces any rest.
             self._pager.drop_live(rows)

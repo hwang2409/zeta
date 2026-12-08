@@ -2946,6 +2946,34 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
 
 
 @pytest.mark.asyncio
+async def test_a_repaint_after_the_turn_shows_the_stored_answer_once(root_home: RootHome) -> None:
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-a")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-a" + ENTER)
+        await driver.until(lambda: backend.calls and app._loop_state == "idle", what="the turn")
+        await driver.settle("idle after the turn")
+        # The answer's printed rows became its stored row: a plain repaint of the
+        # resident pages still holds it.
+        app._paint_loaded_history(app._transcript, active=False)
+        await driver.settle("idle after the repaint")
+        painted = _painted(app)
+        assert painted.count("answer zz-a") == 1, f"the repaint shows the answer {painted.count('answer zz-a')}x:\n{painted}"
+
+
+def test_a_print_under_a_collapsed_answer_keeps_the_answer() -> None:
+    source = _RowPages()
+    pager = PagedTranscriptHistory(source)
+    pager.adopt(source.row(19))
+    pager.append_live("live:1", "answer printed", position=20)
+    pager.collapse_live([("live:1", 0)], TUIHistoryUnit("a20", "answer stored"))
+    # A later print under the stored head row takes the next free ordinal.
+    pager.append_live("a20", "notice", position=20, unit_ordinal=pager.next_ordinal("a20"))
+    units = [(unit.entry_id, unit.unit_ordinal, unit.value) for page in pager.pages for unit in page.units]
+    assert units[-2:] == [("a20", 0, "answer stored"), ("a20", 1, "notice")], units
+
+
+@pytest.mark.asyncio
 async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:
         app = driver.app
