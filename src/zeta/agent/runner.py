@@ -842,9 +842,6 @@ async def _run_child(
         if not store_bound:
             child_store.bind_owner_thread()
 
-    async def finish_marker() -> None:
-        await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
-
     async def end_setup(failure: str | None = None) -> None:
         try:
             if run_owner.suspending:
@@ -852,16 +849,10 @@ async def _run_child(
                 return
             if failure is None:
                 await run_owner.cancel()
-            else:
+            elif not store_bound:  # a bound store recorded its failure already
                 await prepare_setup_cancel()
                 await run_owner.complete_foreground("failed", failure, 0)
-            await finish_marker()
-        finally:
-            await release_setup_store()
-
-    async def finish_external_setup() -> None:
-        try:
-            await finish_marker()
+            await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
         finally:
             await release_setup_store()
 
@@ -997,12 +988,10 @@ async def _run_child(
         raise
     except Exception as exc:
         if not store_bound:
-            interrupted = False
             try:
-                interrupted = await _complete_despite_cancellation(
-                    asyncio.create_task(end_setup(f"agent error: {error_message(exc)}"))
-                )
+                interrupted = await _complete_despite_cancellation(asyncio.create_task(end_setup(f"agent error: {error_message(exc)}")))
             except Exception:
+                interrupted = False
                 logger.exception("could not record failed child setup %s", child_instance_id)
             if interrupted:
                 raise asyncio.CancelledError
@@ -1030,7 +1019,7 @@ async def _run_child(
             loop._background_owner.unregister(child_instance_id)
             loop._background_owner.mark_store_finished(child_store)
         if external:
-            if await _complete_despite_cancellation(asyncio.create_task(finish_external_setup())):
+            if await _complete_despite_cancellation(asyncio.create_task(end_setup(failure_text))):
                 raise asyncio.CancelledError
             raise ChildControlError("state_unavailable") from None
         return failure_payload
