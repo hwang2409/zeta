@@ -11,7 +11,7 @@ from typing import Any
 from ...locking import execution_lock
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
-from ...storage_format import reject_unknown_keys
+from ...storage_format import StorageFormatError, reject_unknown_keys
 from ..session_files import SessionError
 
 
@@ -33,7 +33,10 @@ def parse_prompt_recipe(
     components: dict[str, dict[str, int | str]] = {}
     for key, component in raw_components.items():
         if type(component) is dict:
-            reject_unknown_keys(component, "prompt_component")
+            try:
+                reject_unknown_keys(component, "prompt_component")
+            except StorageFormatError as exc:
+                raise SessionError(f"session prompt recipe is invalid: {path}") from exc
         if (
             type(system_prompt) is not str
             or type(key) is not str

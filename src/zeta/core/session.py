@@ -65,6 +65,7 @@ from ..runtime.project_registry_state import (
     available_project_registry,
 )
 from .store.session_preferences import SessionPreferenceMixin
+from .thread_call import run_must_complete_thread_call
 from ..transcript_search.index import delete_indexed_session
 from ..session_display import (
     SESSION_NAME_MAX_LENGTH,
@@ -336,41 +337,47 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                         os.mkdir(session_id, mode=0o700, dir_fd=root_fd)
                     except FileExistsError:
                         continue
-                    with child_directory(root_fd, session_id) as destination_fd:
-                        execution_lease = SessionExecutionLease.acquire(
-                            destination_fd,
-                            session_id=session_id,
-                            owner=OwnerHint(self._owner_surface),
-                            home=self.home,
-                        )
-                    referenced_ids = (parent_session_id,) if parent_session_id else ()
-                    if _reference_authority is not None:
-                        execution_authority, publication = (
-                            nullcontext(),
-                            nullcontext(_reference_authority),
-                        )
-                    else:
-                        execution_authority, publication = retained_reference_publication(
-                            self.home,
-                            self._storage_lease,
-                            _reference_stack,
-                            _reference_authorities,
-                            installed_ids=(session_id,),
-                            referenced_ids=referenced_ids,
-                        )
+                    # the claimed directory is ours until publication returns:
+                    # any failure before then removes it.
                     try:
-                        with execution_authority, publication as authority:
-                            assert authority is not None
-                            return self._publish_created_session(
-                                root_fd=root_fd, staged=staged, metadata=metadata,
+                        with child_directory(root_fd, session_id) as destination_fd:
+                            execution_lease = SessionExecutionLease.acquire(
+                                destination_fd,
                                 session_id=session_id,
-                                parent_session_id=parent_session_id,
-                                project_id=project_id, project_role=project_role,
-                                execution_lease=execution_lease, authority=authority,
-                                before_reference_publication=_before_reference_publication,
+                                owner=OwnerHint(self._owner_surface),
+                                home=self.home,
                             )
-                    finally:
-                        execution_lease.close()
+                        referenced_ids = (parent_session_id,) if parent_session_id else ()
+                        if _reference_authority is not None:
+                            execution_authority, publication = (
+                                nullcontext(),
+                                nullcontext(_reference_authority),
+                            )
+                        else:
+                            execution_authority, publication = retained_reference_publication(
+                                self.home,
+                                self._storage_lease,
+                                _reference_stack,
+                                _reference_authorities,
+                                installed_ids=(session_id,),
+                                referenced_ids=referenced_ids,
+                            )
+                        try:
+                            with execution_authority, publication as authority:
+                                assert authority is not None
+                                return self._publish_created_session(
+                                    root_fd=root_fd, staged=staged, metadata=metadata,
+                                    session_id=session_id,
+                                    parent_session_id=parent_session_id,
+                                    project_id=project_id, project_role=project_role,
+                                    execution_lease=execution_lease, authority=authority,
+                                    before_reference_publication=_before_reference_publication,
+                                )
+                        finally:
+                            execution_lease.close()
+                    except BaseException:
+                        self._discard_claimed_session(session_id)
+                        raise
         raise SessionError("could not allocate a unique session id")
 
     def _publish_created_session(
@@ -427,8 +434,15 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             return OpenedSession(metadata, store)
         except BaseException:
             store.close()
-            self.delete(session_id)
             raise
+
+    def _discard_claimed_session(self, session_id: str) -> None:
+        try:
+            warning = self.delete(session_id)
+        except SessionError as exc:
+            warning = str(exc)
+        if warning is not None:
+            logger.warning("could not fully remove failed session %s: %s", session_id, warning)
 
     def associate_project(self, metadata: SessionMetadata, project_id: str) -> SessionMetadata:
         return associate_project_link(self, metadata, project_id)
@@ -1285,11 +1299,10 @@ async def persist_metadata_change(
 
     candidate = copy.deepcopy(metadata)
     candidate._execution_lease = metadata._execution_lease
-    persistence = asyncio.create_task(asyncio.to_thread(change, candidate))
     try:
-        await asyncio.shield(persistence)
+        await run_must_complete_thread_call(lambda: change(candidate))
     except asyncio.CancelledError:
-        await persistence
+        # the change completed before the cancel propagates: keep its result
         manager._copy_metadata(metadata, candidate)
         raise
     manager._copy_metadata(metadata, candidate)
