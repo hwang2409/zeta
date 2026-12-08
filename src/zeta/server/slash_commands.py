@@ -31,10 +31,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..core.transcript_recovery.runtime import (
-    repair_transcript_for_runtime,
-    transcript_repair_available,
-)
+from ..core.transcript_recovery.runtime import transcript_repair_available
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
 from ..model_input import ModelInputEnvelope
@@ -49,6 +46,7 @@ from ..session_retention import (
 )
 from ..session_retention.pin import set_retention_pin
 from .handlers import validation
+from .handlers.session import repair_stored_transcript
 from .model_selection import apply as apply_settings
 from .protocol import (
     ErrorDescriptor,
@@ -487,21 +485,7 @@ class ServerSlashSession:
         if len(parts) not in {2, 3} or parts[-1] != "confirm":
             return "usage: /repair-transcript <session-id> [<child-run-id>] confirm"
         child_run_id = parts[1] if len(parts) == 3 else None
-        result = await repair_transcript_for_runtime(
-            self._runtime.manager,
-            parts[0],
-            child_run_id,
-            parent_store=(
-                self._runtime.opened.store
-                if self._runtime.opened is not None
-                else None
-            ),
-            memory_reconciler=(
-                self._runtime.loop.memory_reconciler
-                if self._runtime.loop is not None
-                else None
-            ),
-        )
+        result = await repair_stored_transcript(self._runtime, parts[0], child_run_id)
         return (
             f"repaired transcript {parts[0]}"
             + (f" child {child_run_id}" if child_run_id is not None else "")

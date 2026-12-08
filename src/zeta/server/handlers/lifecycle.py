@@ -31,6 +31,8 @@ from .resources.home_settings import home_settings_error
 from .telemetry import live_view
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ...runtime.loop import AgentLoop
     from ..session_controllers import SessionController, SessionUse
 
@@ -191,7 +193,13 @@ async def _new_session(
 ) -> dict[str, object]:
     acquisition = None
     try:
-        bindings = await mcp_bindings(self, params, controller)
+        cwd = None
+        if "cwd" in params:
+            validation.require_feature(self, "session_cwd", "cwd")
+            cwd = validation.directory(params, "cwd")
+        bindings = await mcp_bindings(
+            self, params, controller, cwd if cwd is not None else controller.runtime.cwd
+        )
         initial_model = validation.optional_string(params, "model")
         initial_mode = validation.approval_mode(controller.runtime, params)
         if initial_mode is not None:
@@ -201,10 +209,6 @@ async def _new_session(
             model_selection.validate(initial_model, initial_mode)
         candidate = host_commands(self, params)
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
-            cwd = None
-            if "cwd" in params:
-                validation.require_feature(self, "session_cwd", "cwd")
-                cwd = validation.directory(params, "cwd")
             try:
                 home_settings = await self.server.refresh_home_settings()
                 if home_settings["settings_malformed"]:
@@ -280,12 +284,15 @@ async def _resume(
 ) -> dict[str, object]:
     resident = None
     try:
-        bindings = await mcp_bindings(self, params, controller)
         state = controller.runtime.state
         previous_session_id = state.metadata.session_id if state is not None else None
         commands = host_commands(self, params)
         park = "session_park" in self.features
         session_id, exempt = await _resolve_session_id(self, params, controller)
+        bindings = None
+        if "mcp_bindings" in params:
+            stored = await asyncio.to_thread(controller.runtime.manager.read_metadata, session_id)
+            bindings = await mcp_bindings(self, params, controller, stored.cwd)
         if self.server.controllers.controller_mode == "multi":
             resident = await _multi_resident(self, params, session_id, controller)
         else:
@@ -633,13 +640,17 @@ async def _attach_live_turn(
 
 
 async def mcp_bindings(
-    self, params: dict[str, Any], controller: SessionUse | SessionController
+    self,
+    params: dict[str, Any],
+    controller: SessionUse | SessionController,
+    session_cwd: str | Path,
 ) -> tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None:
+    """Parse ``mcp_bindings`` and resolve them against the cwd the session runs in."""
     if "mcp_bindings" not in params:
         return None
     validation.require_feature(self, "session_mcp_bindings", "mcp_bindings")
     parsed = parse_mcp_bindings(params["mcp_bindings"])
-    configs = await resolve_mcp_bindings(self, parsed, params.get("cwd"), controller)
+    configs = await resolve_mcp_bindings(self, parsed, session_cwd, controller)
     return parsed, configs
 
 
@@ -649,10 +660,12 @@ async def reconnect_mcp_bindings(
     if "mcp_bindings" not in params:
         return None
     validation.require_feature(self, "approval_reconnect", "mcp_bindings")
-    bindings = await mcp_bindings(self, params, controller)
+    state = controller.runtime.state
+    bindings = await mcp_bindings(
+        self, params, controller, state.metadata.cwd if state is not None else controller.runtime.cwd
+    )
     assert bindings is not None
     session_id = validation.required_string(params, "session_id")
-    state = controller.runtime.state
     control = controller.control
     if (
         state is None
@@ -705,17 +718,11 @@ def parse_mcp_bindings(raw: object) -> dict[str, dict[str, str]]:
 async def resolve_mcp_bindings(
     self,
     bindings: dict[str, dict[str, str]],
-    project_dir: object,
+    project_dir: str | Path,
     controller: SessionUse | SessionController,
 ) -> dict[str, MCPServerConfig]:
     runtime = controller.runtime
     home_path = home_config_path(runtime.home)
-    loop = runtime.loop
-    project_dir = (
-        loop.tool_registry.cwd
-        if loop is not None and project_dir is None
-        else project_dir if project_dir is not None else runtime.cwd
-    )
     config, effective = await asyncio.gather(
         asyncio.to_thread(load_mcp_config, home_path),
         asyncio.to_thread(

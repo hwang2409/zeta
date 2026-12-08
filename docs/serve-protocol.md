@@ -101,6 +101,8 @@ credentials. New clients should supply the credential in
 `Sec-WebSocket-Protocol` as `zeta.bearer.<token>`, alongside `zeta.v1`. The
 server echoes only `zeta.v1`. The observer credential is permanently read-only:
 it cannot claim a controller role, including after the controller disconnects.
+A controller `hello` with it fails with `-32602` before controller admission,
+so it never waits on or displaces a connected or lost controller.
 The legacy `token` URL query parameter remains supported for existing Fulcrum
 clients and authenticates only the controller credential. Zeta never prints a
 credential or a `token=` URL to stdout, stderr, or logs. It atomically writes
@@ -877,7 +879,7 @@ and the new binding applies from the next turn.
 {"jsonrpc":"2.0","id":4,"method":"resume","params":{"session_id":"abc123","host_commands":[{"name":"gamma-render","executable":"/opt/gamma/bin/render","summary":"render a file in the web surface","environment":{"GAMMA_SESSION":"s-1"}}]}}
 ```
 
-With the `session_mcp_bindings` feature, `new_session` and `resume` accept an optional `mcp_bindings` array. Each item has `server` and a `headers` object. The server name must already exist in the trusted global MCP configuration; project definitions and unknown names are rejected with `-32602`. Header names and values are single-line strings, with limits of 256 bytes and 8192 bytes, and no more than 64 headers. Duplicate server names are rejected. Values are used only for this attachment and are never persisted, returned, or included in logs, history, notifications, or errors. After disconnect, a bound session rejects turns until `resume`, or a reconnecting controller's `hello` during a live turn, supplies the binding again. With `resume_attach`, `resume` of the active session also re-supplies it during a live turn (see `resume`). During a running turn or pending approval, the reconnecting controller negotiates both `approval_reconnect` and `session_mcp_bindings` and supplies `session_id` and `mcp_bindings` on `hello`. The session id and server-name set must exactly match the active bound session. A tool call that resumes after approval uses the binding from the replacement attachment. Bound servers are not inherited by child sessions. serve-only: no TUI surface.
+With the `session_mcp_bindings` feature, `new_session` and `resume` accept an optional `mcp_bindings` array. Each item has `server` and a `headers` object. The server name must already exist in the trusted global MCP configuration; project definitions and unknown names are rejected with `-32602`. The project check uses the directory the session runs in: the validated `cwd` (or the server launch directory) for `new_session`, the stored session directory for `resume`, and the active session directory for a reconnecting `hello`. Header names and values are single-line strings, with limits of 256 bytes and 8192 bytes, and no more than 64 headers. Duplicate server names are rejected. Values are used only for this attachment and are never persisted, returned, or included in logs, history, notifications, or errors. After disconnect, a bound session rejects turns until `resume`, or a reconnecting controller's `hello` during a live turn, supplies the binding again. With `resume_attach`, `resume` of the active session also re-supplies it during a live turn (see `resume`). During a running turn or pending approval, the reconnecting controller negotiates both `approval_reconnect` and `session_mcp_bindings` and supplies `session_id` and `mcp_bindings` on `hello`. The session id and server-name set must exactly match the active bound session. A tool call that resumes after approval uses the binding from the replacement attachment. Bound servers are not inherited by child sessions. serve-only: no TUI surface.
 
 ### Session visibility
 
@@ -937,6 +939,8 @@ Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
 or `state_background_tasks` with a `session_id`, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
+`slash_run` of `/repair-transcript` runs the same checks as `repair_transcript`
+and returns the same errors as a `slash_run` error response.
 `delete_session` still deletes a session whose `meta.json` bytes are corrupt
 (not JSON, not an object, or without a non-empty string `cwd` and without a
 `project_id` the registry knows), because its project cannot be known and
@@ -4021,6 +4025,7 @@ error code and message. Provider status and origin remain internal.
   or a joined participant emits the same live `session_settings_changed` event
   to the owner and session subscribers, including all joined participants. Its
   `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
+  A `slash_run` of `/model <name>` that changes the model emits the same event.
   When enforcement is on, the owner must omit `approval_mode` to change only
   the model. Supplying `approval_mode` returns
   `-32602`; the home policy remains in force.

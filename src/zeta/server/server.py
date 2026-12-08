@@ -1212,13 +1212,12 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
+        hello = self._negotiate_hello(params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
-        if params.get("role", "controller") == "controller":
+        if hello.role == "controller":
             start = time.monotonic()
             await self.connections.wait_for_lost_controller(deadline)
             deadline = max(0.0, deadline - (time.monotonic() - start))
-
-        hello = self._negotiate_hello(params)
         self.protocol_version = hello.protocol_version
         self._client_version = hello.client_version
         self.features = frozenset(hello.features)
@@ -1226,7 +1225,7 @@ class _Client:
         acquisition = None
         try:
             admission = self._admit_controller_hello(hello)
-            multi = admission is not None and admission.mode == "multi" and self.max_role != "observer"
+            multi = admission is not None and admission.mode == "multi"
             # Multi must refuse a conflicting hello before claiming its output queue.
             role = "controller" if multi else self._claim_hello_role(hello)
             result = self._hello_result(hello, role)
@@ -1281,7 +1280,6 @@ class _Client:
             hello.role,
             self.protocol_version,
             self.features,
-            max_role=self.max_role,
             multi_mode=self.server.controllers.controller_mode == "multi",
         )
 
@@ -1392,11 +1390,16 @@ class _Client:
         if self.server._borrowed:
             offered.discard("session_park")
         accepted = negotiated_features(offered)
+        role = params.get("role", "controller")
+        if role == "controller" and self.max_role == "observer":
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
+            )
         return _HelloNegotiation(
             protocol_version,
             client_version,
             tuple(accepted),
-            params.get("role", "controller"),
+            role,
             extended,
             requested is not None,
         )
@@ -1407,8 +1410,6 @@ class _Client:
         requests = MethodDescriptor.advertised(
             hello.protocol_version, self.features, role
         )
-        if hello.extended:
-            self.server.turn_contexts.add_request(requests, self.features)
         capabilities: dict[str, object] = {
             "requests": requests,
             "notifications": ["event"],
