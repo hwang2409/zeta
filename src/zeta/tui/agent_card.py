@@ -959,6 +959,9 @@ class AgentNavigation:
         self._composer_buffer = composer_buffer
         self.transcript_control._composer_buffer = composer_buffer
         self._invalidate = invalidate
+        if self.child_view_active:
+            # A rebuilt layout resumes the child view with the focus an entry gives it.
+            layout.focus(self.transcript_window)
         self._schedule_refresh(_AGENT_REFRESH_INTERVAL_SECONDS)
 
     def unbind_layout(self) -> None:
@@ -983,7 +986,9 @@ class AgentNavigation:
             if child is main_transcript:
                 self._main_transcript_parent = parent
                 self._main_transcript_index = index
-                return
+                break
+        # A new layout shows the view navigation is on, not always main.
+        self._switch_transcript()
 
     @property
     def viewed_transcript(self) -> Any:
