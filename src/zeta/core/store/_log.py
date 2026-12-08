@@ -19,6 +19,7 @@ import time
 import warnings
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -655,8 +656,19 @@ class ConversationLogMixin:
         self._persisted_appends.clear()
         return receipts
 
-    def _log_metadata_matches(self: ConversationStore) -> bool:
-        """Return whether the durable log still matches the resident indexes."""
+    def _log_sync_point(self: ConversationStore) -> tuple[object, ...]:
+        """Return the log metadata the resident indexes were synchronized to."""
+        return (
+            getattr(self, "_log_identity", None),
+            getattr(self, "_log_offset", None),
+            getattr(self, "_log_mtime_ns", None),
+        )
+
+    def _log_metadata_matches(
+        self: ConversationStore, sync_point: tuple[object, ...] | None = None
+    ) -> bool:
+        """Return whether the durable log still matches ``sync_point``
+        (default: the resident indexes)."""
         try:
             fd = open_session_file(self.directory_fd, "conversation.jsonl", os.O_RDONLY)
         except FileNotFoundError:
@@ -665,13 +677,32 @@ class ConversationLogMixin:
             stat = os.fstat(fd)
         finally:
             os.close(fd)
-
-        known_identity = getattr(self, "_log_identity", None)
-        return (
-            known_identity == (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
-            and getattr(self, "_log_offset", None) == stat.st_size
-            and getattr(self, "_log_mtime_ns", None) == stat.st_mtime_ns
+        return (sync_point or self._log_sync_point()) == (
+            (stat.st_dev, stat.st_ino, stat.st_ctime_ns),
+            stat.st_size,
+            stat.st_mtime_ns,
         )
+
+    def _resync_after_failed_append(
+        self: ConversationStore, sync_point: tuple[object, ...]
+    ) -> None:
+        """Reload the log after a failed append-lock scope changed it.
+
+        A write can fail after none, some, or all of its bytes landed, and a
+        failure after the write leaves the rows uninstalled while the offset
+        moved. A full reload reads what a reopen would (a torn tail is
+        repaired, not counted), so the next seq never reuses one on disk.
+        The caller's error propagates; this only repairs memory.
+        """
+        if self._read_only:
+            return
+        with suppress(OSError):  # an unknown check counts as changed
+            if self._log_metadata_matches(sync_point):
+                return
+        # A forgotten identity makes this and, if it fails, the next load reparse the log.
+        self._log_identity = None
+        with suppress(Exception):  # the caller's error wins; the next lock reparses
+            self._load()
 
     def _sync_log_without_waiting(self: ConversationStore) -> None:
         """Synchronize changed log metadata unless another writer owns it."""
