@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -81,30 +81,6 @@ async def _publish_background_start(
         data={"child_session_path": child_path, "depth": depth},
     ))
 
-
-def _nested_canceled_result(marker: dict[str, object]) -> ToolResult:
-    structured_content: dict[str, object] = {
-        "turns_used": marker.get("turns_used", 0),
-        "child_session_path": marker["child_session_path"],
-    }
-    if type(marker.get("agent_type")) is str:
-        structured_content["agent_type"] = marker["agent_type"]
-    child_instance_id = marker.get("child_instance_id")
-    if type(child_instance_id) is str:
-        structured_content["child_instance_id"] = child_instance_id
-    result = build_agent_receipt(
-        "canceled",
-        "tool execution canceled",
-        agent_stats(
-            None,
-            status="canceled",
-            turns_used=marker.get("turns_used", 0)
-            if type(marker.get("turns_used", 0)) is int
-            else 0,
-        ),
-        structured_content=structured_content,
-    )
-    return receipt_tool_result(ToolCall.from_dict(marker["tool_call"]).id, result)
 
 async def _complete_despite_cancellation(task: asyncio.Task[Any]) -> bool:
     cancelled = False
@@ -228,149 +204,170 @@ def _recoverable_marker(
     return not (lifecycle and lifecycle.get("finished_at")) and owner.recovered_report() is None
 
 
-def _recover_nested_children(
-    store: ConversationStore,
-    history_store: ConversationStore,
-    notification_store: ConversationStore,
-    recovery_stores: dict[Path, ConversationStore],
-    home_epoch: int,
-) -> None:
-    """Cancel descendants left behind when an ancestor session exits.
+def _canceled_child_result(marker: dict[str, Any], child_instance_id: str) -> ToolResult:
+    structured_content: dict[str, object] = {
+        "turns_used": marker.get("turns_used", 0),
+        "child_session_path": marker["child_session_path"],
+        "child_instance_id": child_instance_id,
+    }
+    if type(marker.get("agent_type")) is str:
+        structured_content["agent_type"] = marker["agent_type"]
+    result = build_agent_receipt(
+        "canceled",
+        "tool execution canceled",
+        agent_stats(
+            None,
+            status="canceled",
+            turns_used=marker.get("turns_used", 0)
+            if type(marker.get("turns_used", 0)) is int
+            else 0,
+        ),
+        structured_content=structured_content,
+    )
+    return receipt_tool_result(ToolCall.from_dict(marker["tool_call"]).id, result)
 
-    ``history_store`` is the root session store. Serve writes every delegated
-    ``approval_history`` row (at any depth) to that one store, so the delegated
-    end for a grandchild is repaired there, not against the intermediate parent.
+
+def _decide_recovered_child(
+    loop: AgentLoopForRecovery,
+    parent: ConversationStore,
+    marker_key: str,
+    marker: dict[str, Any],
+    stores: dict[Path, ConversationStore],
+    home_epoch: int,
+    surviving: set[str],
+) -> None:
+    """Decide one child of ``parent`` after a restart, post-order.
+
+    Every node of the leased tree is decided by this one rule. Its own children
+    are decided first. A recoverable child keeps its marker and resumes later
+    under its parent. Any other child is settled (approvals closed, delegated
+    end written on the root history, lifecycle finalized, completion recorded),
+    and its surviving descendants first move up to ``parent``, as live
+    ``adopt_agent_children`` does when a child ends; so a recoverable node
+    under a settled one is re-homed to the nearest surviving ancestor.
     """
 
     from ..runtime.approval_recovery import repair_delegated_child
+    from .adoption import adopt_agent_children
 
-    child_markers = store.agent_children()
-    if not child_markers:
-        return
-    for marker_key, marker in child_markers.items():
-        tool_call = ToolCall.from_dict(marker["tool_call"])
-        child_path = Path(marker["child_session_path"])
-        child_store = recovery_stores.get(child_path)
-        child_instance_id = marker.get(
-            "child_instance_id", f"{store.session_id}:{child_path.name}"
-        )
-        if _recoverable_marker(marker, child_store, store):
-            continue
-        with nullcontext():
-            if child_store is not None:
-                _recover_nested_children(
-                    child_store,
-                    history_store,
-                    notification_store,
-                    recovery_stores,
-                    home_epoch,
-                )
-                # Post-order: the child's own approvals are closed and any
-                # missing delegated end is written on the root session history
-                # before this marker is cleaned up.
-                repair_delegated_child(
-                    history_store, child_store, child_instance_id, home_epoch
-                )
-            existing_result = store.tool_result(tool_call.id)
-            run_owner = (
-                ChildRunTransitionOwner(child_store, tool_call.id)
-                if child_store is not None else None
+    child_path = Path(marker["child_session_path"])
+    child_store = stores.get(child_path)
+    child_instance_id = marker.get(
+        "child_instance_id", f"{parent.session_id}:{child_path.name}"
+    )
+    if child_store is not None:
+        for nested_key, nested in child_store.agent_children().items():
+            _decide_recovered_child(
+                loop, child_store, nested_key, nested, stores, home_epoch, surviving
             )
-            if marker.get("background"):
-                terminal = child_store.agent_lifecycle() if child_store else None
-                accepted_report = (
-                    run_owner.recovered_report()
-                    if run_owner is not None
-                    else None
+    if _recoverable_marker(marker, child_store, parent):
+        surviving.add(child_instance_id)
+        return
+    if child_store is not None:
+        adopt_agent_children(child_store, parent)
+        # Serve writes every delegated approval_history row (at any depth) to
+        # the root session store, so the delegated end is repaired there.
+        repair_delegated_child(loop.store, child_store, child_instance_id, home_epoch)
+    _settle_recovered_child(loop, parent, marker, child_store, child_instance_id)
+    parent.finish_agent_child(marker_key)
+
+
+def _settle_recovered_child(
+    loop: AgentLoopForRecovery,
+    parent: ConversationStore,
+    marker: dict[str, Any],
+    child_store: ConversationStore | None,
+    child_instance_id: str,
+) -> None:
+    notification_store = loop._background_owner.notification_store
+    tool_call = ToolCall.from_dict(marker["tool_call"])
+    child_path = Path(marker["child_session_path"])
+    run_owner = (
+        ChildRunTransitionOwner(child_store, tool_call.id)
+        if child_store is not None else None
+    )
+    if marker.get("background"):
+        terminal = child_store.agent_lifecycle() if child_store else None
+        accepted_report = (
+            run_owner.recovered_report() if run_owner is not None else None
+        )
+        reason = (
+            "finished"
+            if accepted_report is not None
+            or terminal
+            and terminal.get("state") == "completed"
+            else "canceled"
+        )
+        parent.close_child_questions(child_instance_id, reason=reason)
+        if notification_store is not parent:
+            notification_store.close_child_questions(child_instance_id, reason=reason)
+        notification = _recover_completion_notification(
+            parent, notification_store, child_instance_id, child_lifecycle=terminal,
+        )
+        if notification is not None:
+            if run_owner is not None:
+                run_owner.repair_terminal(
+                    notification.data["status"], str(notification.data["text"]),
                 )
-                reason = (
-                    "finished"
-                    if accepted_report is not None
-                    or terminal
-                    and terminal.get("state") == "completed"
-                    else "canceled"
-                )
-                store.close_child_questions(child_instance_id, reason=reason)
-                if notification_store is not store:
-                    notification_store.close_child_questions(
-                        child_instance_id, reason=reason
-                    )
-                existing = _recover_completion_notification(
-                    store,
-                    notification_store,
-                    child_instance_id,
-                    child_lifecycle=terminal,
-                )
-                if existing is None:
-                    lifecycle = (
-                        child_store.agent_lifecycle()
-                        if child_store is not None
-                        else None
-                    )
-                    terminal = _background_terminal(
-                        lifecycle=lifecycle,
-                        report=accepted_report,
-                        turns_used=marker.get("turns_used", 0),
-                        child_instance_id=child_instance_id,
-                        fallback_text=(
-                            "background child canceled when the parent session exited"
-                        ),
-                    )
-                    if run_owner is not None:
-                        run_owner.repair_terminal(terminal.status, terminal.text)
-                    data = ConversationStore._agent_notification_data(
-                        child_instance_id,
-                        child_session_path=str(child_path),
-                        description=marker["description"],
-                        status=terminal.status,
-                        text=terminal.text,
-                        stats=terminal.stats,
-                        report=terminal.report,
-                        terminal_error=(
-                            read_terminal_error((lifecycle or {}).get("terminal_error"))
-                            if terminal.status == "error" else None
-                        ),
-                    )
-                    if run_owner is not None:
-                        run_owner.run_id = child_instance_id
-                        data = run_owner.lifecycle_notice(data)
-                    _recover_completion_notification(
-                        store,
-                        notification_store,
-                        child_instance_id,
-                        data,
-                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
-                    )
-                elif run_owner is not None:
-                    run_owner.repair_terminal(
-                        existing.data["status"],
-                        str(existing.data["text"]),
-                    )
-            elif existing_result is not None:
-                if run_owner is not None:
-                    _settle_recovered_child_from_receipt(run_owner, existing_result)
-            else:
-                recovered = (
-                    lifecycle_tool_result(tool_call, child_store, child_path)
-                    if child_store is not None
-                    else None
-                )
-                result = recovered or _nested_canceled_result(marker)
-                if run_owner is not None:
-                    _settle_recovered_child_from_receipt(run_owner, result)
-                receipt = store.append_message(
-                    Message(
-                        MessageRole.TOOL_RESULT,
-                        [
-                            TextContent(
-                                result.content if recovered else "tool execution canceled"
-                            )
-                        ],
-                        tool_result=result,
-                    )
-                )
-                _publish_recovered_end(child_store, receipt)
-            store.finish_agent_child(marker_key)
+            return
+        lifecycle = child_store.agent_lifecycle() if child_store is not None else None
+        terminal = _background_terminal(
+            lifecycle=lifecycle,
+            report=accepted_report,
+            turns_used=marker.get("turns_used", 0),
+            child_instance_id=child_instance_id,
+            fallback_text="background child canceled when the parent session exited",
+        )
+        if run_owner is not None:
+            run_owner.repair_terminal(terminal.status, terminal.text)
+        data = ConversationStore._agent_notification_data(
+            child_instance_id,
+            child_session_path=marker["child_session_path"],
+            description=marker["description"],
+            status=terminal.status,
+            text=terminal.text,
+            stats=terminal.stats,
+            killed_task_ids=terminal.killed_task_ids,
+            killed_task_count=terminal.killed_task_count,
+            killed_task_ids_truncated=terminal.killed_task_ids_truncated,
+            report=terminal.report,
+            terminal_error=(
+                read_terminal_error((lifecycle or {}).get("terminal_error"))
+                if terminal.status == "error" else None
+            ),
+        )
+        if run_owner is not None:
+            run_owner.run_id = child_instance_id
+            data = run_owner.lifecycle_notice(data)
+        _recover_completion_notification(
+            parent,
+            notification_store,
+            child_instance_id,
+            data,
+            child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
+        )
+        return
+    existing_result = parent.tool_result(tool_call.id)
+    if existing_result is not None:
+        if run_owner is not None:
+            _settle_recovered_child_from_receipt(run_owner, existing_result)
+        return
+    recovered = (
+        lifecycle_tool_result(tool_call, child_store, child_path)
+        if child_store is not None
+        else None
+    )
+    result = recovered or _canceled_child_result(marker, child_instance_id)
+    if run_owner is not None:
+        _settle_recovered_child_from_receipt(run_owner, result)
+    receipt = parent.append_message(
+        Message(
+            MessageRole.TOOL_RESULT,
+            [TextContent(result.content if recovered else "tool execution canceled")],
+            tool_result=result,
+        )
+    )
+    _publish_recovered_end(child_store, receipt)
 
 def _recover_completion_notification(
     owner_store: ConversationStore,
@@ -410,157 +407,25 @@ def _recover_agent_children(
     if not child_markers:
         recover_orphaned_questions(loop.store)
         return
-    notification_store = loop._background_owner.notification_store
-    busy_child_subtrees: set[str] = set()
+    surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
         if should_stop is not None and should_stop():
             return
-        tool_call = ToolCall.from_dict(marker["tool_call"])
         child_path = Path(marker["child_session_path"])
-        child_instance_id = marker.get(
-            "child_instance_id", f"{loop.store.session_id}:{child_path.name}"
-        )
         recovery_stores: dict[Path, ConversationStore] = {}
         with ExitStack() as recovery_leases:
             if not acquire_recovery_subtree(
                 loop.store, child_path, recovery_leases, recovery_stores
             ):
-                busy_child_subtrees.add(child_instance_id)
+                # A busy or unreadable subtree is left as it is.
+                surviving.add(marker.get(
+                    "child_instance_id", f"{loop.store.session_id}:{child_path.name}"
+                ))
                 continue
-            child_store = recovery_stores.get(child_path)
-            if _recoverable_marker(marker, child_store, loop.store):
-                busy_child_subtrees.add(child_instance_id)
-                continue
-            if child_store is not None:
-                _recover_nested_children(
-                    child_store,
-                    loop.store,
-                    notification_store,
-                    recovery_stores,
-                    home_epoch,
-                )
-                # Close this child's own approvals and write any missing
-                # delegated end on the root store before marker cleanup.
-                from ..runtime.approval_recovery import repair_delegated_child
-
-                repair_delegated_child(
-                    loop.store, child_store, child_instance_id, home_epoch
-                )
-            run_owner = (
-                ChildRunTransitionOwner(child_store, tool_call.id)
-                if child_store is not None else None
+            _decide_recovered_child(
+                loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving
             )
-            if marker.get("background"):
-                terminal = child_store.agent_lifecycle() if child_store else None
-                accepted_report = (
-                    run_owner.recovered_report()
-                    if run_owner is not None
-                    else None
-                )
-                reason = (
-                    "finished"
-                    if accepted_report is not None
-                    or terminal
-                    and terminal.get("state") == "completed"
-                    else "canceled"
-                )
-                loop.store.close_child_questions(child_instance_id, reason=reason)
-                if notification_store is not loop.store:
-                    notification_store.close_child_questions(
-                        child_instance_id, reason=reason
-                    )
-                notification = _recover_completion_notification(
-                    loop.store,
-                    notification_store,
-                    child_instance_id,
-                    child_lifecycle=terminal,
-                )
-                if notification is None:
-                    lifecycle = (
-                        child_store.agent_lifecycle()
-                        if child_store is not None
-                        else None
-                    )
-                    terminal = _background_terminal(
-                        lifecycle=lifecycle,
-                        report=accepted_report,
-                        turns_used=marker.get("turns_used", 0),
-                        child_instance_id=child_instance_id,
-                        fallback_text=(
-                            "background child canceled when the parent session exited"
-                        ),
-                    )
-                    if run_owner is not None:
-                        run_owner.repair_terminal(terminal.status, terminal.text)
-                    data = ConversationStore._agent_notification_data(
-                        child_instance_id,
-                        child_session_path=marker["child_session_path"],
-                        description=marker["description"],
-                        status=terminal.status,
-                        text=terminal.text,
-                        stats=terminal.stats,
-                        killed_task_ids=terminal.killed_task_ids,
-                        killed_task_count=terminal.killed_task_count,
-                        killed_task_ids_truncated=terminal.killed_task_ids_truncated,
-                        report=terminal.report,
-                        terminal_error=(
-                            read_terminal_error((lifecycle or {}).get("terminal_error"))
-                            if terminal.status == "error" else None
-                        ),
-                    )
-                    if run_owner is not None:
-                        run_owner.run_id = child_instance_id
-                        data = run_owner.lifecycle_notice(data)
-                    _recover_completion_notification(
-                        loop.store,
-                        notification_store,
-                        child_instance_id,
-                        data,
-                        child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
-                    )
-                elif run_owner is not None:
-                    run_owner.repair_terminal(
-                        notification.data["status"],
-                        str(notification.data["text"]),
-                    )
-                loop.store.finish_agent_child(marker_key)
-                continue
-            existing_result = loop._existing_tool_result(tool_call.id)
-            if existing_result is not None:
-                if run_owner is not None:
-                    _settle_recovered_child_from_receipt(run_owner, existing_result)
-                loop.store.finish_agent_child(marker_key)
-                continue
-            recovered = (
-                lifecycle_tool_result(tool_call, child_store, child_path)
-                if child_store is not None
-                else None
-            )
-            result = recovered or loop._canceled_agent_result(
-                tool_call.id,
-                child_session_path=marker["child_session_path"],
-                turns_used=marker.get("turns_used", 0),
-                agent_type=marker.get("agent_type"),
-                child_instance_id=child_instance_id,
-            )
-            if run_owner is not None:
-                _settle_recovered_child_from_receipt(run_owner, result)
-            receipt = loop.store.append_message(
-                Message(
-                    MessageRole.TOOL_RESULT,
-                    [
-                        TextContent(
-                            result.content if recovered else "tool execution canceled"
-                        )
-                    ],
-                    tool_result=result,
-                )
-            )
-            _publish_recovered_end(child_store, receipt)
-            loop.store.finish_agent_child(marker_key)
-    recover_orphaned_questions(
-        loop.store, excluded_child_subtrees=busy_child_subtrees
-    )
+    recover_orphaned_questions(loop.store, excluded_child_subtrees=surviving)
 
 BuildResult = Callable[..., dict[str, object]]
 
