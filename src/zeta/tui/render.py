@@ -965,7 +965,7 @@ def format_status(
         value = f"{context_tokens / 1000:.1f}".removesuffix(".0") + "K"
     else:
         value = str(context_tokens)
-    context_text = f"{value} ({percent}%)" if context_tokens else ""
+    context_text = f"{value} ({percent}%)"
     attention = []
     if decisions_staged > 0:
         attention.append(f"{decisions_count - decisions_staged} open, {decisions_staged} staged")
@@ -997,21 +997,17 @@ def format_status(
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
-        state_text = "" if state == "idle" else state
-    state_segment = "  ".join(part for part in (state_text, context_text) if part)
+        state_text = state
+    state_segment = f"{state_text}  {context_text}"
     if parent_state is not None:
-        state_segment = "  ".join(
-            part
-            for part in (state_text, parent_state != "idle" and f"parent: {parent_state}")
-            if part
-        )
+        state_segment = state_text
+        if parent_state != "idle":
+            state_segment += f"  parent: {parent_state}"
     model_segment: str | None = None
-    # ask is the default mode; any other mode stays visible as a warning.
-    approval_segment = approval_mode if approval_mode != "ask" else None
+    approval_segment = approval_mode
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
-        # claude model names are unambiguous; other providers keep their prefix.
-        model_segment = model if provider in {"", "claude"} else f"{provider}/{model}"
+        model_segment = f"{provider}/{model}" if provider else model
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -1041,8 +1037,7 @@ def format_status(
             segments.append(approval_segment)
         if include_cwd and cwd_segment:
             segments.append(cwd_segment)
-        if state_segment:
-            segments.append(state_segment)
+        segments.append(state_segment)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:
@@ -1059,7 +1054,7 @@ def format_status(
     if transcript_search is not None:
         current, total = transcript_match or (0, 0)
         left = f'find "{transcript_search}" {current}/{total}  {left}'
-    right_segments: list[str] = []
+    right_segments = ["/status"]
     if background_count > 0:
         right_segments.append("/tasks")
     if transcript_search is not None:
@@ -1069,7 +1064,7 @@ def format_status(
     if session_id:
         right_segments.append(session_id)
     if width is None:
-        value = "  ".join(part for part in (left, " · ".join(right_segments)) if part)
+        value = f"{left}  {' · '.join(right_segments)}"
     else:
         value = left
         if transcript_search is not None:
@@ -1193,13 +1188,6 @@ def format_status(
         if marker_start >= 0:
             rendered.stylize(
                 theme.WARNING, marker_start, marker_start + len(marker)
-            )
-    if approval_segment and model_segment:
-        marker = f"{model_segment}  {approval_segment}"
-        marker_start = value.find(marker)
-        if marker_start >= 0:
-            rendered.stylize(
-                theme.WARNING, marker_start + len(model_segment) + 2, marker_start + len(marker)
             )
     if plan_state and value.startswith(plan_state):
         rendered.stylize(theme.PLAN_STATE, 0, len(plan_state))

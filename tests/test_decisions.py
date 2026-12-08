@@ -459,7 +459,7 @@ async def test_decisions_refresh_table_renders_current_counts(
             await await_or_fail(asyncio.to_thread(entered.wait), what="started decision scan")
             await _stop_decisions(app)
             release.set()
-            expected = (0, 0, None)
+            expected = (0, 0, "idle")
         elif case == "duplicate_refresh":
             app.request_decisions_refresh()
             task = app._decisions_scan_task
@@ -520,8 +520,7 @@ async def test_decisions_refresh_table_renders_current_counts(
             assert scan_threads and all(thread is not loop_thread for thread in scan_threads)
             assert staged_threads and all(thread is not loop_thread for thread in staged_threads)
         assert (app.decisions_count, app.decisions_staged_count) == expected[:2]
-        rendered = _rendered_decisions_status(app)
-        assert (expected[2] in rendered) if expected[2] else ("●" not in rendered)
+        assert expected[2] in _rendered_decisions_status(app)
     finally:
         release.set()
         await _stop_decisions(app)
