@@ -1442,6 +1442,8 @@ class AgentLoop(
                 # an unpaired tool call whether cancellation precedes or follows dispatch.
                 for call in calls:
                     await self.tool_registry.abort_approval(call)
+                # dispatch finalizes first so a tool that already finished keeps its result
+                await dispatch.aclose()
                 self._finalize_tool_results(calls, [None] * len(calls))
                 raise
             finally:

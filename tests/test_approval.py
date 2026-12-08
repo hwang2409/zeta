@@ -2044,49 +2044,66 @@ async def test_approved_tool_rejects_a_different_definition_kind(
 
 
 @pytest.mark.asyncio
-async def test_close_after_tool_finished_keeps_its_result(
-    approval_root: Path,
+@pytest.mark.parametrize("stop", ["close the turn", "cancel the turn task"])
+async def test_stopping_a_turn_after_its_tool_finished_keeps_the_result(
+    tmp_path: Path, stop: str
 ) -> None:
-    store = ConversationStore(approval_root, session_id="close-after-finish")
+    store = ConversationStore(tmp_path)
     registry = ToolRegistry(
-        approval_root,
+        tmp_path,
         approval_policy=ApprovalPolicy(always_allow={"echo"}, store=store),
         approval_store=store,
         register_builtin=False,
         skill_catalog=SkillCatalog.empty(),
     )
-    finished = False
 
     def echo(arguments, abort_signal, stream_publisher) -> str:
-        nonlocal finished
         del arguments, abort_signal
-        stream_publisher.publish("first\n", "stdout")
-        stream_publisher.publish("second\n", "stdout")
-        finished = True
+        stream_publisher.publish("progress\n", "stdout")
         return "ran"
 
     registry.register("echo", echo)
+    call = ToolCall("stop-after-finish-call", "echo", {})
     loop = AgentLoop(
-        FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
+        FakeBackend([ScriptedTurn(tool_calls=[call])]),
+        store,
+        registry=registry,
+        skill_catalog=SkillCatalog.empty(),
     )
+    tool_done = asyncio.Event()
+    stop_on_tool_done: list[asyncio.Task[Any]] = []
+    create_task = loop._create_task
+
+    # test-contract: seam no public hook between tool completion and dispatch resuming
+    def observe_tool_task(coroutine):
+        task = create_task(coroutine)
+        if coroutine.__name__ == "run_single":
+            def on_done(_: asyncio.Task[Any]) -> None:
+                tool_done.set()
+                for consumer in stop_on_tool_done:
+                    consumer.cancel()
+            task.add_done_callback(on_done)
+        return task
+
+    loop._create_task = observe_tool_task  # type: ignore[method-assign]
     try:
-        call = ToolCall("close-after-finish-call", "echo", {})
-        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        turn = loop.run_turn("start", origin=MessageOrigin.USER)
+        if stop == "close the turn":
+            try:
+                async for event in turn:
+                    if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                        # the tool finishes while this update is held
+                        await await_or_fail(tool_done.wait(), what="tool finished")
+                        break
+            finally:
+                await asyncio.wait_for(turn.aclose(), 10)
+        else:
+            consumer = asyncio.create_task(collect(turn))
+            stop_on_tool_done.append(consumer)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, 10)
 
-        event_stream = dispatch_tool_calls(loop, [call], _validated_tool_result)
-        seen: list[StreamEventType] = []
-        try:
-            async for event in event_stream:
-                seen.append(event.type)
-                if finished:
-                    # the tool task settles while this update is held
-                    for _ in range(20):
-                        await asyncio.sleep(0)
-                    break
-        finally:
-            await asyncio.wait_for(event_stream.aclose(), 10)
-
-        assert StreamEventType.TOOL_EXECUTION_END not in seen
+        assert tool_done.is_set()
         result = loop._existing_tool_result(call.id)
         assert result is not None
         assert (result.content, result.is_error) == ("ran", False)
