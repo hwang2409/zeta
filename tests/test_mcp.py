@@ -5055,7 +5055,10 @@ async def test_reconnect_republishes_deferred_child_activation(
         assert activated == ["srv__tool_7"]
         assert rejected == []
         assert "srv__tool_7" in child.registered_names
-        assert mount.activate_tools(registry, ["srv__tool_3"]) == (["srv__tool_3"], [])
+        assert mount.discovery(registry).activate_tools(["srv__tool_3"]) == (
+            ["srv__tool_3"],
+            [],
+        )
 
         actor = mount._actors["srv"]
         generation_before = actor.generation
