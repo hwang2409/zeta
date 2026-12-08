@@ -950,7 +950,7 @@ def format_status(
     window = model_window or 200_000
     percent = round((context_tokens / window) * 100) if window else 0
     if context_tokens >= 1000:
-        value = f"{context_tokens / 1000:.1f}K".removesuffix(".0K")
+        value = f"{context_tokens / 1000:.1f}".removesuffix(".0") + "K"
     else:
         value = str(context_tokens)
     context_text = f"{value} ({percent}%)"
