@@ -778,6 +778,8 @@ def test_headless_hard_denies_argument_scoped_ask_rules(
     policy = captured_policies[0]
     assert policy.always_ask == frozenset()
     assert policy.default is ApprovalDecision.DENY
+    assert policy.decide(_capability("bash", {"command": "git push origin main"})) is ApprovalDecision.DENY
+    assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.DENY
 
 
 def test_headless_yolo_denies_ask_rule_tools(
@@ -824,8 +826,6 @@ def test_headless_yolo_denies_ask_rule_tools(
     assert policy.decide(_capability("bash", {"command": "git push"})) is ApprovalDecision.DENY
     assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.ALLOW
     assert policy.always_ask == frozenset()
-    assert policy.decide(_capability("bash", {"command": "git push origin main"})) is ApprovalDecision.DENY
-    assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.DENY
 
 
 def test_headless_reports_dropped_scoped_rules_on_stderr(
