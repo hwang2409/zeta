@@ -659,7 +659,7 @@ async def _run_root_paint_case(
                     if hidden:
                         await _enter_child(app, pipe, child_id="1")
                     if producer == "stale-page":
-                        await _exercise_stale_page(app, pipe)
+                        await _exercise_stale_page(app, pipe, monkeypatch)
                         return []
                     if producer == "shutdown":
                         app.request_exit()
@@ -938,7 +938,7 @@ async def _rebuild_during_child_view(app, pipe, monkeypatch) -> None:
         theme.set_active_palette(previous)
 
 
-async def _exercise_stale_page(app, pipe) -> None:
+async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
     pager = app._agent_navigation.transcript_control.history_pager
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -966,15 +966,21 @@ async def _exercise_stale_page(app, pipe) -> None:
             return page
 
     pager.source = HeldSource(pager.source)
-    # A reload's first read: the resident page holds the whole child, so no edge is open.
-    pager.reset()
-    task = asyncio.create_task(pager.load())
-    try:
-        await await_or_fail(started.wait(), what="stale recovery read in flight")
-        await _return_to_root(app, pipe)
-    finally:
-        release.set()
-        await await_or_fail(task, what="stale read completion")
+    navigation = app._agent_navigation
+    with monkeypatch.context() as held_clock:
+        # Hold the child refresh timer, so no refresh publishes over the stale recovery.
+        held_at = navigation._last_refresh_at
+        # test-contract: seam the 1 s refresh clock is the only way to keep a timer refresh out of the recovery window
+        held_clock.setattr("zeta.tui.agent_card._monotonic", lambda: held_at)
+        # A reload's first read: the resident page holds the whole child, so no edge is open.
+        pager.reset()
+        task = asyncio.create_task(pager.load())
+        try:
+            await await_or_fail(started.wait(), what="stale recovery read in flight")
+            await _return_to_root(app, pipe)
+        finally:
+            release.set()
+            await await_or_fail(task, what="stale read completion")
     assert not pager.descriptors, "old child recovery repopulated the inactive child pager"
 
 
