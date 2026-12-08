@@ -5,10 +5,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.retention_owner import _age_tree, _create_closed, _run_sweep
 from tests.support.serve_close import close_serve
 from tests.support.storage_homes import initialize_storage_home
 from tests.test_server import _connect, _request
 from tests.test_session_retention_surfaces import _hello
+from zeta.core.session import SessionManager
 from zeta.server import ZetaServer
 from zeta.session_retention import (
     RetentionPlanner,
@@ -116,3 +118,52 @@ async def test_slash_arm_with_days_zero_disarms(tmp_path: Path) -> None:
     assert result["text"] in {"retention disabled", "retention already disabled"}
     assert not (home / "retention-arm.json").exists()
     assert '"mode":"armed"' not in (home / "retention-history.jsonl").read_text().splitlines()[-1]
+
+
+def _armed_old_home(home: Path, count: int, armed_days: int) -> list[str]:
+    initialize_storage_home(home)
+    (home / "storage-format.json").write_text('{"writer_epoch":11}\n')
+    manager = SessionManager(home)
+    roots = [_create_closed(manager, [], name=f"old-{i}") for i in range(count)]
+    for root in roots:
+        _age_tree(home / "sessions" / root, days=100)
+    with open_writer(home) as lease:
+        with RetentionPlanner(home, lease) as planner:
+            _run_sweep(planner, days=armed_days)
+        assert retention_authority(home, lease, days=lambda: armed_days).applied
+    return roots
+
+
+def _remaining(home: Path) -> set[str]:
+    return {path.name for path in (home / "sessions").iterdir()}
+
+
+def test_days_change_disarms_instead_of_deleting_under_the_old_arm(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    roots = _armed_old_home(home, 2, armed_days=365)  # the armed preview lists nothing
+    with open_writer(home) as lease, RetentionPlanner(home, lease) as planner:
+        for _ in range(20):
+            planner.run_pass(days=30)
+    assert _remaining(home) >= set(roots), "deleted under an arm made for different days"
+    assert not (home / "retention-arm.json").exists()
+    assert '"mode":"disarmed"' in (home / "retention-history.jsonl").read_text()
+
+
+def test_days_change_mid_removal_finishes_only_the_reserved_root(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    roots = _armed_old_home(home, 3, armed_days=30)
+    transactions = home / "session-trash" / "transactions"
+    with open_writer(home) as lease:
+        with RetentionPlanner(home, lease) as planner:
+            for _ in range(200):
+                planner.run_pass(days=30)
+                if list(transactions.glob("*/tree")):
+                    break
+        reserved = set(roots) - _remaining(home)
+        assert len(reserved) == 1
+        # a restart with new days while the tree is still being removed
+        with RetentionPlanner(home, lease) as planner:
+            for _ in range(200):
+                planner.run_pass(days=10)
+    assert _remaining(home) >= set(roots) - reserved, "deleted under an arm made for different days"
+    assert not (home / "retention-arm.json").exists()
