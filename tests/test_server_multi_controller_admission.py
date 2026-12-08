@@ -147,6 +147,32 @@ async def test_multi_controller_can_read_another_controllers_session(
         await _close_server(server, (owner, reader))
 
 
+@pytest.mark.asyncio
+async def test_session_mutations_by_id_see_another_controllers_resident_session(
+    tmp_path: Path,
+) -> None:
+    server = replay_server(tmp_path, "unix", _backend_factory)
+    await server.start()
+    owner = await connect_replay(server, "unix")
+    other = await connect_replay(server, "unix")
+    try:
+        for client in (owner, other):
+            assert "result" in await negotiate(client, replay=False, extra=("multi_controller",))
+        session_id = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        assert "result" in await other.request(2, "new_session", {})
+
+        deleted = await other.request(3, "delete_session", {"session_id": session_id})
+        assert deleted.get("error", {}).get("code") == -32005, deleted
+        assert deleted["error"]["data"]["code"] == "active_session"
+
+        renamed = await other.request(4, "rename_session", {"session_id": session_id, "name": "renamed"})
+        assert renamed["result"]["session"]["name"] == "renamed", renamed
+        resident = server.controllers.resident(session_id)
+        assert resident is not None and resident.runtime.metadata.name == "renamed"
+    finally:
+        await _close_server(server, (owner, other))
+
+
 @pytest.mark.parametrize("transport", ("unix", "websocket"))
 @pytest.mark.asyncio
 async def test_unattached_multi_close_releases_mode_for_legacy(
