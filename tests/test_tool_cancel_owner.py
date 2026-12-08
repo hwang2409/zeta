@@ -426,11 +426,13 @@ async def durable_inline(h: Harness) -> Outcome:
         Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
     )
     assert policy.approve(call.id)
-    task = asyncio.create_task(loop.resume_pending_tool(call.id))
+    batch = loop.prepare_resume_pending_tool(call)
+    assert batch is not None
+    task = asyncio.create_task(loop.resume_pending_tool(batch))
+    task.add_done_callback(batch.settle_if_stopped)
     h.tasks.append(task)
     await h.all_started()
     loop.abort()
-    loop.finalize_canceled(call)
     task.cancel()
     await h.release_all()
     await await_or_fail(asyncio.wait({task}), what="durable task end")

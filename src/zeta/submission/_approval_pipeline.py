@@ -86,18 +86,20 @@ class ApprovalPipelineMixin:
         self._host._print_system(f"approval · {verb} {request.key}")
         self._host._present_pending_approvals()
         self._host._invalidate_prompt()
-        if durable and self._host.loop.prepare_resume_pending_tool(
-            request.tool_call
-        ):
+        batch = (
+            self._host.loop.prepare_resume_pending_tool(request.tool_call)
+            if durable
+            else None
+        )
+        if batch is not None:
             task = asyncio.create_task(
                 self._host.loop.resume_pending_tool(
-                    request.request_id,
-                    prepared=True,
+                    batch,
                     event_sink=self._host._handle_tool_event,
                 )
             )
             self._durable_tasks[request.request_id] = task
-            self._durable_tool_calls[request.request_id] = request.tool_call
+            task.add_done_callback(batch.settle_if_stopped)
             task.add_done_callback(
                 lambda completed, request_id=request.request_id: self._send(
                     _DurableToolDone(request_id, completed)

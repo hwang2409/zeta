@@ -969,7 +969,8 @@ async def test_armed_days_change_previews_before_deletion(tmp_path: Path) -> Non
         assert failure is None
         assert any(item["mode"] == "preview" and item.complete and item["days"] == 60 for item in projections)
         assert (home / "sessions" / opened).exists()
-        assert (home / "retention-arm.json").exists()
+        # the arm covered 30 days only; deleting at 60 needs a new arm of the 60-day preview
+        assert not (home / "retention-arm.json").exists()
         await owner.stop()
     finally:
         await asyncio.to_thread(lease.close)

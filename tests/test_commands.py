@@ -944,6 +944,82 @@ async def test_custom_inline_shell_preserves_typed_authorship(tmp_path: Path) ->
     assert envelope.origin is MessageOrigin.SLASH_EXPANSION
 
 
+async def test_prompt_macro_arguments_are_data_and_never_inline_shell(
+    tmp_path: Path,
+) -> None:
+    _write_command(tmp_path / "commands", "review", "Please review: $ARGUMENTS")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    ran: list[tuple[str, ...]] = []
+
+    async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
+        ran.append(commands)
+        return tuple("OUT" for _ in commands)
+
+    typed = "/review check !`id`"
+    envelope = await registry.resolve_for_model(typed, runner)
+
+    assert ran == []
+    assert envelope is not None
+    assert envelope.text == "Please review: check !`id`"
+    assert not registry.needs_inline_shell_resolution(typed)
+
+
+@pytest.mark.parametrize(
+    ("span", "arguments", "printed"),
+    [
+        ("echo $1 f", "a;b", "a;b f"),
+        ('echo "$ARGUMENTS" f', "$(echo PWNED)", "$(echo PWNED) f"),
+        ("echo '$1' f", "$(echo${IFS}PWNED)", "$1 f"),
+        ('echo --grep="$1"', "a`echo${IFS}PWNED`", "--grep=a`echo${IFS}PWNED`"),
+        ('echo "$ARGUMENTS"', "hello world", "hello world"),
+    ],
+)
+async def test_file_span_expands_prompt_macro_arguments_as_shell_data(
+    tmp_path: Path, span: str, arguments: str, printed: str
+) -> None:
+    _write_command(tmp_path / "commands", "run", f"$1 !`{span}` end")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    ran: list[tuple[str, ...]] = []
+
+    def run_shell(command: str) -> str:
+        return subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
+        ran.append(commands)
+        return (await asyncio.to_thread(run_shell, *commands),)
+
+    envelope = await registry.resolve_for_model(f"/run {arguments}", runner)
+
+    assert envelope is not None
+    assert envelope.text == f"{arguments.split()[0]} {printed} end"
+    # The approved command shows the arguments it will receive.
+    assert len(ran) == 1 and shlex.quote(arguments) in ran[0][0]
+
+
+def test_prompt_macro_keeps_argument_lines_after_the_first(tmp_path: Path) -> None:
+    _write_command(tmp_path / "commands", "review", "Please review: $ARGUMENTS")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+
+    envelope = registry.input_for_model("/review a\nline two")
+
+    assert envelope.text == "Please review: a\nline two"
+    assert envelope.display_text == "/review a\nline two"
+
+
 async def test_tui_always_allow_remembers_only_the_current_action(
     tmp_path: Path,
 ) -> None:
