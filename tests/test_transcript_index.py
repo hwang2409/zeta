@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 import queue
+import random
 import selectors
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ import tarfile
 import threading
 import time
 import traceback
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -395,7 +397,54 @@ def test_deletion_and_reassignment(tmp_path: Path) -> None:
     assert new.search("moving canary")
 
 
-def test_v4_and_v5_processes_search_the_same_home(
+def test_reindexed_tail_unit_leaves_no_ghost_hit_after_deletion(tmp_path: Path) -> None:
+    report = {
+        "seq": 2,
+        "id": "r-2",
+        "parent_id": "r-1",
+        "lane": "main",
+        "type": "notification",
+        "data": {"kind": "agent_completion", "text": "ghostword report"},
+    }
+    rows = [_row(1, "user", "question"), report]
+    first = _source(tmp_path / "sessions", "first", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(first)
+    # The open turn's tail re-renders the child report unit on the next append.
+    _write_rows(first, [*rows, _row(3, "assistant", "answer", state="completed")])
+    index.append(first)
+    index.delete_session(first.session_id)
+    index.append(
+        _source(
+            tmp_path / "sessions",
+            "second",
+            [
+                _row(1, "user", "unrelated"),
+                _row(2, "assistant", "other text", state="completed"),
+                _row(3, "user", "more"),
+                _row(4, "assistant", "words", state="completed"),
+            ],
+        )
+    )
+    assert index.search("ghostword") == ()
+
+
+def test_index_under_project_path_with_uri_characters(tmp_path: Path) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "uri path canary"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "a#b?c%41d" / "project", PROJECT_A)
+    assert index.status().ready
+    index.append(source)
+    assert index.search("uri path canary")
+
+
+def test_v4_and_current_processes_search_the_same_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source(
@@ -443,50 +492,50 @@ print('v4-found', flush=True)
         wait_readable(process.stdout, what="v4 process index build")
         assert process.stdout.readline().strip() == "transcript-index.sqlite3"
 
-        v5 = TranscriptIndex(tmp_path / "project", PROJECT_A)
-        v5.append(source)
-        assert v5.search("mixed version canary")
+        current = TranscriptIndex(tmp_path / "project", PROJECT_A)
+        current.append(source)
+        assert current.search("mixed version canary")
 
         lock_held = threading.Event()
         release_append = threading.Event()
         append_errors: list[BaseException] = []
-        original_commit = v5._commit_prepared_locked
+        original_commit = current._commit_prepared_locked
 
         def hold_commit(prepared):
             lock_held.set()
-            assert release_append.wait(10), "test did not release v5 append"
+            assert release_append.wait(10), "test did not release current append"
             return original_commit(prepared)
 
         def append_with_held_lock() -> None:
             try:
-                v5.append(source)
+                current.append(source)
             except BaseException as exc:  # noqa: BLE001 - assert thread failure
                 append_errors.append(exc)
 
         # test-contract: seam hold append after it acquires the production lock
-        monkeypatch.setattr(v5, "_commit_prepared_locked", hold_commit)
+        monkeypatch.setattr(current, "_commit_prepared_locked", hold_commit)
         append_thread = threading.Thread(target=append_with_held_lock)
         append_thread.start()
         try:
-            assert lock_held.wait(10), "v5 append did not acquire its lock"
+            assert lock_held.wait(10), "current append did not acquire its lock"
             assert process.stdin is not None
             process.stdin.write("search\n")
             process.stdin.flush()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                assert selector.select(10), "v4 search blocked on the v5 append lock"
+                assert selector.select(10), "v4 search blocked on the current append lock"
             result = process.stdout.readline().strip()
         finally:
             release_append.set()
             append_thread.join(timeout=10)
-        assert not append_thread.is_alive(), "v5 append did not finish"
+        assert not append_thread.is_alive(), "current append did not finish"
         assert not append_errors
         returncode = process.wait(timeout=10)
         assert process.stderr is not None
         error = process.stderr.read()
         assert result == "v4-found", error
         assert returncode == 0, error
-        assert v5.path.name == "transcript-index-v5.sqlite3"
+        assert current.path.name == "transcript-index-v6.sqlite3"
     finally:
         if process.poll() is None:
             process.kill()
@@ -590,10 +639,29 @@ def test_relaxed_search_uses_distinctive_partial_terms(tmp_path: Path) -> None:
     assert hits[0].match == "partial"
 
 
+def test_punctuation_only_query_terms_do_not_block_all_term_match(
+    tmp_path: Path,
+) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "run git commit -- amend now"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    assert [hit.match for hit in index.search("git -- amend")] == ["all"]
+
+
 def test_missing_receipts_verify_bounded_prefix_then_read_only_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rows = [_row(1, "user", "prefix canary")]
+    rows = [
+        _row(1, "user", "prefix canary"),
+        _row(2, "assistant", "prefix answer", state="completed"),
+    ]
     source = _source(tmp_path / "sessions", "one", rows)
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
@@ -608,8 +676,9 @@ def test_missing_receipts_verify_bounded_prefix_then_read_only_tail(
     # test-contract: seam count bounded transcript reads through the index
     monkeypatch.setattr(index_module, "_read_transcript", observe)
     with source.conversation_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_row(3, "user", "tail question")) + "\n")
         handle.write(
-            json.dumps(_row(2, "assistant", "tail canary", state="completed"))
+            json.dumps(_row(4, "assistant", "tail canary", state="completed"))
             + "\n"
         )
     index.append(source)
@@ -718,38 +787,188 @@ def test_unverified_append_rereads_and_matches_rebuild(
         assert _result_ids(index, query) == _result_ids(rebuilt, query)
 
 
-def test_incomplete_turn_uses_only_bounded_active_tail(tmp_path: Path) -> None:
-    source = _source(
-        tmp_path / "sessions", "one", [_row(1, "user", "pending question")]
+def _tool_step(seq: int, text: str) -> list[dict]:
+    call = _row(seq, "assistant", text, state="completed")
+    call["data"]["message"]["content"].append(
+        {"type": "tool_use", "tool_call": {"id": f"c{seq}", "name": "bash", "arguments": {}}}
     )
+    result = _row(seq + 1, "tool_result", "")
+    result["data"]["message"]["content"] = []
+    result["data"]["message"]["tool_result"] = {
+        "tool_call_id": f"c{seq}",
+        "content": "ok",
+        "is_error": False,
+    }
+    return [call, result]
+
+
+def test_long_open_tool_turn_keeps_cursor_small_and_rereads_only_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filler = "padding " * 512
+    rows: list[dict] = []
+    for turn in range(40):
+        rows += [
+            _row(len(rows) + 1, "user", f"question {turn} {filler}"),
+            _row(len(rows) + 2, "assistant", f"answer {turn}", state="completed"),
+        ]
+    prefix_rows = len(rows)
+    rows.append(_row(len(rows) + 1, "user", "openturnq"))
+    for _ in range(300):
+        rows += _tool_step(len(rows) + 1, f"working {filler}")
+    source = _source(tmp_path / "sessions", "one", rows)
+    prefix_bytes = sum(len(json.dumps(row)) + 1 for row in rows[:prefix_rows])
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
+    reads: list[object] = []
+    original_read = index_module._read_transcript
 
-    with sqlite3.connect(index.path) as connection:
-        tail = json.loads(
-            connection.execute(
-                "SELECT active_tail_json FROM session_cursors WHERE session_id = ?",
+    def observe(path: Path, cursor, receipts=None, *, session_id):
+        result = original_read(path, cursor, receipts, session_id=session_id)
+        reads.append(result)
+        return result
+
+    # test-contract: seam count bounded transcript reads through the index
+    monkeypatch.setattr(index_module, "_read_transcript", observe)
+    for final in (False, True):
+        with source.conversation_path.open("a", encoding="utf-8") as handle:
+            extra = (
+                [_row(len(rows) + 1, "assistant", "openturna", state="completed")]
+                if final
+                else _tool_step(len(rows) + 1, "one more step")
+            )
+            rows += extra
+            handle.write("".join(json.dumps(row) + "\n" for row in extra))
+        index.append(source)
+        with sqlite3.connect(index.path) as connection:
+            cursor_row = connection.execute(
+                "SELECT * FROM session_cursors WHERE session_id = ?",
                 (source.session_id,),
-            ).fetchone()[0]
-        )
-    assert [row["seq"] for row in tail] == [1]
-    assert index.status().unit_count == 0
+            ).fetchone()
+        assert sum(len(str(value)) for value in cursor_row) < 512
+        read = reads[-1]
+        assert read.full is False
+        assert read.bytes_read <= source.conversation_path.stat().st_size - prefix_bytes
 
-    with source.conversation_path.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(_row(2, "assistant", "completed answer", state="completed"))
-            + "\n"
-        )
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    for query in ("openturnq", "openturna", "question 39"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+    assert _result_ids(index, "openturna")
+
+
+def test_refresh_while_tools_run_still_indexes_the_final_answer(
+    tmp_path: Path,
+) -> None:
+    tool_call = _row(2, "assistant", "let me check", state="completed")
+    tool_call["data"]["message"]["content"].append(
+        {"type": "tool_use", "tool_call": {"id": "c1", "name": "bash", "arguments": {}}}
+    )
+    tool_result = _row(3, "tool_result", "")
+    tool_result["data"]["message"]["content"] = []
+    tool_result["data"]["message"]["tool_result"] = {
+        "tool_call_id": "c1",
+        "content": "listing",
+        "is_error": False,
+    }
+    rows = [_row(1, "user", "question"), tool_call]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     index.append(source)
+    _write_rows(
+        source,
+        [*rows, tool_result, _row(4, "assistant", "zebrafinal answer", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    assert _result_ids(index, "zebrafinal") == _result_ids(rebuilt, "zebrafinal")
+    assert _result_ids(index, "zebrafinal")
 
-    with sqlite3.connect(index.path) as connection:
-        tail_json = connection.execute(
-            "SELECT active_tail_json FROM session_cursors WHERE session_id = ?",
-            (source.session_id,),
-        ).fetchone()[0]
-    assert tail_json == "[]"
-    assert index.search("pending question")
-    assert index.search("completed answer")
+
+def test_rewind_after_linear_row_in_one_batch_drops_the_dead_branch(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(1, "user", "alphaq"),
+        _row(2, "assistant", "alphaa", state="completed"),
+        _row(3, "user", "bravoq"),
+        _row(4, "assistant", "bravoa", state="completed"),
+    ]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    rewind = _row(6, "user", "charlieq")
+    rewind["parent_id"] = "r-2"
+    _write_rows(
+        source,
+        [*rows, _row(5, "user", "deltaq"), rewind, _row(7, "assistant", "charliea", state="completed")],
+    )
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    for query in ("bravoa", "charliea", "deltaq"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+
+
+def _session_rows(seed: int) -> list[dict]:
+    """Seeded orchestrator-like rows: steers, child reports, nudge-started turns."""
+
+    rng = random.Random(seed)
+    rows: list[dict] = []
+
+    def add(row: dict) -> None:
+        row.update(seq=len(rows) + 1, id=f"r-{len(rows) + 1}", parent_id=f"r-{len(rows)}")
+        rows.append(row)
+
+    for turn in range(12):
+        if turn and rng.random() < 0.6:
+            for _ in range(rng.randrange(2)):
+                add(
+                    {
+                        "lane": "main",
+                        "type": "notification",
+                        "data": {"kind": "agent_completion", "text": f"report{seed}x{turn}"},
+                    }
+                )
+            nudge = _row(0, "system", f"[zeta] background update {turn}")
+            nudge["data"]["message"]["metadata"] = {"zeta.origin": "harness_nudge"}
+            add(nudge)
+        else:
+            add(_row(0, "user", f"question{seed}x{turn}"))
+        for step in range(rng.randrange(4)):
+            if rng.random() < 0.3:
+                add(_row(0, "user", f"steer{seed}x{turn}x{step}"))
+            for row in _tool_step(0, f"work{seed}x{turn}x{step}"):
+                add(row)
+        add(_row(0, "assistant", f"answer{seed}x{turn}", state="completed"))
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_incremental_units_equal_a_fresh_index_with_nudge_started_turns(
+    tmp_path: Path, seed: int
+) -> None:
+    rows = _session_rows(seed)
+    rng = random.Random(seed)
+    source = _source(tmp_path / "sessions", "one", rows[:1])
+    index = TranscriptIndex(tmp_path / "incremental", PROJECT_A)
+    end = 1
+    while end < len(rows):
+        index.append(source)
+        end = min(len(rows), end + rng.randrange(1, 6))
+        _write_rows(source, rows[:end])
+    index.append(source)
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+
+    def units(target: TranscriptIndex) -> list[tuple]:
+        with closing(sqlite3.connect(target.path)) as connection:
+            return connection.execute(
+                "SELECT unit_id, seq_start, seq_end, text FROM units ORDER BY unit_id"
+            ).fetchall()
+
+    assert units(index) == units(rebuilt)
 
 
 def test_equal_length_same_inode_rewrite_forces_full_reread(tmp_path: Path) -> None:
@@ -892,7 +1111,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
     )
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -903,7 +1122,7 @@ def test_first_version_backfill_reports_building_and_keeps_concurrent_append(
             assert release.wait(10), "test did not release version backfill"
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     errors: list[BaseException] = []
 
     def backfill() -> None:
@@ -1058,7 +1277,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
     index = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     calls = 0
 
     def controlled(*args):
@@ -1069,7 +1288,7 @@ def test_rebuild_concurrent_with_append_loses_nothing(
             assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     rebuild = threading.Thread(target=index.rebuild, args=((source,),))
     rebuild.start()
     assert entered.wait(5)
@@ -1107,14 +1326,14 @@ def test_inflight_refresh_cannot_repopulate_unbound_project(
     index = TranscriptIndex(tmp_path / "projects" / PROJECT_A, PROJECT_A)
     entered = threading.Event()
     release = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
 
     def controlled(*args):
         entered.set()
         assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     refresh = threading.Thread(target=index.append, args=(bound,))
     refresh.start()
     assert entered.wait(5)
@@ -1154,7 +1373,7 @@ def test_search_progresses_while_append_projects_source(
     projection_entered = threading.Event()
     release_projection = threading.Event()
     search_done = threading.Event()
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     hits = ()
 
     def controlled(*args):
@@ -1168,7 +1387,7 @@ def test_search_progresses_while_append_projects_source(
         hits = search_index.search("old searchable canary")
         search_done.set()
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     append = threading.Thread(target=index.append, args=(source,))
     search_thread = threading.Thread(target=search)
     try:
@@ -1196,7 +1415,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
     winner = TranscriptIndex(tmp_path / "project", PROJECT_A)
     entered = [threading.Event() for _ in range(3)]
     releases = [threading.Event() for _ in range(3)]
-    original = index_module.render_transcript_units
+    original = index_module.render_transcript
     stale_thread_id: int | None = None
     attempts = 0
     error: BaseException | None = None
@@ -1219,7 +1438,7 @@ def test_append_retries_three_cursor_cas_losses_without_regressing_winners(
         except index_module.TranscriptIndexError as exc:
             error = exc
 
-    monkeypatch.setattr(index_module, "render_transcript_units", controlled)
+    monkeypatch.setattr(index_module, "render_transcript", controlled)
     thread = threading.Thread(target=append_stale)
     try:
         thread.start()
