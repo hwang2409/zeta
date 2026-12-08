@@ -134,7 +134,7 @@ def project_config_path(project_dir: str | Path) -> Path:
     return Path(project_dir).expanduser() / ".zeta" / "mcp.json"
 
 
-def _same_directory(left: Path, right: Path) -> bool:
+def same_directory(left: Path, right: Path) -> bool:
     try:
         # samefile compares inodes, so symlinks and APFS case variants match.
         return os.path.samefile(left, right)
@@ -158,7 +158,7 @@ def project_overlay_path(
             homes.append(user_home() / ".zeta")
         except (KeyError, RuntimeError):
             pass  # No `$HOME` or passwd entry (some containers); skip that candidate.
-    if any(_same_directory(path.parent, candidate) for candidate in homes):
+    if any(same_directory(path.parent, candidate) for candidate in homes):
         return None
     return path
 
