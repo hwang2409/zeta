@@ -1251,6 +1251,37 @@ def test_project_registry_coalesces_represented_workers_and_backups_once(
     assert len(list((tmp_path / "projects" / project.project_id).glob("sessions.jsonl.pre-compact-*"))) == 1
 
 
+def test_remove_session_links_writes_no_compaction_backup(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "scope")
+    registry.record_sessions(
+        project.project_id,
+        [_registry_session_record("a" * 32), _registry_session_record("b" * 32)],
+    )
+
+    registry.remove_session_links(
+        (project.project_id,), ("a" * 32,), charge=lambda: None
+    )
+
+    project_dir = tmp_path / "projects" / project.project_id
+    sessions = registry.list_session_links(project.project_id, limit=3)
+    assert [record["session_id"] for record in sessions] == ["b" * 32]
+    assert not list(project_dir.glob("sessions.jsonl.pre-compact-*")), (
+        "a plain removal is not a compaction and must not write a backup"
+    )
+
+
+def test_session_reference_missing_fields_is_a_registry_error(tmp_path: Path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("demo", "scope")
+    links_path = tmp_path / "projects" / project.project_id / "sessions.jsonl"
+    links_path.write_text("{}\n")
+    links_path.chmod(0o600)
+
+    with pytest.raises(ProjectRegistryError, match="malformed project session reference"):
+        registry.list_session_links(project.project_id, limit=3)
+
+
 def test_project_registry_backup_failure_preserves_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
