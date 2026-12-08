@@ -445,11 +445,20 @@ class SessionAccountContext:
                 return metadata, mark_unknown, discard
             return metadata, lambda: discard, discard
 
+        # Guard only the pins this switch writes or runs on; an untouched stale pin
+        # of another provider stays and fails when that provider is resolved.
+        previous_pins = new.previous_metadata.selected_accounts
+        guarded = {
+            provider: account
+            for provider, account in new.pins.items()
+            if provider == new.active_provider
+            or previous_pins.get(provider) != str(account)
+        }
         metadata = await self._run_locked_apply(
             loop,
             build_backend,
             commit,
-            pins=new.pins,
+            pins=guarded,
             discard_backend=discard,
         )
         if metadata is None:

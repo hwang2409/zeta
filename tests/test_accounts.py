@@ -2272,7 +2272,7 @@ def test_failed_selection_record_leaves_session_unpinned(
         opened.store.close()
 
 
-def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) -> None:
+def test_resumed_session_without_selection_pins_default_at_resolve(tmp_path: Path) -> None:
     home = tmp_path / "home"
     manager = SessionManager(home)
     opened = manager.create(provider="codex", model="gpt-5.6-luna", cwd=tmp_path)
@@ -2291,7 +2291,7 @@ def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) 
     resumed.store.close()
 
 
-def test_session_with_missing_pinned_account_fails_naming_accounts(
+def test_session_with_missing_pinned_account_names_the_login_command(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
@@ -2309,26 +2309,58 @@ def test_session_with_missing_pinned_account_fails_naming_accounts(
     opened.store.close()
 
 
-def test_stale_pin_for_provider_resume_does_not_use_does_not_block_it(
+@pytest.mark.asyncio
+async def test_forced_resume_away_from_stale_pin_opens_and_saves_the_switch(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
     account = AccountId("codex", "work")
-    named_account_credentials(home, "codex", "work").save(tokens())
+    await asyncio.to_thread(
+        named_account_credentials(home, "codex", "work").save, tokens()
+    )
     manager = SessionManager(home)
     # A claude session whose anthropic account was removed, resumed with codex.
-    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
+    opened = await asyncio.to_thread(
+        manager.create, provider="claude", model="claude-sonnet-4-6", cwd=tmp_path
+    )
     try:
-        manager.record_account_selection(
-            opened.metadata, AccountId("anthropic", "deleted"), boundary=0
+        await asyncio.to_thread(
+            manager.record_account_selection,
+            opened.metadata,
+            AccountId("anthropic", "deleted"),
+            boundary=0,
         )
-        manager.record_account_selection(opened.metadata, account, boundary=0)
+        resolver = await asyncio.to_thread(
+            SessionAccountContext.load, home, manager, opened.metadata
+        )
+        kwargs = await asyncio.to_thread(resolver.backend_kwargs, "codex")
+        assert kwargs["account"] == account
+        loop = SimpleNamespace(backend=None)
+        loop.current_backend_state = lambda: loop.backend
+        loop.prepare_backend_state = lambda backend: backend
+        loop.apply_backend_state = lambda backend: setattr(loop, "backend", backend)
 
-        resolver = SessionAccountContext.load(home, manager, opened.metadata)
+        # The first successful turn of a forced resume saves the forced provider.
+        saved = await resolver.switch_model(
+            loop,
+            prepare=lambda metadata: manager._apply_session_settings(
+                metadata,
+                model="gpt-5.6-luna",
+                approval_mode=metadata.approval_mode or "ask",
+                budget=metadata.compaction_budget,
+                provider="codex",
+                model_fallback=metadata.model_fallback,
+            ),
+            build_backend=lambda _metadata: None,
+        )
 
-        assert resolver.backend_kwargs("codex")["account"] == account
+        assert (saved.provider, saved.model) == ("codex", "gpt-5.6-luna")
+        # The stale pin stays and fails loudly only when anthropic is used.
+        assert saved.selected_accounts["anthropic"] == "anthropic:deleted"
+        with pytest.raises(AccountError, match="zeta accounts login anthropic deleted"):
+            await asyncio.to_thread(resolver.resolve, "claude")
     finally:
-        opened.store.close()
+        await asyncio.to_thread(opened.store.close)
 
 
 @pytest.mark.asyncio
