@@ -10,6 +10,7 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from zeta.agent import resume_child, runner
 from zeta.agent.background_owner import BackgroundAgentOwner
+from zeta.agent.provider_failover import ChildFailover
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import MessageOrigin, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
@@ -50,7 +51,9 @@ def registry(monkeypatch):
 
     # test-contract: seam observe registrations without changing them.
     monkeypatch.setattr(BackgroundAgentOwner, "begin_run", record_run)
+    # test-contract: seam observe each built child loop without changing it.
     monkeypatch.setattr(runner, "_build_child_loop", record_loop)
+    # test-contract: seam observe each resumed child loop without changing it.
     monkeypatch.setattr(resume_child, "_build_child_loop", record_loop)
     return seen
 
@@ -70,6 +73,15 @@ async def assert_released(owner: BackgroundAgentOwner, seen, live=frozenset()):
     for child in seen["loops"]:
         if child.store not in live_stores:
             assert child._closed, f"released child loop {child.agent_instance_id} stays open"
+
+
+def _codex(backend):
+    backend.provider, backend.model = "codex", "gpt-5.6-sol"
+    return backend
+
+
+def _root(store):
+    return AgentLoop(_codex(FakeBackend([])), store, skill_catalog=SkillCatalog.empty())
 
 
 async def _turn(loop, prompt):
@@ -140,44 +152,157 @@ async def test_background_child_success_releases_everything(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_adopted_grandchild_releases_the_dead_parent_store(tmp_path, monkeypatch, registry):
+@pytest.mark.parametrize("step", ["finalize_background_agent", "close_questions", "drain_terminal", "publish_completion"])
+async def test_background_finalize_failure_still_releases_everything(tmp_path, monkeypatch, registry, step):
+    from zeta.agent.conversation_channel import ConversationChannel
+
+    async def fail(*args, **kwargs):
+        raise OSError(f"{step} failed")
+
+    owner_type = ConversationStore if step == "finalize_background_agent" else ConversationChannel
+    # test-contract: seam fail one publish step of the background finalizer.
+    monkeypatch.setattr(owner_type, step, fail)
+    child_backend = _codex(FakeBackend([ScriptedTurn([TextContent("child done")])]))
+    monkeypatch.setattr(runner, "resolve_child_backend", lambda *_a, **_kw: (child_backend, None))
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = _root(store)
+        owner = loop._background_owner
+        try:
+            run_id = await await_or_fail(runner.spawn_child(loop, agent_type="general", task="work", cwd=None), what="spawn")
+            watcher = owner._watchers[run_id]
+            await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="child finalizer ends")
+            await assert_released(owner, registry)
+        finally:
+            await await_or_fail(loop.close(), what="close root")
+
+
+def _account_session(tmp_path):
+    """A root session with a real pinned codex account, so each child gets a failover owner."""
+    from tests.support.credentials import named_account_credentials
+    from tests.test_accounts_exhaustion import _codex_token
+    from zeta.accounts import SessionAccountContext
+    from zeta.accounts.store import AccountId, AccountStore
+    from zeta.core.session import SessionManager
+    from zeta.oauth import OAuthTokens
+    from zeta.storage_format import advance
+
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0)
+    account = AccountId("codex", "first")
+    named_account_credentials(home, "codex", "first").save(OAuthTokens(_codex_token("first"), "refresh", 4_000_000_000))
+    AccountStore(home).set_default(account)
+    manager = SessionManager(home)
+    opened = manager.create(provider="codex", model="gpt-5.6-sol", cwd=tmp_path)
+    return opened, manager, SessionAccountContext.load(home, manager, opened.metadata)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["release", "provider_recovery", "failover", "failover_restart"])
+async def test_adopted_grandchild_follows_its_live_parent(tmp_path, monkeypatch, registry, scenario):
+    """Root -> background B -> background C; B ends while C runs, so the root adopts C."""
+    from zeta.agent.recovery_lease import activate_agent_children
+
     gate, entered = asyncio.Event(), asyncio.Event()
-    b_backend = FakeBackend([
+    b_backend = _codex(FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall("spawn-c", "agent", {"prompt": "c work", "description": "C", "background": True})]),
         ScriptedTurn([TextContent("B done")]),
-    ])
-    c_backend = GatedBackend([ScriptedTurn([TextContent("C done")])], gate, entered)
+        # The finish gate holds B while C runs; B hands C to its parent.
+        ScriptedTurn(tool_calls=[ToolCall("handoff", "agent_handoff", {"reason": "C runs on", "outputs": "C reports"})]),
+        ScriptedTurn([TextContent("B handed off")]),
+    ]))
+    c_backend = _codex(GatedBackend([ScriptedTurn([TextContent("C done")])], gate, entered))
     backends = {0: b_backend, 1: c_backend}
     monkeypatch.setattr(runner, "resolve_child_backend", lambda loop, *_a, **_kw: (backends[loop.agent_depth], None))
-    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
-        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+    failovers = {}
+
+    def record_failover(*args, **kwargs):
+        failover = ChildFailover(*args, **kwargs)
+        failovers[failover._run_id] = failover
+        return failover
+
+    # test-contract: seam keep the failover owner the runner builds for each child.
+    monkeypatch.setattr(runner, "ChildFailover", record_failover)
+    opened, manager, accounts = await asyncio.to_thread(_account_session, tmp_path)
+    store = opened.store
+    loop = _root(store)
+    loop.manager, loop.session_metadata = manager, opened.metadata
+    loop.account_context = loop.tool_registry.account_context = accounts
+    root, session_id = store.session_dir.parent, store.session_id
+    with store:
         owner = loop._background_owner
+        closed = False
         try:
             b_id = await await_or_fail(runner.spawn_child(loop, agent_type="general", task="b work", cwd=None), what="spawn B")
             await await_or_fail(entered.wait(), what="C runs")
             c_id = next(run_id for run_id in registry["stores"] if run_id != b_id)
-            b_watcher = owner._watchers[b_id]
-            await await_or_fail(asyncio.gather(b_watcher, return_exceptions=True), what="B ends")
+            b_store = registry["stores"][b_id]
+            await await_or_fail(asyncio.gather(owner._watchers[b_id], return_exceptions=True), what="B ends")
             assert owner.controls_child(store, c_id)
-            await await_or_fail(owner.wait_for_store_closes(), what="close B store")
-            assert registry["stores"][b_id].directory_fd == -1, "the dead parent store stays open"
-            await assert_released(owner, registry, live=frozenset({c_id}))
-            gate.set()
-            await await_or_fail(owner.wait(), what="C completes")
-            await assert_released(owner, registry)
+            assert store.agent_completion_notifications_by_child()[b_id].data["status"] == "completed"
+            if scenario == "release":
+                await await_or_fail(owner.wait_for_store_closes(), what="close B store")
+                assert b_store.directory_fd == -1, "the dead parent store stays open"
+                await assert_released(owner, registry, live=frozenset({c_id}))
+            elif scenario == "provider_recovery":
+                run = owner.run_transition(c_id)
+                # test-contract: seam drive the provider-recovery owner the completion run calls.
+                suspending = asyncio.create_task(run.provider_suspend("server_error", 0.0))
+                try:
+                    while run._provider_phase != "provider_suspended":
+                        await await_or_fail(asyncio.sleep(0), what="C suspends")
+                    await await_or_fail(
+                        run.provider_probe_result(run._provider_episode, "probe_success", run._retry_schedule),
+                        what="C recovers",
+                    )
+                    await await_or_fail(suspending, what="C resumes its turn")
+                finally:
+                    suspending.cancel()
+                kinds = [row.data["kind"] for row in store.agent_notifications(pending_only=False)
+                         if row.data.get("child_instance_id") == c_id]
+                assert "child_suspended" in kinds and "child_recovered" in kinds, kinds
+                if b_store.directory_fd != -1:
+                    assert not [row for row in b_store.agent_notifications(pending_only=False)
+                                if row.data.get("child_instance_id") == c_id], "notice landed in the dead parent"
+            else:
+                target = FakeBackend([ScriptedTurn([TextContent("C done")])])
+                target.provider, target.model = "anthropic", "claude-opus-5-5"
+                # test-contract: seam point the marker (S3) as the failover owner does after a hold.
+                refused = await await_or_fail(
+                    failovers[c_id]._point_marker(target, target.model, {}, c_backend.model), what="point marker",
+                )
+                assert refused is None
+                saved = store.agent_children()[c_id]["resume"]
+                assert (saved["provider"], saved["model"]) == ("anthropic", "claude-opus-5-5"), saved
+            if scenario == "failover_restart":
+                await await_or_fail(loop.close(), what="suspend C with the root")
+                closed = True
+            else:
+                gate.set()
+                await await_or_fail(owner.wait(), what="C completes")
+                await assert_released(owner, registry)
         finally:
             gate.set()
-            await await_or_fail(loop.close(), what="close root")
+            if not closed:
+                await await_or_fail(loop.close(), what="close root")
+    if scenario != "failover_restart":
+        return
+    models = []
 
+    def resumed(_loop, model, **_kw):
+        models.append(model)
+        backend = FakeBackend([ScriptedTurn([TextContent("C done")])])
+        backend.provider, backend.model = "anthropic", model
+        return backend, None
 
-def _codex(backend):
-    backend.provider, backend.model = "codex", "gpt-5.6-sol"
-    return backend
-
-
-def _root(store):
-    return AgentLoop(_codex(FakeBackend([])), store, skill_catalog=SkillCatalog.empty())
-
+    monkeypatch.setattr(resume_child, "resolve_child_backend", resumed)
+    with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+        loop = _root(store)
+        try:
+            await await_or_fail(activate_agent_children(loop), what="resume C")
+            assert models == ["claude-opus-5-5"]
+            await await_or_fail(loop._background_owner.wait(), what="resumed C completes")
+        finally:
+            await await_or_fail(loop.close(), what="close restarted root")
 
 async def _suspended_child(tmp_path, monkeypatch) -> tuple[str, str]:
     """Spawn one background child, park it, and suspend it with its parent."""

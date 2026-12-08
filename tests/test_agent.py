@@ -19661,7 +19661,7 @@ async def test_idle_nudge_stops_after_three_lifetime_nudges(
     assert len(prompts) == 4
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
+        await await_or_fail(run, what="cancelled idle run")
     owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
@@ -19726,7 +19726,7 @@ async def test_idle_child_never_auto_finishes_for_time_or_count(
     assert len(prompts) == 4
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
+        await await_or_fail(run, what="cancelled idle run")
     owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
