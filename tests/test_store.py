@@ -10,9 +10,9 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -2944,6 +2944,18 @@ def _fail_after_write(*_args: object, **_kwargs: object) -> None:
     raise OSError("injected fault")
 
 
+def _fail_check(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected check error")
+
+
+@contextmanager
+def _both(
+    first: AbstractContextManager[object], second: AbstractContextManager[object]
+) -> Iterator[None]:
+    with first, second:
+        yield
+
+
 @pytest.mark.parametrize(
     ("fault", "landed"),
     [
@@ -2964,6 +2976,20 @@ def _fail_after_write(*_args: object, **_kwargs: object) -> None:
             ),
             True,
             id="error-after-the-write-returned",
+        ),
+        pytest.param(
+            lambda: _both(
+                # test-contract: seam any error between the write and the resident install
+                patch.object(
+                    ConversationStore, "_apply_history_index_entries", _fail_after_write
+                ),
+                # test-contract: seam the recovery's own log check fails under the same disk fault
+                patch.object(
+                    ConversationStore, "_log_metadata_matches", _fail_check
+                ),
+            ),
+            True,
+            id="recovery-check-fails-after-a-written-row",
         ),
     ],
 )

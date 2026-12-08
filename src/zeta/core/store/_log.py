@@ -19,6 +19,7 @@ import time
 import warnings
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -691,12 +692,17 @@ class ConversationLogMixin:
         failure after the write leaves the rows uninstalled while the offset
         moved. A full reload reads what a reopen would (a torn tail is
         repaired, not counted), so the next seq never reuses one on disk.
+        The caller's error propagates; this only repairs memory.
         """
-        if self._read_only or self._log_metadata_matches(sync_point):
+        if self._read_only:
             return
+        with suppress(OSError):  # an unknown check counts as changed
+            if self._log_metadata_matches(sync_point):
+                return
         # A forgotten identity makes this and, if it fails, the next load reparse the log.
         self._log_identity = None
-        self._load()
+        with suppress(Exception):  # the caller's error wins; the next lock reparses
+            self._load()
 
     def _sync_log_without_waiting(self: ConversationStore) -> None:
         """Synchronize changed log metadata unless another writer owns it."""
