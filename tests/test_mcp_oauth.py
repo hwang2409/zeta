@@ -47,7 +47,9 @@ from zeta.mcp.oauth import (
 )
 from zeta.mcp.oauth_store import (
     CredentialSnapshot,
+    CredentialStoreErrorReason,
     MCPCredentialStore,
+    MCPCredentialStoreError,
     MCPOAuthToken,
     SaveIfCurrentResult,
     redact_token,
@@ -274,6 +276,24 @@ async def test_new_token_bundle_does_not_persist_client_secret(tmp_path: Path) -
     loaded = await store.load("srv")
     assert loaded.token is not None
     assert loaded.token.client_secret is None
+
+
+@pytest.mark.asyncio
+async def test_symlinked_token_directory_is_unsafe_for_load_and_save(
+    tmp_path: Path,
+) -> None:
+    home = initialize_storage_home(tmp_path / "home")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    token_store_path("srv", home).parent.symlink_to(outside)
+    token = _write_token("other", tmp_path / "token-home")
+    store = MCPCredentialStore(home=home)
+
+    for operation in (store.load("srv"), store.save_login("srv", token)):
+        with pytest.raises(MCPCredentialStoreError) as caught:
+            await operation
+        assert caught.value.reason is CredentialStoreErrorReason.UNSAFE_FILE
+    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.asyncio
