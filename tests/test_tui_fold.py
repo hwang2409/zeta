@@ -180,25 +180,23 @@ def test_search_match_in_a_folded_card_stays_open_after_search() -> None:
     assert "needle" in _plain(widget)
 
 
-def test_two_clicks_on_one_row_at_the_tail_toggle_the_same_card() -> None:
+def test_click_that_opens_a_card_at_the_tail_keeps_following_new_output() -> None:
     presenter = _presenter()
     widget = presenter.transcript
     _live(presenter)
     assert widget.toggle_all_folds()
-    height = 5
-
-    def screen_click() -> object:
-        # The mouse stays on one screen row; the window maps it to a content row.
-        widget.create_content(WIDTH, height)
-        return _click(widget, screen_row + widget.vertical_scroll(None))
-
-    screen_row = _row(widget, "echo 2", height) - widget.vertical_scroll(None)
-    assert widget.follow_tail and screen_click() is None
+    height = 6
+    assert _click(widget, _row(widget, "echo 2", height)) is None
     assert _shown(widget) == [False, False, True]
-    assert screen_click() is None
-    assert _shown(widget) == [False, False, False], "the second click missed the opened card"
     widget.create_content(WIDTH, height)
-    assert widget.follow_tail
+    assert widget.follow_tail, "a click at the tail must keep following the tail"
+
+    call = ToolCall("call-new", "bash", {"command": "echo fresh"})
+    presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False)
+    content = widget.create_content(WIDTH, height)
+    top = widget.vertical_scroll(None)
+    screen = ["".join(fragment[1] for fragment in content.get_line(y)) for y in range(top, top + height)]
+    assert any("echo fresh" in row for row in screen), "new output must show below the opened card"
 
 
 def test_key_on_a_replayed_nested_call_toggles_its_code_cell() -> None:

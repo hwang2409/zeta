@@ -102,11 +102,9 @@ class TranscriptFoldMixin:
         return unit if row <= header else None
 
     def _click_fold(self, position: Point) -> bool:
-        """Toggle the clicked card and keep its header row under the mouse."""
+        """Toggle the clicked card; a view at the tail keeps following it."""
 
         unit = self._clicked_fold(position)
         if unit is None:
             return False
-        # Anchor the top row: a tail view would move the header by the card's change.
-        self.stop_following_tail()
         return self.toggle_fold(unit)
