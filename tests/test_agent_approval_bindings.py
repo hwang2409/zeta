@@ -176,31 +176,40 @@ def test_path_approval_display_is_canonical_binding_target(
     assert threads["capture"] != loop_thread
 
 
+_LONG_PATH = "src/app/services/billing/invoices/2026/december/reconciliation/report_generator.py"
+
+
 @pytest.mark.parametrize(
-    ("requested", "execution", "shown"),
+    ("tool", "arguments", "execution", "shown"),
     [
-        ("notes.txt", (None, "/work/notes.txt"), []),
-        ("/work/src/a.py", (None, "/work/src/a.py"), []),
-        ("notes.txt", (None, "/private/work/notes.txt"), ["resolved_path=/private/work/notes.txt"]),
-        ("link/a.py", (None, "/work/real/a.py"), ["resolved_path=/work/real/a.py"]),
-        ("src/../a.py", (None, "/work/a.py"), ["resolved_path=/work/a.py"]),
-        ("../other/a.py", (None, "/other/a.py"), ["resolved_path=/other/a.py"]),
-        ("/etc/hosts", (None, "/etc/hosts"), ["resolved_path=/etc/hosts"]),
-        ("/workshop/a.py", (None, "/workshop/a.py"), ["resolved_path=/workshop/a.py"]),
-        (None, ("/work", None), []),
-        (None, ("/work/nested", None), ["cwd=/work/nested"]),
+        ("read", {"path": "notes.txt"}, (None, "/work/notes.txt"), ["path=notes.txt"]),
+        ("read", {"path": "/work/src/a.py"}, (None, "/work/src/a.py"), ["path=/work/src/a.py"]),
+        (
+            "write",
+            {"content": "x = 1\n" * 200, "path": _LONG_PATH},
+            (None, f"/work/{_LONG_PATH}"),
+            [f"path={_LONG_PATH}"],
+        ),
+        ("read", {"path": "notes.txt"}, (None, "/private/work/notes.txt"), ["path=notes.txt", "resolved_path=/private/work/notes.txt"]),
+        ("read", {"path": "link/a.py"}, (None, "/work/real/a.py"), ["path=link/a.py", "resolved_path=/work/real/a.py"]),
+        ("read", {"path": "src/../a.py"}, (None, "/work/a.py"), ["path=src/../a.py", "resolved_path=/work/a.py"]),
+        ("read", {"path": "../other/a.py"}, (None, "/other/a.py"), ["path=../other/a.py", "resolved_path=/other/a.py"]),
+        ("read", {"path": "/etc/hosts"}, (None, "/etc/hosts"), ["path=/etc/hosts", "resolved_path=/etc/hosts"]),
+        ("read", {"path": "/workshop/a.py"}, (None, "/workshop/a.py"), ["path=/workshop/a.py", "resolved_path=/workshop/a.py"]),
+        ("bash", {"command": "pwd"}, ("/work", None), []),
+        ("bash", {"command": "pwd"}, ("/work/nested", None), ["cwd=/work/nested"]),
     ],
 )
 def test_approval_card_hides_execution_lines_only_when_they_repeat_the_request(
-    requested: str | None,
+    tool: str,
+    arguments: dict[str, object],
     execution: tuple[str | None, str | None],
     shown: list[str],
 ) -> None:
-    arguments = {"command": "pwd"} if requested is None else {"path": requested}
     output = StringIO()
-    Console(file=output, force_terminal=False, width=200).print(
+    Console(file=output, force_terminal=False, width=100).print(
         render_approval_card(
-            "bash" if requested is None else "read",
+            tool,
             arguments,
             key="approval-1",
             execution_display=execution,
@@ -209,9 +218,9 @@ def test_approval_card_hides_execution_lines_only_when_they_repeat_the_request(
     )
     lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
     assert [
-        line for line in lines if line.startswith(("cwd=", "resolved_path="))
-    ] == shown, "a resolved path or cwd that differs from what the user reads must stay"
-    assert "y approve · n deny · /always (any arguments, this session) · /permissions" in lines
+        line for line in lines if line.startswith(("path=", "cwd=", "resolved_path="))
+    ] == shown, "the card must show the full target, and the resolved path or cwd when they differ"
+    assert "y approve · n deny · /always (this tool, any arguments, this session) · /permissions" in lines
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
@@ -1377,6 +1386,6 @@ def test_named_approval_card_keeps_any_arguments_warning_on_one_line() -> None:
     )
     lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
     assert (
-        "/approve approval-2 · /always approval-2 (any arguments, this session)"
+        "/approve approval-2 · /always approval-2 (this tool, any arguments, this session)"
         " · /deny approval-2 · /permissions"
     ) in lines

@@ -12,6 +12,7 @@ from ...tools._shared.shell import MacroDisplay
 from .. import theme
 from .base import arguments as _arguments
 from .base import command as _command
+from .base import strip_terminal_controls
 
 
 def approval_child_identity(child_instance_id: str, harness: str | None) -> str:
@@ -48,16 +49,23 @@ def render_approval_card(
     )
     if key is not None:
         header.append(f"  [{key}]", style=theme.DIM)
+    effective_cwd, resolved_path = execution_display or (None, None)
+    requested = arguments.get("path")
+    plain = resolved_path is not None and _plain_target(resolved_path, requested, session_cwd)
+    if plain:
+        # The cut one-line summary could drop the path, so it gets its own full line.
+        arguments = {name: value for name, value in arguments.items() if name != "path"}
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember,
     )
-    effective_cwd, resolved_path = execution_display or (None, None)
+    if plain:
+        details.insert(
+            0, Text(f"path={strip_terminal_controls(str(requested))}", style=theme.DIM, overflow="fold")
+        )
     if effective_cwd is not None and effective_cwd != session_cwd:
         details.append(Text(f"cwd={effective_cwd}", style=theme.DIM, overflow="fold"))
-    if resolved_path is not None and not _plain_target(
-        resolved_path, arguments.get("path"), session_cwd
-    ):
+    if resolved_path is not None and not plain:
         details.append(
             Text(f"resolved_path={resolved_path}", style=theme.DIM, overflow="fold")
         )
@@ -119,7 +127,7 @@ def _capability_presentation(
     if not can_remember:
         affordance = "y approve · n deny" if shortcut else f"/approve {key} · /deny {key}"
         return details, [Text(affordance, style=theme.AFFORDANCE)]
-    always = "(any arguments, this session)"
+    always = "(this tool, any arguments, this session)"
     if shortcut:
         affordance = f"y approve · n deny · /always {always} · /permissions"
     elif key:
