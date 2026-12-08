@@ -36,7 +36,7 @@ from zeta.core.agent_state import (
 )
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -690,9 +690,9 @@ async def test_terminal_durable_record_wins_over_stale_live_progress_in_status_a
     events = [
         event
         async for event in dispatch_tool_calls(
-            render_loop,
-            [ToolCall("agent-1", "agent", {})],
-            validated_tool_result,
+            ToolBatchOutcome(
+                render_loop, [ToolCall("agent-1", "agent", {})], validated_tool_result
+            )
         )
     ]
     event = next(

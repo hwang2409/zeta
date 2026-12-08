@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Self
 if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry
 
-from zeta.core.checkpoints import ConversationEntry, active_branch
 from zeta.core.session_files import (
     read_session_file,
     unlink_session_file,
@@ -42,20 +41,19 @@ logger = logging.getLogger(__name__)
 from zeta.transcript_search.render import (
     MAX_UNIT_BYTES,  # noqa: F401 - compatibility re-export
     TranscriptUnit,
-    _completed_assistant,
-    _message,
-    render_transcript_units,
+    render_transcript,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SANITIZER_VERSION = 3
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
-MAX_ACTIVE_TAIL_BYTES = 1024 * 1024
 MAX_META_BYTES = 1024 * 1024
 _MAX_APPEND_PREPARE_ATTEMPTS = 3
 MAX_DIRTY_SOURCES = 1024
 _REQUIRED_SAFE_OPEN_NAMES = ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
 _TOKEN = re.compile(r"[\w.-]+", re.UNICODE)
+# FTS5 unicode61 keeps only letters and digits; a term without one matches nothing.
+_TOKEN_CHARACTER = re.compile(r"[^\W_]")
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
 _PROJECT_LOCKS: dict[tuple[Path, str], threading.RLock] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
@@ -110,9 +108,9 @@ class _StoredCursor:
     source_mtime_ns: int
     source_ctime_ns: int
     source_size: int
-    incremental_ready: bool
     last_entry_id: str | None
-    active_tail_json: str
+    tail_offset: int
+    tail_seq: int
     prefix_digest: str | None
 
     def as_cursor(self) -> _Cursor:
@@ -124,9 +122,9 @@ class _StoredCursor:
             self.source_mtime_ns,
             self.source_ctime_ns,
             self.source_size,
-            self.incremental_ready,
             self.last_entry_id,
-            tuple(json.loads(self.active_tail_json)),
+            self.tail_offset,
+            self.tail_seq,
             self.prefix_digest,
         )
 
@@ -643,28 +641,25 @@ class TranscriptIndex:
             None if force_full else source.append_receipts,
             session_id=source.session_id,
         )
-        if (
-            not read.full
-            and read.rows
-            and cursor is not None
-            and read.rows[0].get("parent_id") != cursor.last_entry_id
+        if not read.full and cursor is not None and not _extends_linearly(
+            cursor.last_entry_id,
+            [row for row in read.rows if row["seq"] > cursor.last_seq],
         ):
             read = _read_transcript(
                 source.conversation_path, None, session_id=source.session_id
             )
-        prior_tail = () if read.full or cursor is None else cursor.active_tail
-        render_rows = prior_tail + read.rows
-        units = render_transcript_units(self.project_id, source.session_id, render_rows)
-        active_tail = _active_tail(render_rows)
-        tail_json = json.dumps(active_tail, separators=(",", ":"), sort_keys=True)
-        incremental_ready = len(tail_json.encode("utf-8")) <= MAX_ACTIVE_TAIL_BYTES
-        if not incremental_ready:
-            tail_json = "[]"
+        rendered = render_transcript(self.project_id, source.session_id, read.rows)
+        tail_seq = rendered.open_turn_seq
+        if tail_seq is None:
+            tail_offset, tail_seq = read.byte_offset, read.last_seq
+        else:
+            tail_offset = read.row_offsets[tail_seq - read.rows[0]["seq"]]
+            tail_seq -= 1
         return _PreparedAppend(
             source=source,
             expected_cursor=snapshot.expected,
             full=read.full,
-            units=units,
+            units=rendered.units,
             next_cursor=_StoredCursor(
                 byte_offset=read.byte_offset,
                 last_seq=read.last_seq,
@@ -673,9 +668,9 @@ class TranscriptIndex:
                 source_mtime_ns=read.source_mtime_ns,
                 source_ctime_ns=read.source_ctime_ns,
                 source_size=read.source_size,
-                incremental_ready=incremental_ready,
                 last_entry_id=read.last_entry_id,
-                active_tail_json=tail_json,
+                tail_offset=tail_offset,
+                tail_seq=tail_seq,
                 prefix_digest=read.prefix_digest,
             ),
         )
@@ -733,8 +728,7 @@ class TranscriptIndex:
             """INSERT INTO session_cursors(
                 session_id, byte_offset, last_seq, source_device,
                 source_inode, source_mtime_ns, source_ctime_ns,
-                source_size, incremental_ready, last_entry_id, active_tail_json,
-                prefix_digest
+                source_size, last_entry_id, tail_offset, tail_seq, prefix_digest
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 byte_offset=excluded.byte_offset,
@@ -744,9 +738,9 @@ class TranscriptIndex:
                 source_mtime_ns=excluded.source_mtime_ns,
                 source_ctime_ns=excluded.source_ctime_ns,
                 source_size=excluded.source_size,
-                incremental_ready=excluded.incremental_ready,
                 last_entry_id=excluded.last_entry_id,
-                active_tail_json=excluded.active_tail_json,
+                tail_offset=excluded.tail_offset,
+                tail_seq=excluded.tail_seq,
                 prefix_digest=excluded.prefix_digest""",
             (
                 prepared.source.session_id,
@@ -757,9 +751,9 @@ class TranscriptIndex:
                 cursor.source_mtime_ns,
                 cursor.source_ctime_ns,
                 cursor.source_size,
-                cursor.incremental_ready,
                 cursor.last_entry_id,
-                cursor.active_tail_json,
+                cursor.tail_offset,
+                cursor.tail_seq,
                 cursor.prefix_digest,
             ),
         )
@@ -837,21 +831,18 @@ class TranscriptIndex:
     ) -> _StoredCursor | None:
         row = connection.execute(
             """SELECT byte_offset, last_seq, source_device, source_inode,
-                source_mtime_ns, source_ctime_ns, source_size, incremental_ready,
-                last_entry_id, active_tail_json, prefix_digest
+                source_mtime_ns, source_ctime_ns, source_size, last_entry_id,
+                tail_offset, tail_seq, prefix_digest
             FROM session_cursors WHERE session_id = ?""",
             (session_id,),
         ).fetchone()
         if row is None:
             return None
-        active_tail_json = json.dumps(
-            json.loads(row[9]), separators=(",", ":"), sort_keys=True
-        )
         return _StoredCursor(
             *(int(row[index]) for index in range(7)),
-            bool(row[7]),
-            str(row[8]) if row[8] is not None else None,
-            active_tail_json,
+            str(row[7]) if row[7] is not None else None,
+            int(row[8]),
+            int(row[9]),
             str(row[10]) if row[10] is not None else None,
         )
 
@@ -897,10 +888,23 @@ class TranscriptIndex:
         connection: sqlite3.Connection, units: Sequence[TranscriptUnit]
     ) -> None:
         connection.executemany(
-            """INSERT OR REPLACE INTO units(
+            """INSERT INTO units(
                 unit_id, turn_id, project_id, session_id, seq_start, seq_end,
                 started_at, ended_at, origin, kind, chunk_index, chunk_count, text
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(unit_id) DO UPDATE SET
+                turn_id=excluded.turn_id,
+                project_id=excluded.project_id,
+                session_id=excluded.session_id,
+                seq_start=excluded.seq_start,
+                seq_end=excluded.seq_end,
+                started_at=excluded.started_at,
+                ended_at=excluded.ended_at,
+                origin=excluded.origin,
+                kind=excluded.kind,
+                chunk_index=excluded.chunk_index,
+                chunk_count=excluded.chunk_count,
+                text=excluded.text""",
             [
                 (
                     unit.unit_id,
@@ -991,7 +995,7 @@ class TranscriptIndex:
     def _version_state(self) -> tuple[int, int, int, str | None]:
         try:
             with closing(
-                sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+                sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
             ) as connection:
                 metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             version = int(metadata.get("schema_version", -1))
@@ -1153,31 +1157,16 @@ def delete_indexed_session(
     return None
 
 
-def _active_tail(rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Return only the active, incomplete turn needed by the next append."""
+def _extends_linearly(
+    last_entry_id: str | None, rows: Sequence[Mapping[str, Any]]
+) -> bool:
+    """Return whether appended rows only extend the indexed branch (no rewind)."""
 
-    entries = [
-        ConversationEntry.from_dict(row)
-        for row in rows
-        if type(row.get("seq")) is int and row.get("type") != "header"
-    ]
-    active = [entry.to_dict() for entry in active_branch(entries)]
-    turn_start: int | None = None
-    completed = False
-    for index, row in enumerate(active):
-        message = _message(row)
-        if message is None:
-            continue
-        role = message.get("role")
-        if role == "user":
-            if turn_start is None or completed:
-                turn_start = index
-                completed = False
-        elif role == "assistant" and turn_start is not None:
-            completed = _completed_assistant(message)
-    if turn_start is None or completed:
-        return ()
-    return tuple(active[turn_start:])
+    for row in rows:
+        if row.get("parent_id") != last_entry_id:
+            return False
+        last_entry_id = row.get("id")
+    return True
 
 
 def _remove_sqlite_sidecars(path: Path) -> None:
@@ -1186,7 +1175,11 @@ def _remove_sqlite_sidecars(path: Path) -> None:
 
 
 def _tokens(value: str) -> list[str]:
-    return [match.group().casefold() for match in _TOKEN.finditer(value)][:64]
+    return [
+        match.group().casefold()
+        for match in _TOKEN.finditer(value)
+        if _TOKEN_CHARACTER.search(match.group())
+    ][:64]
 
 
 def _quote(term: str) -> str:
@@ -1206,9 +1199,9 @@ CREATE TABLE session_cursors (
     source_mtime_ns INTEGER NOT NULL,
     source_ctime_ns INTEGER NOT NULL,
     source_size INTEGER NOT NULL CHECK(source_size >= 0),
-    incremental_ready INTEGER NOT NULL CHECK(incremental_ready IN (0, 1)),
     last_entry_id TEXT,
-    active_tail_json TEXT NOT NULL,
+    tail_offset INTEGER NOT NULL CHECK(tail_offset >= 0),
+    tail_seq INTEGER NOT NULL CHECK(tail_seq >= 0),
     prefix_digest TEXT
 ) WITHOUT ROWID;
 CREATE TABLE units (
