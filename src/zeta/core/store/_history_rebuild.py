@@ -52,8 +52,8 @@ def rebuild_history_index(store: ConversationStore) -> None:
     writer = store._new_persistent_durable_writer()
     try:
         with writer._append_lock():
-            rows = store._resident_rows
-            store._sync_history_index(rows.stream_rows(rows.rows))
+            rows = writer._resident_rows
+            writer._sync_history_index(rows.stream_rows(rows.rows))
     finally:
         writer.close()
 

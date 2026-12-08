@@ -1027,6 +1027,8 @@ class AsyncDurableWritesMixin:
             if writer is None:
                 writer = self._new_persistent_durable_writer()
                 self._durable_writer = writer
+                # Another store (restart recovery) may have changed the file since this one loaded it.
+                writer._child_markers.note_divergence(baseline.child_markers)
             else:
                 self._reload_durable_writer_if_changed(writer)
             prelude = self._materialization_prelude(writer, baseline)

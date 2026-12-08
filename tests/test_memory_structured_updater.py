@@ -1807,6 +1807,101 @@ async def test_contradiction_resolution_and_expiry_fixtures(tmp_path: Path) -> N
     )
 
 
+async def _add_expired(registry: ProjectRegistry, project_id: str, count: int) -> None:
+    for offset in range(0, count, 100):
+        snapshot = await asyncio.to_thread(registry._entry_memory_state, project_id)
+        await asyncio.to_thread(
+            registry._compare_and_swap_entries,
+            project_id,
+            expected_digest=snapshot.digest,
+            operations=tuple(
+                AddOperation(
+                    "state",
+                    f"Expired fact {index:03d}.",
+                    (
+                        MemorySource(
+                            SESSION, 1, 1, ("user",), "2026-10-08T10:00:00.000000Z", 2
+                        ),
+                    ),
+                    expires_at="2026-10-08T11:00:00.000000Z",
+                )
+                for index in range(offset, min(offset + 100, count))
+            ),
+            reconciliation_key=_key(f"expired-{offset}"),
+            now="2026-10-08T10:00:00.000000Z",
+        )
+
+
+@pytest.mark.asyncio
+async def test_more_expired_entries_than_one_group_expire_over_passes(
+    tmp_path: Path,
+) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    await _add_expired(registry, project_id, 130)
+
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(2, "Fresh fact.")),
+        [_proposal(_add("brief", "Fresh fact.", 2))],
+        key="expiry-cap-1",
+    )
+
+    statuses = Counter(
+        (entry.kind, entry.status)
+        for entry in await asyncio.to_thread(_entries, registry, project_id)
+    )
+    assert statuses == {
+        ("state", "expired"): 127,
+        ("state", "active"): 3,
+        ("brief", "active"): 1,
+    }
+    assert len(result.changed_entry_ids) == 128
+    await _run(
+        registry,
+        project_id,
+        _transcript(_row(3, "No new durable memory.")),
+        [_proposal()],
+        key="expiry-cap-2",
+    )
+    entries = await asyncio.to_thread(_entries, registry, project_id)
+    assert Counter((entry.kind, entry.status) for entry in entries) == {
+        ("state", "expired"): 130,
+        ("brief", "active"): 1,
+    }
+    assert len({entry.text for entry in entries}) == 131
+
+
+@pytest.mark.asyncio
+async def test_model_update_of_expiring_entry_commits(tmp_path: Path) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    await _add_expired(registry, project_id, 1)
+    (target,) = await asyncio.to_thread(_entries, registry, project_id)
+
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(2, "The fact still holds.")),
+        [
+            _proposal(
+                {
+                    "op": "update",
+                    "target": target.id,
+                    "text": "Refreshed fact.",
+                    "expires_in_days": 7,
+                    "sources": [{"seq_start": 2, "seq_end": 2}],
+                    "reason": "user confirmed",
+                }
+            )
+        ],
+        key="expiry-overlap",
+    )
+
+    assert result.rejected_groups == ()
+    (entry,) = await asyncio.to_thread(_entries, registry, project_id)
+    assert (entry.id, entry.status, entry.text) == (target.id, "active", "Refreshed fact.")
+
+
 @pytest.mark.asyncio
 async def test_direct_user_validated_procedure_is_stored_as_data(
     tmp_path: Path,
@@ -2487,3 +2582,140 @@ async def test_continuous_turns_fire_by_default_max_wait_and_repeat(
         assert fired_at == [300, 600]
     finally:
         await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_offset_validity_timestamps_are_stored_in_utc(tmp_path: Path) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(1, "The freeze runs from Oct 9 noon Berlin time.")),
+        [
+            _proposal(
+                {
+                    **_add("brief", "Release freeze is active."),
+                    "valid_from": "2026-10-09T12:00:00+02:00",
+                }
+            )
+        ],
+    )
+
+    assert result.rejected_groups == ()
+    (entry,) = await asyncio.to_thread(_entries, registry, project_id)
+    assert entry.valid_from == "2026-10-09T10:00:00.000000Z"
+
+
+@pytest.mark.asyncio
+async def test_exhausted_format_two_cas_retries_without_failure_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def invoke(_prompt: str, budget) -> str:
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    original = registry._compare_and_swap_entries
+    conflicts = 0
+
+    def compare_and_swap(*args, **kwargs):
+        nonlocal conflicts
+        if conflicts < runner.config.cas_retries:
+            conflicts += 1
+            raise ProjectRegistryError("project memory digest mismatch")
+        return original(*args, **kwargs)
+
+    # test-contract: seam forced CAS contention at the registry write
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    runner.before_eviction(1, 1)
+    await runner.drain()
+    await runner.close()
+
+    assert conflicts == runner.config.cas_retries
+    assert not runner.failure_log_path.exists()
+    assert runner.last_reconciled_seq == 1
+    assert [
+        entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
+    ] == ["The project uses SQLite."]
+
+
+@pytest.mark.asyncio
+async def test_persistent_cas_contention_backs_off_to_retry_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def invoke(_prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, _ = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    runner.config = replace(runner.config, retry_backoff_seconds=60)
+
+    def compare_and_swap(*args, **kwargs):
+        raise ProjectRegistryError("project memory digest mismatch")
+
+    # test-contract: seam every registry write conflicts, as under another committing session
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    real_sleep = asyncio.sleep
+    slept = 0.0
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal slept
+        slept += delay
+        await real_sleep(0)
+
+    # test-contract: seam fake clock for the conflict backoff sleeps
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    window = 600.0
+
+    async def window_elapsed() -> None:
+        while slept < window and calls <= 300:
+            await real_sleep(0)
+
+    try:
+        runner.before_eviction(1, 1)
+        await asyncio.wait_for(window_elapsed(), 10)
+    finally:
+        monkeypatch.setattr(asyncio, "sleep", real_sleep)
+        await runner.close()
+
+    # 11 doubling waits reach 60 s after ~102 s; then one cycle of
+    # cas_retries paid calls per 60 s: the steady pace starts 20 cycles
+    # (60 calls) inside 600 s. Allow 25 cycles of margin for await
+    # ordering; an unthrottled retry loop makes 300+ calls here.
+    assert calls <= 25 * runner.config.cas_retries
+    assert not runner.failure_log_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_long_cas_contention_streak_does_not_kill_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def invoke(_prompt: str, budget) -> str:
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    original = registry._compare_and_swap_entries
+    conflicts = 0
+
+    def compare_and_swap(*args, **kwargs):
+        nonlocal conflicts
+        if conflicts < runner.config.cas_retries:
+            conflicts += 1
+            raise ProjectRegistryError("project memory digest mismatch")
+        return original(*args, **kwargs)
+
+    # test-contract: seam forced CAS contention at the registry write
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    runner._conflict_retries = 5000
+    try:
+        runner.before_eviction(1, 1)
+        await asyncio.wait_for(runner.drain(), 10)
+    finally:
+        await runner.close()
+
+    assert runner.last_reconciled_seq == 1
+    assert [
+        entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
+    ] == ["The project uses SQLite."]

@@ -89,7 +89,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             ),
         )
         self._durable_tasks: dict[str, asyncio.Task[Any]] = {}
-        self._durable_tool_calls: dict[str, ToolCall] = {}
         # Running slash dispatches by submission id; each holds or awaits the
         # session slash lock, so the consumer stays free for aborts and approvals.
         self._slash_tasks: dict[int, asyncio.Task[Any]] = {}
@@ -972,8 +971,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host.loop.abort()
             if self._host._approval_policy is not None:
                 self._host._approval_policy.abort(request_id)
-            tool_call = self._durable_tool_calls[request_id]
-            self._host.loop.finalize_canceled(tool_call)
             if not task.done():
                 task.cancel()
             self._host._invalidate_prompt()
@@ -994,7 +991,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if self._durable_tasks.get(message.request_id) is not message.task:
             return
         self._durable_tasks.pop(message.request_id)
-        self._durable_tool_calls.pop(message.request_id, None)
         if message.task.cancelled():
             return
         try:

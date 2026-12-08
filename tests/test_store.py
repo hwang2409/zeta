@@ -470,6 +470,37 @@ async def test_loop_append_defers_sqlite_to_an_off_loop_rebuild(
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_rebuild_during_async_commit_indexes_the_locked_log(tmp_path: Path) -> None:
+    # CORE-005: a rebuild in the window after a durable write but before the
+    # owner installs it must index the log it locked, not the owner's stale rows.
+    from zeta.core.store._history_rebuild import rebuild_history_index
+
+    store = ConversationStore(tmp_path, session_id="rebuild-in-commit")
+    try:
+        await store.append_message_async(message(MessageRole.ASSISTANT, "msg1"))
+
+        async def rebuild_before_install() -> None:
+            await asyncio.wait_for(asyncio.to_thread(rebuild_history_index, store), 10)
+
+        # test-contract: seam runs the background rebuild between durable write and install
+        store._before_committed_install = rebuild_before_install
+        try:
+            await store.append_message_async(message(MessageRole.ASSISTANT, "msg2"))
+        finally:
+            del store._before_committed_install
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path, session_id="rebuild-in-commit", _must_exist=True)
+    try:
+        assert [m.content[0].text for m in branch_messages(reopened)] == ["msg1", "msg2"]
+        reopened.append_message(message(MessageRole.ASSISTANT, "msg3"))
+        assert [entry.seq for entry in branch_entries(reopened)] == [1, 2, 3]
+    finally:
+        reopened.close()
+
+
 def _index_tables(store: ConversationStore) -> dict[str, list[tuple[object, ...]]]:
     connection = sqlite3.connect(f"file:{store._history_index.path}?mode=ro", uri=True)
     try:

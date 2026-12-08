@@ -37,6 +37,7 @@ import inspect
 import logging
 import os
 import shlex
+import stat
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable
@@ -288,9 +289,12 @@ def repo_agents_ignored_at(project: Project | None, directory: Path) -> bool:
 
     if project is None or project.repo_agents != "ignore" or project.canonical_integration_root is None:
         return False
-    return _repository_identity(directory) == _repository_identity(
-        Path(project.canonical_integration_root)
-    )
+    root = Path(project.canonical_integration_root)
+    identity = _repository_identity(directory)
+    if identity is None:
+        # Outside any repository, only the project's own non-Git tree is its "repository".
+        return _repository_identity(root) is None and directory.is_relative_to(root)
+    return identity == _repository_identity(root)
 
 
 def _valid_registry_candidate(
@@ -455,6 +459,15 @@ def _present(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def _instruction_file(path: Path) -> bool:
+    """True when path is a regular file; a directory or a stat error counts as absent."""
+
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
 
 
 def _read_optional(path: Path) -> str | None:
@@ -722,7 +735,7 @@ def _walk_up_agents_files(cwd: Path, stop_at: Path) -> list[Path]:
     files: list[Path] = []
     for directory in dirs:
         agents = directory / AGENTS_FILENAME
-        if _present(agents):
+        if _instruction_file(agents):
             files.append(agents)
     return files
 
@@ -897,11 +910,11 @@ def _instruction_files(
     """Return the instruction files and whether project settings dropped any."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
-    if _present(stop_agents):
+    if _instruction_file(stop_agents):
         candidates.append(stop_agents)
     else:
         claude = stop_at / CLAUDE_FILENAME
-        if _present(claude):
+        if _instruction_file(claude):
             candidates.append(claude)
 
     seen: set[Path] = set()
@@ -924,7 +937,7 @@ def _instruction_files(
         private_agents = (
             home / "projects" / private_project.project_id / AGENTS_FILENAME
         )
-        if _present(private_agents):
+        if _instruction_file(private_agents):
             files.append(private_agents.resolve())
     return files, dropped
 
@@ -1042,14 +1055,20 @@ def load_project_context(
                         "omitted the memory block"
                     )
                 else:
-                    entry_snapshot = (
-                        project_projection.entry_memory
-                        if project_projection is not None
-                        else None
-                    )
-                    if entry_snapshot is not None:
+                    memory_projection = None
+                    entry_state = None
+                    if project_projection is not None:
+                        if project_projection.entry_memory is not None:
+                            entry_state = project_projection.entry_memory.state
+                    else:
+                        memory_projection = available_registry.memory_transactions.read(
+                            project.project_id
+                        )
+                        if memory_projection.format == 2:
+                            entry_state = memory_projection.snapshot.state
+                    if entry_state is not None:
                         entry_projection = render_entry_memory(
-                            entry_snapshot.state,
+                            entry_state,
                             now=utc_now(),
                             byte_cap=min(MEMORY_PROMPT_BYTE_CAP, budget_for_memory),
                         )
@@ -1064,38 +1083,25 @@ def load_project_context(
                                 "omitted the memory block"
                             )
                     else:
-                        memory_projection = (
-                            available_registry.memory_transactions.read(project.project_id)
-                            if project_projection is None
-                            else None
+                        context_entries = (
+                            project_projection.memory
+                            if project_projection is not None
+                            else memory_projection.memory
                         )
-                        if memory_projection is not None and memory_projection.format == 2:
-                            entry_projection = render_entry_memory(
-                                memory_projection.snapshot.state,
-                                now=utc_now(),
-                                byte_cap=min(MEMORY_PROMPT_BYTE_CAP, budget_for_memory),
+                        memory_block, admitted, skipped_memory = (
+                            budget_memory_block(
+                                home,
+                                project.project_id,
+                                context_entries,
+                                budget_for_memory,
                             )
-                            memory_block = entry_projection.block
-                        else:
-                            context_entries = (
-                                project_projection.memory
-                                if project_projection is not None
-                                else memory_projection.memory
-                            )
-                            memory_block, admitted, skipped_memory = (
-                                budget_memory_block(
-                                    home,
-                                    project.project_id,
-                                    context_entries,
-                                    budget_for_memory,
-                                )
-                            )
-                            loaded.extend(admitted)
-                            notices.extend(
-                                "context · project memory exceeded "
-                                f"{byte_cap} byte cap; skipped {name}"
-                                for name in skipped_memory
-                            )
+                        )
+                        loaded.extend(admitted)
+                        notices.extend(
+                            "context · project memory exceeded "
+                            f"{byte_cap} byte cap; skipped {name}"
+                            for name in skipped_memory
+                        )
                     if memory_block is not None:
                         memory_index = len(sections)
                         memory_project_id = project.project_id

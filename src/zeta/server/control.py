@@ -65,6 +65,7 @@ from .session_replay.in_flight import InFlightReply
 from .session_replay.rows import RowFacts
 
 if TYPE_CHECKING:
+    from ..core.tool_dispatch import ToolBatchOutcome
     from ..mcp import MCPServerConfig
     from .runtime import ServerRuntime
     from .server import ZetaServer
@@ -699,7 +700,7 @@ class ServeControl:
         """
         self.in_flight.end_run()
         connections = self.server.connections
-        if connections is not None and session_id is not None and self.attached:
+        if connections is not None and session_id is not None:
             connections.release_deferred_replay(session_id, close=True)
 
     async def _run_blocking(self, job: Callable[[], object]) -> object:
@@ -742,7 +743,7 @@ class ServeControl:
             (self._turn_task is None or self._turn_task.done())
             and state is not None
             and state[1] in ("allow", "deny")
-            and loop.prepare_resume_pending_tool(state[0])
+            and (batch := loop.prepare_resume_pending_tool(state[0])) is not None
         ):
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
@@ -750,8 +751,9 @@ class ServeControl:
             self._turn_generation += 1
             self._abort_claim = None
             self._turn_task = asyncio.create_task(
-                self._resume_tool(core_key, host_commands, turn_id=uuid.uuid4().hex)
+                self._resume_tool(batch, host_commands, turn_id=uuid.uuid4().hex)
             )
+            self._turn_task.add_done_callback(batch.settle_if_stopped)
             self._turn_task.add_done_callback(self._turn_done)
         return result
 
@@ -1070,7 +1072,7 @@ class ServeControl:
 
     async def _resume_tool(
         self,
-        request_id: str,
+        batch: ToolBatchOutcome,
         host_commands: SessionHostCommands | None = None,
         *,
         turn_id: str,
@@ -1097,8 +1099,7 @@ class ServeControl:
         outcome = TurnOutcome.COMPLETED
         try:
             await loop.resume_pending_tool(
-                request_id,
-                prepared=True,
+                batch,
                 event_sink=emit,
                 host_environment=None
                 if host_commands is None

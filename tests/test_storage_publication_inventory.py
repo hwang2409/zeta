@@ -100,6 +100,8 @@ _RAW_DELETION = {
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
     ("accounts/publication.py", "discard_credential_temps", "unlink"),
+    # Only a new login or import removes a credential that does not parse, then publishes its own.
+    ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
@@ -117,6 +119,8 @@ _RAW_DELETION = {
     ("core/checkpoints/workspace.py", "reset_corruption", "unlink"),
     ("core/project_context.py", "_load_home_identity", "unlink"),
     ("core/session.py", "_reconcile_project_link", "unlink"),
+    # Removes only the unpublished generation temp after a failed write.
+    ("core/session_files.py", "bump_generation", "unlink"),
     ("core/session_files.py", "copy_session_tree", "unlink"),
     ("core/session_files.py", "unlink_session_file", "unlink"),
     ("core/session_files.py", "write_session_file", "unlink"),

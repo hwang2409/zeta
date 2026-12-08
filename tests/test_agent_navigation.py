@@ -2857,3 +2857,37 @@ async def test_child_views_hold_only_the_viewed_childs_descriptors(tmp_path: Pat
         after_close = open_fds()
         store.close()
     assert after_close == before_navigation, "closing navigation left a child's descriptors open"
+
+
+def test_rebuilt_layout_follows_the_open_view(tmp_path: Path) -> None:
+    from prompt_toolkit.layout import HSplit, Layout, Window
+    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+
+    from zeta.tui.layout import TranscriptMargins
+
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        navigation = AgentNavigation(store)
+        navigation.current_path = store.session_dir / "agents" / "1"
+
+        def bind() -> tuple[Layout, list[object]]:
+            main = Window(FormattedTextControl("main", focusable=True))
+            buffer = Buffer()
+            margins = TranscriptMargins([Window(width=1), main, Window(width=1)])
+            content = HSplit([margins, Window(BufferControl(buffer))])
+            navigation.bind_transcript_layout(content, main)
+            layout = Layout(content)
+            navigation.bind_layout(layout, buffer, lambda: None)
+            return layout, margins.children
+
+        try:
+            layout, slot = bind()
+            assert slot[1] is navigation.view_container
+            assert layout.has_focus(navigation.transcript_window)
+            navigation.unbind_layout()
+            # A remote view over the child holds the slot; the child transcript is not in the layout.
+            remote = HSplit([Window(FormattedTextControl("remote", focusable=True))])
+            navigation.show_external_view(remote, object())
+            layout, slot = bind()
+            assert slot[1] is remote
+        finally:
+            navigation.unbind_layout()

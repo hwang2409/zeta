@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, MessageOrigin
-from zeta.transcript_search.index import MAX_UNIT_BYTES, render_transcript_units
+from zeta.transcript_search.index import MAX_UNIT_BYTES, render_transcript
 
 
 def _message(seq: int, role: str, text: str, *, metadata: dict | None = None) -> dict:
@@ -63,7 +63,7 @@ def test_turn_boundaries_authorship_tools_reports_and_secrets() -> None:
             "data": {"kind": "agent_completion", "status": "completed", "description": "review", "text": "child found a race", "created_at": "2026-01-01T00:00:07Z"},
         },
     ]
-    units = render_transcript_units("p_" + "a" * 32, "session", rows)
+    units = render_transcript("p_" + "a" * 32, "session", rows).units
     turns = [unit for unit in units if unit.kind == "turn"]
     reports = [unit for unit in units if unit.kind == "child_report"]
 
@@ -99,7 +99,7 @@ def test_only_active_fork_is_rendered() -> None:
 
     text = "\n".join(
         unit.text
-        for unit in render_transcript_units("p_" + "a" * 32, "session", rows)
+        for unit in render_transcript("p_" + "a" * 32, "session", rows).units
     )
 
     assert "regenerated" in text
@@ -123,7 +123,7 @@ def test_later_turn_follows_regenerated_reply() -> None:
         _message(5, "assistant", "later answer", metadata={"response_state": "completed"}),
     ]
 
-    units = render_transcript_units("p_" + "a" * 32, "session", rows)
+    units = render_transcript("p_" + "a" * 32, "session", rows).units
     text = "\n".join(unit.text for unit in units)
 
     assert len(units) == 2
@@ -147,7 +147,7 @@ def test_edited_message_replaces_abandoned_descendants() -> None:
 
     text = "\n".join(
         unit.text
-        for unit in render_transcript_units("p_" + "a" * 32, "session", rows)
+        for unit in render_transcript("p_" + "a" * 32, "session", rows).units
     )
 
     assert "edited question" in text
@@ -176,7 +176,7 @@ def test_complete_pem_blocks_and_child_descriptions_are_redacted() -> None:
         },
     }
 
-    units = render_transcript_units(
+    units = render_transcript(
         "p_" + "a" * 32,
         "session",
         [
@@ -189,7 +189,7 @@ def test_complete_pem_blocks_and_child_descriptions_are_redacted() -> None:
             ),
             report,
         ],
-    )
+    ).units
     indexed = "\n".join(unit.text for unit in units)
 
     assert "TOP_SECRET_KEY_MATERIAL" not in indexed
@@ -202,8 +202,8 @@ def test_oversized_turn_splits_deterministically() -> None:
         _message(1, "user", "question", metadata={"zeta.origin": "user"}),
         _message(2, "assistant", "word " * 10000, metadata={"response_state": "completed"}),
     ]
-    first = render_transcript_units("p_" + "a" * 32, "session", rows)
-    second = render_transcript_units("p_" + "a" * 32, "session", rows)
+    first = render_transcript("p_" + "a" * 32, "session", rows).units
+    second = render_transcript("p_" + "a" * 32, "session", rows).units
     assert first == second
     assert len(first) > 1
     assert {unit.turn_id for unit in first} == {first[0].turn_id}

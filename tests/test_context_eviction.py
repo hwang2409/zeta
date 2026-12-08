@@ -1867,7 +1867,7 @@ def _full_recount_truncation_reference(
         tool_result = message.tool_result
         seq = result_seqs.get(id(message))
         if tool_result is not None and seq is not None:
-            candidates.append((-len(tool_result.content), seq, index, tool_result.content))
+            candidates.append((-token_counter(message), seq, index, tool_result.content))
     for _, seq, index, content in sorted(candidates):
         if sum(token_counter(message) for message in result) <= target:
             break
@@ -1924,12 +1924,34 @@ def _full_recount_truncation_reference(
                 ),
                 metadata=dict(result[index].metadata),
             )
+            if token_counter(best) >= token_counter(result[index]):
+                continue
         result[index] = best
     return (
         result
         if sum(token_counter(message) for message in result) <= target
         else None
     )
+
+
+def test_truncation_never_grows_a_short_result_and_cuts_most_tokens_first() -> None:
+    image = {"type": "image", "data": "iVBORw0KGgo" + "A" * 3_000, "mimeType": "image/png"}
+    short = Message(MessageRole.TOOL_RESULT, tool_result=ToolResult("short", "s" * 60))
+    picture = Message(
+        MessageRole.TOOL_RESULT, tool_result=ToolResult("image", "", content_blocks=[image])
+    )
+    # the image has far more tokens but less flattened text than the short result
+    assert estimated_tokens(short) < estimated_tokens(picture)
+    target = estimated_tokens(short) + 55
+
+    fitted = truncate_tool_results(
+        [short, picture], target, {id(short): 1, id(picture): 2}, estimated_tokens
+    )
+
+    assert fitted is not None, "the image alone can be truncated to fit"
+    assert fitted[0] is short
+    assert fitted[1].tool_result is not None
+    assert "recall_history seq_start=2, seq_end=2" in fitted[1].tool_result.content
 
 
 def _randomized_eviction_corpus() -> list[tuple[int, Message]]:

@@ -13,7 +13,7 @@ def truncate_tool_results(
     result_seqs: Mapping[int, int],
     token_counter: Callable[[Message], int],
 ) -> list[Message] | None:
-    """Fit tool results by truncating the largest durable outputs first."""
+    """Fit tool results by truncating the outputs with the most tokens first."""
 
     result = list(messages)
     message_tokens = [token_counter(message) for message in result]
@@ -31,7 +31,7 @@ def truncate_tool_results(
             if tool_result.content_blocks is not None
             else tool_result.content
         )
-        candidates.append((-len(content), seq, index, content))
+        candidates.append((-message_tokens[index], seq, index, content))
     for _, seq, index, content in sorted(candidates):
         if running_total <= target:
             break
@@ -54,6 +54,8 @@ def truncate_tool_results(
         if best is None:
             replacement = _truncated_tool_message(result[index], content, 0, seq)
             best = (replacement, token_counter(replacement))
+            if best[1] >= message_tokens[index]:
+                continue
         result[index], replacement_tokens = best
         running_total += replacement_tokens - message_tokens[index]
         message_tokens[index] = replacement_tokens

@@ -209,7 +209,6 @@ class ConnectionRegistry(ReplayOutput):
         protocol_version: str,
         features: frozenset[str],
         *,
-        max_role: str = "controller",
         multi_mode: bool = False,
     ) -> str:
         if requested_role not in {"controller", "observer"}:
@@ -218,10 +217,6 @@ class ConnectionRegistry(ReplayOutput):
                 "role must be 'controller' or 'observer'",
             )
         role = str(requested_role)
-        if max_role == "observer" and role == "controller":
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
-            )
         if role == "observer" and (
             protocol_version == "1.0" or "serve_observers" not in features
         ):
@@ -1307,19 +1302,24 @@ class ConnectionRegistry(ReplayOutput):
             self._reads.close()
 
     async def drain_record_events(self, record: SessionController) -> None:
-        """Settle replay output while its record is still readable."""
+        """Settle replay output while its record is still readable.
+
+        A resident record closing under live peers replaces their session; at
+        shutdown the connections close too, so they get no end event.
+        """
         await self.end_replay(
-            client for client in self.clients() if self.replay.controller_for(client) is record
+            (client for client in self.clients() if self.replay.controller_for(client) is record),
+            reason=None if self.frozen else "session_replaced",
         )
 
-    async def end_replay(self, connections: Iterable[Any]) -> None:
+    async def end_replay(self, connections: Iterable[Any], *, reason: str | None = None) -> None:
         """Flush the peers' queued replay frames, then end their replay streams."""
         peers = tuple(connections)
         try:
             await self.flush_all(peers)
         finally:
             for peer in peers:
-                self.invalidate_replay_connection(peer)
+                self.invalidate_replay_connection(peer, reason=reason)
 
     async def stop_workers(self, clients: tuple[Any, ...]) -> None:
         """Drain the frozen peers without owning their physical lifetime."""

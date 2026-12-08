@@ -59,6 +59,27 @@ def test_repo_agents_ignore_mode_skips_repo_files_and_warns(tmp_path: Path) -> N
     assert any("repository AGENTS.md" in notice for notice in context.notices)
 
 
+def test_repo_agents_ignore_in_non_git_project_keeps_unrelated_dir_agents(tmp_path: Path) -> None:
+    import json
+    root = tmp_path / "proj"; root.mkdir()
+    other = tmp_path / "other"; other.mkdir(); (other / "AGENTS.md").write_text("unrelated rule", encoding="utf-8")
+    home, project_id = _private_project(tmp_path, root)
+    record = home / "projects" / project_id / "project.json"
+    value = json.loads(record.read_text(encoding="utf-8")); value["repo_agents"] = "ignore"; record.write_text(json.dumps(value) + "\n", encoding="utf-8")
+    project = ProjectRegistry(home / "projects").show_project(project_id)
+    context = load_project_context(cwd=other, repo_root=other, zeta_home=home, session_project=project, cwd_project=project, catalog=SkillCatalog.empty())
+    assert "unrelated rule" in context.system_prompt, "a non-Git dir outside the project is not the project's repository"
+    assert not any("repository AGENTS.md" in notice for notice in context.notices)
+
+
+def test_directory_named_agents_md_is_not_an_instruction_file(tmp_path: Path) -> None:
+    root = tmp_path / "repo"; (root / "AGENTS.md").mkdir(parents=True)
+    (root / "CLAUDE.md").write_text("claude rule", encoding="utf-8")
+    context = load_project_context(cwd=root, repo_root=root, zeta_home=tmp_path / "home", catalog=SkillCatalog.empty())
+    assert root / "AGENTS.md" not in context.files
+    assert "claude rule" in context.system_prompt
+
+
 def _with_runtime_guidance(prompt: str) -> str:
     return f"{prompt}\n\n{load_runtime_guidance().rstrip()}"
 

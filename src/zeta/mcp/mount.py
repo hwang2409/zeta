@@ -225,62 +225,10 @@ class MCPMount:
             generation=actor.generation,
         )
 
-    def search_tools(
-        self, query: str, *, server: str | None = None, limit: int = 20
-    ) -> tuple[tuple[str, str, bool], ...]:
-        """Search names/descriptions locally and return a bounded catalog slice."""
-        terms = tuple(part.casefold() for part in query.split() if part)
-        results: list[tuple[str, str, bool]] = []
-        for name in self.configs:
-            if server is not None and name != server:
-                continue
-            actor = self._actors.get(name)
-            if actor is None:
-                continue
-            for tool in actor._tools:
-                haystack = f"{tool.name} {tool.description}".casefold()
-                if terms and not all(term in haystack for term in terms):
-                    continue
-                qualified = f"{tool_prefix(name)}{tool.name}"
-                results.append(
-                    (
-                        qualified,
-                        tool.description,
-                        qualified
-                        in (self.registry.registered_names if self.registry else ()),
-                    )
-                )
-                if len(results) >= max(1, min(limit, 20)):
-                    return tuple(results)
-        return tuple(results)
+    def discovery(self, registry: ToolRegistry) -> MCPDiscovery:
+        """Return the catalog and resources as seen by one session registry."""
 
-    def activate_tools(
-        self, registry: ToolRegistry, names: list[str]
-    ) -> tuple[list[str], list[str]]:
-        activated: list[str] = []
-        rejected: list[str] = []
-        for name in dict.fromkeys(names):
-            entry = self._catalog.get(name)
-            actor, tool = entry if entry is not None else (None, None)
-            if name in registry._mcp_excluded_names or (
-                actor is not None
-                and actor.config.name in registry._mcp_excluded_servers
-            ):
-                rejected.append(f"{name}: excluded from this session")
-                continue
-            if actor is None or tool is None:
-                rejected.append(f"{name}: unavailable")
-            elif actor.register_tool_for(registry, tool) or registry.is_mcp_owned(
-                name, actor, actor.generation
-            ):
-                activated.append(name)
-            else:
-                rejected.append(f"{name}: name collision or invalid schema")
-        if activated:
-            # Provider owners replace their schema snapshot synchronously; the
-            # next completion therefore sees a deterministic activated set.
-            self._refresh_schemas()
-        return activated, rejected
+        return MCPDiscovery(self, registry)
 
     async def list_resources(
         self, server: str, *, limit: int = 50, abort_signal: AbortSignal | None = None
@@ -616,6 +564,105 @@ class MCPMount:
             self._schema_refresh(self)
         if self._prompt_refresh is not None:
             self._prompt_refresh(self)
+
+
+class MCPDiscovery:
+    """One session's view of the mount: servers it excludes do not exist here.
+
+    Every model-facing catalog or resource action goes through this view, so a
+    child excluded from a credential-bound server cannot search, activate, list,
+    or read anything from it.
+    """
+
+    def __init__(self, mount: MCPMount, registry: ToolRegistry) -> None:
+        self._mount = mount
+        self._registry = registry
+
+    def _excluded(self, server: str, qualified: str | None = None) -> bool:
+        """The one exclusion rule for every action of this view."""
+        return (
+            server in self._registry._mcp_excluded_servers
+            or qualified in self._registry._mcp_excluded_names
+        )
+
+    def _check_server(self, server: str) -> None:
+        if self._excluded(server):
+            raise ValueError(f"{server} is excluded from this session")
+
+    def search_tools(
+        self, query: str, *, server: str | None = None, limit: int = 20
+    ) -> tuple[tuple[str, str, bool], ...]:
+        """Search names/descriptions locally and return a bounded catalog slice."""
+        mount = self._mount
+        terms = tuple(part.casefold() for part in query.split() if part)
+        results: list[tuple[str, str, bool]] = []
+        for name in mount.configs:
+            if server is not None and name != server:
+                continue
+            if self._excluded(name):
+                continue
+            actor = mount._actors.get(name)
+            if actor is None:
+                continue
+            for tool in actor._tools:
+                qualified = f"{tool_prefix(name)}{tool.name}"
+                if self._excluded(name, qualified):
+                    continue
+                haystack = f"{tool.name} {tool.description}".casefold()
+                if terms and not all(term in haystack for term in terms):
+                    continue
+                results.append(
+                    (
+                        qualified,
+                        tool.description,
+                        qualified
+                        in (mount.registry.registered_names if mount.registry else ()),
+                    )
+                )
+                if len(results) >= max(1, min(limit, 20)):
+                    return tuple(results)
+        return tuple(results)
+
+    def activate_tools(self, names: list[str]) -> tuple[list[str], list[str]]:
+        mount = self._mount
+        registry = self._registry
+        activated: list[str] = []
+        rejected: list[str] = []
+        for name in dict.fromkeys(names):
+            entry = mount._catalog.get(name)
+            actor, tool = entry if entry is not None else (None, None)
+            if self._excluded(actor.config.name if actor else "", name):
+                rejected.append(f"{name}: excluded from this session")
+                continue
+            if actor is None or tool is None:
+                rejected.append(f"{name}: unavailable")
+            elif actor.register_tool_for(registry, tool) or registry.is_mcp_owned(
+                name, actor, actor.generation
+            ):
+                activated.append(name)
+            else:
+                rejected.append(f"{name}: name collision or invalid schema")
+        if activated:
+            # Provider owners replace their schema snapshot synchronously; the
+            # next completion therefore sees a deterministic activated set.
+            mount._refresh_schemas()
+        return activated, rejected
+
+    async def list_resources(
+        self, server: str, *, limit: int = 50, abort_signal: AbortSignal | None = None
+    ) -> list[MCPResource]:
+        self._check_server(server)
+        return await self._mount.list_resources(
+            server, limit=limit, abort_signal=abort_signal
+        )
+
+    async def read_resource(
+        self, server: str, uri: str, *, abort_signal: AbortSignal | None = None
+    ) -> ResourceAttachment:
+        self._check_server(server)
+        return await self._mount.read_resource(
+            server, uri, abort_signal=abort_signal
+        )
 
 
 async def mount_mcp_servers(

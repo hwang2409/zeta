@@ -34,7 +34,7 @@ from zeta.agent.tool_results import validated_tool_result
 from zeta.core import agent_progress, tool_dispatch
 from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -950,9 +950,9 @@ async def _terminal_agent_event(
     events = [
         event
         async for event in dispatch_tool_calls(
-            loop,
-            [ToolCall("agent-terminal", "agent", {})],
-            validated_tool_result,
+            ToolBatchOutcome(
+                loop, [ToolCall("agent-terminal", "agent", {})], validated_tool_result
+            )
         )
     ]
     return loop, next(
@@ -1010,7 +1010,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
         )
         assert isinstance(lifecycle_read, agent_tools.LoadedAgentLifecycle)
         return agent_tools._project_agent_status(
-            lifecycle_read.value, "parent:1", notifications=()
+            lifecycle_read.value, "parent:1", child.session_dir, notifications=()
         )
 
     first = asyncio.create_task(asyncio.to_thread(read_status))

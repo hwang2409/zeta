@@ -25,7 +25,7 @@ from zeta.core.approval import (
     parse_approval_rule,
 )
 from zeta.core.store import ConversationIntegrityError, ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -802,7 +802,7 @@ async def test_parallel_pre_aborted_approved_calls_share_one_abort_generation(
         started_count += 1
         if started_count == len(calls):
             started.set()
-        await abort_signal.wait()
+        await asyncio.wait_for(abort_signal.wait(), 10)
         canceled.add(call_id)
         return "canceled"
 
@@ -811,7 +811,7 @@ async def test_parallel_pre_aborted_approved_calls_share_one_abort_generation(
         FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
     )
     task = asyncio.create_task(
-        collect(dispatch_tool_calls(loop, calls, _validated_tool_result))
+        collect(dispatch_tool_calls(ToolBatchOutcome(loop, calls, _validated_tool_result)))
     )
     await asyncio.wait_for(started.wait(), timeout=1)
 
@@ -854,7 +854,7 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
     )
     try:
 
-        event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
+        event_stream = dispatch_tool_calls(ToolBatchOutcome(loop, calls, _validated_tool_result))
         approval_events = [await anext(event_stream), await anext(event_stream)]
         assert {event.tool_call.id for event in approval_events if event.tool_call} == {
             call.id for call in calls
@@ -1432,6 +1432,30 @@ def test_bash_command_policy_limits_parsing() -> None:
     assert ApprovalPolicy(default=ALLOW, always_ask={"bash(rm *)"}).decide(restricted) is ASK
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (r"\rm -rf x", DENY),
+        ("command rm -rf x", DENY),
+        ("sudo -u root env FOO=1 rm -rf x", DENY),
+        ("echo \"a;b\" && 'rm' -rf x", ASK),
+        ("x=rm; $x -rf x", ASK),
+        ("bash -c 'rm -rf x'", ASK),
+        ("eval rm -rf x", ASK),
+        ("git status", ALLOW),
+    ],
+)
+def test_bash_deny_rules_fail_toward_stricter_on_hidden_commands(
+    command: str, expected: ApprovalDecision
+) -> None:
+    capability = _capability("bash", {"command": command})
+
+    assert ApprovalPolicy(**(_BARE_BASH | _RM_DENY)).decide(capability) is expected
+    assert ApprovalPolicy(default=ALLOW, **_RM_DENY).decide(capability) is expected
+    # Without deny or ask rules nothing changes.
+    assert ApprovalPolicy(**_BARE_BASH).decide(capability) is ALLOW
+
+
 def test_bare_rules_still_match_any_valid_subject() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}
@@ -1561,6 +1585,18 @@ def test_parent_unresolvable_path_cannot_use_default_allow(tmp_path: Path) -> No
     policy = ApprovalPolicy(default=ALLOW)
 
     assert policy.decide(_capability("write", {"path": str(loop / "new.txt")})) is ASK
+
+
+@pytest.mark.parametrize("tier", ["always_allow", "always_deny"])
+def test_unresolvable_path_rule_keeps_default_deny(tmp_path: Path, tier: str) -> None:
+    broken = tmp_path / "broken"
+    broken.symlink_to(tmp_path / "nope" / "deeper")
+    target = tmp_path / "f.txt"
+    target.write_text("")
+    capability = _capability("read", {"path": str(target)})
+
+    assert ApprovalPolicy(default=DENY, **{tier: {f"read({broken}/*)"}}).decide(capability) is DENY
+    assert ApprovalPolicy(default=ALLOW, **{tier: {f"read({broken}/*)"}}).decide(capability) is ASK
 
 
 async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> None:
@@ -2053,3 +2089,234 @@ async def test_approved_tool_rejects_a_different_definition_kind(
     finally:
         await asyncio.wait_for(registry.close(), 10)
         store.close()
+
+
+class _StopTool:
+    """One tool call whose state is fixed when its batch is stopped."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode  # "value", "raise", "wait", or "slow-cancel"
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.on_return: Callable[[], None] = lambda: None
+
+    async def __call__(self, arguments, abort_signal, stream_publisher) -> str:
+        del arguments, abort_signal
+        self.started.set()
+        stream_publisher.publish("progress\n", "stdout")
+        if self.mode == "value":
+            self.on_return()
+            return "ran"
+        if self.mode == "raise":
+            self.on_return()
+            raise ValueError("boom")
+        try:
+            # 30 s, so the row-level 10 s guards fire first
+            await asyncio.wait_for(asyncio.Event().wait(), 30)
+            return "unreachable"
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            if self.mode == "slow-cancel":
+                await asyncio.wait_for(self.release.wait(), 10)
+            raise
+
+
+def _saved_results(store: ConversationStore, calls: list[ToolCall]) -> list[list[str]]:
+    def summary(result: ToolResult) -> str:
+        if result.is_canceled:
+            return "canceled"
+        return f"error:{result.content}" if result.is_error else result.content
+
+    return [
+        [
+            summary(message.tool_result)
+            for message in branch_messages(store)
+            if message.tool_result is not None and message.tool_result.tool_call_id == call.id
+        ]
+        for call in calls
+    ]
+
+
+async def _stop_turn(tmp_path: Path, route: str, tools: list[_StopTool]) -> list[list[str]]:
+    """Stop run_turn by closing it at a yield or by cancelling its task."""
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+    calls = []
+    for index, tool in enumerate(tools):
+        registry.register(f"work{index}", tool, requires_approval=False)
+        calls.append(ToolCall(f"stop-call-{index}", f"work{index}", {}))
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn(tool_calls=calls), ScriptedTurn([TextContent("after")])]),
+        store,
+        registry=registry,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    turn = loop.run_turn("start", origin=MessageOrigin.USER)
+    first = tools[0]
+    try:
+        if route == "close":
+            returned = asyncio.Event()
+            first.on_return = returned.set
+            try:
+                async for event in turn:
+                    if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                        if first.mode in {"value", "raise"}:
+                            # the tool ends while its update is held here
+                            await await_or_fail(returned.wait(), what="tool returned")
+                        break
+            finally:
+                await asyncio.wait_for(turn.aclose(), 10)
+        elif route == "close, then cancel the close":
+            async for event in turn:
+                if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+                    break
+            close = asyncio.create_task(turn.aclose())
+            await await_or_fail(first.cancelled.wait(), what="tool sees its cancel")
+            close.cancel()
+            first.release.set()
+            await await_or_fail(asyncio.wait({close}), what="close ends")
+        else:
+            consumer = asyncio.create_task(collect(turn))
+
+            def stop() -> None:
+                for _ in range(2 if route == "cancel twice" else 1):
+                    consumer.cancel()
+
+            if first.mode in {"value", "raise"}:
+                first.on_return = stop
+            else:
+                await await_or_fail(first.started.wait(), what="tool started")
+                stop()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, 10)
+        return _saved_results(store, calls)
+    finally:
+        await asyncio.wait_for(loop.close(), 10)
+        store.close()
+
+
+async def _abort_resumed_tool(tmp_path: Path, tool: _StopTool) -> list[list[str]]:
+    """Abort an approved durable request through the submission pipeline."""
+    from types import SimpleNamespace
+
+    from zeta.core.session import SessionManager
+    from zeta.submission.pipeline import SubmissionPipeline
+
+    opened = await asyncio.to_thread(
+        SessionManager(tmp_path / "zeta-home").create,
+        provider="codex",
+        model="offline",
+        cwd=tmp_path,
+    )
+    store = opened.store
+    policy = ApprovalPolicy(store=store)
+    loop = AgentLoop(
+        FakeBackend([]),
+        store,
+        tools={"work0": tool},
+        approval_policy=policy,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    host = SimpleNamespace(
+        loop=loop,
+        _approval_policy=policy,
+        _print_system=lambda _text: None,
+        _present_pending_approvals=lambda: None,
+        _invalidate_prompt=lambda: None,
+        _handle_tool_event=lambda _event: None,
+    )
+    pipeline = SubmissionPipeline(host)
+    call = ToolCall("stop-call-0", "work0", {})
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    try:
+        if tool.mode == "not started":
+            approve = asyncio.create_task(
+                pipeline.approval_action_wait(ApprovalDecision.ALLOW, call.id)
+            )
+            await asyncio.sleep(0)
+            # queued behind the approval: the consumer drains both in one pass,
+            # so the abort cancels the resume task before its first step
+            pipeline.abort()
+            await await_or_fail(approve, what="approval")
+            assert not tool.started.is_set()
+        else:
+            tool.on_return = pipeline.abort
+            await await_or_fail(
+                pipeline.approval_command(ApprovalDecision.ALLOW, call.id), what="approval"
+            )
+            if tool.mode == "wait":
+                await await_or_fail(tool.started.wait(), what="tool started")
+                pipeline.abort()
+        # the pipeline forgets the resume task once its end is processed
+        resume = pipeline._durable_tasks.get(call.id)
+        if resume is not None:
+            await await_or_fail(asyncio.wait({resume}), what="resume ends")
+        return _saved_results(store, [call])
+    finally:
+        await asyncio.wait_for(pipeline.close(), 10)
+        await asyncio.wait_for(loop.close(), 10)
+        store.close()
+
+
+async def _cancel_serve_resume_before_first_step(tmp_path: Path) -> list[list[str]]:
+    from tests.support.serve_close import close_serve
+    from tests.test_server_approval_reservation import (
+        _approval_server,
+        _decide,
+        _start_event,
+    )
+
+    server, _reader, writer, call = await _approval_server(tmp_path)
+    try:
+        control = server.controllers.attached().control
+        store = server.controllers.attached().runtime.opened.store
+        await control._event(_start_event(call))
+        await _decide(server, "approve", call.id)
+        resume = control._turn_task
+        assert resume is not None
+        resume.cancel()
+        await await_or_fail(asyncio.wait({resume}), what="resume ends")
+        return _saved_results(store, [call])
+    finally:
+        await close_serve(server, writer)
+
+
+_STOP_ROWS = [
+    pytest.param("close", ("value",), [["ran"]], id="close-finished"),
+    pytest.param("close", ("wait",), [["canceled"]], id="close-running"),
+    pytest.param("close", ("wait", "value"), [["canceled"], ["canceled"]], id="close-not-started"),
+    pytest.param("close", ("raise",), [["error:boom"]], id="close-raised"),
+    pytest.param("cancel", ("value",), [["ran"]], id="cancel-finished"),
+    pytest.param("cancel", ("wait",), [["canceled"]], id="cancel-running"),
+    pytest.param("cancel", ("wait", "value"), [["canceled"], ["canceled"]], id="cancel-not-started"),
+    pytest.param("cancel", ("raise",), [["error:boom"]], id="cancel-raised"),
+    pytest.param("pipeline", ("value",), [["ran"]], id="pipeline-abort-finished"),
+    pytest.param("pipeline", ("wait",), [["canceled"]], id="pipeline-abort-running"),
+    pytest.param("pipeline", ("not started",), [["canceled"]], id="pipeline-abort-before-first-step"),
+    pytest.param("pipeline", ("raise",), [["error:boom"]], id="pipeline-abort-raised"),
+    pytest.param("serve", (), [["canceled"]], id="serve-cancel-before-first-step"),
+    pytest.param("close, then cancel the close", ("slow-cancel",), [["canceled"]], id="close-raises-on-second-cancel"),
+    pytest.param("cancel twice", ("wait",), [["canceled"]], id="duplicate-stop"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "modes", "expected"), _STOP_ROWS)
+async def test_every_stop_route_records_one_real_outcome_per_tool_call(
+    tmp_path: Path, route: str, modes: tuple[str, ...], expected: list[list[str]]
+) -> None:
+    tools = [_StopTool(mode) for mode in modes]
+    try:
+        if route == "pipeline":
+            saved = await _abort_resumed_tool(tmp_path, tools[0])
+        elif route == "serve":
+            saved = await _cancel_serve_resume_before_first_step(tmp_path)
+        else:
+            saved = await _stop_turn(tmp_path, route, tools)
+    finally:
+        for tool in tools:
+            tool.release.set()
+    assert saved == expected

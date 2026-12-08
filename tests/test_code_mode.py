@@ -24,7 +24,11 @@ from zeta.core.approval import (
     ApprovalRule,
 )
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import ToolDispatchCoordinator, dispatch_tool_calls
+from zeta.core.tool_dispatch import (
+    ToolBatchOutcome,
+    ToolDispatchCoordinator,
+    dispatch_tool_calls,
+)
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -455,7 +459,7 @@ async def test_restart_does_not_resume_inner_call(tmp_path):
         await await_or_fail(loop.activate(), what="recover interrupted code invocation")
         assert store.approval_state_now(inner.id)[1] == "abort"
         assert store.tool_result(inner.id).is_canceled
-        assert (await await_or_fail(loop.resume_pending_tool(inner.id), what="refuse standalone nested resume")).is_canceled
+        assert loop.prepare_resume_pending_tool(inner) is None
         assert not (tmp_path / "never").exists()
         messages = await await_or_fail(loop.context_assembler.assemble(), what="assemble recovered conversation")
         assert inner.id not in json.dumps([message.to_dict() for message in messages])
@@ -597,7 +601,7 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
             if not ordinary:
                 return await execute(call, NestedToolParent(outer.id, 1))
             loop.store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
-            async for event in dispatch_tool_calls(loop, [call], validated_tool_result):
+            async for event in dispatch_tool_calls(ToolBatchOutcome(loop, [call], validated_tool_result)):
                 publish(event)
             return loop.store.tool_result(call.id)
 

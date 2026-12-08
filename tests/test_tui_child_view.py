@@ -538,10 +538,21 @@ async def _run_root_paint_case(
                         return []
                     if producer == "fork":
                         await _visit_discussion_fork(app, run_task, home, lambda: notice(rows[1]))
-                        session = app._make_session()
+                        navigation = app._agent_navigation
+                        with monkeypatch.context() as held_clock:
+                            # Hold the agent-list refresh, so the first read sees the new layout itself.
+                            held_at = navigation._last_refresh_at
+                            # test-contract: seam the 1 s refresh clock is the only way to order the read before the refresh
+                            held_clock.setattr("zeta.tui.agent_card._monotonic", lambda: held_at)
+                            session = app._make_session()
 
-                        run_task = asyncio.create_task(app.run(session, resume_ui=True))
-                        await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="main resumed")
+                            run_task = asyncio.create_task(app.run(session, resume_ui=True))
+                            await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="main resumed")
+                            if hidden:
+                                assert not re.findall(r"root-B5R-[a-z]+", await _terminal_text(app)), "main must resume in the child view it left"
+                            # A slow runner: the refresh lands on the resumed session and must not flip the view.
+                            navigation.refresh(force=True)
+                            await navigation.wait_for_publication()
                     elif producer == "hook":
                         hooks.notice_sink(rows[1])
                     elif producer == "notification":
@@ -643,9 +654,11 @@ async def _run_root_paint_case(
                     app._invalidate_prompt()
 
                 pattern = r"root-B5R-[a-z]+|\[aborted\]"
-                if hidden and producer not in {"fork", "approval"}:
+                if hidden and producer != "approval":
                     assert not re.findall(pattern, await _terminal_text(app))
-                    await _return_to_root(app, pipe)
+                    # A fork resumes a new prompt app; the exited set_app above restored the first one.
+                    with set_app(session.app):
+                        await _return_to_root(app, pipe)
                     assert not app._agent_navigation.transcript_control._child_pager.descriptors
                 drawn = re.findall(pattern, await _terminal_text(app))
                 expected_middle = {

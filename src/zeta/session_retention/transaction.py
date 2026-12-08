@@ -541,7 +541,7 @@ class _QuarantineTransaction:
         finally:
             os.close(home_fd)
         if not _state_matches_manifest(state, manifest):
-            state = _removal_state(manifest)
+            state = _removal_state(manifest, state["preview"] if state is not None else None)
         frontier = [tuple(path) for path in state["frontier"]]
         if not frontier:
             return True
@@ -833,7 +833,7 @@ def _state_matches_manifest(state: dict | None, manifest: dict) -> bool:
     )
 
 
-def _removal_state(manifest: dict) -> dict:
+def _removal_state(manifest: dict, preview: dict | None) -> dict:
     return {
         "root_id": manifest["session_id"], "device": manifest["device"],
         "inode": manifest["inode"], "cutoff": "0", "walk_started_at": "0",
@@ -841,7 +841,7 @@ def _removal_state(manifest: dict) -> dict:
         "completed_directories": [], "max_activity": 0, "bytes": manifest["bytes"],
         "descendant_ids": list(manifest["descendants"]), "entry_count": 0,
         "reference_cursor": {}, "start_generation": manifest["generation"],
-        "references": {}, "phase": "removing", "preview": None,
+        "references": {}, "phase": "removing", "preview": preview,
     }
 
 
