@@ -21,7 +21,7 @@ from .attention_records import (
     broken_record_refusal,
     observed_epoch_for_session,
 )
-from .project_inbox import USER_ORIGIN, ProjectInbox
+from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
 from .runtime.project_registry_state import (
     ProjectRegistryState,
     available_project_registry,
@@ -524,10 +524,11 @@ class AttentionReplies:
                 path.write_text(reply, encoding="utf-8")
                 os.chmod(path, 0o600)
                 self._sync_file(path)
-        sender_path = source / ".sender"
-        sender_path.write_text(from_session, encoding="utf-8")
-        os.chmod(sender_path, 0o600)
-        self._sync_file(sender_path)
+        for name, value in ((".sender", from_session), (".origin", self.origin)):
+            path = source / name
+            path.write_text(value, encoding="utf-8")
+            os.chmod(path, 0o600)
+            self._sync_file(path)
         self._sync_directory(source)
         journal = self.attention_dir / f"sending-{sequence + 1:020d}-{message_id}"
         os.replace(source, journal)
@@ -600,6 +601,12 @@ class AttentionReplies:
         if any(record.project_id is None for record in records):
             raise ValueError("attention record has no project")
         sender = (journal / ".sender").read_text(encoding="utf-8")
+        # The journal, not the recovering instance, owns the origin; a journal
+        # from a build that did not record it resends with the least authority.
+        try:
+            origin = (journal / ".origin").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            origin = AGENT_ORIGIN
         first = records[0]
         label = "Decision" if first.kind == "decision" else "Reply"
         sections = [
@@ -612,7 +619,7 @@ class AttentionReplies:
         )
         preamble = (
             f"User relayed from session {sender}. Check whether the situation has changed before acting."
-            if self.origin == USER_ORIGIN
+            if origin == USER_ORIGIN
             else f"Agent-authored attention decision from session {sender}. Check whether the situation has changed before acting."
         )
         inbox.send(
@@ -627,7 +634,7 @@ class AttentionReplies:
             body=preamble + "\n\n" + "\n\n".join(sections),
             message_id=self._message_id(pairs),
             on_visible=self.on_inbox_visible,
-            _origin=self.origin,
+            _origin=origin,
         )
         for record, (_, reply) in zip(records, pairs):
             current = self._record(record.id)
