@@ -3035,18 +3035,21 @@ async def test_first_manual_replace_after_failed_auto_reconnect_applies_config(
         registry,
         MCPConfig(tmp_path / "mcp.json", {"retry": initial.config}),
     )
-    initial.fail_transport("server exited")
-    failed = await registry.execute(ToolCall("first", "retry__echo", {}))
-    assert failed["isError"] is True
-    assert built == ["old_cmd", "old_cmd"]
+    try:
+        initial.fail_transport("server exited")
+        failed = await registry.execute(ToolCall("first", "retry__echo", {}))
+        assert failed["isError"] is True
+        assert built == ["old_cmd", "old_cmd"]
 
-    status = await mount.replace_server(
-        MCPServerConfig("retry", "stdio", "new_cmd"), source=tmp_path / "mcp.json"
-    )
+        status = await mount.replace_server(
+            MCPServerConfig("retry", "stdio", "new_cmd"), source=tmp_path / "mcp.json"
+        )
 
-    assert status.state == "mounted", status
-    assert built == ["old_cmd", "old_cmd", "new_cmd"]
-    await mount.close()
+        assert status.state == "mounted", status
+        assert built == ["old_cmd", "old_cmd", "new_cmd"]
+    finally:
+        await mount.close()
+        await registry.close()
 
 
 @pytest.mark.asyncio
