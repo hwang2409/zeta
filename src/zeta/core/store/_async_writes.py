@@ -930,15 +930,15 @@ class AsyncDurableWritesMixin:
 
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
-    ) -> tuple[ConversationEntry, ...] | str:
+    ) -> None:
         self._assert_owner_thread()
         if delta.duplicate:
-            return ()
+            return
         entries_to_install = self._rebase_committed_entries(delta)
         if entries_to_install is None:
             # The rows are resident and the owner's cursor is newer; the state fields still install.
             self._install_patch_fields(delta)
-            return ()
+            return
         entries = self._install_delta_entries(entries_to_install, delta)
         self._install_patch_fields(delta)
         cursor = delta.log_cursor
@@ -949,11 +949,6 @@ class AsyncDurableWritesMixin:
         self._log_prefix_fingerprint = cursor.prefix_fingerprint
         if entries or delta._resident_patch.replace_entries:
             self._transcript_generation += 1
-        return (
-            "reset"
-            if delta._resident_patch.replace_entries
-            else tuple(entries_to_install)
-        )
 
     def commit(
         self: ConversationStore,
@@ -963,10 +958,6 @@ class AsyncDurableWritesMixin:
         self._assert_owner_thread()
         with self._mutation_lock:
             delta = execute_mutation(self, command, expected_generation)
-        if delta._resident_patch.replace_entries:
-            self._publish_entries_installed("reset")
-        elif delta.entries_to_install:
-            self._publish_entries_installed(delta.entries_to_install)
         if isinstance(command, _StoreMutationCommand):
             command.after_persisted()
         return delta
@@ -1146,27 +1137,15 @@ class AsyncDurableWritesMixin:
         baseline: _ResidentMutationBaseline,
     ) -> CommittedDelta[Any]:
         await self._before_committed_install()
-        installed: list[tuple[ConversationEntry, ...] | str] = []
         with self._durable_write_condition:
             if not self._closing and not self._closed:
                 if outcome.prelude is not None:
-                    installed.append(self._install_committed_delta(outcome.prelude))
+                    self._install_committed_delta(outcome.prelude)
                 if outcome.delta is not None:
-                    installed.append(self._install_committed_delta(outcome.delta))
+                    self._install_committed_delta(outcome.delta)
                 if outcome.child_markers:
                     self._child_markers.install(outcome.child_markers, baseline.child_markers)
             self._accept_persisted_appends(outcome.receipts)
-        if "reset" in installed:
-            self._publish_entries_installed("reset")
-        else:
-            appended = tuple(
-                entry
-                for delta in installed
-                if delta
-                for entry in delta
-            )
-            if appended:
-                self._publish_prepared_entries_installed(appended)
         if outcome.error is not None:
             raise outcome.error
         assert outcome.delta is not None

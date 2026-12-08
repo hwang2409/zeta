@@ -435,6 +435,46 @@ def test_fork_batch_relation_is_checked_against_its_own_branch(
         store.close()
 
 
+@pytest.mark.parametrize("fork", [False, True], ids=["linear", "fork"])
+def test_single_row_relation_is_rejected_before_the_write(
+    tmp_path: Path, fork: bool
+) -> None:
+    store = ConversationStore(tmp_path, session_id="single-row-relation")
+    try:
+        first = store.append_message(_user("one"))
+        notice = seed_completion(store,
+            "child-a",
+            child_session_path="/c/a",
+            description="a",
+            status="completed",
+            text="done",
+        )
+        # linear: an unknown id; fork: a notification that is not on first's branch
+        notification_id = notice.id if fork else "missing"
+        before = store.path.read_bytes()
+        with store._append_lock():
+            error = _error(
+                lambda: store._append_row_unlocked(
+                    "notification_ack",
+                    {"notification_id": notification_id},
+                    first.id if fork else None,
+                )
+            )
+        assert error == (
+            "ConversationIntegrityError: notification acknowledgement is not "
+            f"linked: {notification_id}"
+        )
+        assert store.path.read_bytes() == before, "a rejected append must not write"
+        store.append_message(_assistant("after"))
+    finally:
+        store.close()
+    reopened = ConversationStore(tmp_path, session_id="single-row-relation")
+    try:
+        assert reopened.entry(reopened.branch_refs()[-1]).type == "message"
+    finally:
+        reopened.close()
+
+
 def test_writable_reload_of_unterminated_row_matches_a_fresh_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

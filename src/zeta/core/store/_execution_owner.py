@@ -82,7 +82,7 @@ class ExecutionOwnerStoreMixin:
                                 time.sleep(max(0, min(0.01, deadline - time.monotonic())))
                             else:
                                 break
-                    self._start_entries_installed()
+                    self._start_append_unlock_work()
                     started = True
                     try:
                         self._load()
@@ -92,6 +92,6 @@ class ExecutionOwnerStoreMixin:
                 if after_shape is not None:
                     after_shape()
         finally:
-            # Callbacks may append again, so they run after every ranked lock is released.
+            # Unlock work may append again, so it runs after every ranked lock is released.
             if started:
-                self._finish_entries_installed()
+                self._finish_append_unlock_work()

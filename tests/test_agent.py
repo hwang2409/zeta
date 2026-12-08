@@ -22809,7 +22809,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     )
     assert pending_task["isError"] is True
     assert "pending notification" in pending_task["content"][0]["text"]
-    store.acknowledge_agent_notifications([store.agent_notifications()[0].id])
+    store.append_many([("notification_ack", {"notification_id": store.agent_notifications()[0].id})])
 
     seed_completion_once(store,
         "root:1:1",
@@ -22823,7 +22823,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     )
     assert pending_child["isError"] is True
 
-    store.acknowledge_agent_notifications([store.agent_notifications()[0].id])
+    store.append_many([("notification_ack", {"notification_id": store.agent_notifications()[0].id})])
     flow = await loop._ensure_step_delivery()
     await flow.produce(
         pending_delivery_module.NotificationInput(
