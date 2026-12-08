@@ -367,6 +367,48 @@ async def test_full_browser_flow_round_trip(
 
 
 @pytest.mark.asyncio
+async def test_authorize_finishes_while_an_idle_socket_holds_the_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _monkey_home(monkeypatch, tmp_path)
+    auth = _FakeAuthServer()
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(auth.handle))
+    idle: list[asyncio.StreamWriter] = []
+
+    async def _do_redirect(url: str) -> None:
+        params = parse_qs(urlparse(url).query)
+        redirect_uri = params["redirect_uri"][0]
+        parsed = urlparse(redirect_uri)
+        # A browser preconnect: open a socket and never send a request.
+        _reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
+        idle.append(writer)
+        await _fire_redirect(f"{redirect_uri}?code=auth-code&state={params['state'][0]}")
+
+    loop = asyncio.get_running_loop()
+
+    def open_browser(url: str) -> None:
+        asyncio.run_coroutine_threadsafe(_do_redirect(url), loop)
+
+    flow = asyncio.create_task(
+        authorize(
+            server_name="live",
+            server_url=auth.server_url,
+            http_client=http_client,
+            browser_opener=open_browser,
+        )
+    )
+    try:
+        await asyncio.wait({flow}, timeout=3)
+        assert flow.done(), "authorize hung while an idle socket stayed open"
+        assert flow.result().access_token == "access-token-1"
+    finally:
+        for writer in idle:
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(flow, return_exceptions=True), 10)
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_preregistered_client_uses_fixed_callback_scopes_and_extra_params(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
