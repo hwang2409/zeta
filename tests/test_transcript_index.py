@@ -437,8 +437,8 @@ def test_index_under_project_path_with_uri_characters(tmp_path: Path) -> None:
         ],
     )
     index = TranscriptIndex(tmp_path / "a#b?c%41d" / "project", PROJECT_A)
-    index.append(source)
     assert index.status().ready
+    index.append(source)
     assert index.search("uri path canary")
 
 
