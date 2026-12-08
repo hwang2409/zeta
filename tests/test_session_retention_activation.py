@@ -29,6 +29,7 @@ from zeta.session_retention import (
     disarm_retention,
     read_retention_history,
     retention_authority,
+    retention_result,
 )
 from zeta.session_retention.activation import (
     Published,
@@ -1050,6 +1051,25 @@ def test_owner_without_days_source_publishes_settings_days(tmp_path: Path) -> No
     assert failure is None
     assert projections[-1].projection["days"] == 45
     assert read_retention_history(home)[-1]["days"] == 45
+
+
+@pytest.mark.parametrize(
+    ("fields", "shown"),
+    [
+        ({"count": 0, "skip_counts": {"session is open or in use": 1}}, False),
+        ({"root_ids": ("a", "b")}, True),
+        ({"count": 0, "errors": ("history unreadable",)}, True),
+        ({"count": 0, "disable_pending": True}, True),
+    ],
+    ids=("empty-hidden", "sessions-shown", "error-shown", "disable-pending-shown"),
+)
+def test_owner_card_gate_hides_only_an_empty_clean_preview(fields: dict, shown: bool) -> None:
+    # the TUI and serve both receive the owner's cards through this one gate
+    projection = retention_result(
+        timestamp="2026-12-08T00:00:00+00:00", mode="preview", days=30, preview_id="p", **fields,
+    )
+    owner = RetentionActivationOwner(lambda: None, lambda: 30)
+    assert owner._should_publish(projection) is shown
 
 
 def test_planner_active_is_never_free_while_the_planner_holds_a_session(

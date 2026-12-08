@@ -55,7 +55,7 @@ from zeta.protocol.types import (
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
-from zeta.tui import theme
+from zeta.tui import agent_card, theme
 from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import RuntimeResult
@@ -423,6 +423,76 @@ def test_tui_renders_relocated_child_registration(
         rows = ["".join(fragment[1] for fragment in content.get_line(i)) for i in range(content.line_count)]
         label = "registered child · general" if registered else "child 1 · child"
         assert any(f"{label} · running" in row for row in rows), rows
+
+
+def _listed_running(screen: str, description: str) -> bool:
+    return any(
+        re.match(rf"\s*>?\s*{description} · \S+ · running\s*$", row)
+        for row in screen.splitlines()
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_list_shows_the_idle_root_and_drops_a_canceled_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1000.0
+    # test-contract: seam stops the list poll, so only the child's end can refresh it
+    monkeypatch.setattr(agent_card, "_monotonic", lambda: now)
+    store = ConversationStore(tmp_path / "sessions")
+    handle = f"{store.session_id}:1"
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn", "agent", {
+                "prompt": "child task", "description": "sleeper", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+            ScriptedTurn(tool_calls=[ToolCall("cancel", "agent_cancel", {"handle": handle})]),
+            *(ScriptedTurn(content=[TextContent("canceled it")]) for _ in range(3)),
+        ],
+        {"child task": [ScriptedTurn(content=[TextContent("never")])]},
+        parent_prompt={"start child", "cancel child"}, parent_waits_for_children=False,
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="offline", zeta_home=tmp_path,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        navigation = app._agent_navigation
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: not app.active, what="idle root")
+            now += 2
+            await _wait_until(
+                lambda: _listed_running(_drawn_terminal_text(app), "sleeper"),
+                what="running child in the agent list",
+            )
+            screen = await _terminal_text(app)
+            assert re.search(r"^\s*>?\s*main · idle\s*$", screen, re.MULTILINE), screen
+            await navigation.wait_for_publication()
+
+            assert app._submit_input("cancel child")
+            await _wait_for_screen(app, "canceled it", "parent reply after the cancel")
+            try:
+                async with asyncio.timeout(10):
+                    while _listed_running(await _terminal_text(app), "sleeper"):
+                        # test-contract: latency real prompt-toolkit redraw
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                raise AssertionError(
+                    "canceled child still listed as running:\n" + _drawn_terminal_text(app)
+                ) from None
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="TUI shutdown")
 
 
 @pytest.mark.asyncio

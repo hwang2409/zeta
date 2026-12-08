@@ -119,7 +119,8 @@ class PromptRuntimeMixin:
             )
         ]
         self._agent_navigation.bind_layout(
-            session.layout, session.default_buffer, self._invalidate_prompt
+            session.layout, session.default_buffer, self._invalidate_prompt,
+            root_active=lambda: app.active,
         )
         # A click returns to the composer from the agent list or a child transcript.
         for window in session.layout.find_all_windows():
