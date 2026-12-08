@@ -86,9 +86,11 @@ def known_model_names() -> list[str]:
     """Return every known static or successfully loaded live model, sorted."""
 
     return sorted(
-        model
-        for models in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
-        for model in models
+        {
+            model
+            for models in (*PROVIDER_MODELS.values(), *_LIVE_MODELS.values())
+            for model in models
+        }
     )
 
 

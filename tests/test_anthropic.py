@@ -765,6 +765,12 @@ async def test_oauth_compat_setting_never_applies_to_api_key(
     assert requests[0].headers["user-agent"] == "zeta/0.1"
 
 
+def test_api_key_credential_repr_hides_key() -> None:
+    credential = AnthropicApiKeyCredential("sk-ant-secret-key")
+
+    assert "sk-ant-secret-key" not in repr(credential)
+
+
 @pytest.mark.asyncio
 async def test_agent_loop_sends_one_zeta_identity_after_oauth_spoof(
     tmp_path: Path,
