@@ -121,6 +121,7 @@ async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[
     # Rows after the anchor let the viewport start exactly at it.
     return (page, await source.page(page.newer, direction="newer"))
 
+
 def child_model_label(metadata: dict[str, Any]) -> str:
     """The model a child's lifecycle record names, as the TUI shows it."""
 
