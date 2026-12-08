@@ -604,6 +604,72 @@ async def test_emergency_eviction_of_many_raw_rows_fits_the_provider_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ratio", "reports_count", "real_limit"),
+    [(3, False, 1_000), (5, True, 1_000), (1, True, 400)],
+    ids=["no-count-3x", "count-5x-over-calibration-cap", "window-above-real-limit"],
+)
+async def test_overflow_retry_fits_the_limit_the_overflow_proved(
+    tmp_path: Path, ratio: int, reports_count: bool, real_limit: int
+) -> None:
+    # the configured window (1000) or the clamped calibration overstates what the
+    # provider takes; the one retry must still fit, or the session stays stuck
+    def count(message: Message) -> int:
+        return 1 if message.metadata.get("context_evicted") else 40
+
+    class WindowBackend(CompletionBackend):
+        def __init__(self) -> None:
+            self.provider_tokens: list[int] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            tokens = ratio * sum(map(count, messages))
+            self.provider_tokens.append(tokens)
+            if tokens > real_limit:
+                error = RuntimeError(
+                    f"prompt is too long: {tokens} tokens > {real_limit} maximum"
+                )
+                error.code = "context_length_exceeded"
+                if reports_count:
+                    error.provider_prompt_tokens = tokens
+                raise error
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
+            )
+
+    store = ConversationStore(tmp_path)
+    for index in range(12):
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"old answer {index}")])
+        )
+    backend = WindowBackend()
+    assembler = ContextAssembler(
+        store, token_budget=1_000, retained_tail=1, backend=backend, token_counter=count
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        context_assembler=assembler,
+        tool_schemas=[],
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        events = await _collect(
+            loop.run_turn("current request", origin=MessageOrigin.USER)
+        )
+
+        first, retried = backend.provider_tokens
+        assert first > real_limit
+        assert retried <= real_limit, backend.provider_tokens
+        assert not any(event.type is StreamEventType.ERROR for event in events)
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_provider_output_usage_is_persisted_on_assistant_message(
     tmp_path: Path,
 ) -> None:

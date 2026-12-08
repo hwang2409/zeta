@@ -33,6 +33,8 @@ class ContextRequestBudget:
         )
         self.provider_budgets = self.calibration.provider_budgets
         self.provider_attempt_estimate: int | None = None
+        # what the last too-long request proved; caps the emergency retry target
+        self._overflow_target: int | None = None
         self._token_counter = token_counter
 
     @property
@@ -99,10 +101,22 @@ class ContextRequestBudget:
             if estimated_tokens is None
             else estimated_tokens
         )
+        self._overflow_target = None
 
     def record_overflow(self, provider_prompt_tokens: int | None) -> None:
         estimate = self.provider_attempt_estimate
-        if provider_prompt_tokens is not None and estimate is not None:
+        if estimate is None:
+            return
+        # the real limit is below the rejected request: halve it, and with a
+        # provider count use its unclamped ratio for the emergency target
+        self._overflow_target = estimate // 2
+        if provider_prompt_tokens:
+            self._overflow_target = min(
+                self._overflow_target,
+                estimate
+                * self.provider_budgets.emergency_target
+                // provider_prompt_tokens,
+            )
             self.provider_budgets = self.calibration.calibrate(
                 estimate, provider_prompt_tokens
             )
@@ -135,9 +149,13 @@ class ContextRequestBudget:
         return self.calibration.calibrated_tokens(estimator_tokens)
 
     def target_budget(self, *, emergency: bool) -> int:
-        target = (
+        if not emergency:
+            return self.calibration.estimator_budget(
+                self.provider_budgets.normal_target
+            )
+        target = self.calibration.estimator_budget(
             self.provider_budgets.emergency_target
-            if emergency
-            else self.provider_budgets.normal_target
         )
-        return self.calibration.estimator_budget(target)
+        if self._overflow_target is None:
+            return target
+        return max(1, min(target, self._overflow_target))
