@@ -196,7 +196,7 @@ def _remove_attachments_root(directory_fd: int) -> None:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        if exc.errno != errno.ENOTEMPTY:
+        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:  # POSIX allows either for a non-empty dir
             raise
 
 
