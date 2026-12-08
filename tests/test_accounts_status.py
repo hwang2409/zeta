@@ -1096,7 +1096,7 @@ def test_one_unreadable_account_fails_alone_with_a_message(
     assert str(work) in json.loads((tmp_path / "accounts.json").read_text())["accounts"]
 
 
-def test_startup_with_a_symlinked_login_is_a_bad_login_not_a_read_error(
+def test_startup_with_a_symlinked_login_keeps_it_as_a_bad_login(
     tmp_path: Path,
 ) -> None:
     credential = _save_account(tmp_path)
@@ -1105,12 +1105,11 @@ def test_startup_with_a_symlinked_login_is_a_bad_login_not_a_read_error(
     credential.symlink_to(target)
     original = target.read_bytes()
 
-    for migrate in (
-        AccountStore(tmp_path).migrate,
-        lambda: asyncio.run(server_accounts.migrate(tmp_path)),
-    ):
-        with pytest.raises(AccountError, match="OAuth credentials are invalid; login required"):
-            migrate()
+    # startup keeps going, as for any other label; a new login replaces the bad one
+    assert AccountStore(tmp_path).migrate() == ()
+    assert asyncio.run(server_accounts.migrate(tmp_path)) == ()
+    with pytest.raises(AccountError, match="OAuth credentials are invalid; login required"):
+        named_account_credentials(tmp_path, "codex").read()
     assert credential.is_symlink()
     assert target.read_bytes() == original
 

@@ -698,13 +698,12 @@ class AccountStore(_AccountRegistry):
         ):
             if self._registering_would_orphan(home_fd, account):
                 return
-            if not _exists_regular(home_fd, legacy_name):
-                self._recover_account(home_fd, account)
-                return
             try:
                 self._recover_account(home_fd, account)
             except AccountError:
-                pass  # an unreadable account file: choose_login keeps it
+                pass  # an unreadable account file: choose_login keeps it, a new login replaces it
+            if not _exists_regular(home_fd, legacy_name):
+                return
             try:
                 with _open_account_directory(home_fd, account) as account_fd:
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
@@ -722,7 +721,15 @@ class AccountStore(_AccountRegistry):
                 logger.warning("%s", warnings[-1])
                 return
             # read before creating the account directory: a failed read leaves no trace
-            tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
+            try:
+                tokens = _read_tokens(home_fd, legacy_name) if keep is LoginToKeep.LEGACY else None
+            except AccountError:
+                warnings.append(
+                    f"kept {legacy_path}: it is not a valid OAuth login; "
+                    "move it aside or delete it, then restart zeta"
+                )
+                logger.warning("%s", warnings[-1])
+                return
             with _account_directory(home_fd, account) as account_fd:
                 if tokens is not None:
                     self._stage_account_tokens(account_fd, account, tokens)
@@ -1125,11 +1132,14 @@ class AccountCredentials:
         self.store._check_reference_available(value, self.account, self.account.name)
         registered = str(self.account) in value["accounts"]
         if registered:
+            with _account_directory(home_fd, self.account) as account_fd:
+                _discard_unparseable_credential(account_fd)
             self._write(home_fd, tokens)
             return
         _account_tokens(self.account, tokens)
         self.store._refuse_orphaning_registration(home_fd, self.account)
         with _account_directory(home_fd, self.account) as account_fd:
+            _discard_unparseable_credential(account_fd)
             self.store._stage_account_tokens(account_fd, self.account, tokens)
         self.store._register_account(home_fd, self.account, value)
         with _open_account_directory(home_fd, self.account) as account_fd:
@@ -1356,6 +1366,20 @@ def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens
                 provider_state=previous.provider_state,
             )
     return _account_tokens(account, tokens)
+
+
+def _discard_unparseable_credential(directory_fd: int) -> None:
+    """A new login replaces a credential that does not parse: no field of it can be kept.
+
+    Only a new login or import publication calls this; a refresh over a bad file still fails closed.
+    """
+    credential = _read_optional_bytes(directory_fd, "oauth.json")
+    if credential is None:
+        return
+    try:
+        _tokens_from_bytes(credential)
+    except AccountError:
+        os.unlink("oauth.json", dir_fd=directory_fd)
 
 
 def _publish_tokens(home: Path, directory_fd: int, tokens: OAuthTokens) -> None:
