@@ -193,8 +193,9 @@ def _receipt_status(
     canceled: bool,
 ) -> str:
     if structured_status == "running":
+        # Without the live lifecycle, the stored start result only proves the child started.
         lifecycle_state = lifecycle.get("state") if lifecycle else None
-        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running"
+        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "started"
     return terminal_state(
         error=error,
         canceled=canceled,
@@ -627,7 +628,7 @@ class AgentCard:
         if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
             lead[-1] += f" ({harness})"
         lead.append(receipt_status)
-        details = [_count(turns, "turn")]
+        details = [] if receipt_status == "started" else [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
             details.append(f"{elapsed:.1f}s")
         if display_depth > 1:
@@ -641,10 +642,13 @@ class AgentCard:
             details.append(switched)
         header = Text.assemble(
             (" · ".join(lead), theme.ERROR if receipt_status == "failed" else theme.BODY),
-            (" · " + " · ".join(details), theme.RECEIPT),
+            ("".join(f" · {detail}" for detail in details), theme.RECEIPT),
             no_wrap=True,
             overflow="ellipsis",
         )
+        if structured_status == "running":
+            # The start text is the model's handoff; the live card shows the child instead.
+            return header
         receipt_answer, stopped = split_killed_task_notice(receipt_answer)
         if receipt_status == "canceled":
             # The child view keeps the full text; the parent shows one line.
