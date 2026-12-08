@@ -30,6 +30,21 @@ InlineShellRunner = Callable[
 ]
 
 
+def _substitute(text: str, arguments: str, *, quote: bool = False) -> str:
+    values = arguments.split()
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if token == "ARGUMENTS":
+            value = arguments
+        else:
+            index = int(token)
+            value = values[index - 1] if index <= len(values) else ""
+        return shlex.quote(value) if quote and value else value
+
+    return re.sub(r"\$(ARGUMENTS|[1-9])(?!\d)", replace, text)
+
+
 @dataclass(frozen=True, slots=True)
 class CustomCommand:
     """One prompt or exec command loaded from a markdown file."""
@@ -46,16 +61,29 @@ class CustomCommand:
     def render(self, arguments: str) -> str:
         """Substitute the raw argument tail and positional arguments."""
 
-        values = arguments.split()
+        return _substitute(self.body, arguments)
 
-        def replace(match: re.Match[str]) -> str:
-            token = match.group(1)
-            if token == "ARGUMENTS":
-                return arguments
-            index = int(token)
-            return values[index - 1] if index <= len(values) else ""
+    def inline_shell_commands(self, arguments: str) -> tuple[str, ...]:
+        """Return the body's inline shell spans with arguments shell-quoted."""
 
-        return re.sub(r"\$(ARGUMENTS|[1-9])(?!\d)", replace, self.body)
+        return tuple(
+            _substitute(span, arguments, quote=True)
+            for span in INLINE_SHELL_RE.findall(self.body)
+        )
+
+    def render_with_inline_shell(
+        self, arguments: str, outputs: tuple[str, ...]
+    ) -> str:
+        """Substitute arguments around the body's spans and splice in outputs."""
+
+        # Split before substitution so argument text never forms a span.
+        parts = INLINE_SHELL_RE.split(self.body)
+        if len(outputs) != len(parts) // 2:
+            raise ValueError("inline shell resolver returned the wrong result count")
+        rendered = [_substitute(part, arguments) for part in parts[::2]]
+        return "".join(
+            text + output for text, output in zip(rendered, (*outputs, ""), strict=True)
+        )
 
     def render_exec(self, arguments: str) -> str:
         """Build a shell invocation with arguments kept outside the script."""
@@ -87,30 +115,29 @@ def render_custom_input(
 
     if value.startswith("//"):
         return ModelInputEnvelope(value[1:], value, MessageOrigin.USER)
-    first_line = value.split("\n", 1)[0]
-    if not first_line.startswith("/"):
+    invocation = _prompt_invocation(value, commands)
+    if invocation is None:
         return ModelInputEnvelope(value, value, MessageOrigin.USER)
-    parts = first_line[1:].split(maxsplit=1)
-    if not parts:
-        return ModelInputEnvelope(value, value, MessageOrigin.USER)
-    command = commands.get(parts[0])
-    if command is None or command.kind != "prompt":
-        return ModelInputEnvelope(value, value, MessageOrigin.USER)
-    arguments = parts[1] if len(parts) == 2 else ""
+    command, arguments = invocation
     return ModelInputEnvelope(
         command.render(arguments), value, MessageOrigin.SLASH_EXPANSION
     )
 
 
-def _prompt_command(
+def _prompt_invocation(
     value: str, commands: Mapping[str, CustomCommand]
-) -> CustomCommand | None:
+) -> tuple[CustomCommand, str] | None:
+    """Return the prompt command named on the first line and its full tail."""
+
     first_line = value.split("\n", 1)[0]
     if not first_line.startswith("/") or first_line.startswith("//"):
         return None
     parts = first_line[1:].split(maxsplit=1)
     command = commands.get(parts[0]) if parts else None
-    return command if command is not None and command.kind == "prompt" else None
+    if command is None or command.kind != "prompt":
+        return None
+    tail = value[1:].split(maxsplit=1)
+    return command, tail[1] if len(tail) == 2 else ""
 
 
 def needs_inline_shell_resolution(
@@ -118,10 +145,8 @@ def needs_inline_shell_resolution(
 ) -> bool:
     """Return whether model resolution can wait for shell approval."""
 
-    command = _prompt_command(value, commands)
-    return command is not None and bool(
-        INLINE_SHELL_RE.search(render_custom_input(value, commands).text)
-    )
+    invocation = _prompt_invocation(value, commands)
+    return invocation is not None and bool(INLINE_SHELL_RE.search(invocation[0].body))
 
 
 async def resolve_custom_input(
@@ -132,26 +157,22 @@ async def resolve_custom_input(
     """Expand a prompt command and resolve its inline shell spans."""
 
     envelope = render_custom_input(value, commands)
-    if _prompt_command(value, commands) is None:
+    invocation = _prompt_invocation(value, commands)
+    if invocation is None:
         return envelope
-    matches = tuple(INLINE_SHELL_RE.finditer(envelope.text))
-    if not matches:
+    command, arguments = invocation
+    spans = command.inline_shell_commands(arguments)
+    if not spans:
         return envelope
-    resolution = await inline_shell(tuple(match.group(1) for match in matches))
+    resolution = await inline_shell(spans)
     if isinstance(resolution, InlineShellResult):
         if resolution.canceled:
             return None
         replacements = resolution.outputs
     else:
         replacements = resolution
-    if len(replacements) != len(matches):
-        raise ValueError("inline shell resolver returned the wrong result count")
-    replacement_iter = iter(replacements)
     return replace(
-        envelope,
-        text=INLINE_SHELL_RE.sub(
-            lambda _match: next(replacement_iter), envelope.text
-        ),
+        envelope, text=command.render_with_inline_shell(arguments, replacements)
     )
 
 
