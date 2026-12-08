@@ -940,35 +940,47 @@ async def _rebuild_during_child_view(app, pipe, monkeypatch) -> None:
 
 async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
     pager = app._agent_navigation.transcript_control.history_pager
-    source = pager.source
-    original_page = source.page
     started, release = asyncio.Event(), asyncio.Event()
-    reads = 0
 
-    async def stale_then_delayed(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            raise StaleHistorySnapshot("fixture moved")
-        page = await original_page(*args, **kwargs)
-        started.set()
+    class HeldSource:
+        """The pager's own handle: child-view refresh reads use the real source and are never held."""
+
+        def __init__(self, source) -> None:
+            self.source = source
+            self.reads = 0
+
+        def __getattr__(self, name):
+            return getattr(self.source, name)
+
+        async def page(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads == 1:
+                raise StaleHistorySnapshot("fixture moved")
+            page = await self.source.page(*args, **kwargs)
+            started.set()
+            try:
+                await await_or_fail(release.wait(), what="release stale recovery")
+            except asyncio.CancelledError:
+                # Model a read that finished just as cancellation arrived.
+                pass
+            return page
+
+    pager.source = HeldSource(pager.source)
+    navigation = app._agent_navigation
+    with monkeypatch.context() as held_clock:
+        # Hold the child refresh timer, so no refresh publishes over the stale recovery.
+        held_at = navigation._last_refresh_at
+        # test-contract: seam the 1 s refresh clock is the only way to keep a timer refresh out of the recovery window
+        held_clock.setattr("zeta.tui.agent_card._monotonic", lambda: held_at)
+        # A reload's first read: the resident page holds the whole child, so no edge is open.
+        pager.reset()
+        task = asyncio.create_task(pager.load())
         try:
-            await await_or_fail(release.wait(), what="release stale recovery")
-        except asyncio.CancelledError:
-            # Model a read that finished just as cancellation arrived.
-            pass
-        return page
-
-    monkeypatch.setattr(source, "page", stale_then_delayed)
-    # A reload's first read: the resident page holds the whole child, so no edge is open.
-    pager.reset()
-    task = asyncio.create_task(pager.load())
-    try:
-        await await_or_fail(started.wait(), what="stale recovery read in flight")
-        await _return_to_root(app, pipe)
-    finally:
-        release.set()
-        await await_or_fail(task, what="stale read completion")
+            await await_or_fail(started.wait(), what="stale recovery read in flight")
+            await _return_to_root(app, pipe)
+        finally:
+            release.set()
+            await await_or_fail(task, what="stale read completion")
     assert not pager.descriptors, "old child recovery repopulated the inactive child pager"
 
 
