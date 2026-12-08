@@ -93,9 +93,11 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
             if policy is not None:
                 for notice in policy.notices:
                     print(f"zeta: {notice}", file=sys.stderr)
-            if policy is not None and policy.default is not ApprovalDecision.ALLOW:
-                # Headless has no UI to answer ASK prompts.
-                policy.default = ApprovalDecision.DENY
+            if policy is not None:
+                # Headless has no UI to answer ASK prompts, so ask rules deny
+                # even under yolo.
+                if policy.default is not ApprovalDecision.ALLOW:
+                    policy.default = ApprovalDecision.DENY
                 if loop.tool_registry.enforce_approvals:
                     policy.always_deny |= policy.always_ask
                 policy.always_ask = frozenset()

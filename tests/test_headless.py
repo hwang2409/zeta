@@ -778,6 +778,52 @@ def test_headless_hard_denies_argument_scoped_ask_rules(
     policy = captured_policies[0]
     assert policy.always_ask == frozenset()
     assert policy.default is ApprovalDecision.DENY
+
+
+def test_headless_yolo_denies_ask_rule_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression (AR-002): under yolo an ask rule must deny, not wait forever.
+
+    Headless cannot answer ASK, so the ask rule becomes a deny rule while
+    the yolo default still allows every other tool.
+    """
+
+    from zeta.runtime.headless import run_headless
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "settings.toml").write_text(
+        'yolo = true\n[approval]\nask = ["bash(git push*)"]\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    args = build_parser().parse_args(["--provider", "codex", "-p", "hi"])
+
+    import zeta.tui.app as tui_app
+
+    original_create_app = tui_app.create_app
+    captured_policies: list[ApprovalPolicy] = []
+
+    def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
+        app = original_create_app(parsed)
+        assert app.approval_policy is not None
+        captured_policies.append(app.approval_policy)
+        return app
+
+    monkeypatch.setattr(tui_app, "create_app", _wrapped_create_app)
+
+    code = run_headless(args, args.prompt)
+    capsys.readouterr()
+
+    assert code == 0
+    policy = captured_policies[0]
+    assert policy.default is ApprovalDecision.ALLOW
+    assert policy.decide(_capability("bash", {"command": "git push"})) is ApprovalDecision.DENY
+    assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.ALLOW
+    assert policy.always_ask == frozenset()
     assert policy.decide(_capability("bash", {"command": "git push origin main"})) is ApprovalDecision.DENY
     assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.DENY
 
