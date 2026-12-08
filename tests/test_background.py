@@ -3838,3 +3838,4 @@ async def test_loop_close_still_closes_hooks_and_mcp_when_close_children_fails(
             await await_or_fail(
                 asyncio.gather(registration, return_exceptions=True), what="cleanup"
             )
+            await await_or_fail(loop.close(), what="close loop after the registration settles")
