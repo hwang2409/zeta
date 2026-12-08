@@ -123,36 +123,29 @@ class MCPDefinitionPublisher:
         """
         from .server_actor import MCP_EAGER_TOOL_LIMIT
 
-        tools_by_name = {tool.name: tool for tool in self._tools}
         prefix = tool_prefix(self.name)
         eager = len(self._tools) <= MCP_EAGER_TOOL_LIMIT
         for registry in tuple(self._owned_registries):
             if getattr(registry, "_closed", False):
                 continue
-            if registry is self._registry:
-                desired = [
-                    f"{prefix}{tool.name}"
-                    for tool in self._tools
-                    if eager
-                    or (
-                        registry.tool_allow is not None
-                        and registry.tool_is_allowed(f"{prefix}{tool.name}")
-                    )
-                ]
-            else:
-                desired = list(self._active_names.get(registry, set()))
-            for full in desired:
-                if not full.startswith(prefix):
+            if self.name in registry._mcp_excluded_servers:
+                continue
+            active = self._active_names.get(registry, set())
+            primary = registry is self._registry
+            for tool in self._tools:
+                full = f"{prefix}{tool.name}"
+                if full in registry._mcp_excluded_names:
                     continue
-                base = full[len(prefix) :]
-                tool = tools_by_name.get(base)
                 if (
-                    tool is None
-                    or full in registry._mcp_excluded_names
-                    or self.name in registry._mcp_excluded_servers
+                    full in active
+                    or (primary and eager)
+                    or (
+                        primary
+                        and registry.tool_allow is not None
+                        and registry.tool_is_allowed(full)
+                    )
                 ):
-                    continue
-                self._register_tool(tool, self._generation, registry=registry)
+                    self._register_tool(tool, self._generation, registry=registry)
 
     def _filter_tools(
         self,

@@ -4970,14 +4970,17 @@ async def test_reconnect_republishes_deferred_child_activation(
         assert activated == ["srv__tool_7"]
         assert rejected == []
         assert "srv__tool_7" in child.registered_names
+        assert mount.activate_tools(registry, ["srv__tool_3"]) == (["srv__tool_3"], [])
 
         actor = mount._actors["srv"]
         generation_before = actor.generation
         await mount.reconnect("srv")
         assert actor.generation != generation_before
 
-        # The child's activated tool survives reconnect at the new generation;
-        # tools it never activated stay absent and the primary stays deferred.
+        # Each registry's activated tool survives reconnect at the new
+        # generation; tools it never activated stay absent.
+        assert "srv__tool_3" in registry.registered_names
+        assert registry.is_mcp_owned("srv__tool_3", actor, actor.generation)
         assert "srv__tool_7" in child.registered_names
         assert child.is_mcp_owned("srv__tool_7", actor, actor.generation)
         assert "srv__tool_8" not in child.registered_names
