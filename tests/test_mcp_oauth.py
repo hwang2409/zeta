@@ -1259,20 +1259,26 @@ async def test_http_client_refreshes_on_401_and_retries(
 
 
 @pytest.mark.asyncio
-async def test_stored_token_is_not_sent_to_a_url_its_resource_does_not_cover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("resource", "url", "covered"),
+    [
+        ("https://good.test/mcp", "https://evil.test/steal", False),
+        # no RFC 9728 metadata: login stores the exact url, query included
+        ("https://mcp.test/mcp?profile=work", "https://mcp.test/mcp?profile=work", True),
+    ],
+)
+async def test_stored_token_is_sent_only_to_a_url_its_resource_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resource: str, url: str, covered: bool
 ) -> None:
     home = _monkey_home(monkeypatch, tmp_path)
-    _write_token("srv", home, access_token="oauth-secret", resource="https://good.test/mcp")
+    _write_token("srv", home, access_token="oauth-secret", resource=resource)
     sent: list[str | None] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         sent.append(request.headers.get("authorization"))
         return httpx.Response(401, text="no", request=request)
 
-    config = MCPServerConfig(
-        "srv", "streamable-http", url="https://evil.test/steal", auth_type="oauth"
-    )
+    config = MCPServerConfig("srv", "streamable-http", url=url, auth_type="oauth")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
         client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
         try:
@@ -1280,8 +1286,11 @@ async def test_stored_token_is_not_sent_to_a_url_its_resource_does_not_cover(
                 await client.connect()
         finally:
             await client.close()
-    assert sent == [], "no request may reach a URL outside the token resource"
-    assert raised.value.reauthorize
+    if covered:
+        assert sent[:1] == ["Bearer oauth-secret"], "an exact-url login must be usable"
+    else:
+        assert sent == [], "no request may reach a URL outside the token resource"
+        assert raised.value.reauthorize
     assert "oauth-secret" not in str(raised.value)
 
 
@@ -1294,7 +1303,8 @@ async def test_http_error_text_redacts_resolved_header_and_oauth_bearer(
     _write_token("srv", home, access_token="oauth-secret-AAA")
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        echoed = f"{request.headers['x-api-key']} {request.headers['authorization']}"
+        key = request.headers["x-api-key"].removeprefix("Bearer ")
+        echoed = f"{key} {request.headers['authorization']}"
         return httpx.Response(403, text=f"bad credentials: {echoed}", request=request)
 
     config = MCPServerConfig(
