@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from . import connection as mcp_connection
+from .client import safe_close
 from .config import (
     _ENV_PATTERN,
     MCPConfig,
@@ -1083,6 +1084,15 @@ class MCPManagementService:
             return {"name": name, "tools": [], "status": "untrusted", "detail": str(exc)}
         if config is None:
             raise MCPManagementError("server cannot be tested")
+        if config.malformed_reason is not None:
+            return {"name": name, "tools": [], "status": "malformed", "detail": config.malformed_reason}
+        if config.missing_env:
+            return {
+                "name": name,
+                "tools": [],
+                "status": "skipped-missing-env",
+                "detail": f"missing environment variable(s): {', '.join(config.missing_env)}",
+            }
         client = mcp_connection.build_mcp_client(
             config,
             registry=registry,
@@ -1106,7 +1116,7 @@ class MCPManagementService:
         except TimeoutError:
             return {"name": name, "tools": [], "status": "failed", "detail": "MCP probe timed out"}
         finally:
-            await client.close()
+            await safe_close(client)
 
     async def login(
         self, name: str, *, scope: Scope = "effective", no_browser: bool = False,
@@ -1133,6 +1143,7 @@ class MCPManagementService:
             scopes=config.scopes,
             authorization_server_url=config.authorization_server_url,
             resource_metadata_url=config.resource_metadata_url,
+            authorization_params=config.authorization_params,
         )
         if launch_ready is not None:
             token = await self._login_headless(
@@ -1140,7 +1151,7 @@ class MCPManagementService:
             )
         else:
             await self._credential_store.load(name)
-            candidate = await flow(authorization_params=config.authorization_params, no_browser=no_browser)
+            candidate = await flow(no_browser=no_browser)
             if before_commit is not None:
                 before_commit()
             token = (await self._credential_store.save_login(name, candidate)).token

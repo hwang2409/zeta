@@ -2959,6 +2959,9 @@ them or returning tool names, descriptions, or stdio stderr. It returns `{data:{
 One MCP call deadline covers initialization and listing. On timeout, the probe
 closes the transport, reaps any stdio child, and returns
 `{data:{status:"failed",tool_count:0}}`.
+A malformed definition returns `status:"malformed"` and a definition with a
+missing environment variable returns `status:"skipped-missing-env"`; neither
+connects or starts a process.
 Only the controller can run a test. A project definition of any transport must be trusted.
 
 `mcp_auth_start` starts a headless HTTP OAuth attempt. For a project server

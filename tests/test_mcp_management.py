@@ -1522,6 +1522,31 @@ async def test_login_uses_the_explicit_scope_when_project_shadows_user(
 
 
 @pytest.mark.asyncio
+async def test_headless_login_passes_authorization_params(tmp_path, monkeypatch):
+    manager = service(tmp_path)
+    await manager.add("oauth", scope="user", url="https://example.test", oauth=True)
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["oauth"]["auth"]["authorization_params"] = {"audience": "api"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    async def fake_authorize(**kwargs):
+        calls.append(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr("zeta.mcp.oauth.authorize", fake_authorize)
+    with pytest.raises(_Stop):
+        await manager.login("oauth", scope="user", launch_ready=lambda _url: None)
+
+    assert calls[0]["authorization_params"] == {"audience": "api"}
+
+
+@pytest.mark.asyncio
 async def test_login_skips_oauth_flow_blocked_by_session_policy(tmp_path, monkeypatch):
     registry = ToolRegistry(
         tmp_path,
@@ -1636,6 +1661,35 @@ async def test_stdio_test_only_lists_tools_without_changing_definition_state(
     assert after_item.trusted is before_item.trusted
     if scope == "project":
         assert after_item.trusted is True
+
+
+@pytest.mark.asyncio
+async def test_management_test_reports_unusable_definitions_without_spawning(tmp_path):
+    marker = tmp_path / "SPAWNED"
+    manager = service(tmp_path)
+    await manager.add(
+        "noenv",
+        scope="user",
+        command=sys.executable,
+        args=("-c", f"open({str(marker)!r}, 'w').close()", "${ZV_MISSING_VAR}"),
+    )
+    path = manager.path("user")
+    data = json.loads(path.read_text())
+    data["servers"]["bad"] = {"transport": "stdio"}
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+
+    bad = await manager.test("bad", scope="user")
+    noenv = await manager.test("noenv", scope="user")
+
+    assert (bad["status"], bad["tools"]) == ("malformed", [])
+    assert noenv == {
+        "name": "noenv",
+        "tools": [],
+        "status": "skipped-missing-env",
+        "detail": "missing environment variable(s): ZV_MISSING_VAR",
+    }
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio
