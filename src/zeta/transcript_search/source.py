@@ -34,15 +34,17 @@ class _Cursor:
     source_mtime_ns: int
     source_ctime_ns: int
     source_size: int
-    incremental_ready: bool
     last_entry_id: str | None
-    active_tail: tuple[dict[str, Any], ...]
+    # The open turn starts here; each incremental read re-reads from this row.
+    tail_offset: int
+    tail_seq: int
     prefix_digest: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class _ReadResult:
     rows: tuple[dict[str, Any], ...]
+    row_offsets: tuple[int, ...]
     byte_offset: int
     last_seq: int
     source_device: int
@@ -174,27 +176,25 @@ def _read_transcript(
             raise ValueError("transcript is not a bounded regular file")
         unchanged = (
             cursor is not None
-            and cursor.incremental_ready
             and cursor.prefix_digest is not None
             and _source_identity(info) == _cursor_identity(cursor)
         )
         verified = (
             cursor is not None
-            and cursor.incremental_ready
             and append_receipts is not None
             and _receipts_extend_cursor(fd, info, cursor, append_receipts)
         )
         prefix_verified = (
             cursor is not None
-            and cursor.incremental_ready
             and _prefix_extends_cursor(fd, info, cursor)
         )
         full = cursor is None or not (unchanged or verified or prefix_verified)
         prefix_digest = _prefix_digest(fd, info.st_size)
-        offset = 0 if full else cursor.byte_offset
+        offset = 0 if full else cursor.tail_offset
         os.lseek(fd, offset, os.SEEK_SET)
         rows: list[dict[str, Any]] = []
-        last_seq = 0 if full else cursor.last_seq
+        row_offsets: list[int] = []
+        last_seq = 0 if full else cursor.tail_seq
         last_entry_id = None if full else cursor.last_entry_id
         bytes_read = 0
         physical_row = 0
@@ -262,10 +262,12 @@ def _read_transcript(
                         return _read_transcript(path, None, session_id=session_id)
                     raise corrupt("invalid_sequence")
                 rows.append(_project_entry(entry))
+                row_offsets.append(start)
                 last_seq = entry.seq
                 last_entry_id = entry.id
         return _ReadResult(
             tuple(rows),
+            tuple(row_offsets),
             offset,
             last_seq,
             info.st_dev,
