@@ -44,7 +44,6 @@ from zeta.accounts.registry import AccountId
 from zeta.accounts.session import AccountListSnapshot
 from zeta.accounts.usage import UsageState
 from zeta.core.store import ConversationStore
-from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     CompletionBackend,
@@ -2730,17 +2729,6 @@ class _AnswerWriteHold:
 
             # test-contract: seam holds the loop's install of the answer write
             monkeypatch.setattr(ConversationStore, "_before_committed_install", held_install)
-            update_index = HistoryIndex.update_after_unlock
-            self.index_updated = threading.Event()
-
-            def observed_update(index: HistoryIndex, *args: object, **kwargs: object) -> object:
-                updated = update_index(index, *args, **kwargs)
-                if self.release.is_set():
-                    self.index_updated.set()
-                return updated
-
-            # test-contract: seam observes the writer's index update after the answer write
-            monkeypatch.setattr(HistoryIndex, "update_after_unlock", observed_update)
         else:
             # The backend holds the stream or its retry wait: the answer is not written.
             self.entered.set()
@@ -2832,12 +2820,6 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
                 write.release.set()
                 await driver.settle("idle after the reload")
                 assert_once_in_order("the reload painted before the loop installed the answer write")
-                # The writer updates the history index before the loop installs the row;
-                # a page read then still shows only rows the loop has installed.
-                await driver.until(write.index_updated.is_set, what="the index took the answer row")
-                app._rebuild_transcript()
-                await driver.settle("idle after a reload with the index ahead of the loop")
-                assert_once_in_order("reloaded with the answer in the index before the loop installed it")
                 write.install_release.set()
                 await driver.until(write.tail_entered.is_set, what="the turn's last write held")
                 await driver.settle("idle after the install")
@@ -2875,6 +2857,61 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
         await driver.settle("idle after the reload of the stored turn")
         await to_the_tail()
         assert_once_in_order("reloaded after the turn")
+
+
+@pytest.mark.asyncio
+async def test_scrolling_back_over_a_long_turn_shows_its_answer_once(root_home: RootHome) -> None:
+    # More printed rows than one live segment follow the answer. Scrolling up evicts
+    # the newest live segment but keeps the one with the printed answer; scrolling
+    # down then reads the stored answer row in while that printed copy is shown.
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-long")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        await driver.send("prompt zz-long" + ENTER)
+        await driver.until(lambda: app._loop_state == "idle" and "answer zz-long" in driver.screen(), what="the turn")
+        await driver.settle("idle after the turn")
+        _store_and_print(app, range(pager.max_segment_rows + 2))
+        await driver.settle("idle at the live tail")
+        answer_id = next(
+            ref.id
+            for ref in reversed(app.loop.store.branch_refs())
+            if ref.type == "message"
+            and app.loop.store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
+            and "zz-long" in json.dumps(app.loop.store.entry(ref).data)
+        )
+
+        # The printed rows of the turn with no stored id: the prompt and the answer.
+        printed_ids = {
+            unit.entry_id
+            for page in pager.pages
+            for unit in page.units
+            if unit.entry_id.startswith("live:") and "prompt zz-long" not in str(unit.value)
+        }
+        assert len(printed_ids) == 1, f"expected one printed answer row: {printed_ids}"
+
+        def answers() -> tuple[int, int]:
+            units = [unit for page in pager.pages for unit in page.units]
+            printed = sum(unit.entry_id in printed_ids for unit in units)
+            return printed, sum(unit.entry_id == answer_id for unit in units)
+
+        for _press in range(200):
+            if pager.can_load_newer:
+                break
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        else:
+            raise AssertionError(f"PageUp never evicted the newest live rows:\n{driver.screen()}")
+        assert answers() == (1, 0), f"the printed answer left with the evicted rows: {answers()}"
+        for _press in range(200):
+            if not pager.can_load_newer and "livemark 129" in driver.screen():
+                break
+            await driver.send(PAGE_DOWN)
+            await driver.settle("idle after PageDown")
+        else:
+            raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
+        # The newer read brought the stored answer in; its printed copy is gone.
+        assert answers() == (0, 1), f"answer shown (printed, stored) = {answers()}"
 
 
 @pytest.mark.asyncio

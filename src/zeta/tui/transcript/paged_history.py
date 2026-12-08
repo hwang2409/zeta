@@ -294,6 +294,19 @@ class PagedTranscriptHistory:
         self.append_live(entry_id, value, position=position)
         return entry_id
 
+    def stores(self, entry_id: str) -> bool:
+        """True when a resident stored page holds the row ``entry_id``.
+
+        A printed row can carry a stored row's id (it follows it) without its text.
+        """
+
+        return any(
+            unit.entry_id == entry_id
+            for descriptor in self._segments
+            if not descriptor.key.startswith("live:")
+            for unit in descriptor.page.units
+        )
+
     def prints(self, units: list[tuple[str, int]]) -> bool:
         """True when every printed unit in ``units`` is still resident."""
 
