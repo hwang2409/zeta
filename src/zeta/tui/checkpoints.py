@@ -661,8 +661,13 @@ class CheckpointTranscriptMixin:
         root: bool = False,
         direction: str = "older",
         then: Callable[[], None] | None = None,
+        keep_view: bool = False,
     ) -> None:
-        """Read one page off-loop, then repaint the bounded resident window."""
+        """Read one page off-loop, then repaint the bounded resident window.
+
+        `keep_view` is for a scroll press that meets the resident tail: the newer
+        page goes under the rows shown now instead of moving the view to its tail.
+        """
 
         control = self._agent_navigation.transcript_control
         pager = self._root_pager if root else control.history_pager
@@ -686,6 +691,9 @@ class CheckpointTranscriptMixin:
         same_view = path == self._viewed_session_path() and pager is control.history_pager
         if not root and not same_view:
             return
+        if keep_view:
+            # Here, not at the press: a frame during the read follows the tail again.
+            transcript.stop_following_tail()
         self._paint_loaded_history(transcript, active=same_view)
         if then is not None:
             then()

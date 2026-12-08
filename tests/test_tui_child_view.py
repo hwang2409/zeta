@@ -979,13 +979,13 @@ async def test_finder_return_respects_new_navigation(
     restore = app._return_to_view
     restore_task = None
 
-    async def held_restore(follow_tail, anchor):
+    async def held_restore(anchor):
         nonlocal restore_task
         restore_task = asyncio.current_task()
         restore_task.add_done_callback(lambda _: finished.set())
         started.set()
         await asyncio.wait_for(release.wait(), 10)
-        await restore(follow_tail, anchor)
+        await restore(anchor)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
         session = app._make_session()
