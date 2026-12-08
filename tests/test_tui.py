@@ -15837,7 +15837,7 @@ async def test_tui_model_command_respects_unknown_fence_and_uses_transition(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -15893,7 +15893,7 @@ async def test_tui_model_command_does_no_lock_work_on_loop(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -16000,6 +16000,8 @@ async def test_tui_accounts_open_and_session_switch_run_store_calls_off_loop(
     resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, opened.metadata
     )
+    # Composition pins the active account right after load.
+    await asyncio.to_thread(resolver.resolve, "codex")
     backend = FakeBackend([])
     loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty())
     loop.manager = manager

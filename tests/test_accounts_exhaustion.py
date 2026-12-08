@@ -253,6 +253,7 @@ def _account_context(
     manager = SessionManager(home)
     opened = manager.create(provider="codex", model="gpt-5.6-luna", cwd=tmp_path)
     context = SessionAccountContext.load(home, manager, opened.metadata)
+    context.resolve("codex")  # composition pins the active account right after load
     return context, opened, first, second
 
 
