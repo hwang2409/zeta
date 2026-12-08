@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from tests.support.owned import await_or_fail
-from zeta.agent.background_lifecycle import _recover_nested_children
+from zeta.agent.background_lifecycle import _decide_recovered_child
 from zeta.agent.background_owner import BackgroundAgentOwner, CancellationRequest
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall, ToolResult
@@ -134,7 +135,9 @@ def test_nested_recovery_uses_indexed_tool_result_lookup() -> None:
             self.finished.append(marker_key)
 
     store = Store()
-    _recover_nested_children(store, store, store, {}, WRITER_EPOCH)  # type: ignore[arg-type]
+    loop = SimpleNamespace(store=store, _background_owner=SimpleNamespace(notification_store=store))
+    for marker_key, marker in store.agent_children().items():
+        _decide_recovered_child(loop, store, marker_key, marker, {}, WRITER_EPOCH, set())  # type: ignore[arg-type]
 
     assert store.messages_calls == 0
     assert store.tool_result_calls == len(tool_calls)
