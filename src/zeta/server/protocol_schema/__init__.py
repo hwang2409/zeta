@@ -202,8 +202,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
     FeatureDescriptor.MULTI_CONTROLLER: (
-        'enables up to sixteen session-holding controllers with exclusive ownership of attached and parked '
-        'sessions, sessionless controllers that do not count toward that cap, connection-local parking, and '
+        'enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and '
+        'parked sessions, connection-local parking, and '
         'exact-id reclaim of independent per-session reconnect grace; see '
         '[`multi_controller`](#multi_controller) for limits and refusals'
     ),

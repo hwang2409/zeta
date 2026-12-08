@@ -214,7 +214,9 @@ def sync_project_memory(
                 changed_entry_ids=local_changed,
                 provenance={"source": "remote_sync", "peer": peer},
             )
-        _materialize_readable_mirrors(remote, merged)
+        _materialize_readable_mirrors(
+            remote, merged if destination == remote else remote_export
+        )
         transport.publish_project(
             project_id, remote, expected_digest=remote_expected
         )
@@ -371,7 +373,9 @@ def resolve_project_memory(
             merged,
             provenance={"source": "remote_sync", "peer": peer},
         )
-        _materialize_readable_mirrors(remote, merged)
+        _materialize_readable_mirrors(
+            remote, merged if other == remote else remote_export
+        )
         transport.publish_project(
             project_id, remote, expected_digest=remote_expected
         )

@@ -103,6 +103,13 @@ async def test_code_gets_full_contents_of_ten_concurrent_reads(tmp_path):
     assert not result.is_error and json.loads(result.content) == [True] * 10, result.content
 
 
+async def test_output_keeps_non_bmp_character_on_frame_boundary(tmp_path):
+    # The JSON text is '"' + 8190 a's + emoji: the surrogate pair straddles the 8192-unit frame edge.
+    result, _, _ = await run_script(tmp_path, 'output("a".repeat(8190) + "\\u{1F600}");')
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == "a" * 8190 + "\U0001F600"
+
+
 async def test_uncaught_bash_nonzero_preserves_exit_diagnostic(tmp_path):
     policy = ApprovalPolicy()
 

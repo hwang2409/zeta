@@ -490,17 +490,16 @@ class CompactionPolicy:
             if isinstance(exc, RequestBudgetExceeded):
                 if len(source) < 2:
                     raise
-                # Split this source on the next step, rather than retrying it
-                # unchanged when it was already below half the old cap.
-                smaller_cap = (len(source) + 1) // 2
             elif (
                 getattr(exc, "code", None) == "context_length_exceeded"
-                and max_chars >= 64
+                and len(source) >= 64
             ):
-                smaller_cap = max_chars // 2
                 provider_depth += 1
             else:
                 raise
+            # Split this source on the next step, rather than retrying it
+            # unchanged when it was already below half the old cap.
+            smaller_cap = (len(source) + 1) // 2
             return await self._summarize_source(
                 source,
                 smaller_cap,

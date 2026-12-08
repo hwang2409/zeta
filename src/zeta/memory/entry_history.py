@@ -19,6 +19,7 @@ from zeta.memory.entry_store import (
     MemoryEntry,
     MemoryOperation,
     MemorySchema,
+    MissingEntry,
     OperationReceipt,
     SupersedeOperation,
     accept_entry,
@@ -50,7 +51,7 @@ from zeta.memory.version_store import (
     require_memory_format,
 )
 from zeta.project_errors import ProjectRegistryError, require_memory_digest
-from zeta.storage_format import reject_unknown_keys
+from zeta.storage_format import StorageFormatError, reject_unknown_keys
 
 _CURRENT = "memory-current.json"
 _MAX_STATE_BYTES = 8 * 1024 * 1024
@@ -78,6 +79,22 @@ def logical_history(
                 seen.add(version)
             logical.append(summary)
     return tuple(logical)
+
+
+def _dangling_links(
+    entries: Mapping[str, MemoryEntry | MissingEntry],
+) -> dict[str, MissingEntry]:
+    """Return placeholders for links to entries that are not in ``entries``.
+
+    A kept entry can link across kinds to an entry a profile change resolves.
+    """
+    links = {
+        link
+        for entry in entries.values()
+        if isinstance(entry, MemoryEntry)
+        for link in (*entry.supersedes, *entry.superseded_by)
+    }
+    return {link: MissingEntry(link) for link in links - entries.keys()}
 
 
 def _format_two_capabilities() -> frozenset[str]:
@@ -229,7 +246,10 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
     @staticmethod
     def _entry_blob(blobs_fd: int, digest: object) -> tuple[EntryMemoryState, str]:
         if isinstance(digest, dict):
-            reject_unknown_keys(digest, "entry_memory_snapshot_reference")
+            try:
+                reject_unknown_keys(digest, "entry_memory_snapshot_reference")
+            except StorageFormatError as exc:
+                raise ProjectRegistryError("format-2 memory version is malformed") from exc
             if set(digest) == {"state"}:
                 digest = digest["state"]
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -254,6 +274,17 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             ) from exc
         finally:
             os.close(fd)
+
+    def _entry_states(
+        self, blobs_fd: int, record: Mapping[str, object]
+    ) -> tuple[EntryMemoryState, EntryMemoryState]:
+        """Return one retained version's before and after entry states."""
+        after, _ = self._entry_blob(blobs_fd, record.get("snapshot"))
+        if record.get("kind") == "migrate":
+            # The before snapshot of a migration is the format-1 Markdown files.
+            return empty_state(after.project_id, after.schema), after
+        before, _ = self._entry_blob(blobs_fd, record.get("before_snapshot"))
+        return before, after
 
     def _stored_entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
         require_memory_format(
@@ -616,6 +647,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         touched.append(entry_id)
                     elif entry.kind in resolve_kinds:
                         touched.append(entry_id)
+                entries.update(_dangling_links(entries))
                 schema = dataclasses.replace(
                     selected, version=source_state.schema.version + 1
                 )
@@ -630,7 +662,11 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     operation_id,
                     "sync",
                     tuple(touched),
-                    tuple(entry_id for entry_id in touched if entry_id in entries),
+                    tuple(
+                        entry_id
+                        for entry_id in touched
+                        if isinstance(entries.get(entry_id), MemoryEntry)
+                    ),
                     f"set memory profile to {profile}",
                     None,
                     False,
@@ -1079,27 +1115,17 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                     and entry.status == "active"
                 )
                 operation: MemoryOperation = (
-                    SupersedeOperation(active_ids, kind, content, ())
+                    SupersedeOperation(
+                        active_ids, kind, content, (), representation="legacy_document"
+                    )
                     if active_ids
-                    else AddOperation(kind, content, ())
+                    else AddOperation(kind, content, (), representation="legacy_document")
                 )
                 state, receipts = apply_operations(
                     current.state,
                     (operation,),
                     reconciliation_key=None,
                     automatic=False,
-                )
-                created_id = receipts[0].result_ids[0]
-                created = state.entries[created_id]
-                assert isinstance(created, MemoryEntry)
-                state = dataclasses.replace(
-                    state,
-                    entries={
-                        **state.entries,
-                        created_id: dataclasses.replace(
-                            created, representation="legacy_document"
-                        ),
-                    },
                 )
                 published = self._publish_entry_version(
                     directory_fd,
@@ -1163,10 +1189,12 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                         raise ProjectRegistryError(
                             "no retained memory transaction matches that target"
                         )
-                    before, _ = self._entry_blob(
-                        blobs_fd, target.get("before_snapshot")
-                    )
-                    after, _ = self._entry_blob(blobs_fd, target.get("snapshot"))
+                    if target.get("kind") == "migrate":
+                        raise ProjectRegistryError(
+                            "the format-1 migration cannot be undone; it can "
+                            "only be rolled back, and only before it is finalized"
+                        )
+                    before, after = self._entry_states(blobs_fd, target)
                     later_receipts = tuple(
                         receipt
                         for version in history[target_index + 1 :]

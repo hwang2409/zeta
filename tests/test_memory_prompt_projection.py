@@ -381,6 +381,21 @@ def test_format_one_prompt_block_is_byte_identical_golden(tmp_path: Path) -> Non
     )
 
 
+def test_memory_read_refuses_generated_mirror_after_pointer_loss(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    registry = ProjectRegistry(tmp_path / "home" / "projects")
+    project_id = registry.create_project("legacy", "test", workspace).project_id
+    registry.update_memory(project_id, {"brief.md": "# Brief\n\nreal fact\n"})
+    registry.load_memory_for_context(project_id)
+    (registry.root / project_id / "memory-current.json").unlink()
+
+    with pytest.raises(ProjectRegistryError, match="not authoritative"):
+        registry.memory_transactions.read(project_id)
+
+
 def test_format_two_outer_budget_keeps_short_complete_entry(tmp_path: Path) -> None:
     home, workspace, registry, project_id = _entry_project(tmp_path)
     _add(

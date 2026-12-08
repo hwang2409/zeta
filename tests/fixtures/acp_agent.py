@@ -262,6 +262,8 @@ def run():
             options = [options[0], options[3]]
         elif scenario == "unknown":
             options[2]["kind"] = "future_kind"
+        if scenario == "announced":
+            update("tool_call", content=[], toolCallId="one", title="Inspect workspace", status="pending")
         permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
                                   "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
         if scenario == "restart":

@@ -335,9 +335,11 @@ def test_project_inspect_entry_view_is_bounded(tmp_path: Path) -> None:
         ),
         reconciliation_key="d" * 64,
     )
-    value = registry._entry_memory_view(project_id, byte_cap=64 * 1024)
+    value = registry.memory_transactions.read(project_id).view(byte_cap=64 * 1024)
     assert value["entries_truncated"] is True
-    assert len(json.dumps(value, separators=(",", ":")).encode()) <= 64 * 1024 + 200
+    assert len(json.dumps(value, separators=(",", ":")).encode()) <= 64 * 1024
+    with pytest.raises(ProjectRegistryError, match="exceeds byte cap"):
+        registry.memory_transactions.read(project_id).view(byte_cap=200, offset=1000)
 
 
 def test_entry_mirror_failure_does_not_fail_authoritative_commit(

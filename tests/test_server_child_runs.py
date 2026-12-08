@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -252,6 +253,67 @@ async def test_child_run_methods_require_negotiated_feature_over_real_transport(
     finally:
         await client.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "feature", "reader"),
+    [
+        ("child_run_list", "child_runs", "zeta.server.handlers.child_runs.child_run_rows"),
+        ("run_work_list", "run_work", "zeta.server.handlers.run_work.run_work_snapshot"),
+    ],
+)
+async def test_session_list_read_holds_its_record_until_the_worker_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, feature: str, reader: str
+) -> None:
+    server = ZetaServer(
+        provider="codex",
+        home=tmp_path / "home",
+        cwd=tmp_path,
+        socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    entered, release = threading.Event(), threading.Event()
+    order: list[str] = []
+
+    def blocked_read(*_args: object, **_kwargs: object) -> object:
+        entered.set()
+        release.wait(10)
+        order.append("read returned")
+        return []
+
+    client = await _start_client(server)
+    listing: asyncio.Task[dict[str, object]] | None = None
+    closing: asyncio.Task[None] | None = None
+    try:
+        await client.request("hello", "hello", {"protocol_version": "1.2", "features": [feature]})
+        created = await client.request("new", "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        runtime = server.controllers.attached().runtime
+        close_runtime = runtime.close
+
+        async def recorded_close() -> None:
+            order.append("runtime closed")
+            await close_runtime()
+
+        # test-contract: seam gate the off-loop read and record when its runtime closes
+        monkeypatch.setattr(reader, blocked_read)
+        monkeypatch.setattr(runtime, "close", recorded_close)
+        listing = asyncio.create_task(client.request("list", method, {"session_id": session_id}))
+        assert await asyncio.to_thread(entered.wait, 10), "read worker never started"
+        closing = asyncio.create_task(server.close())
+        await asyncio.wait({closing}, timeout=0.5)
+        release.set()
+        await await_or_fail(closing, what="serve close")
+        assert order == ["read returned", "runtime closed"], "record closed under a running read"
+    finally:
+        release.set()
+        if listing is not None:
+            listing.cancel()
+            await asyncio.wait_for(asyncio.gather(listing, return_exceptions=True), 10)
+        await client.close()
+        if closing is None:
+            await server.close()
 
 
 @pytest.mark.asyncio
