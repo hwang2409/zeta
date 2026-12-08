@@ -1161,11 +1161,11 @@ async def test_stdio_stderr_log_keeps_loss_marker_and_data_boundaries(
         tmp_path / "mcp-logs" / "utf8.log"
     )
     try:
-        assert await asyncio.to_thread(log._append, b"a" * (cap - 4)) == cap - 4
-        assert await asyncio.to_thread(log._append, "€x\n".encode()) == 3
+        chunk = b"a" * (cap - 3) + "€x".encode()
+        assert await asyncio.to_thread(log._append, chunk) == cap - 3
     finally:
         await log.close()
-    assert (tmp_path / "mcp-logs" / "utf8.log").read_bytes().endswith("€\n".encode())
+    assert (tmp_path / "mcp-logs" / "utf8.log").read_bytes() == b"a" * (cap - 3) + b"\n"
 
     cap = len(stderr_log_module._loss_marker(10**20 - 1)) + 4
     monkeypatch.setattr(stderr_log_module, "MCP_STDERR_LOG_FILE_BYTES", cap)
@@ -1173,11 +1173,38 @@ async def test_stdio_stderr_log_keeps_loss_marker_and_data_boundaries(
         tmp_path / "mcp-logs" / "lines.log"
     )
     try:
-        assert await asyncio.to_thread(log._append, b"a" * (cap - 5)) == cap - 5
-        assert await asyncio.to_thread(log._append, b"abc\ndef") == 4
+        chunk = b"a" * (cap - 5) + b"abc\ndef"
+        assert await asyncio.to_thread(log._append, chunk) == cap - 1
     finally:
         await log.close()
     assert (tmp_path / "mcp-logs" / "lines.log").read_bytes().endswith(b"abc\n")
+
+
+@pytest.mark.asyncio
+async def test_stdio_stderr_log_rotates_before_a_chunk_that_does_not_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert stderr_log_module is not None
+    cap = 1024
+    monkeypatch.setattr(stderr_log_module, "MCP_STDERR_LOG_FILE_BYTES", cap)
+    directory = tmp_path / "mcp-logs"
+    log = await stderr_log_module.RotatingStderrLog.prepare(directory / "rotate.log")
+    chunk = b"y" * 50 + b"\n"
+    try:
+        assert await asyncio.to_thread(log._append, b"x" * (cap - 11) + b"\n") == cap - 10
+        assert await asyncio.to_thread(log._append, chunk) == len(chunk)
+    finally:
+        await log.close()
+    assert (directory / "rotate.log").read_bytes() == chunk
+
+
+def test_stdio_stderr_fit_keeps_a_long_chunk_with_an_early_invalid_byte() -> None:
+    assert stderr_log_module is not None
+    chunk = b"\xff" + b"z" * (64 * 1024 - 1)
+
+    kept = stderr_log_module._fit_stderr_data(chunk, 32 * 1024)
+
+    assert kept == chunk[: 32 * 1024 - 1] + b"\n"
 
 
 @pytest.mark.asyncio
