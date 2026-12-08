@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 _ReadResult = TypeVar("_ReadResult")
 
 
+def _plain_bytes(value: Any) -> int:
+    """UTF-8 bytes of the plain text a printed row shows, without a render.
+
+    Text-like rows give ``plain``; Panel, Padding and Align wrap one ``renderable``;
+    a Group holds ``renderables``. Any other renderable counts 0: the row cap bounds it.
+    """
+
+    if isinstance(value, str):
+        return len(value.encode("utf-8", errors="replace"))
+    plain = getattr(value, "plain", None)
+    if isinstance(plain, str):
+        return len(plain.encode("utf-8", errors="replace"))
+    inner = getattr(value, "renderable", None)
+    if inner is not None:
+        return _plain_bytes(inner)
+    return sum(_plain_bytes(child) for child in getattr(value, "renderables", ()))
+
+
 @dataclass(frozen=True, slots=True)
 class HistoryCursor:
     value: str
@@ -281,10 +299,7 @@ class PagedTranscriptHistory:
         self._live_sequence += 1
         entry_id = f"notice:{self._live_sequence}"
         if after is not None:
-            # shortcut: str() counts a Text row exactly but a card only by its short
-            # repr, as append_live does; the 128-row bound holds for cards. Measure
-            # the rendered card if a card can grow large.
-            size = len(str(value).encode("utf-8", errors="replace"))
+            size = _plain_bytes(value)
             self._notices.append((after, TUIHistoryUnit(entry_id, value), size))
             self._notice_bytes += size
             while len(self._notices) > self.max_segment_rows or (
@@ -404,7 +419,7 @@ class PagedTranscriptHistory:
         it is older, so a live segment that starts here pages older from it.
         """
 
-        size = len(str(value).encode("utf-8", errors="replace"))
+        size = _plain_bytes(value)
         unit = TUIHistoryUnit(entry_id, value, unit_ordinal=unit_ordinal)
         for index, descriptor in enumerate(self._segments):
             units = list(descriptor.page.units)
@@ -559,10 +574,7 @@ class PagedTranscriptHistory:
             )
             if not retained:
                 continue
-            decoded_bytes = sum(
-                len(str(unit.value).encode("utf-8", errors="replace"))
-                for unit in retained
-            )
+            decoded_bytes = sum(_plain_bytes(unit.value) for unit in retained)
             reconciled.append(
                 PageDescriptor(
                     descriptor.key,

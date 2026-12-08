@@ -44,6 +44,7 @@ from .transcript_search import (
 
 if TYPE_CHECKING:
     from .message_finder import MessageFinder
+    from .paged_history import TUIHistoryUnit
     from .transcript_finder import _FinderRestore
 
 
@@ -243,7 +244,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._virtual_revision = -1
         self._virtual_unit_count = 0
         self._virtual_start_needs_clamp = False
-        self._unit_heights: dict[tuple[int, int, int], int] = {}
         self._height_indexes: dict[int, object] = {}
         self._virtual_stream_lines = {}
         self._pending_virtual_scroll = 0
@@ -399,6 +399,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._unit_search_cache.clear()
         self._unit_search_widths.clear()
         self._height_indexes.clear()
+        self._virtual_stream_lines.clear()
         self._line_locations.clear()
         self._locations_cache.clear()
         self._anchor = None
@@ -608,6 +609,61 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             unit.refresh()
             self._bump_revision()
             self._prime_search_value(unit)
+
+    def drop_older_than(self, front_units: Sequence[TUIHistoryUnit]) -> None:
+        """Drop the units older than the pager's oldest resident segment ``front_units``.
+
+        The pager owns what is resident; a scroll-up reloads what this drops.
+        Running tool cards stay. Only at the tail, with no search or finder open:
+        a skipped drop is caught up by the next one.
+        """
+
+        if not self._follow_tail or self._search_active or self.finder_active:
+            return
+        # A collapsed pending answer changes one row's id, so match the whole segment.
+        ids = {(unit.entry_id, unit.unit_ordinal) for unit in front_units}
+        values = {id(unit.value) for unit in front_units}
+        start = next(
+            (
+                index
+                for index, unit in enumerate(self._units)
+                if unit.history_identity in ids or id(unit.value) in values
+            ),
+            0,
+        )
+        if not start:
+            return
+        running = {id(unit) for unit in self._tools.values()}
+        dropped = [
+            unit for unit in self._units[:start] if id(unit.value) not in running
+        ]
+        if not dropped:
+            return
+        self._units[:start] = [
+            unit for unit in self._units[:start] if id(unit.value) in running
+        ]
+        dropped_values = {id(unit.value) for unit in dropped}
+        for lifecycle_key, card in list(self._card_units.items()):
+            if id(card) in dropped_values:
+                del self._card_units[lifecycle_key]
+                # Scheduled final tails close their own sources, as in clear().
+                if not card.card.final_tail_pending:
+                    card.card.release_transcript_source()
+        self._unit_set.difference_update(dropped)
+        self._user_units[:] = [unit for unit in self._user_units if unit in self._unit_set]
+        self._user_unit_set.intersection_update(self._unit_set)
+        for unit in dropped:
+            for cache in (
+                self._render_cache,
+                self._unit_lines_cache,
+                self._unit_locations_cache,
+                self._unit_search_cache,
+                self._virtual_stream_lines,
+            ):
+                cache.pop(unit.key, None)
+        self._height_indexes.clear()
+        self._virtual_start = None
+        self._bump_revision()
 
     def discard_tools(self) -> None:
         if not self._tools:

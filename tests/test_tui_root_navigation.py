@@ -2256,6 +2256,43 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
 
 
 @pytest.mark.asyncio
+async def test_a_long_live_burst_keeps_the_widget_bounded_and_pages_back_without_gaps(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        resident_rows = pager.max_pages * pager.max_segment_rows
+        call = ToolCall("zz193", "read", {"path": "x"})
+        app._transcript.start_tool(call.id, call, Text("running before the burst"))
+        rows = resident_rows + 300
+        _store_and_print(app, range(rows))
+        await driver.until(lambda: f"livemark {rows - 1}" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        units = app._transcript._units
+        assert len(units) <= resident_rows + 8, (
+            f"the widget kept {len(units)} units after the pager evicted down to {resident_rows} rows"
+        )
+        assert any(getattr(unit.value, "call", None) is call for unit in units), (
+            "the running tool card started before the burst left the widget"
+        )
+        seen: set[int] = set()
+        for _press in range(400):
+            marks = [int(mark) for mark in re.findall(r"livemark (\d+)", driver.screen())]
+            assert not marks or marks == list(range(marks[0], marks[0] + len(marks))), (
+                f"PageUp showed rows with a gap or a repeat: {marks}\n{driver.screen()}"
+            )
+            seen.update(marks)
+            if 0 in seen:
+                break
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        assert sorted(seen) == list(range(min(seen), rows)) and 0 in seen, (
+            f"PageUp to the top missed rows: {sorted(set(range(rows)) - seen)[:20]}"
+        )
+
+
+@pytest.mark.asyncio
 async def test_text_streamed_under_the_head_row_survives_an_older_load(
     root_home: RootHome,
 ) -> None:
