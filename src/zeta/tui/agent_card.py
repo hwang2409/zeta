@@ -959,7 +959,7 @@ class AgentNavigation:
         self._composer_buffer = composer_buffer
         self.transcript_control._composer_buffer = composer_buffer
         self._invalidate = invalidate
-        if self.child_view_active:
+        if self.child_view_active and self._external_view_container is None:
             # A rebuilt layout resumes the child view with the focus an entry gives it.
             layout.focus(self.transcript_window)
         self._schedule_refresh(_AGENT_REFRESH_INTERVAL_SECONDS)
