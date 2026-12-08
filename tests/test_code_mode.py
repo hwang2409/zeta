@@ -305,7 +305,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 600, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 566, f"code adds {delta} bytes to the Responses tool list"
 
     limited = await wire_tools(True, allow=["code", "read", "todo"])
     restricted, = (tool for tool in limited if tool["name"] == "code")
