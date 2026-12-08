@@ -538,80 +538,15 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
     await loop.close()
 
 
-@pytest.mark.asyncio
-async def test_emergency_eviction_of_many_raw_rows_fits_the_provider_window(
-    tmp_path: Path,
-) -> None:
-    # the provider counts twice the estimate; emergency eviction stops at its
-    # target, and the retried request must still fit the provider window
-    def count(message: Message) -> int:
-        return 1 if message.metadata.get("context_evicted") else 40
-
-    class WindowBackend(CompletionBackend):
-        def __init__(self) -> None:
-            self.provider_tokens: list[int] = []
-
-        @owned_completion
-        async def complete(self, messages, tool_schemas):
-            tokens = 2 * sum(map(count, messages))
-            self.provider_tokens.append(tokens)
-            if tokens > 1_000:
-                error = RuntimeError(f"prompt is too long: {tokens} tokens > 1000 maximum")
-                error.code = "context_length_exceeded"
-                error.provider_prompt_tokens = tokens
-                raise error
-            yield StreamEvent(
-                StreamEventType.MESSAGE_END,
-                message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
-            )
-
-    store = ConversationStore(tmp_path)
-    for index in range(12):
-        store.append_message(
-            Message(MessageRole.ASSISTANT, [TextContent(f"old answer {index}")])
-        )
-    backend = WindowBackend()
-    assembler = ContextAssembler(
-        store, token_budget=1_000, retained_tail=1, backend=backend, token_counter=count
-    )
-    loop = AgentLoop(
-        backend,
-        store,
-        max_turns=1,
-        context_assembler=assembler,
-        tool_schemas=[],
-        skill_catalog=SkillCatalog.empty(),
-    )
-    try:
-        events = await _collect(
-            loop.run_turn("current request", origin=MessageOrigin.USER)
-        )
-
-        assert not any(event.type is StreamEventType.ERROR for event in events)
-        first, retried = backend.provider_tokens
-        assert first > 1_000
-        assert retried <= 500
-        # the ladder stops at the target: some raw rows stay unevicted
-        assert any(
-            message.role is MessageRole.ASSISTANT
-            and not message.metadata.get("context_evicted")
-            and message.content[0].text.startswith("old answer")
-            for message in assembler.last_context.messages
-        )
-    finally:
-        await loop.close()
-        store.close()
-
-
 # provider/estimator ratio x provider count x real limit, with a configured window
-# of 1000; at limit 200 a 5x or 8x floor (one row + 12 evicted stubs) is above
-# the limit, so no retry can fit and base fails those rows too
+# of 1000; the floor is the request (40) plus one range stub (1), and at limit 200
+# 5x or 8x of that is above the limit, so no retry can fit (base fails them too)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ratio", "reports_count", "real_limit"),
     [
         (ratio, reports_count, real_limit)
-        for ratio in (1, 3, 5, 8)
+        for ratio in (1, 2, 3, 5, 8)
         for reports_count in (True, False)
         for real_limit in (1_000, 200)
         if not (real_limit == 200 and ratio >= 5)
