@@ -3738,3 +3738,57 @@ async def test_a_write_to_the_root_home_is_gone_for_the_next_case(tmp_path: Path
     assert not draft.exists() and not (home.root / home.session_id / "agents").exists(), (
         "the next case saw the earlier case's draft or child"
     )
+
+
+class _AnswerResumedAfterHold(FakeBackend):
+    """Streams part of an answer, waits for ``release``, then streams the rest."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.release = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent("answer zz-head"))
+        await await_or_fail(self.release.wait(), what="the test released the answer")
+        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent(" zz-tail"))
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(role=MessageRole.ASSISTANT, content=[TextContent("answer zz-head zz-tail")]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_reset_mid_stream_keeps_the_answer_above_a_later_notice(root_home: RootHome) -> None:
+    # A theme change reloads the pages while the answer streams: the streamed part
+    # stays in place, keeps streaming, and a notice printed under it stays under it.
+    backend = _AnswerResumedAfterHold()
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        try:
+            await driver.send("prompt zz-reset" + ENTER)
+            await driver.until(lambda: "answer zz-head" in driver.screen(), what="the streamed answer")
+            app._print_system("notice zz-reset")
+
+            def order() -> list[str]:
+                marks = ("prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset")
+                return [mark for line in _lines(driver) for mark in marks if mark in line]
+
+            app._rebuild_transcript()
+            await driver.settle("idle after the reset")
+            assert order() == ["prompt zz-reset", "answer zz-head", "notice zz-reset"], (
+                f"the reset moved the streamed answer:\n{driver.screen()}"
+            )
+        finally:
+            backend.release.set()
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+        assert order() == ["prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset"], (
+            f"the answer moved below the notice:\n{driver.screen()}"
+        )
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order() == ["prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset"], driver.screen()
