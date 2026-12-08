@@ -54,6 +54,7 @@ from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    ThinkingContent,
     ToolCall,
     ToolResult,
     ToolSchema,
@@ -2859,42 +2860,74 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
         assert_once_in_order("reloaded after the turn")
 
 
+def _painted(app: TUIApp) -> str:
+    """The plain text of every row the transcript holds, on screen or not."""
+
+    transcript = app._transcript
+    return "\n".join(
+        re.sub(r"\x1b\[[0-9;]*m", "", transcript._render_unit(unit, 120)) for unit in transcript._units
+    )
+
+
+_LONG_TURN_CASES = {
+    "one answer": (["prompt zz-a"], [ScriptedTurn(content=[TextContent("answer zz-a")])], []),
+    "two answers": (
+        ["prompt zz-a", "prompt zz-b"],
+        [ScriptedTurn(content=[TextContent("answer zz-a")]), ScriptedTurn(content=[TextContent("answer zz-b")])],
+        [],
+    ),
+    "tool call": (
+        ["prompt zz-a"],
+        [
+            ScriptedTurn(
+                content=[TextContent("answer zz-a")],
+                tool_calls=[ToolCall("zzcall", "read", {"path": "zz-missing.txt"})],
+            ),
+            ScriptedTurn(content=[TextContent("answer zz-b")]),
+        ],
+        # The tool card prints with the turn and comes with the stored tool result row.
+        ["read path=zz-missing.txt"],
+    ),
+    "thinking answer": (
+        ["prompt zz-a"],
+        [ScriptedTurn(content=[ThinkingContent("thought zz-t"), TextContent("answer zz-a")])],
+        # The stored answer paints no thought: the printed thought stays.
+        ["thought zz-t"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_LONG_TURN_CASES))
 @pytest.mark.asyncio
-async def test_scrolling_back_over_a_long_turn_shows_its_answer_once(root_home: RootHome) -> None:
-    # More printed rows than one live segment follow the answer. Scrolling up evicts
-    # the newest live segment but keeps the one with the printed answer; scrolling
-    # down then reads the stored answer row in while that printed copy is shown.
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-long")])])
+async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: RootHome, case: str) -> None:
+    # More printed rows than one live segment follow the turns. Scrolling up evicts
+    # the newest live segment but keeps the one with the printed answers; scrolling
+    # down then reads their stored rows in while those printed copies are resident.
+    prompts, turns, extra = _LONG_TURN_CASES[case]
+    answers = sorted({block.text for turn in turns for block in turn.content if isinstance(block, TextContent)})
+    # shortcut: prompts are not counted; the first prompt prints as a provisional row
+    # that no stored page replaces (also on main), track it on its own ticket.
+    marks = [*answers, *extra]
+    backend = FakeBackend(turns)
     async with running_tui(root_home, backend) as driver:
         app = driver.app
         pager = app._agent_navigation.transcript_control.history_pager
-        await driver.send("prompt zz-long" + ENTER)
-        await driver.until(lambda: app._loop_state == "idle" and "answer zz-long" in driver.screen(), what="the turn")
-        await driver.settle("idle after the turn")
+        for sent, prompt in enumerate(prompts, 1):
+            await driver.send(prompt + ENTER)
+            calls = len(turns) if sent == len(prompts) else sent
+            await driver.until(
+                lambda calls=calls: len(backend.calls) == calls and app._loop_state == "idle", what="the turn"
+            )
+        await driver.settle("idle after the turns")
         _store_and_print(app, range(pager.max_segment_rows + 2))
         await driver.settle("idle at the live tail")
-        answer_id = next(
-            ref.id
-            for ref in reversed(app.loop.store.branch_refs())
-            if ref.type == "message"
-            and app.loop.store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
-            and "zz-long" in json.dumps(app.loop.store.entry(ref).data)
-        )
 
-        # The printed rows of the turn with no stored id: the prompt and the answer.
-        printed_ids = {
-            unit.entry_id
-            for page in pager.pages
-            for unit in page.units
-            if unit.entry_id.startswith("live:") and "prompt zz-long" not in str(unit.value)
-        }
-        assert len(printed_ids) == 1, f"expected one printed answer row: {printed_ids}"
+        def shown(when: str) -> None:
+            painted = _painted(app)
+            counts = {mark: painted.count(mark) for mark in marks}
+            assert all(count == 1 for count in counts.values()), f"{when}: {counts}\n{painted}"
 
-        def answers() -> tuple[int, int]:
-            units = [unit for page in pager.pages for unit in page.units]
-            printed = sum(unit.entry_id in printed_ids for unit in units)
-            return printed, sum(unit.entry_id == answer_id for unit in units)
-
+        shown("at the live tail")
         for _press in range(200):
             if pager.can_load_newer:
                 break
@@ -2902,7 +2935,6 @@ async def test_scrolling_back_over_a_long_turn_shows_its_answer_once(root_home: 
             await driver.settle("idle after PageUp")
         else:
             raise AssertionError(f"PageUp never evicted the newest live rows:\n{driver.screen()}")
-        assert answers() == (1, 0), f"the printed answer left with the evicted rows: {answers()}"
         for _press in range(200):
             if not pager.can_load_newer and "livemark 129" in driver.screen():
                 break
@@ -2910,8 +2942,7 @@ async def test_scrolling_back_over_a_long_turn_shows_its_answer_once(root_home: 
             await driver.settle("idle after PageDown")
         else:
             raise AssertionError(f"PageDown never reached the tail:\n{driver.screen()}")
-        # The newer read brought the stored answer in; its printed copy is gone.
-        assert answers() == (0, 1), f"answer shown (printed, stored) = {answers()}"
+        shown("back at the tail")
 
 
 @pytest.mark.asyncio

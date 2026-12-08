@@ -1281,7 +1281,7 @@ class TUIApp(
             or entry_id == pager.endpoint_id
             # A print under an answer not stored yet is no copy of the head row; behind
             # the tail, the newer edge reads the stored answer instead.
-            or (pending.active and not pager.can_load_newer)
+            or (pending.printing and not pager.can_load_newer)
         ):
             self._live_sequence += 1
             entry_id = f"live:{self._live_sequence}"
@@ -1290,7 +1290,8 @@ class TUIApp(
             position -= 1
             if entry_id != self._live_entry_id:
                 self._live_entry_id = entry_id
-                self._live_unit_ordinal = 0
+                # A collapsed answer already holds the row's first ordinal.
+                self._live_unit_ordinal = pager.next_ordinal(entry_id)
             unit_ordinal = self._live_unit_ordinal
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)

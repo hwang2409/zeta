@@ -295,7 +295,9 @@ class TurnConsumerMixin:
                     elif event.type is StreamEventType.COMPACTION_END:
                         self._loop_state = "streaming"
                     elif event.type is StreamEventType.MESSAGE_END:
+                        answer_rows = self._presenter.answer_rows
                         self._finish_message(event)
+                        self._pending_answer.ended(answer_rows)
                         self._streaming = False
                         self._finish_stream_invalidation()
                     elif event.type is StreamEventType.AGENT_END:

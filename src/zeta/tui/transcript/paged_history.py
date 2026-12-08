@@ -294,19 +294,6 @@ class PagedTranscriptHistory:
         self.append_live(entry_id, value, position=position)
         return entry_id
 
-    def stores(self, entry_id: str) -> bool:
-        """True when a resident stored page holds the row ``entry_id``.
-
-        A printed row can carry a stored row's id (it follows it) without its text.
-        """
-
-        return any(
-            unit.entry_id == entry_id
-            for descriptor in self._segments
-            if not descriptor.key.startswith("live:")
-            for unit in descriptor.page.units
-        )
-
     def prints(self, units: list[tuple[str, int]]) -> bool:
         """True when every printed unit in ``units`` is still resident."""
 
@@ -331,6 +318,58 @@ class PagedTranscriptHistory:
 
         self._segments = self._live_units_removed(set(units))
         self._refresh_edges()
+
+    def collapse_live(self, units: list[tuple[str, int]], stored: TUIHistoryUnit) -> None:
+        """The printed ``units`` become the stored row ``stored``, in the place of the first.
+
+        A stored page that holds the row then drops it like any printed copy.
+        """
+
+        for index, descriptor in enumerate(self._segments):
+            page_units = list(descriptor.page.units)
+            at = next(
+                (
+                    position
+                    for position, unit in enumerate(page_units)
+                    if descriptor.key.startswith("live:")
+                    and (unit.entry_id, unit.unit_ordinal) == units[0]
+                ),
+                None,
+            )
+            if at is None:
+                continue
+            page_units[at] = stored
+            self._segments[index] = PageDescriptor(
+                descriptor.key,
+                TUIHistoryPage(
+                    (
+                        TUIPaintSegment(
+                            tuple(page_units),
+                            decoded_bytes=descriptor.page.segments[0].decoded_bytes,
+                        ),
+                    ),
+                    older=descriptor.page.older,
+                    newer=descriptor.page.newer,
+                    endpoint_id=descriptor.page.endpoint_id,
+                    repair_generation=descriptor.page.repair_generation,
+                ),
+            )
+            break
+        self.drop_live(units[1:])
+
+    def next_ordinal(self, entry_id: str) -> int:
+        """The first unit ordinal under ``entry_id`` that no printed unit uses."""
+
+        return 1 + max(
+            (
+                unit.unit_ordinal
+                for descriptor in self._segments
+                if descriptor.key.startswith("live:")
+                for unit in descriptor.page.units
+                if unit.entry_id == entry_id
+            ),
+            default=-1,
+        )
 
     def anchor_notice(self, notice_id: str, *, after: str) -> None:
         """Move the printed notice ``notice_id`` to follow the stored row ``after``."""

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...protocol.types import MessageRole
 from .paged_history import TUIHistoryUnit
+from .root_history_source import _project_entry
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
@@ -17,16 +18,17 @@ UNSTORED_ANSWER = "unstored-answer"
 
 
 class PendingAnswer:
-    """Own a printed answer until a resident page shows its stored row.
+    """Own a printed answer until its stored row takes its place.
 
     Any route that replaces the pages (a reset reload, a reveal) drops printed
     rows. While the answer is not stored, the paint that finds the pages at the
     tail without its printed rows puts them back after the pages. Notices
-    printed under the answer move to its row once it is stored. A page read
-    shows only rows the store holds, but a newer load that keeps the printed
-    rows (after an older load evicted part of them) can bring in the stored
-    row: the paint that first holds it drops the printed copy, so nothing shows
-    twice. A stored answer with no printed copy left comes in through the
+    printed under the answer follow it, and move to its row once it is stored.
+    Once the row is stored and the message ended, its printed text rows
+    collapse into the stored row in their place; thought and tool rows stay
+    printed, as the stored row does not paint them. From then on the pager's
+    own rule (a stored page drops the printed copy it holds) shows it once on
+    any page. A stored answer with no printed copy left comes in through the
     newer edge.
     """
 
@@ -34,65 +36,92 @@ class PendingAnswer:
         self._pager = pager
         # Branch length at the first delta, where ``_stored_answer`` looks.
         self._position: int | None = None
-        self._answer_id: str | None = None
+        # The message ended: rows printed from now on are not part of it.
+        self._ended = False
         # The answer's printed rows and the notices under it, in print order.
         self._rows: list[TUIHistoryUnit] = []
         self._notices: list[str] = []
 
     @property
     def active(self) -> bool:
-        """True while a printed answer is not stored and its turn goes on."""
+        """True while a printed answer is not stored: notices print under it."""
 
         return self._position is not None
 
+    @property
+    def printing(self) -> bool:
+        """True while the answer's own rows print: they are its copy."""
+
+        return self._position is not None and not self._ended
+
     def begin(self, position: int) -> None:
         if self._position is None:
-            # The copy of an earlier answer that no page showed stays printed.
-            self._answer_id = None
+            self._ended = False
             self._rows.clear()
             self._position = position
 
+    def ended(self, answer_rows: tuple[Any, ...]) -> None:
+        """The message ended; ``answer_rows`` are what its text printed.
+
+        Only those rows become the stored row: its replay paints no thought, and
+        a tool card comes with the tool result row, so those rows stay printed.
+        """
+
+        self._ended = True
+        self._rows = [
+            row
+            for row in self._rows
+            if row.entry_id in self._notices or any(row.value is value for value in answer_rows)
+        ]
+
     def printed(self, entry_id: str, unit_ordinal: int, value: Any) -> None:
-        if self._position is not None:
+        if self.printing:
             self._rows.append(TUIHistoryUnit(entry_id, value, unit_ordinal))
 
     def noticed(self, notice_id: str, value: Any) -> None:
         self._notices.append(notice_id)
         self._rows.append(TUIHistoryUnit(notice_id, value))
 
-    def _ids(self) -> list[tuple[str, int]]:
-        return [(row.entry_id, row.unit_ordinal) for row in self._rows]
+    def _ids(self, *, notices: bool = True) -> list[tuple[str, int]]:
+        return [
+            (row.entry_id, row.unit_ordinal)
+            for row in self._rows
+            if notices or row.entry_id not in self._notices
+        ]
 
     def settle(self, store: ConversationStore) -> bool:
         """True when the pager's printed rows changed: a view painted before is stale."""
 
-        if self._answer_id is None:
-            position = self._position
-            if position is None:
-                return False
-            answer = _stored_answer(store, position)
-            if answer is None:
-                return self._restore(position)
-            # Rows printed from now on follow the stored answer: none is its copy.
-            self._position, self._answer_id = None, answer.id
-            for notice_id in self._notices:
-                self._pager.anchor_notice(notice_id, after=answer.id)
-            # The notices now show under the stored row on any page that holds it.
-            self._rows = [row for row in self._rows if row.entry_id not in self._notices]
-            self._notices.clear()
-        if not self._rows or not self._pager.stores(self._answer_id):
+        position = self._position
+        if position is None:
             return False
-        self._pager.drop_live(self._ids())
+        answer = _stored_answer(store, position)
+        if answer is None:
+            return self._restore(position)
+        if not self._ended:
+            # The presenter still writes into the printed rows.
+            return False
+        for notice_id in self._notices:
+            self._pager.anchor_notice(notice_id, after=answer.id)
+        rows = self._ids(notices=False)
+        changed = False
+        if rows and self._pager.prints(rows):
+            # The screen already shows the message: only later paints read the stored row.
+            self._pager.collapse_live(rows, TUIHistoryUnit(answer.id, _project_entry(store.entry(answer))))
+        elif rows:
+            # Printed behind the tail or evicted: the stored row replaces any rest.
+            self._pager.drop_live(rows)
+            self._pager.mark_unread()
+            changed = True
+        self._position = None
         self._rows.clear()
-        return True
+        self._notices.clear()
+        return changed
 
     def discard(self) -> None:
         """The attempt was reset for a retry: its printed rows go, notices stay."""
 
-        answer_rows = [
-            (row.entry_id, row.unit_ordinal) for row in self._rows if row.entry_id not in self._notices
-        ]
-        self._pager.drop_live(answer_rows)
+        self._pager.drop_live(self._ids(notices=False))
         self._rows = [row for row in self._rows if row.entry_id in self._notices]
 
     def _restore(self, position: int) -> bool:
@@ -112,27 +141,20 @@ class PendingAnswer:
     def end(self, store: ConversationStore) -> bool:
         """At a new answer or turn end: a row not stored by now never will be.
 
-        A stored answer whose printed copy is resident stays owned until the
-        next answer begins, so a newer load that brings its row in drops the
-        copy; with no copy resident, the newer edge reads it. Notices of an
-        answer never stored follow the head. True as ``settle``.
+        Its printed rows stay printed, and its notices follow the head. True as
+        ``settle``.
         """
 
+        self._ended = True  # shortcut: a message cut before MESSAGE_END keeps all its rows as its copy
         changed = self.settle(store)
-        self._position = None
-        if self._answer_id is None:
+        if self._position is not None:
             head = store.active_branch_head_id()
             if head is not None:
                 for notice_id in self._notices:
                     self._pager.anchor_notice(notice_id, after=head)
+            self._position = None
             self._rows.clear()
-        elif self._rows and not self._pager.prints(self._ids()):
-            # Printed behind the tail or evicted: the stored row replaces any rest.
-            self._pager.drop_live(self._ids())
-            self._rows.clear()
-            self._pager.mark_unread()
-            changed = True
-        self._notices.clear()
+            self._notices.clear()
         return changed
 
 

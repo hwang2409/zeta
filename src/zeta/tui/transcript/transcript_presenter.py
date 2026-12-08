@@ -237,6 +237,12 @@ class TranscriptPresenter:
         self._assistant_unit = None
         self._assistant_stream = None
 
+    @property
+    def answer_rows(self) -> tuple[RenderableType, ...]:
+        """What the in-flight assistant message printed: its text, no thought or tool rows."""
+
+        return tuple(self._assistant_message_printed)
+
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""
 
