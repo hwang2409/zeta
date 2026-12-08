@@ -43,6 +43,7 @@ from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
 from zeta.accounts.session import AccountListSnapshot
 from zeta.accounts.usage import UsageState
+from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MESSAGE_ORIGIN_METADATA,
@@ -599,15 +600,21 @@ async def running_tui(
     *,
     painted: bool = True,
     size: Size = SCREEN,
+    ask_approval: bool = False,
 ) -> AsyncIterator[Driver]:
     store = await asyncio.to_thread(
         ConversationStore, home.root, session_id=home.session_id
     )
+    policy = ApprovalPolicy(default="ask", store=store) if ask_approval else None
     app = TUIApp(
-        AgentLoop(backend or FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        AgentLoop(
+            backend or FakeBackend([]), store, skill_catalog=SkillCatalog.empty(),
+            approval_policy=policy,
+        ),
         provider="codex",
         model="offline",
         zeta_home=home.home,
+        approval_policy=policy,
     )
     output = Vt100_Output(StringIO(), lambda: size, enable_cpr=False)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
@@ -2464,6 +2471,55 @@ async def test_a_wake_turn_completion_card_precedes_its_answer_live_and_after_a_
         assert order() == live, f"the reload moved the card:\n{driver.screen()}"
 
 
+@pytest.mark.asyncio
+async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_and_a_resume(
+    root_home: RootHome,
+) -> None:
+    call = ToolCall("zz374", "bash", {"command": "echo zz-out"})
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[call]),
+        ScriptedTurn(content=[TextContent("answer zz-tool")]),
+        ScriptedTurn(content=[TextContent("answer zz-wake")]),
+    ])
+    marks = (
+        "approval · approved bash", "bash echo zz-out", "answer zz-tool",
+        "turn started by agent completion", "zzchild", "answer zz-wake",
+    )
+
+    def order(driver: Driver) -> list[str]:
+        found = [mark for line in _lines(driver) for mark in marks if mark in line]
+        # The live tool card's in-place update can show it twice until the next
+        # repaint (also on main); only that repeat is collapsed, so a doubled
+        # card or approval row still fails.
+        tool = "bash echo zz-out"
+        return [mark for index, mark in enumerate(found)
+                if mark != tool or index == 0 or found[index - 1] != tool]
+
+    async with running_tui(root_home, backend, ask_approval=True) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        await driver.send("prompt zz-tool" + ENTER)
+        await driver.until(lambda: app.pending_approvals, what="the bash approval")
+        await driver.send(f"/approve {call.id}" + ENTER)
+        await driver.until(lambda: "answer zz-tool" in driver.screen(), what="the tool answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the tool turn")
+        seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                        description="zzchild", status="completed", text="zz done")
+        app.loop.notify_background_persisted()
+        await driver.until(lambda: "answer zz-wake" in driver.screen(), what="the wake answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the wake turn")
+        await driver.settle("idle after the turns")
+        live = order(driver)
+        assert live == list(marks), driver.screen()
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order(driver) == live, f"the reload moved or lost a row:\n{driver.screen()}"
+    async with running_tui(root_home, FakeBackend([]), painted=False) as driver:
+        await driver.until(lambda: "answer zz-wake" in driver.screen(), what="the resumed tail")
+        await driver.settle("idle after the resume")
+        assert order(driver) == live, f"the resume moved or lost a row:\n{driver.screen()}"
+
+
 class _AcceptedThenHeld(FakeBackend):
     """Accepts the first request and holds it; later requests answer."""
 
@@ -2730,9 +2786,9 @@ async def test_a_presented_completion_card_survives_a_reload(root_home: RootHome
         flow = await app.loop._ensure_step_delivery()
         await flow.prepare_request("terminal_fallback", [])
         event = app.loop._delivery_publication_events(flow.active_publications)[0]
-        visible, marker = app._present_agent_notification(event, blank_before=True)
-        assert visible and marker is not None
-        await await_or_fail(app._await_notification_presentation(marker), what="the presented marker")
+        assert await await_or_fail(
+            app._present_agent_notification(event, blank_before=True), what="the presented card"
+        )
         _store_and_print(app, range(2, 4))
         await driver.until(lambda: "livemark 3" in driver.screen(), what="the live tail")
         before, after = await _rows_before_and_after_a_reload(driver, lambda line: "zzchild" in line)

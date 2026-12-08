@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from rich.console import RenderableType
+
     from ..core.abort import AbortSignal
     from ..core.approval import ApprovalPolicy
     from ..core.commands.custom_commands import CustomCommand
@@ -95,6 +97,9 @@ class SubmissionHost(Protocol):
     def _restore_pending_submission(self, submission: Submission) -> None: ...
     def _restore_undo_candidate(self, candidate: UndoCandidate) -> None: ...
     def _print_system(self, value: str) -> None: ...
+    def _print_unit(
+        self, renderable: RenderableType | None, *, blank_before: bool = False
+    ) -> None: ...
     def _print_user(self, value: Message) -> None: ...
     def _start_turn(
         self,

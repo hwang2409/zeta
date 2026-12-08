@@ -11,6 +11,7 @@ import asyncio
 
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.context_parts.code_audit import nested_call_data
+from ..tui.render import approval_row_text, system_row
 from .messages import _ApprovalAction, _ApprovalLifecycle, _DurableToolDone
 from .model import SubmissionState, _Entry
 
@@ -78,19 +79,23 @@ class ApprovalPipelineMixin:
                     self._ack_action(message)
                     return
             policy.approve(request.key)
-            verb = (
-                f"always allowed {rule} for this session · request" if message.always else "approved"
-            )
+            decision = "allow"
         else:
             policy.deny(request.key)
-            verb = "denied"
+            decision = "deny"
             entry = self._entry_for(owner)
             if entry is not None:
                 entry.denied = True
                 entry.state = SubmissionState.DENIED
-        self._host._print_system(f"approval · {verb} {_request_label(request)}")
-        self._host._present_pending_approvals()
-        self._host._invalidate_prompt()
+        # The resolution row just written is the head: its echo prints, and
+        # history shows it again from that row. Ephemeral and delegated
+        # resolutions have no row in this store.
+        stored = self._host.loop.store.approval_state_now(request.request_id) == (
+            request.tool_call,
+            decision,
+        )
+        # Start the resume before any print, so a print failure cannot lose
+        # the tool's outcome.
         batch = (
             self._host.loop.prepare_resume_pending_tool(request.tool_call)
             if durable
@@ -110,6 +115,18 @@ class ApprovalPipelineMixin:
                     _DurableToolDone(request_id, completed)
                 )
             )
+        row = approval_row_text(decision, request.tool_call.name)
+        if stored:
+            self._host._print_unit(system_row(row))
+        else:
+            self._host._print_system(row)
+        if request.label:
+            # The stored row names only the tool; the target is display-only.
+            self._host._print_system(f"approval · target {request.label}")
+        if message.decision is ApprovalDecision.ALLOW and message.always:
+            self._host._print_system(f"approval · always allowed {rule} for this session")
+        self._host._present_pending_approvals()
+        self._host._invalidate_prompt()
         self._ack_action(message)
 
     def _find_request(self, requested_key: str | None) -> ApprovalRequest | None:
