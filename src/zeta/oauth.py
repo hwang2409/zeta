@@ -156,14 +156,11 @@ _SENSITIVE_ERROR_NAMES = frozenset(
 _FIELD_NAME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.%+-"
 )
-_BARE_TOKEN_PREFIXES = (
-    "access-token-",
-    "access_token-",
-    "refresh-token-",
-    "refresh_token-",
-)
-_TOKEN_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+# Unlabelled credentials: OAuth token ids, sk-/sk-ant- keys, JWTs, and anything after "Bearer".
+_BARE_TOKEN = re.compile(
+    r"(?<![\w.-])(?:(?:access|refresh)[-_]token-|sk-|eyJ)[^\s\"',;]*"
+    r"|\bbearer\s+[^\s\"',;]+",
+    re.IGNORECASE,
 )
 
 
@@ -194,22 +191,23 @@ def _line_parts(line: str) -> tuple[str, str]:
     return line, ""
 
 
-def _field_name_before(line: str, separator: int) -> str:
-    prefix = line[:separator].rstrip()
-    prefix = prefix.rstrip("\"'")
-    end = len(prefix)
-    start = end
+def _trailing_field_name(prefix: str) -> str:
+    start = len(prefix)
     while start and prefix[start - 1] in _FIELD_NAME_CHARS:
         start -= 1
-    return prefix[start:end]
+    return prefix[start:]
 
 
 def _sensitive_separator(line: str) -> tuple[int, str] | None:
     for index, character in enumerate(line):
         if character not in ":=":
             continue
-        name = _field_name_before(line, index)
-        if _is_sensitive_name(name):
+        prefix = line[:index].rstrip().rstrip("\"'")
+        name = _trailing_field_name(prefix)
+        rest = prefix[: len(prefix) - len(name)]
+        # Two-word names such as "API key: ..." count too.
+        previous = _trailing_field_name(rest.rstrip(" \t")) if rest[-1:] in (" ", "\t") else ""
+        if _is_sensitive_name(name) or (previous and _is_sensitive_name(previous + name)):
             return index, character
     return None
 
@@ -428,33 +426,6 @@ def _redact_error_text(text: str) -> str:
     if "content-disposition" in text.lower():
         text = _redact_multipart(text)
 
-    def redact_bare_tokens(line: str) -> str:
-        lower = line.lower()
-        if not any(prefix in lower for prefix in _BARE_TOKEN_PREFIXES):
-            return line
-        result: list[str] = []
-        cursor = 0
-        while cursor < len(line):
-            prefix = next(
-                (
-                    candidate
-                    for candidate in _BARE_TOKEN_PREFIXES
-                    if lower.startswith(candidate, cursor)
-                    and (cursor == 0 or line[cursor - 1] not in _TOKEN_CHARS)
-                ),
-                None,
-            )
-            if prefix is None:
-                result.append(line[cursor])
-                cursor += 1
-                continue
-            end = cursor + len(prefix)
-            while end < len(line) and line[end] in _TOKEN_CHARS:
-                end += 1
-            result.append("[redacted]")
-            cursor = end
-        return "".join(result)
-
     result: list[str] = []
     redact_continuation = False
     for line in io.StringIO(text):
@@ -468,13 +439,14 @@ def _redact_error_text(text: str) -> str:
                 redact_continuation = False
             else:
                 result.append(f"[redacted]{ending}")
-                break
+                continue
         found = _sensitive_separator(content)
         if found is None:
-            result.append(redact_bare_tokens(line))
+            result.append(_BARE_TOKEN.sub("[redacted]", line))
         else:
             separator, kind = found
-            result.append(f"{content[: separator + 1]}[redacted]{ending}")
+            kept = _BARE_TOKEN.sub("[redacted]", content[: separator + 1])
+            result.append(f"{kept}[redacted]{ending}")
             redact_continuation = kind == ":"
     return "".join(result)
 
