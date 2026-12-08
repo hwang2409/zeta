@@ -60,6 +60,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 
 import zeta.accounts.session as account_session_module
@@ -1846,6 +1847,9 @@ def renderable_plain(renderable: object) -> str:
         return renderable.plain
     if hasattr(renderable, "code"):
         return renderable.code
+    if isinstance(renderable, Table):
+        # Tool headers are one-row grids: the tool name, its command, then any status.
+        return " ".join(renderable_plain(cell) for column in renderable.columns for cell in column.cells)
     children = getattr(renderable, "renderables", None)
     if children is not None:
         return "\n".join(renderable_plain(child) for child in children)
@@ -1861,6 +1865,8 @@ def renderable_spans(renderable: object) -> list[object]:
     spans = getattr(renderable, "spans", None)
     if spans is not None:
         return list(spans)
+    if isinstance(renderable, Table):
+        return [span for column in renderable.columns for cell in column.cells for span in renderable_spans(cell)]
     children = getattr(renderable, "renderables", None)
     if children is not None:
         return [span for child in children for span in renderable_spans(child)]
@@ -4459,8 +4465,9 @@ def test_command_tool_card_highlights_extracted_command() -> None:
 
     assert rendered is not None
     header = rendered.renderable
-    assert isinstance(header.renderables[1], Syntax)
-    assert header.renderables[1].code == command
+    [command_cell] = header.columns[1].cells
+    assert isinstance(command_cell, Syntax)
+    assert command_cell.code == command
     plain = renderable_plain(rendered)
     assert command in plain
     assert '{"command"' not in plain
