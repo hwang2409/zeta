@@ -47,8 +47,8 @@ from zeta.core.store._history_index import (
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
 )
-from zeta.core.store._rows import ResidentRows
 from zeta.core.store._pending_prompts import PendingPromptsClosedError
+from zeta.core.store._rows import ResidentRows
 from zeta.core.store._step_delivery import (
     NotificationInput,
     PromptInput,

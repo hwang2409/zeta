@@ -25,7 +25,10 @@ from ..checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
-from ._pending_prompts import PendingPromptsClosedError, PendingPromptWriterReloadedError
+from ._pending_prompts import (
+    PendingPromptsClosedError,
+    PendingPromptWriterReloadedError,
+)
 from ._step_delivery import TerminalTargetSealedError
 from ._validation import _ValidatedAgentNotification
 
