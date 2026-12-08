@@ -36,6 +36,9 @@ ToolCardRenderer = Callable[[StreamEvent, bool], RenderableType]
 TOOL_CARD_REGISTRY: dict[str, ToolCardRenderer] = {}
 DIFF_CONTEXT_LINES = 3
 LEADING_EXIT_CODE_RE = re.compile(r"\Aexit_code:[^\n]*\n?")
+# The bash tool appends one `hint:` line for the model after the output (and
+# before any truncation note); the transcript shows the output only.
+BASH_MODEL_HINT_RE = re.compile(r"\nhint: [^\n]*(?=(?:\n\[truncated: [^\n]*)?\Z)")
 
 
 def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCardRenderer]:
@@ -429,7 +432,13 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
     # Old exec results open with an `exit_code:` line; the header already states it.
-    body = tool_body(event, content=LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1))
+    content = LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1)
+    hint = BASH_MODEL_HINT_RE.search(content) if call.name == "bash" else None
+    stderr = structured.get("stderr")
+    # A real stderr that ends in a `hint:` line (git prints them) stays visible.
+    if hint is not None and not (isinstance(stderr, str) and stderr.rstrip("\n").endswith(hint.group()[1:])):
+        content = content[: hint.start()] + content[hint.end() :]
+    body = tool_body(event, content=content)
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (
