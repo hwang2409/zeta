@@ -1359,6 +1359,50 @@ async def test_older_zeta_leaves_a_newer_index_alone_while_appends_succeed(
     assert status.detail == index_module.NEWER_INDEX
 
 
+@pytest.mark.asyncio
+async def test_older_zeta_leaves_a_newer_staging_alone_while_appends_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    monkeypatch.setattr(index_module, "REBUILD_SLICE_SESSIONS", 1)
+
+    def newer_staging():
+        project = registry.create_project("demo", "demo", str(tmp_path))
+        for number in range(3):
+            _linked_source(
+                registry, project.project_id, tmp_path, f"s{number}", f"canary{number}"
+            )
+        index = index_module.open_project_index(registry, project.project_id)
+        assert index.rebuilding()
+        # a newer zeta release started this rebuild with stricter rules.
+        _set_sanitizer(index.staging_path, SANITIZER_VERSION + 1)
+        fresh = _linked_source(
+            registry, project.project_id, tmp_path, "fresh", "fresh canary"
+        )
+        return project, index, fresh
+
+    project, index, fresh = await asyncio.to_thread(newer_staging)
+    await refresh_transcript_index(
+        registry, project.project_id, fresh.session_id, fresh.session_dir
+    )
+
+    assert (
+        transcript_index_refresh_failure(registry, project.project_id, fresh.session_id)
+        is None
+    )
+    assert not index_module.advance_rebuild(registry, project.project_id)
+    # older rules never write into it, and never discard the newer work.
+    assert index.rebuilding() and not index.path.exists()
+    with closing(sqlite3.connect(index.staging_path)) as connection:
+        assert connection.execute("SELECT count(*) FROM rebuild_done").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM units").fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT value FROM metadata WHERE key = 'sanitizer_version'"
+        ).fetchone()[0] == str(SANITIZER_VERSION + 1)
+    # the mark waits for the newer zeta.
+    assert "fresh" in index._read_dirty()
+
+
 def test_finished_staging_publishes_after_a_crash_before_replace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
