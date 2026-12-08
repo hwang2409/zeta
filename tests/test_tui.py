@@ -784,8 +784,10 @@ async def test_live_notification_presentation_survives_tui_resume(
     try:
         await resumed_app._rebuild_transcript_async()
         # Shown once live, and once by the resume from its presentation marker.
-        assert output.getvalue().count("child child-presentation · completed") == 1
-        assert resumed_output.getvalue().count("child child-presentation · completed") == 1
+        for shown in (output.getvalue(), resumed_output.getvalue()):
+            assert shown.count("⏺ complete ← child child-presentation · completed") == 1
+            # The reply lives on the agent card and in the child view, not on this line.
+            assert "child presentation done" not in shown
     finally:
         await resumed_app.loop.close()
         reopened.close()
@@ -1986,13 +1988,13 @@ _QUESTION = {**_notification_payloads()["child_question"], "agent_description": 
             **_COMPLETION, "stats": _COMPLETION_STATS,
             "report_status": "done", "summary": "checks passed", "verdict": "pass",
             "head_sha": "a" * 40, "killed_task_ids": ["task-1"], "killed_task_count": 1,
-        }, "summary: checks passed", id="explicit-finish"),
+        }, "verdict: pass", id="explicit-finish"),
         pytest.param({
             **_COMPLETION, "status": "canceled", "text": "background child canceled",
             "stats": {**_COMPLETION_STATS, "canceled": True, "turns_used": 0},
         }, "reason: background child canceled", id="canceled"),
         pytest.param({
-            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS,
+            **_COMPLETION, "status": "turn_limit", "stats": _COMPLETION_STATS, "verdict": "fail",
             "handoff_path": "/sessions/root/agents/1/turn-limit-handoff.md",
         }, "handoff: /sessions/root/agents/1/turn-limit-handoff.md", id="turn-limit"),
         pytest.param({

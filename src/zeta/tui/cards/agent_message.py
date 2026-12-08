@@ -669,6 +669,12 @@ def _render_child_completion(
     header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
+    verdict = event.data.get("verdict")
+    if state == "completed":
+        # The reply is already on the agent card and in the child view; show it once.
+        if isinstance(verdict, str) and verdict:
+            header.append(f" · verdict: {verdict}", style=theme.NOTICE)
+        return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
     header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
@@ -682,7 +688,6 @@ def _render_child_completion(
         body = f"reason: {reason}" if isinstance(reason, str) and reason else None
     else:
         lines: list[str] = []
-        verdict = event.data.get("verdict")
         summary = event.data.get("summary")
         if isinstance(verdict, str) and verdict:
             lines.append(f"verdict: {verdict}")
@@ -691,7 +696,7 @@ def _render_child_completion(
         elif isinstance(text, str) and text:
             lines.append(text)
         handoff_path = event.data.get("handoff_path")
-        if state == "turn_limit" and isinstance(handoff_path, str):
+        if isinstance(handoff_path, str):
             lines.append(f"handoff: {handoff_path}")
         body = "\n".join(lines) or None
     note = None

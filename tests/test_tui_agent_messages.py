@@ -271,11 +271,11 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
     failed_output = _render(failed, width, markers=_markers())
     idle_output = _render(idle, width, markers=_markers())
 
-    assert all(
-        value in completion_output
-        for value in (DESCRIPTION, ":159", "completed", "3 turns", summary)
+    # One line: the reply is already on the agent card, so only the verdict stays.
+    assert "╭" not in completion_output
+    assert " ".join(completion_output.split()) == (
+        f"⏺ complete ← {DESCRIPTION} :159 · completed · 42.1s · 3 turns · verdict: merge-ready"
     )
-    assert "verdict: merge-ready" in completion_output
     assert all(
         value in failed_output
         for value in (DESCRIPTION, ":159", "failed", failure_reason)
@@ -349,6 +349,30 @@ def test_waking_hold_and_non_subagent_notices_still_render(
     assert expected in _render(notice, 100)
 
 
+def test_turn_limit_completion_keeps_its_box_with_verdict_reason_and_handoff() -> None:
+    event = StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "kind": "agent_completion",
+            "child_instance_id": HANDLE,
+            "description": DESCRIPTION,
+            "status": "turn_limit",
+            "text": "stopped at the 50 turn limit",
+            "verdict": "inconclusive",
+            "handoff_path": "/tmp/turn-limit-handoff.md",
+        },
+    )
+
+    output = _render(event, 160, markers=_markers())
+
+    assert "╭" in output
+    for value in (
+        "complete ←", "turn_limit", "verdict: inconclusive",
+        "stopped at the 50 turn limit", "handoff: /tmp/turn-limit-handoff.md",
+    ):
+        assert value in output
+
+
 @pytest.mark.parametrize("width", [80, 160])
 def test_completion_summary_is_bounded(width: int) -> None:
     summary = "\n".join(f"summary line {index}" for index in range(200))
@@ -358,7 +382,7 @@ def test_completion_summary_is_bounded(width: int) -> None:
             "kind": "agent_completion",
             "child_instance_id": HANDLE,
             "description": DESCRIPTION,
-            "status": "completed",
+            "status": "turn_limit",
             "text": "done",
             "summary": summary,
             "verdict": "pass",
@@ -477,8 +501,7 @@ def test_completion_without_handle_uses_description(width: int) -> None:
 
     output = _render(event, width)
 
-    assert "complete ← legacy worker · completed" in output
-    assert "done" in output
+    assert output.strip() == "⏺ complete ← legacy worker · completed"
     assert "unavailable" not in output
 
 
