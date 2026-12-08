@@ -287,7 +287,7 @@ async def test_cancel_closes_acknowledged_question(tmp_path, monkeypatch, observ
             assert "pending" in _tui_text(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=card.data))
             question_key = (run_id, card.data["question_id"])
             assert store.delivery_fold.question_cards[question_key].id == card.id
-            store.acknowledge_agent_notification(card.id)
+            store.append_many([("notification_ack", {"notification_id": card.id})])
             assert store.delivery_fold.question_cards[question_key].id == card.id
             canceled = await loop.tool_registry.execute(ToolCall("cancel", "agent_cancel", {"handle": run_id}))
             assert not canceled.get("isError"), canceled

@@ -196,7 +196,7 @@ class ConversationStore(
                 else open_writer(home)
             )
             self.on_persisted_activity: Callable[[int], None] | None = None
-            self._initialize_entries_installed()
+            self._initialize_append_unlock_work()
             self.session_dir = self.root_dir / self.session_id
             if _observer_snapshot and not _read_only:
                 raise ValueError("observer snapshots must be read-only")
@@ -755,7 +755,6 @@ class ConversationStore(
         self._record_client_delivery_entries(entries)
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entries[-1].seq)
-        self._publish_entries_installed(tuple(entries))
         return entries
 
     def _append_row_unlocked(
@@ -862,7 +861,6 @@ class ConversationStore(
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entry.seq)
         self._record_physical_entry(entry)
-        self._publish_entries_installed((entry,))
         return entry
 
     def append_message(
