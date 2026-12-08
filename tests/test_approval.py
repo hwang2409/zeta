@@ -2041,3 +2041,55 @@ async def test_approved_tool_rejects_a_different_definition_kind(
     finally:
         await asyncio.wait_for(registry.close(), 10)
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_close_after_tool_finished_keeps_its_result(
+    approval_root: Path,
+) -> None:
+    store = ConversationStore(approval_root, session_id="close-after-finish")
+    registry = ToolRegistry(
+        approval_root,
+        approval_policy=ApprovalPolicy(always_allow={"echo"}, store=store),
+        approval_store=store,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    finished = False
+
+    def echo(arguments, abort_signal, stream_publisher) -> str:
+        nonlocal finished
+        del arguments, abort_signal
+        stream_publisher.publish("first\n", "stdout")
+        stream_publisher.publish("second\n", "stdout")
+        finished = True
+        return "ran"
+
+    registry.register("echo", echo)
+    loop = AgentLoop(
+        FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        call = ToolCall("close-after-finish-call", "echo", {})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+
+        event_stream = dispatch_tool_calls(loop, [call], _validated_tool_result)
+        seen: list[StreamEventType] = []
+        try:
+            async for event in event_stream:
+                seen.append(event.type)
+                if finished:
+                    # the tool task settles while this update is held
+                    for _ in range(20):
+                        await asyncio.sleep(0)
+                    break
+        finally:
+            await asyncio.wait_for(event_stream.aclose(), 10)
+
+        assert StreamEventType.TOOL_EXECUTION_END not in seen
+        result = loop._existing_tool_result(call.id)
+        assert result is not None
+        assert (result.content, result.is_error) == ("ran", False)
+    finally:
+        await asyncio.wait_for(loop.close(), 10)
+        store.close()

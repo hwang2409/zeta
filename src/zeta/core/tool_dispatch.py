@@ -416,10 +416,13 @@ async def dispatch_tool_calls(
         pending_tasks: list[asyncio.Task[StructuredToolResult]] = []
         if update_task is not None and not update_task.done():
             update_task.cancel()
-        await asyncio.sleep(0)
-        if active_task is not None and not active_task.done():
-            active_task.cancel()
-            pending_tasks.append(active_task)
+        if active_task is not None:
+            if not active_task.done():
+                active_task.cancel()
+                pending_tasks.append(active_task)
+            elif not active_task.cancelled() and active_task.exception() is None:
+                # finished before the close; keep the result it already has
+                parallel_results[call_index] = active_task.result()
         for task, (index, tool_call) in list(parallel_tasks.items()):
             parallel_tasks.pop(task)
             if task.done():
