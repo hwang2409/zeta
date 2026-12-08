@@ -115,7 +115,8 @@ def test_forced_retry_compaction_is_one_emergency_span_in_the_same_turn(tmp_path
     assert sorted(span.name for span in _children(spans, turn)) == [CHAT, CHAT, COMPACT]
     # emergency eviction is deterministic: no summary call
     assert _children(spans, compact) == []
-    assert dict(compact.attributes) == {"zeta.emergency": True, "zeta.tokens.before": 150, "zeta.tokens.after": 31}
+    # 150 is already under the 500 emergency target: the ladder receipts one row so the retry is smaller, then stops
+    assert dict(compact.attributes) == {"zeta.emergency": True, "zeta.tokens.before": 150, "zeta.tokens.after": 121}
     assert compact.attributes.get("error.type") is None
     _assert_no_content(spans)
 

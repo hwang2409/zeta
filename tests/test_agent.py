@@ -539,6 +539,71 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
 
 
 @pytest.mark.asyncio
+async def test_emergency_eviction_of_many_raw_rows_fits_the_provider_window(
+    tmp_path: Path,
+) -> None:
+    # the provider counts twice the estimate; emergency eviction stops at its
+    # target, and the retried request must still fit the provider window
+    def count(message: Message) -> int:
+        return 1 if message.metadata.get("context_evicted") else 40
+
+    class WindowBackend(CompletionBackend):
+        def __init__(self) -> None:
+            self.provider_tokens: list[int] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            tokens = 2 * sum(map(count, messages))
+            self.provider_tokens.append(tokens)
+            if tokens > 1_000:
+                error = RuntimeError(f"prompt is too long: {tokens} tokens > 1000 maximum")
+                error.code = "context_length_exceeded"
+                error.provider_prompt_tokens = tokens
+                raise error
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
+            )
+
+    store = ConversationStore(tmp_path)
+    for index in range(12):
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"old answer {index}")])
+        )
+    backend = WindowBackend()
+    assembler = ContextAssembler(
+        store, token_budget=1_000, retained_tail=1, backend=backend, token_counter=count
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        context_assembler=assembler,
+        tool_schemas=[],
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        events = await _collect(
+            loop.run_turn("current request", origin=MessageOrigin.USER)
+        )
+
+        assert not any(event.type is StreamEventType.ERROR for event in events)
+        first, retried = backend.provider_tokens
+        assert first > 1_000
+        assert retried <= 500
+        # the ladder stops at the target: some raw rows stay unevicted
+        assert any(
+            message.role is MessageRole.ASSISTANT
+            and not message.metadata.get("context_evicted")
+            and message.content[0].text.startswith("old answer")
+            for message in assembler.last_context.messages
+        )
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_provider_output_usage_is_persisted_on_assistant_message(
     tmp_path: Path,
 ) -> None:
