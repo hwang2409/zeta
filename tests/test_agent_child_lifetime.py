@@ -251,6 +251,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             assert lifecycle.value["state"] == "canceled"
             assert lifecycle.value["handle"] == run_id
             assert ownership is None
+            assert not store.agent_children()
             assert not loop._agent_child_stores
             assert not loop._agent_child_turns
             assert not loop._agent_child_types

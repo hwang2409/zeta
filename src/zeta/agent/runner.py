@@ -23,6 +23,7 @@ from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
     _ChildActivityCommand,
+    _FinishAgentChildCommand,
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
@@ -841,12 +842,16 @@ async def _run_child(
         if not store_bound:
             child_store.bind_owner_thread()
 
+    async def finish_marker() -> None:
+        await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
+
     async def cancel_setup() -> None:
         try:
             if run_owner.suspending:
                 await run_owner.persist_suspension("normal_exit")
             else:
                 await run_owner.cancel()
+                await finish_marker()
         finally:
             await release_setup_store()
 
@@ -982,7 +987,7 @@ async def _run_child(
         raise
     except Exception as exc:
         if not store_bound:
-            if await _complete_despite_cancellation(asyncio.create_task(release_setup_store())):
+            if await _complete_despite_cancellation(asyncio.create_task(cancel_setup())):
                 raise asyncio.CancelledError
             raise
         loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
@@ -1008,6 +1013,7 @@ async def _run_child(
             loop._background_owner.unregister(child_instance_id)
             loop._background_owner.mark_store_finished(child_store)
         if external:
+            await finish_marker()
             if await _complete_despite_cancellation(asyncio.create_task(release_setup_store())):
                 raise asyncio.CancelledError
             raise ChildControlError("state_unavailable") from None
