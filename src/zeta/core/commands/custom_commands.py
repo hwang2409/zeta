@@ -30,7 +30,10 @@ InlineShellRunner = Callable[
 ]
 
 
-def _substitute(text: str, arguments: str, *, quote: bool = False) -> str:
+ARGUMENT_RE = re.compile(r"\$(ARGUMENTS|[1-9])(?!\d)")
+
+
+def _substitute(text: str, arguments: str) -> str:
     values = arguments.split()
 
     def replace(match: re.Match[str]) -> str:
@@ -40,9 +43,9 @@ def _substitute(text: str, arguments: str, *, quote: bool = False) -> str:
         else:
             index = int(token)
             value = values[index - 1] if index <= len(values) else ""
-        return shlex.quote(value) if quote and value else value
+        return value
 
-    return re.sub(r"\$(ARGUMENTS|[1-9])(?!\d)", replace, text)
+    return ARGUMENT_RE.sub(replace, text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +67,12 @@ class CustomCommand:
         return _substitute(self.body, arguments)
 
     def inline_shell_commands(self, arguments: str) -> tuple[str, ...]:
-        """Return the body's inline shell spans with arguments shell-quoted."""
+        """Return the body's inline shell spans; arguments stay outside the script."""
 
         return tuple(
-            _substitute(span, arguments, quote=True)
+            replace(self, body=span).render_exec(arguments)
+            if ARGUMENT_RE.search(span)
+            else span
             for span in INLINE_SHELL_RE.findall(self.body)
         )
 

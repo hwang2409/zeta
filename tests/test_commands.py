@@ -948,7 +948,6 @@ async def test_prompt_macro_arguments_are_data_and_never_inline_shell(
     tmp_path: Path,
 ) -> None:
     _write_command(tmp_path / "commands", "review", "Please review: $ARGUMENTS")
-    _write_command(tmp_path / "commands", "log", "$1 !`git log $1` $ARGUMENTS")
     registry = create_slash_registry(
         zeta_home=tmp_path,
         project_dir=tmp_path / "project",
@@ -968,11 +967,43 @@ async def test_prompt_macro_arguments_are_data_and_never_inline_shell(
     assert envelope.text == "Please review: check !`id`"
     assert not registry.needs_inline_shell_resolution(typed)
 
-    envelope = await registry.resolve_for_model("/log a;b !`id`", runner)
 
-    assert ran == [("git log 'a;b'",)]
+@pytest.mark.parametrize(
+    ("span", "arguments", "printed"),
+    [
+        ("echo $1 f", "a;b", "a;b f"),
+        ('echo "$ARGUMENTS" f', "$(echo PWNED)", "$(echo PWNED) f"),
+        ("echo '$1' f", "$(echo${IFS}PWNED)", "$1 f"),
+        ('echo --grep="$1"', "a`echo${IFS}PWNED`", "--grep=a`echo${IFS}PWNED`"),
+        ('echo "$ARGUMENTS"', "hello world", "hello world"),
+    ],
+)
+async def test_file_span_expands_prompt_macro_arguments_as_shell_data(
+    tmp_path: Path, span: str, arguments: str, printed: str
+) -> None:
+    _write_command(tmp_path / "commands", "run", f"$1 !`{span}` end")
+    registry = create_slash_registry(
+        zeta_home=tmp_path,
+        project_dir=tmp_path / "project",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    ran: list[tuple[str, ...]] = []
+
+    async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
+        ran.append(commands)
+        return tuple(
+            subprocess.run(
+                ["sh", "-c", command], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            for command in commands
+        )
+
+    envelope = await registry.resolve_for_model(f"/run {arguments}", runner)
+
     assert envelope is not None
-    assert envelope.text == "a;b OUT a;b !`id`"
+    assert envelope.text == f"{arguments.split()[0]} {printed} end"
+    # The approved command shows the arguments it will receive.
+    assert len(ran) == 1 and shlex.quote(arguments) in ran[0][0]
 
 
 def test_prompt_macro_keeps_argument_lines_after_the_first(tmp_path: Path) -> None:
