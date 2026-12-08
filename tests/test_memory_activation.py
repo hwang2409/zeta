@@ -14,6 +14,8 @@ from zeta.memory.entry_store import (
     AddOperation,
     MemoryEntry,
     MemorySource,
+    MissingEntry,
+    SupersedeOperation,
     UpdateOperation,
     canonical_state_bytes,
     state_from_bytes,
@@ -324,6 +326,58 @@ def test_profile_change_undo_restores_resolved_entries(tmp_path: Path) -> None:
     assert undone.state.entries == added.state.entries
 
 
+def test_profile_change_resolves_a_kind_superseded_across_kinds(
+    tmp_path: Path,
+) -> None:
+    registry, project_id = _entry_project(tmp_path)
+    before = registry._entry_memory_state(project_id)
+    added = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=before.digest,
+        operations=(AddOperation("state", "Working on X.", _source()),),
+        reconciliation_key=None,
+        now="2026-10-09T00:00:00Z",
+    )
+    state_id = added.receipts[0].result_ids[0]
+    superseded = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=added.digest,
+        operations=(
+            SupersedeOperation((state_id,), "decisions", "Decided X.", _source()),
+        ),
+        reconciliation_key=None,
+        now="2026-10-09T00:00:00Z",
+    )
+    decision_id = superseded.receipts[0].result_ids[0]
+
+    changed = registry.set_memory_profile(
+        project_id,
+        "messaging",
+        kind_mappings={"decisions": "preferences"},
+        resolve_kinds=frozenset({"state"}),
+    )
+
+    decision = changed.state.entries[decision_id]
+    assert isinstance(decision, MemoryEntry)
+    assert decision.kind == "preferences"
+    assert changed.state.entries[state_id] == MissingEntry(state_id)
+    undone = registry._undo_entry_transaction(project_id, changed.version)
+    assert undone.state.entries == superseded.state.entries
+
+
+def test_kind_replacement_accepts_a_document_larger_than_one_entry(
+    tmp_path: Path,
+) -> None:
+    registry, project_id = _entry_project(tmp_path)
+    document = "word " * 2000
+
+    replaced = registry._replace_entry_kind(project_id, "brief", document)
+
+    entry = replaced.state.entries[replaced.receipts[0].result_ids[0]]
+    assert isinstance(entry, MemoryEntry)
+    assert (entry.representation, entry.text) == ("legacy_document", document)
+
+
 def test_profile_change_undo_rejects_dependent_later_entry_change(tmp_path: Path) -> None:
     registry, project_id = _entry_project(tmp_path)
     initial = registry._entry_memory_state(project_id)
@@ -439,6 +493,28 @@ def test_pointerless_rollback_survives_interrupted_publication(
     registry.rollback_memory_migration(project_id)
     assert registry.memory_format(project_id) == 1
     assert dict(registry.load_memory(project_id)) == legacy
+
+
+def test_migration_version_reads_as_entry_history_and_refuses_undo(
+    tmp_path: Path,
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project_id = registry.create_project("demo", "test", tmp_path / "workspace").project_id
+    registry.update_memory(project_id, {"brief.md": "# Brief\n\n- a fact\n"})
+    migrated = registry.migrate_memory(project_id, migrated_at="2026-10-09T00:00:00Z")
+
+    records = registry._entry_memory_log(project_id, kind="brief")
+    record, before, after = registry._entry_memory_version(
+        project_id, str(records[-1]["version"])
+    )
+
+    assert [item["kind"] for item in records] == ["migrate"]
+    assert record["kind"] == "migrate"
+    assert before.entries == {}
+    assert after.entries == migrated.state.entries
+    with pytest.raises(ProjectRegistryError, match="rollback"):
+        registry._undo_entry_transaction(project_id)
+    assert registry._entry_memory_state(project_id).state == migrated.state
 
 
 def test_rollback_target_stays_protected_past_normal_retention(tmp_path: Path) -> None:

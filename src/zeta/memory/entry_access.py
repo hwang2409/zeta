@@ -156,12 +156,7 @@ class EntryMemoryViewMixin:
                         receipts = self._entry_receipts(record)
                         operations = [receipt_to_dict(item) for item in receipts]
                         if kind is not None:
-                            after, _ = self._entry_blob(
-                                blobs_fd, record.get("snapshot")
-                            )
-                            before, _ = self._entry_blob(
-                                blobs_fd, record.get("before_snapshot")
-                            )
+                            before, after = self._entry_states(blobs_fd, record)
                             kind_ids = {
                                 entry.id
                                 for state in (before, after)
@@ -225,10 +220,7 @@ class EntryMemoryViewMixin:
                     record = self._manifest(versions_fd, version)
                     if record.get("format") != 2:
                         raise ProjectRegistryError("memory version is not format 2")
-                    after, _ = self._entry_blob(blobs_fd, record.get("snapshot"))
-                    before, _ = self._entry_blob(
-                        blobs_fd, record.get("before_snapshot")
-                    )
+                    before, after = self._entry_states(blobs_fd, record)
                     public = {
                         "version": version,
                         "created_at": record.get("created_at"),
