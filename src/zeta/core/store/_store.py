@@ -799,20 +799,29 @@ class ConversationStore(
             validated_payload if isinstance(validated_payload, Message) else None
         )
         linear = not self._resident_rows.rows or entry.parent_id == self._resident_rows.rows[-1].id
-        touched = _ApprovalValidationOverlay.touched([entry])
-        if touched or entry.type == "approval_request":
-            if linear:
-                self._full_branch_approval_overlay().record(entry)
+        if linear:
+            # Stage the fold first: it raises the relation errors, and it is
+            # swapped in only after the write.
+            fold = self._delivery_fold.staged()
+            if validated_message is None:
+                fold.apply(entry)
             else:
-                # A fork re-selects the active branch, so the active-branch
-                # index cannot seed a sibling branch. Validate the whole
-                # candidate branch before any bytes reach disk.
-                resident_length = len(self._resident_rows.rows)
-                self._resident_rows.append(entry)
-                try:
-                    self._validate_entries()
-                finally:
-                    self._resident_rows.truncate_to(resident_length)
+                fold.apply_validated(entry, None, validated_message)
+            if _ApprovalValidationOverlay.touched([entry]) or entry.type == "approval_request":
+                self._full_branch_approval_overlay().record(entry)
+        else:
+            # A fork re-selects the active branch, so the active-branch
+            # index cannot seed a sibling branch. Validate the whole
+            # candidate branch before any bytes reach disk.
+            resident_length = len(self._resident_rows.rows)
+            self._resident_rows.append(entry)
+            try:
+                self._validate_entries(
+                    _ApprovalValidationOverlay(),
+                    {row.id for row in self._resident_rows.rows},
+                )
+            finally:
+                self._resident_rows.truncate_to(resident_length)
         encoded_length = len(encode_json(entry.to_dict())) + 1
         previous_deadline = self._write_deadline
         self._write_deadline = deadline
@@ -843,17 +852,9 @@ class ConversationStore(
         self._entry_ids.add(entry.id)
         self._sent_message_receipts.extend(sent_message_receipts(entry))
         if linear:
-            fold = self._delivery_fold.staged()
-            if validated_message is None:
-                fold.apply(entry)
-            else:
-                fold.apply_validated(entry, None, validated_message)
             self._delivery_fold = fold
         else:
             # Explicit branch appends are rare; rebuild active-branch indexes.
-            self._validate_entries(
-                _ApprovalValidationOverlay(), {row.id for row in self._resident_rows.rows}
-            )
             self._rebuild_incremental_validation_state()
             self._sync_history_index(
                 self._resident_rows.stream_rows(self._resident_rows.rows)
