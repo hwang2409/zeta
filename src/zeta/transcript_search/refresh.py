@@ -1,8 +1,9 @@
 """Loop-scoped coalescing for transcript index refreshes.
 
 Retry is durable: the project index marks each source dirty before a refresh
-and clears the mark only after commit. This module only batches requests and
-remembers the last failure for status.
+and clears the mark only after commit. This module batches requests, remembers
+the last failure for status, and drives a pending index rebuild one bounded
+slice at a time after the waiting refreshes settle.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from zeta.transcript_search.index import (
     TranscriptIndex,
     TranscriptIndexError,
     TranscriptSource,
+    advance_rebuild,
     open_project_index,
 )
 
@@ -28,6 +30,8 @@ if TYPE_CHECKING:
     from zeta.project_registry import ProjectRegistry
 
 logger = logging.getLogger(__name__)
+# Idle time between rebuild slices, so a large project never pins a core.
+REBUILD_PAUSE_SECONDS = 0.5
 
 
 @dataclass(slots=True)
@@ -87,11 +91,20 @@ async def refresh_transcript_index(
 
 async def _refresh_pending(
     key: tuple[Path, str], state: _RefreshState
-) -> TranscriptIndexError | None:
+) -> tuple[TranscriptIndexError | None, bool]:
+    """Refresh this batch and settle its waiters; report a still-pending rebuild."""
+
     pending = tuple(state.pending.values())
     state.pending.clear()
+    waiters, state.waiters = state.waiters, []
     try:
-        await asyncio.to_thread(_refresh_sources, state.registry, key[1], pending)
+        rebuilding = await asyncio.to_thread(
+            _refresh_sources, state.registry, key[1], pending
+        )
+    except asyncio.CancelledError:
+        # The marks stay dirty, so the next refresh retries this batch.
+        _settle(waiters, None)
+        raise
     except (
         OSError,
         sqlite3.Error,
@@ -104,10 +117,22 @@ async def _refresh_pending(
         state.failure = (
             f"{exc}; pending changes will retry on the next transcript refresh or search"
         )
-        return TranscriptIndexError(f"could not refresh transcript index: {exc}")
+        failure = TranscriptIndexError(f"could not refresh transcript index: {exc}")
+        _settle(waiters, failure)
+        return failure, False
     state.failed_sessions.clear()
     state.failure = None
-    return None
+    _settle(waiters, None)
+    return None, bool(rebuilding)
+
+
+async def _rebuild_slice(key: tuple[Path, str], state: _RefreshState) -> bool:
+    try:
+        return await asyncio.to_thread(_continue_rebuild, state.registry, key[1])
+    except (OSError, sqlite3.Error, TranscriptIndexError, TypeError, ValueError) as exc:
+        # The next refresh or search resumes the staged progress.
+        logger.warning("could not rebuild transcript index: %s", exc)
+        return False
 
 
 async def _drain_refreshes(
@@ -116,23 +141,35 @@ async def _drain_refreshes(
     states: dict[tuple[Path, str], _RefreshState],
 ) -> None:
     failure: TranscriptIndexError | None = None
+    rebuilding = False
     try:
-        while state.pending:
-            failure = await _refresh_pending(key, state)
-            if failure is not None:
-                break
+        while state.pending or rebuilding:
+            if state.pending:
+                failure, rebuilding = await _refresh_pending(key, state)
+                if failure is not None:
+                    break
+                continue
+            await asyncio.sleep(REBUILD_PAUSE_SECONDS)
+            if not state.pending:
+                rebuilding = await _rebuild_slice(key, state)
     finally:
         waiters, state.waiters = state.waiters, []
         state.task = None
         if not state.pending and state.failure is None:
             states.pop(key, None)
-        for waiter in waiters:
-            if waiter.done():
-                continue
-            if failure is None:
-                waiter.set_result(None)
-            else:
-                waiter.set_exception(failure)
+        _settle(waiters, failure)
+
+
+def _settle(
+    waiters: list[asyncio.Future[None]], failure: TranscriptIndexError | None
+) -> None:
+    for waiter in waiters:
+        if waiter.done():
+            continue
+        if failure is None:
+            waiter.set_result(None)
+        else:
+            waiter.set_exception(failure)
 
 
 def _merge_refresh_sources(
@@ -155,8 +192,17 @@ def _refresh_sources(
     registry: ProjectRegistry,
     project_id: str,
     sources: Sequence[TranscriptSource],
-) -> None:
+) -> bool:
     TranscriptIndex._reference(registry.root / project_id, project_id).mark_dirty(
         sources
     )
-    open_project_index(registry, project_id).index_dirty(sources)
+    index = open_project_index(registry, project_id)
+    index.index_dirty(sources)
+    return index.rebuilding()
+
+
+def _continue_rebuild(registry: ProjectRegistry, project_id: str) -> bool:
+    more = advance_rebuild(registry, project_id)
+    # After the last slice publishes, index what was appended during the rebuild.
+    TranscriptIndex._reference(registry.root / project_id, project_id).index_dirty()
+    return more
