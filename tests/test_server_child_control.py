@@ -842,7 +842,8 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert f":{run_id.rsplit(':', 1)[-1]} (agy)" in output.getvalue()
             assert event["data"].get("harness") == "agy"
             assert question in output.getvalue()
-            assert event["data"]["question_id"] in output.getvalue()
+            # The reply-prefix instruction (and its question id) is model text; the TUI card omits it.
+            assert event["data"]["question_id"] not in output.getvalue()
             queued = await client.request(8, "child_run_send", {
                 **scope, "run_id": run_id, "text": "ordinary follow-up",
             })
