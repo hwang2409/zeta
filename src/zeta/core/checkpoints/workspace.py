@@ -72,6 +72,10 @@ class WorkspaceSnapshotError(RuntimeError):
     """Raised when git shadow snapshot machinery fails."""
 
 
+class WorkspaceRestoreRefused(WorkspaceSnapshotError):
+    """Raised before any change when a restore would destroy unsaved paths."""
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceSnapshot:
     """One captured working-tree snapshot."""
@@ -453,10 +457,11 @@ def _restore_from_tree(
         shown = ", ".join(at_risk[:5]) + (
             f" and {len(at_risk) - 5} more" if len(at_risk) > 5 else ""
         )
-        raise WorkspaceSnapshotError(
-            f"restore refused: it would overwrite or delete {len(at_risk)} "
-            f"path(s) that no snapshot holds (ignored, excluded, or in a nested "
-            f"repo): {shown}; move them out of the way and retry"
+        one = len(at_risk) == 1
+        raise WorkspaceRestoreRefused(
+            f"restore would overwrite or delete {len(at_risk)} "
+            f"{'path' if one else 'paths'} that no snapshot holds (ignored, excluded, "
+            f"or in a nested repo): {shown}; move {'it' if one else 'them'} out of the way"
         )
     safety_commit, _safety_tree, saved_entries = _write_current_shadow_commit(
         scratch_dir, repo_root, message="zeta pre-restore safety"
