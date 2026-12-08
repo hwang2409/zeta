@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
@@ -86,6 +86,9 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY
+
+if TYPE_CHECKING:
+    from .transcript.transcript import _ToolUnit
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -646,6 +649,8 @@ class NotificationDisposition(Enum):
 def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
     if event.data.get("tui_presented") is True:
@@ -696,7 +701,10 @@ def project_agent_notification(
             "agent_completion", "child_question", "child_idle", "child_hold"
         ):
             return NotificationDisposition.SUPPRESSED
-        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+        return (
+            render_agent_notification_message(event, identity_index, cards_for=cards_for)
+            or _unavailable_notification()
+        )
 
     description = event.data.get("description")
     if type(description) is not str or not description:

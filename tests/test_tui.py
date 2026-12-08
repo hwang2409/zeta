@@ -786,6 +786,8 @@ async def test_live_notification_presentation_survives_tui_resume(
         # Shown once live, and once by the resume from its presentation marker.
         assert output.getvalue().count("child child-presentation · completed") == 1
         assert resumed_output.getvalue().count("child child-presentation · completed") == 1
+        # No agent card here shows the reply, so the stored completion keeps it.
+        assert "child presentation done" in resumed_output.getvalue()
     finally:
         await resumed_app.loop.close()
         reopened.close()

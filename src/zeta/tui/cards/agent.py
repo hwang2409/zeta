@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.segment import Segment
@@ -737,6 +738,22 @@ class AgentCard:
     @property
     def transcript_source(self) -> AgentTranscriptSource | None:
         return self._transcript_source
+
+    @property
+    def child_session_path(self) -> str:
+        return self._child_session_path
+
+    def shows_in_full(self, text: str, width: int) -> bool:
+        """Whether this card is unfolded and its tail ends with every line of
+        ``text``, none clipped in a ``width``-cell panel."""
+        lines = [f"assistant: {line}" for line in text.splitlines() if line.strip()]
+        return (
+            bool(lines)
+            and self._expanded
+            and list(self._tail[-len(lines):]) == lines
+            # border and padding take four cells; a longer tail line ends in an ellipsis
+            and all(cell_len(line) <= width - 4 for line in lines)
+        )
 
     @property
     def final_tail_pending(self) -> bool:
