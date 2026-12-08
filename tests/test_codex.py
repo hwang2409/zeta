@@ -2467,6 +2467,7 @@ async def test_completed_output_text_wins_and_is_persisted(tmp_path: Path) -> No
     diagnostic = json.loads((tmp_path / "diagnostics.jsonl").read_text())
     assert diagnostic["provider"] == "codex"
     assert diagnostic["reassembly_mismatches"] == 1
+    assert diagnostic.get("cause") == "codex_reassembly_mismatch"
     assert "streamed" not in diagnostic
     assert "completed" not in diagnostic
     await client.aclose()
