@@ -692,6 +692,7 @@ def test_secret_detector_assignments_and_token_lookalikes(
         ("secret_key=fake next", "[secret omitted] next"),
         ("gho_" + "f" * 36, "[secret omitted]"),
         ("token ghs_" + "0" * 36 + ".", "token [secret omitted]."),
+        ("GHP_" + "a" * 36, "[secret omitted]"),
         ("ASIA" + "FAKE" * 4 + " expires", "[secret omitted] expires"),
     ],
 )
@@ -718,6 +719,8 @@ def test_quoted_keys_key_suffixes_and_session_tokens_are_secrets(
         'case "password":\n    pass',
         'headers = {"password_field": name}',
         "ghost_writer_function_name_here",
+        "GHS_SOMETHING_CONSTANT_NAME",
+        "GHO_ACCOUNT_CONFIGURATION_VALUE",
         "ASIAN_FOOD_CATEGORY_LONG",
     ],
 )

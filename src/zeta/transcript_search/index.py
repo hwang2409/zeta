@@ -45,6 +45,8 @@ from zeta.transcript_search.render import (
 )
 
 SCHEMA_VERSION = 6
+# A bump marks every stored project index stale; each needs `zeta project index
+# <project> rebuild` (nothing rebuilds it automatically).
 SANITIZER_VERSION = 4
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_META_BYTES = 1024 * 1024

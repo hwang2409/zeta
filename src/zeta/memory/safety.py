@@ -26,7 +26,8 @@ _TOKEN_PATTERNS = (
     re.compile(
         r"\b(?!(?-i:sk-learn-(?=[a-z-]{1,31}(?![\w-]))"
         r"[a-z]{1,12}-[a-z]{1,12}-[a-z]{1,12})(?![\w-]))"
-        r"(?:sk[-_]|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}\b",
+        # GitHub issues lowercase prefixes; `GHS_*` constant names are not tokens.
+        r"(?:sk[-_]|ghp_|(?-i:gh[ousr]_)|github_pat_)[A-Za-z0-9_-]{16,}\b",
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:xox[abcprs]-|xapp-|xoxe(?:\.xox[bp])?-)[A-Za-z0-9-]{16,}"),
