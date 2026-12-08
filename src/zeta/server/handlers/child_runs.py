@@ -38,8 +38,8 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
         if loop is not None
         else frozenset()
     )
-    rows = await client.connections.run_blocking(
-        lambda: child_run_rows(store, running_handles=running_handles)
+    rows = await client.connections.run_read(
+        client, lambda: child_run_rows(store, running_handles=running_handles), controller
     )
     if not isinstance(rows, list):
         raise ProtocolError(
