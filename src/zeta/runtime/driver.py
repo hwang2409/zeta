@@ -55,7 +55,7 @@ async def drive_turn(
     stdout: IO[str],
     stderr: IO[str],
     origin: MessageOrigin,
-    denial_hint: str = "headless approval-required tools are denied; pass --yolo to allow",
+    yolo: bool = False,
 ) -> int:
     """Drain one turn against ``loop`` and write results to the given streams.
 
@@ -120,10 +120,13 @@ async def drive_turn(
                     },
                 )
             if result.is_error and result.content == DENIAL_MARKER:
-                stderr.write(
-                    f"zeta: denied tool call {name!r} "
-                    f"({denial_hint})\n"
+                # Under yolo only an approval rule can deny, so --yolo is no fix.
+                denial_hint = (
+                    "headless denies tools that match an approval ask or deny rule"
+                    if yolo
+                    else "headless approval-required tools are denied; pass --yolo to allow"
                 )
+                stderr.write(f"zeta: denied tool call {name!r} ({denial_hint})\n")
                 stderr.flush()
         elif event.type is StreamEventType.TURN_END:
             tool_calls = 0

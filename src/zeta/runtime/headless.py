@@ -94,12 +94,11 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 for notice in policy.notices:
                     print(f"zeta: {notice}", file=sys.stderr)
             if policy is not None:
-                # Headless has no UI to answer ASK prompts, so ask rules deny
-                # even under yolo.
+                # Headless has no UI to answer ASK prompts: ask rules deny,
+                # under yolo too.
                 if policy.default is not ApprovalDecision.ALLOW:
                     policy.default = ApprovalDecision.DENY
-                if loop.tool_registry.enforce_approvals:
-                    policy.always_deny |= policy.always_ask
+                policy.always_deny |= policy.always_ask
                 policy.always_ask = frozenset()
 
             # Detach the TUI sinks the create_app path wired up; without a running
@@ -136,6 +135,7 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 stdout=sys.stdout,
                 origin=MessageOrigin.USER,
                 stderr=sys.stderr,
+                yolo=policy is not None and policy.default is ApprovalDecision.ALLOW,
             )
         finally:
             await app.close()
