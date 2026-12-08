@@ -1948,6 +1948,88 @@ async def test_discovery_resource_read_is_bounded_and_child_activation_is_local(
     await mount.close()
 
 
+_DISCOVER_ACTIONS = {
+    "search": {"query": "read"},
+    "activate": {"action": "activate", "names": ["{server}__read"]},
+    "resources": {"action": "resources", "server": "{server}"},
+    "read_resource": {
+        "action": "read_resource",
+        "server": "{server}",
+        "uri": "mem://{server}",
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", sorted(_DISCOVER_ACTIONS))
+@pytest.mark.parametrize("server", ["bound", "open"])
+async def test_child_mcp_discover_hides_excluded_server_on_every_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, server: str
+) -> None:
+    class ResourceClient(_ListedClient):
+        async def list_resources(
+            self, abort_signal: AbortSignal | None = None
+        ) -> list[MCPResource]:
+            return [MCPResource(f"mem://{self.config.name}", name="res")]
+
+        async def read_resource(
+            self, uri: str, abort_signal: AbortSignal | None = None
+        ) -> str:
+            return f"payload-{self.config.name}"
+
+    # test-contract: seam _build_client is the mount's fake-server test seam
+    monkeypatch.setattr(
+        mount_module,
+        "_build_client",
+        lambda config: ResourceClient(
+            config,
+            [MCPTool("read", "read", {"type": "object"})]
+            + [MCPTool(f"pad_{i}", "pad", {"type": "object"}) for i in range(40)],
+        ),
+    )
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(
+            tmp_path / "mcp.json",
+            {
+                name: MCPServerConfig(name, "stdio", "unused")
+                for name in ("bound", "open")
+            },
+        ),
+    )
+    store = ConversationStore(tmp_path / "child")
+    child = registry.clone_for_session(store, exclude_mcp_servers={"bound"})
+    try:
+        arguments = {
+            key: (
+                [name.format(server=server) for name in value]
+                if isinstance(value, list)
+                else value.format(server=server)
+            )
+            for key, value in _DISCOVER_ACTIONS[action].items()
+        }
+        result = await child.execute(ToolCall("c", "mcp_discover", arguments))
+        text = result["content"][0]["text"]
+        visible = {
+            "search": f"{server}__read:",
+            "activate": "Activated for the next turn",
+            "resources": f"mem://{server}",
+            "read_resource": f"payload-{server}",
+        }[action]
+        if server == "open":
+            assert visible in text
+        else:
+            assert visible not in text
+            assert "bound" not in text or "excluded" in text
+            assert "bound__read" not in child.registered_names
+    finally:
+        await child.close()
+        store.close()
+        await mount.close()
+        await registry.close()
+
+
 def _resources_error_stdio_config(
     name: str, *, advertise_resources: bool
 ) -> MCPServerConfig:
@@ -4818,7 +4900,7 @@ async def test_child_activation_appears_in_child_provider_schemas_not_root(
             skip_mcp_mount=True,
         )
 
-        activated, rejected = mount.activate_tools(child_registry, ["srv__tool_39"])
+        activated, rejected = mount.discovery(child_registry).activate_tools(["srv__tool_39"])
         assert activated == ["srv__tool_39"]
         assert rejected == []
 
@@ -4848,7 +4930,7 @@ async def test_server_name_with_double_underscore_activates_exact_tool(
     )
     try:
         assert "team__prod__tool_39" not in registry.registered_names
-        activated, rejected = mount.activate_tools(registry, ["team__prod__tool_39"])
+        activated, rejected = mount.discovery(registry).activate_tools(["team__prod__tool_39"])
         assert activated == ["team__prod__tool_39"]
         assert rejected == []
         assert "team__prod__tool_39" in registry.registered_names
@@ -4931,7 +5013,7 @@ async def test_reconnect_republishes_deferred_child_activation(
         assert "srv__tool_7" not in registry.registered_names
         child_store = ConversationStore(tmp_path / "child")
         child = registry.clone_for_session(child_store)
-        activated, rejected = mount.activate_tools(child, ["srv__tool_7"])
+        activated, rejected = mount.discovery(child).activate_tools(["srv__tool_7"])
         assert activated == ["srv__tool_7"]
         assert rejected == []
         assert "srv__tool_7" in child.registered_names
