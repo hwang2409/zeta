@@ -1092,7 +1092,7 @@ async def test_responses_stream_normalizes_cached_input_usage(tmp_path: Path) ->
         uncached_input_tokens=assembler.uncached_input_tokens_this_session,
         output_tokens_this_session=assembler.output_tokens_this_session,
     )
-    assert "prompt_cache_hit_rate: 85.0%" in _format_status(status)
+    assert "  cache_hit_rate: 85.0%" in _format_status(status)
     await client.aclose()
 
 

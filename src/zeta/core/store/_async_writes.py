@@ -256,8 +256,8 @@ class _RecordNotificationDeliveryCommand(_StoreMutationCommand):
 class _PresentNotificationsCommand(_StoreMutationCommand):
     notification_ids: list[str]
 
-    def apply(self, store: Any) -> None:
-        store.mark_agent_notifications_presented_to_tui(self.notification_ids)
+    def apply(self, store: Any) -> list[str]:
+        return store.mark_agent_notifications_presented_to_tui(self.notification_ids)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

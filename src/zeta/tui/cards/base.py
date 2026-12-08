@@ -8,10 +8,10 @@ from itertools import islice
 from typing import Any
 
 from rich import box
-from rich.columns import Columns
 from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 
 from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
@@ -165,11 +165,7 @@ def tool_header(call: ToolCall) -> RenderableType:
             # A heredoc must not fill the header, which is all a collapsed card shows.
             hidden = lines[MAX_HEADER_COMMAND_LINES].count("\n") + 1
             shown = Group(shown, Text(f"… +{hidden} lines", style=theme.AFFORDANCE))
-        return Columns(
-            [Text.assemble((call.name, theme.COMMAND)), shown],
-            padding=(0, 1),
-            expand=False,
-        )
+        return header_row(Text.assemble((call.name, theme.COMMAND)), shown)
     return Text.assemble((call.name, theme.COMMAND), (f" {arguments(call.arguments)}", theme.DIM))
 
 
@@ -361,7 +357,17 @@ def header_with_status(header: RenderableType, marker: Text) -> RenderableType:
 
     if isinstance(header, Text):
         return Text.assemble(header, " ", marker)
-    return Columns([header, marker], padding=(0, 1), expand=False)
+    return header_row(header, marker)
+
+
+def header_row(*cells: RenderableType) -> Table:
+    # A one-row grid keeps every cell on the first line; Columns wrapped the
+    # status onto its own row because a command measures as full width.
+    row = Table.grid(padding=(0, 1))
+    for _ in cells:
+        row.add_column()
+    row.add_row(*cells)
+    return row
 
 
 def compact_tool_card(rendered: RenderableType) -> RenderableType:
