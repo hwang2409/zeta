@@ -2226,6 +2226,37 @@ def test_new_session_pins_global_default_in_meta(tmp_path: Path) -> None:
     opened.store.close()
 
 
+def test_failed_selection_record_leaves_session_unpinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    account = AccountId("codex", "work")
+    named_account_credentials(home, "codex", "work").save(tokens())
+    AccountStore(home).set_default(account)
+    manager = SessionManager(home)
+    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
+    try:
+        resolver = SessionAccountContext.load(
+            home, manager, opened.metadata, validate=False
+        )
+        record = manager.record_account_selection
+
+        def fail_once(*args: object, **kwargs: object) -> None:
+            monkeypatch.setattr(manager, "record_account_selection", record)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(manager, "record_account_selection", fail_once)
+        with pytest.raises(OSError, match="disk full"):
+            resolver.resolve("codex")
+
+        assert resolver.resolve("codex") == account
+        assert manager.read_metadata(opened.metadata.session_id).selected_accounts == {
+            "codex": "codex:work"
+        }
+    finally:
+        opened.store.close()
+
+
 def test_resumed_session_without_selection_pins_default_at_load(tmp_path: Path) -> None:
     home = tmp_path / "home"
     manager = SessionManager(home)
