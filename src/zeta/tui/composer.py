@@ -400,8 +400,11 @@ class TurnConsumerMixin:
             except asyncio.CancelledError:
                 cancelled = True
         stored = not marker.cancelled() and marker.exception() is None
-        if stored and not marker.result():
-            # Another presentation wrote the marker first and printed the card.
+        if stored and (
+            not marker.result() or self._root_pager.holds(notification_id)
+        ):
+            # Another presentation printed the card first, or a repaint during the
+            # write showed it at its own row.
             visible = False
         if visible:
             self._print_event_row(event, projected, blank_before=blank_before, stored=stored)

@@ -284,7 +284,7 @@ class PagedTranscriptHistory:
             ),
         )
 
-    def _holds(self, entry_id: str) -> bool:
+    def holds(self, entry_id: str) -> bool:
         """True when a resident page shows the row ``entry_id``."""
 
         return any(unit.entry_id == entry_id for page in self.pages for unit in page.units)
@@ -404,7 +404,7 @@ class PagedTranscriptHistory:
         the page before the oldest resident row would not touch the view.
         """
 
-        if direction == "older" and edge_row is not None and not self._holds(edge_row):
+        if direction == "older" and edge_row is not None and not self.holds(edge_row):
             page = await self.reveal(edge_row)
             if page.segments:
                 return page

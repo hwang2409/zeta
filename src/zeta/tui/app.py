@@ -306,6 +306,9 @@ class TUIApp(
         # Root view from before the finder opened: (top row, None at the tail; pages).
         self._finder_return: tuple[Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
+        # Background events queued behind a stored card's marker write.
+        self._background_queue: deque[StreamEvent] = deque()
+        self._background_drain: asyncio.Task[None] | None = None
         self._rendering_history = False
         self._live_sequence = 0
         self._live_entry_id: str | None = None
