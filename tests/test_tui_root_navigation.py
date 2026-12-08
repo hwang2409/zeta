@@ -2401,6 +2401,88 @@ async def test_a_notice_printed_mid_answer_stays_under_the_answer_after_a_reload
 
 
 @pytest.mark.asyncio
+async def test_a_wake_turn_completion_card_precedes_its_answer_live_and_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-wake")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                        description="zzchild", status="completed", text="zz done")
+        app.loop.notify_background_persisted()
+        await driver.until(lambda: "answer zz-wake" in driver.screen(), what="the wake answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+
+        def order() -> list[str]:
+            marks = ("turn started by agent completion", "zzchild", "answer zz-wake")
+            return [mark for line in _lines(driver) for mark in marks if mark in line]
+
+        live = order()
+        assert live == ["turn started by agent completion", "zzchild", "answer zz-wake"], driver.screen()
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order() == live, f"the reload moved the card:\n{driver.screen()}"
+
+
+class _AcceptedThenHeld(FakeBackend):
+    """Accepts the first request and holds it; later requests answer."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.held = asyncio.Event()
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        self.calls.append((list(messages), list(tool_schemas)))
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        if len(self.calls) == 1:
+            self.held.set()
+            await await_or_fail(asyncio.Event().wait(), what="the test abort")
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(role=MessageRole.ASSISTANT, content=[TextContent("answer zz-retry")]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_card_shown_before_an_abort_is_not_shown_again_by_the_retry(
+    root_home: RootHome,
+) -> None:
+    backend = _AcceptedThenHeld()
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        notification = seed_completion(app.loop.store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                                       description="zzchild", status="completed", text="zz done")
+        app.loop.notify_background_persisted()
+        await await_or_fail(backend.held.wait(), what="the accepted wake request")
+        await driver.until(lambda: "zzchild" in driver.screen(), what="the card at acceptance")
+        aborted = app._active_task
+        app.abort_active()
+        await driver.until(lambda: aborted.done() and not app._submissions.active, what="the aborted turn")
+        # The abort came before the acknowledgement: the model gets the notification again.
+        assert [entry.id for entry in app.loop.store.agent_notifications()] == [notification.id]
+        app.loop.notify_background_persisted()
+        await driver.until(lambda: "answer zz-retry" in driver.screen(), what="the retry answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the retry")
+        await driver.settle("idle after the retry")
+
+        def cards() -> int:
+            return sum("zzchild" in line for line in _lines(driver))
+
+        assert len(backend.calls) == 2
+        assert app.loop.store.agent_notifications() == []
+        assert cards() == 1, driver.screen()
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert cards() == 1, f"the reload showed the card again:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
 async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: RootHome) -> None:
     async with running_tui(root_home) as driver:
         app = driver.app

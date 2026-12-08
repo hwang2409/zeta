@@ -25,7 +25,6 @@ from ..telemetry import SpanHandle
 from .pending_delivery import (
     DeliveryPublications,
     StepDeliveryFlow,
-    complete_delivery,
     delivery_preview,
 )
 from .turn_limit import project_notification_data
@@ -69,15 +68,6 @@ class AgentNotificationMixin:
             self.agent_instance_id, flow
         )
         self.step_delivery = flow
-
-    def _accepted_delivery_events(
-        self, flow: StepDeliveryFlow, inbox_delivery: set[str],
-    ) -> AsyncIterator[StreamEvent]:
-        return complete_delivery(
-            flow.active_publications,
-            lambda: self._acknowledge_step_delivery(flow, inbox_delivery),
-            self._delivery_publication_events,
-        )
 
     def _delivery_publication_events(
         self, publications: object
