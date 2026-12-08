@@ -172,6 +172,56 @@ def test_undo_leaves_excluded_files_and_nested_repos_alone(
         store.close()
 
 
+def test_undo_works_with_a_deinited_submodule(git_repo: Path, tmp_path: Path) -> None:
+    sub_source = tmp_path / "sub-source"
+    sub_source.mkdir()
+    _init_repo(sub_source)
+    (sub_source / "lib.txt").write_text("lib\n")
+    _commit_all(sub_source, "lib")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(sub_source), "sub"],
+        cwd=git_repo,
+        check=True,
+    )
+    _commit_all(git_repo, "add submodule")
+    subprocess.run(["git", "submodule", "deinit", "-q", "-f", "sub"], cwd=git_repo, check=True)
+    assert (git_repo / "sub").is_dir() and not any((git_repo / "sub").iterdir())
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        assert not store.is_dirty(git_repo)
+        (git_repo / "tracked.txt").write_text("edit\n")
+        assert store.is_dirty(git_repo)
+
+        store.restore(before.id)
+        assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
+        assert (git_repo / "sub").is_dir() and not any((git_repo / "sub").iterdir())
+    finally:
+        store.close()
+
+
+def test_undo_keeps_a_directory_that_replaced_a_tracked_file(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "tracked.txt").unlink()
+        (git_repo / "tracked.txt").mkdir()
+        (git_repo / "tracked.txt" / "inner.txt").write_text("user work\n")
+        after = store.take(git_repo, label="after")
+        assert not store.is_dirty(git_repo)
+
+        store.restore(before.id)
+        assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
+        store.restore(after.id)
+        assert (git_repo / "tracked.txt" / "inner.txt").read_text() == "user work\n"
+        assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []
+    finally:
+        store.close()
+
+
 def test_failed_take_after_undo_keeps_redo_point(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

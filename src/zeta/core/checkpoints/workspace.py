@@ -331,19 +331,15 @@ def _stage_workspace(
     """
 
     root = Path(repo_root)
-    listed = [
+    # Stage only files and symlinks. A directory (an untracked nested repo
+    # "dir/", a deinited submodule, a tracked file replaced by a directory)
+    # cannot be staged as content; its own files are listed separately.
+    entries = [
         entry
-        for entry in _tracked_and_untracked(repo_root)
-        # "dir/" is an untracked nested repo; git cannot stage it as a file.
-        if not entry.endswith("/") and os.path.lexists(root / entry)
-    ]
-    overwritten = [
-        entry
-        for entry in extra
+        for entry in dict.fromkeys([*_tracked_and_untracked(repo_root), *extra])
         if os.path.lexists(root / entry)
         and (os.path.islink(root / entry) or not os.path.isdir(root / entry))
     ]
-    entries = list(dict.fromkeys([*listed, *overwritten]))
     _run_git(
         ["update-index", "--add", "--remove", "-z", "--stdin"],
         cwd=repo_root,
@@ -453,14 +449,19 @@ def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
 def _prune_stale_entries(
     repo_root: str, saved_entries: Iterable[str], target_entries: Iterable[str]
 ) -> None:
-    # Delete only files the safety commit saved; a directory (a nested repo's
-    # checkout) is never saved as content, so it is never deleted.
+    # Delete only files the safety commit saved. checkout-index may already
+    # have swapped a saved file for a target directory (skip it, never delete
+    # a directory) or a saved file's parent directory for a target file (the
+    # file is gone).
     stale = set(saved_entries) - set(target_entries)
     for entry in stale:
         target = Path(repo_root) / entry
         if target.is_dir() and not target.is_symlink():
             continue
-        target.unlink(missing_ok=True)
+        try:
+            target.unlink()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
     _prune_empty_parents(Path(repo_root), stale)
 
 
