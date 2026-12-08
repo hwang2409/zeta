@@ -55,6 +55,7 @@ from .envelope import (
 from .oauth import (
     MCPOAuthError,
     MCPOAuthTokenEndpointError,
+    _resource_covers_server,
     refresh_access_token,
 )
 from .oauth_store import (
@@ -410,6 +411,7 @@ class StreamableHTTPMCPClient(MCPClient):
         if snapshot.token.refresh_error is not None:
             # a rejected refresh was persisted; only /mcp auth can replace this token
             raise self._auth_error(MCPHTTPError(401, snapshot.token.refresh_error))
+        self._require_covered(snapshot.token)
         try:
             return await send(snapshot.token)
         except MCPHTTPError as exc:
@@ -423,7 +425,15 @@ class StreamableHTTPMCPClient(MCPClient):
             retry = await self._credential_store.load(self.config.name)
             if retry.token is None:
                 raise self._auth_error(exc)
+            self._require_covered(retry.token)
             return await send(retry.token)
+
+    def _require_covered(self, token: MCPOAuthToken) -> None:
+        # the store is keyed by name; a changed url must not receive another origin's token
+        if not _resource_covers_server(token.resource, self.config.url):
+            raise self._auth_error(
+                MCPHTTPError(401, "stored login is for a different server URL")
+            )
 
     async def _refresh_token_once(
         self, exc: MCPHTTPError, sent: CredentialSnapshot
@@ -525,7 +535,8 @@ class StreamableHTTPMCPClient(MCPClient):
         json: object = None,
         timeout: httpx.Timeout | None = None,
     ) -> AsyncIterator[httpx.Response]:
-        headers = self._auth_headers(oauth_token)
+        headers, secrets = self._auth_headers(oauth_token)
+        redact = partial(_redact, secrets=secrets)
         headers["accept"] = accept
         if content_type is not None:
             headers["content-type"] = content_type
@@ -544,14 +555,14 @@ class StreamableHTTPMCPClient(MCPClient):
                 timeout=self._client.timeout if timeout is None else timeout,
             ) as response:
                 if response.status_code == 401:
-                    detail = self._redact_error(await _response_detail(response))
+                    detail = redact(await _response_detail(response))
                     raise MCPHTTPError(401, detail or "unauthorized")
                 if response.status_code >= 400:
-                    detail = self._redact_error(await _response_detail(response))
+                    detail = redact(await _response_detail(response))
                     raise MCPHTTPError(response.status_code, detail or "request failed")
                 yield response
         except httpx.HTTPError as exc:
-            transport_error = self._redact_error(str(exc))
+            transport_error = redact(str(exc))
         if transport_error is not None:
             raise MCPHTTPError(
                 0, transport_error or "MCP transport request failed"
@@ -566,12 +577,6 @@ class StreamableHTTPMCPClient(MCPClient):
             HTTP_TIMEOUT_SECONDS,
             read=self._limits.deadline_seconds + HTTP_TIMEOUT_SECONDS,
         )
-
-    def _redact_error(self, message: str) -> str:
-        for secret in (*self.config.headers.values(), self.config.auth_token):
-            if secret:
-                message = message.replace(secret, "[redacted]")
-        return message
 
     async def _send(
         self,
@@ -788,7 +793,12 @@ class StreamableHTTPMCPClient(MCPClient):
         ):
             pass
 
-    def _auth_headers(self, oauth_token: MCPOAuthToken | None) -> dict[str, str]:
+    def _auth_headers(
+        self, oauth_token: MCPOAuthToken | None
+    ) -> tuple[dict[str, str], list[str]]:
+        """Return the request headers and every secret they carry, for redaction."""
+        secrets: list[str] = []
+
         def resolve(value: str) -> str:
             def replace(match: re.Match[str]) -> str:
                 variable = match.group(1)
@@ -800,19 +810,31 @@ class StreamableHTTPMCPClient(MCPClient):
                     raise MCPHTTPError(
                         0, f"missing environment variable for MCP header: {variable}"
                     )
+                secrets.append(resolved)
                 return resolved
 
             return _ENV_PATTERN.sub(replace, value)
 
         headers = {name: resolve(value) for name, value in self.config.headers.items()}
+        secrets.extend(headers.values())
         if self.config.auth_type == "bearer" and self.config.auth_token is not None:
             headers["authorization"] = f"Bearer {self.config.auth_token}"
+            secrets.append(self.config.auth_token)
         elif self.config.auth_type == "oauth" and oauth_token is not None:
             scheme = oauth_token.token_type
             if scheme.casefold() == "bearer":
                 scheme = "Bearer"
             headers["authorization"] = f"{scheme} {oauth_token.access_token}"
-        return headers
+            secrets.append(oauth_token.access_token)
+        return headers, secrets
+
+
+def _redact(message: str, *, secrets: list[str]) -> str:
+    # longest first, so a secret that contains another is masked whole
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    return message
 
 
 async def _drain_pages(
