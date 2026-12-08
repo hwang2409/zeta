@@ -490,10 +490,9 @@ def test_two_pass_eviction_keeps_current_call_and_raw_result_paired() -> None:
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
-    assert persisted != mixed_records
-    assert changed == {2}
-    assert persisted[0] == mixed_records[0]
-    assert persisted[1][1].metadata.get("eviction_receipt") == "tool_result"
+    # The raw row is left for the ordinary ladder, which stops at the target.
+    assert persisted == mixed_records
+    assert changed == set()
 
     second = evict_messages(
         mixed_records,
@@ -650,10 +649,9 @@ def test_two_pass_eviction_keeps_raw_call_and_current_result_paired() -> None:
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
-    assert persisted != mixed_records
-    assert changed == {1}
-    assert persisted[0][1].metadata.get("eviction_receipt") == "tool_call"
-    assert persisted[1] == mixed_records[1]
+    # The raw row is left for the ordinary ladder, which stops at the target.
+    assert persisted == mixed_records
+    assert changed == set()
 
     second = evict_messages(
         mixed_records,

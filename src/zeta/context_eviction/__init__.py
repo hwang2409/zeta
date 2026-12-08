@@ -149,13 +149,15 @@ def _evict_deterministic(
     token_counter: Callable[[Message], int] = estimated_tokens,
     unconsumed_source_seqs: Collection[int] = (),
     source_messages: Mapping[int, Message] | None = None,
+    source_calls: Mapping[str, ToolCall] | None = None,
 ) -> EvictionResult:
     """Replace old re-derivable results with bounded semantic digests.
 
     ``unconsumed_source_seqs`` identifies tool results and notifications stored
     after the latest persisted assistant response. The module protects their
     required call records and adds its other workflow protections once, before
-    any transformation.
+    any transformation. Result digests name the active-branch source call, not a
+    persisted call receipt (``source_calls``, or the calls in ``source_messages``).
     """
 
     messages = [message for _, message in records]
@@ -184,7 +186,9 @@ def _evict_deterministic(
         changed.update(range_candidate.coalesced_source_seqs)
         eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
 
-    calls = _tool_calls(messages)
+    if source_messages is not None:
+        source_calls = _tool_calls(source_messages.values())
+    calls = _tool_calls(messages) | dict(source_calls or {})
     call_indexes = _call_indexes(messages)
     message_tokens = [token_counter(message) for message in messages]
     running_total = fixed_tokens + sum(message_tokens)
@@ -422,7 +426,10 @@ def _evict_persisted_records(
     token_counter: Callable[[Message], int],
     eligibility: _EvictionEligibility,
 ) -> tuple[list[tuple[int, Message]], set[int]]:
-    """Evict eligible persisted rows again from their active-branch sources."""
+    """Rebuild stale persisted receipts from their active-branch sources.
+
+    Raw rows stay for the ordinary ladder, which stops at the target.
+    """
     from . import receipt_constructors as rc
     from .range_receipts import _is_receipt_kind
 
@@ -448,12 +455,13 @@ def _evict_persisted_records(
     if not source_records:
         return list(records), set()
     protected = {seq for seq, _ in records if not eligibility.allows(seq)}
-    generated = evict_messages(
+    generated = _evict_deterministic(
         source_records,
         fixed_tokens=0,
         target_tokens=0,
         token_counter=token_counter,
         unconsumed_source_seqs=protected,
+        source_calls=source_calls,
     )
     generated_by_seq = dict(zip(generated.source_seqs, generated.messages, strict=True))
     output = list(records)
@@ -476,6 +484,7 @@ def _evict_persisted_records(
         replacement = generated_by_seq.get(seq)
         return (
             eligibility.allows(seq)
+            and message.metadata.get("context_evicted")
             and not message.metadata.get("eviction_view_invalid")
             and not is_current(index)
             and replacement is not None
