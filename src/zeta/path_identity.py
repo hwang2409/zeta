@@ -10,13 +10,14 @@ def same_physical_path(left: str | PathLike[str], right: str | PathLike[str]) ->
     """Return whether two paths identify the same filesystem object.
 
     Existing paths use filesystem identity, including symlink resolution. If
-    either path does not exist, canonical path text provides stable comparison
-    for callers that must classify a not-yet-created location.
+    either path cannot be stat'ed (missing, a symlink loop, or behind an
+    unsearchable directory), canonical path text provides stable comparison
+    so callers classify the location instead of failing.
     """
 
     try:
         return os.path.samefile(left, right)
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError:
         return os.path.realpath(left) == os.path.realpath(right)
 
 
