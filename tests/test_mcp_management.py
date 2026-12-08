@@ -404,6 +404,42 @@ async def test_trust_fingerprint_covers_every_security_field_and_untrusts(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_trust_fingerprint_covers_tool_filters_when_present(tmp_path):
+    baseline = {"transport": "stdio", "command": "cmd"}
+    # Pinned so adding the filter keys never untrusts existing records.
+    assert MCPManagementService.trust_fingerprint(baseline) == (
+        "55e9232520b430e18dad57d5c3f6bb0221657f947b28222a43d70d09dcf2c770"
+    )
+    for key in ("allowed_tools", "disallowed_tools"):
+        assert MCPManagementService.trust_fingerprint(
+            {**baseline, key: ["safe"]}
+        ) != MCPManagementService.trust_fingerprint(baseline), key
+
+    manager = service(tmp_path)
+    await manager.add("x", scope="project", command=sys.executable)
+    path = manager.path("project")
+    data = json.loads(path.read_text())
+    data["servers"]["x"]["allowed_tools"] = ["safe"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    await manager.set_trusted("x", trusted=True)
+    assert (await manager.resolve("x", scope="project")).trusted
+
+    del data["servers"]["x"]["allowed_tools"]
+    path.write_text(json.dumps(data))
+    await manager.refresh()
+    assert (await manager.resolve("x", scope="project")).status == "pending trust"
+
+
+def test_redact_masks_secret_between_env_references():
+    redacted = MCPManagementService.redact(
+        {"auth": {"token": "${A}sk-live-123${B}"}, "env": {"KEY": "${KEY}"}}
+    )
+
+    assert redacted == {"auth": {"token": "<redacted>"}, "env": {"KEY": "${KEY}"}}
+
+
+@pytest.mark.asyncio
 async def test_project_servers_of_every_transport_require_trust(tmp_path):
     manager = service(tmp_path)
     await manager.add("http", scope="project", url="https://example.test")

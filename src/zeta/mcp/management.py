@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from . import connection as mcp_connection
 from .config import (
+    _ENV_PATTERN,
     MCPConfig,
     MCPServerConfig,
     home_config_path,
@@ -205,7 +206,7 @@ class MCPManagementService:
         if isinstance(value, list):
             return [cls._safe(item, key=key) for item in value]
         if isinstance(value, str):
-            if value.startswith("${") and value.endswith("}"):
+            if _ENV_PATTERN.fullmatch(value):
                 return value
             if lowered == "url":
                 return cls._redacted_url(value)
@@ -270,6 +271,10 @@ class MCPManagementService:
                 "client",
             )
         }
+        # Tool filters join the hash only when set, so older trust records stay valid.
+        security.update(
+            {key: raw[key] for key in ("allowed_tools", "disallowed_tools") if key in raw}
+        )
         payload = json.dumps(security, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
