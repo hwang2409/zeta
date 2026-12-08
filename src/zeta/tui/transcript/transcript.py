@@ -622,7 +622,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return
         # A collapsed pending answer changes one row's id, so match the whole segment.
         ids = {(unit.entry_id, unit.unit_ordinal) for unit in front_units}
-        values = {id(unit.value) for unit in front_units}
+        values = {id(unit.value) for unit in front_units if unit.value is not None}
         start = next(
             (
                 index
