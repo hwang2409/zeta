@@ -107,16 +107,11 @@ class ContextRequestBudget:
         estimate = self.provider_attempt_estimate
         if estimate is None:
             return
-        # the real limit is below the rejected request: halve it, and with a
-        # provider count use its unclamped ratio for the emergency target
-        self._overflow_target = estimate // 2
+        # the rejected request proves only that the real limit is lower, not
+        # by how much (the window or the clamped calibration can overstate it):
+        # the one retry evicts to the floor
+        self._overflow_target = 0
         if provider_prompt_tokens:
-            self._overflow_target = min(
-                self._overflow_target,
-                estimate
-                * self.provider_budgets.emergency_target
-                // provider_prompt_tokens,
-            )
             self.provider_budgets = self.calibration.calibrate(
                 estimate, provider_prompt_tokens
             )

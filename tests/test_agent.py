@@ -603,11 +603,19 @@ async def test_emergency_eviction_of_many_raw_rows_fits_the_provider_window(
         store.close()
 
 
+# provider/estimator ratio x provider count x real limit, with a configured window
+# of 1000; at limit 200 a 5x or 8x floor (one row + 12 evicted stubs) is above
+# the limit, so no retry can fit and base fails those rows too
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ratio", "reports_count", "real_limit"),
-    [(3, False, 1_000), (5, True, 1_000), (1, True, 400)],
-    ids=["no-count-3x", "count-5x-over-calibration-cap", "window-above-real-limit"],
+    [
+        (ratio, reports_count, real_limit)
+        for ratio in (1, 3, 5, 8)
+        for reports_count in (True, False)
+        for real_limit in (1_000, 200)
+        if not (real_limit == 200 and ratio >= 5)
+    ],
 )
 async def test_overflow_retry_fits_the_limit_the_overflow_proved(
     tmp_path: Path, ratio: int, reports_count: bool, real_limit: int
@@ -660,9 +668,7 @@ async def test_overflow_retry_fits_the_limit_the_overflow_proved(
             loop.run_turn("current request", origin=MessageOrigin.USER)
         )
 
-        first, retried = backend.provider_tokens
-        assert first > real_limit
-        assert retried <= real_limit, backend.provider_tokens
+        assert backend.provider_tokens[-1] <= real_limit, backend.provider_tokens
         assert not any(event.type is StreamEventType.ERROR for event in events)
     finally:
         await loop.close()
