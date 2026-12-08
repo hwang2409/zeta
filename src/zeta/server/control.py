@@ -699,7 +699,7 @@ class ServeControl:
         """
         self.in_flight.end_run()
         connections = self.server.connections
-        if connections is not None and session_id is not None and self.attached:
+        if connections is not None and session_id is not None:
             connections.release_deferred_replay(session_id, close=True)
 
     async def _run_blocking(self, job: Callable[[], object]) -> object:
