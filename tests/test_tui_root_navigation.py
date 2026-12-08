@@ -2225,7 +2225,7 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
             app._print(Text(f"livemark {row}"))
         await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
         await driver.settle("idle at the live tail")
-        # The widget still shows the startup rows the pager evicted; the press
+        # At the tail the widget drops the rows the pager evicted; the press
         # at its top loads older rows and must keep the view where it was.
         pager = app._agent_navigation.transcript_control.history_pager
         oldest = pager.descriptors[0].key
