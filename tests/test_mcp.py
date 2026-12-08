@@ -2801,8 +2801,6 @@ async def test_failed_auto_remount_drops_client_before_next_attempt(
     assert failed_result["isError"] is True
     assert mount.clients == ()
     await mount.reconnect("retry")
-    assert mount.statuses["retry"].state == "degraded"
-    await mount.reconnect("retry")
     assert mount.statuses["retry"].state == "mounted"
     assert mount.clients == (replacement,)
     await mount.close()
@@ -3011,6 +3009,43 @@ async def test_degraded_calls_use_bounded_auto_remount_backoff(
     clock.now = mount.statuses["retry"].next_retry_at
     await registry.execute(ToolCall("third", "retry__echo", {}))
     assert attempts == 3
+    await mount.close()
+
+
+@pytest.mark.asyncio
+async def test_first_manual_replace_after_failed_auto_reconnect_applies_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = _LifecycleClient(MCPServerConfig("retry", "stdio", "old_cmd"))
+    built: list[str] = []
+
+    def build_client(config: MCPServerConfig) -> _LifecycleClient | _FakeClient:
+        built.append(config.command)
+        if len(built) == 1:
+            return initial
+        if len(built) == 2:
+            return _FakeClient(config, fail_connect=True)
+        return _LifecycleClient(config)
+
+    monkeypatch.setattr(mount_module, "_build_client", build_client)
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(tmp_path / "mcp.json", {"retry": initial.config}),
+    )
+    initial.fail_transport("server exited")
+    failed = await registry.execute(ToolCall("first", "retry__echo", {}))
+    assert failed["isError"] is True
+    assert built == ["old_cmd", "old_cmd"]
+
+    status = await mount.replace_server(
+        MCPServerConfig("retry", "stdio", "new_cmd"), source=tmp_path / "mcp.json"
+    )
+
+    assert status.state == "mounted", status
+    assert built == ["old_cmd", "old_cmd", "new_cmd"]
     await mount.close()
 
 
