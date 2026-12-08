@@ -267,3 +267,49 @@ def test_cancelled_prepare_leaves_orphan_and_deletes_nothing(repo: Path) -> None
     again = prepare(repo)
     assert again.returncode == 1 and "already exists without a receipt" in again.stderr
     assert (repo / ".worktrees/w1").is_dir()
+
+
+def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: Path) -> None:
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait(GUARD)
+    recorded = {}
+    for name in ("dead", "dirty", "unpushed", "busy", "live", "legacy", "young", "notime", "gone"):
+        assert prepare(repo, name).returncode == 0
+        data = json.loads(receipt(repo, name).read_text())
+        recorded[name] = data.get("owner_pid")
+        data["owner_pid"] = os.getpid() if name in ("live", "gone") else ended.pid
+        if name == "legacy":
+            del data["owner_pid"]
+        if name == "notime":
+            del data["created_at"]
+        elif name != "young":
+            data["created_at"] = "2000-01-01T00:00:00Z"
+        receipt(repo, name).write_text(json.dumps(data))
+    git(repo, "worktree", "remove", str(repo / ".worktrees/gone"))
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    (repo / ".worktrees/dirty/new.txt").write_text("work")
+    git(repo / ".worktrees/unpushed", "commit", "-q", "--allow-empty", "-m", "local only")
+    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=repo / ".worktrees/busy")
+    try:
+        dry = run(repo, "stale")
+        assert f"dry run: would remove {(repo / '.worktrees/dead').resolve()} " in dry.stdout, dry.stderr
+        assert dry.stdout.count("dry run: would remove") == 1 and dry.returncode == 0
+        assert (repo / ".worktrees/dead").is_dir()
+        applied = run(repo, "stale", "--apply")
+    finally:
+        busy.kill()
+        busy.wait(GUARD)
+    assert not (repo / ".worktrees/dead").exists() and not receipt(repo, "dead").exists(), applied.stdout
+    assert applied.returncode == 0, applied.stderr
+    for name in ("dirty", "unpushed", "busy", "live", "legacy", "young", "notime"):
+        assert (repo / ".worktrees" / name).is_dir() and receipt(repo, name).exists(), applied.stdout
+    assert receipt(repo, "gone").exists(), applied.stdout
+    assert "kept dirty: refusing: " in applied.stdout and "untracked" in applied.stdout
+    assert "kept unpushed: refusing: HEAD" in applied.stdout
+    assert "kept busy: refusing: " in applied.stdout and "cwd of a running process" in applied.stdout
+    assert "kept live: refusing: live owner 'lead-a' is alive" in applied.stdout
+    assert "kept gone: refusing: gone owner 'lead-a' is alive" in applied.stdout
+    assert "kept legacy: refusing: legacy has no owner_pid" in applied.stdout
+    assert "kept young: refusing: young is younger than 6h" in applied.stdout
+    assert "kept notime: refusing: notime is younger than 6h" in applied.stdout
+    assert set(recorded.values()) == {os.getpid()}, "prepare records the calling process as owner"
