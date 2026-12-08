@@ -317,6 +317,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 task.cancel()
         if self._provider_task is not None and not self._provider_task.done():
             self._provider_task.cancel()
+        if self._account_switch_waiter is not None:
+            self._account_switch_waiter.cancel()
         tasks = [
             task
             for task in (
@@ -324,6 +326,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 *self._slash_tasks.values(),
                 self._provider_task,
                 *self._durable_tasks.values(),
+                self._account_switch_waiter,
             )
             if task is not None
         ]
@@ -1133,6 +1136,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 _Retry,
                 _PreprocessingDone,
                 _CommandDone,
+                _SlashDone,
                 _ProviderDone,
             ),
         ):
