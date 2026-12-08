@@ -1001,7 +1001,8 @@ def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinki
         row.update(finished_at="2026-12-06T00:00:00Z", turns_used=1, tool_count=1, final_result=(
             "offline agy result · 1 turns · 0.2s · 1 tool calls · error=false · canceled=false"))
     elif state == "canceled":
-        row.update(finished_at="2026-12-06T00:00:00Z", final_result="tool execution canceled")
+        row.update(finished_at="2026-12-06T00:00:00Z", final_result=(
+            "background child canceled · 0 turns · 0.1s · 0 tool calls · error=false · canceled=true"))
     return row
 
 

@@ -292,7 +292,7 @@ async def test_batched_presentation_markers_are_visible_after_reopen(
 ) -> None:
     store = ConversationStore(tmp_path, session_id="presentation-batch")
     notification_ids = [_append_notification(store, f"child-{index}") for index in range(4)]
-    store.acknowledge_agent_notification(notification_ids[0])
+    store.append_many([("notification_ack", {"notification_id": notification_ids[0]})])
     event_loop_thread = threading.get_ident()
     fsync_threads: list[int] = []
     real_fsync = os.fsync

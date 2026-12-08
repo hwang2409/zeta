@@ -284,7 +284,7 @@ def test_notification_queries_use_incremental_state_without_branch_scan(
         text="done",
     )
     store.mark_agent_notification_presented_to_tui(notification.id)
-    store.acknowledge_agent_notification(notification.id)
+    store.append_many([("notification_ack", {"notification_id": notification.id})])
     assert [entry.id for entry in store.agent_notifications(pending_only=False)] == [
         notification.id
     ]
@@ -445,7 +445,7 @@ def test_index_parity_with_replay(tmp_path: Path) -> None:
     )
     apply(
         "notification acknowledgement",
-        lambda: store.acknowledge_agent_notification(notification.id),
+        lambda: store.append_many([("notification_ack", {"notification_id": notification.id})]),
     )
     apply(
         "compaction marker",

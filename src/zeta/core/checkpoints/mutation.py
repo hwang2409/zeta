@@ -496,9 +496,7 @@ def _execute_store_command[ResultT](
     full_reload_count = store._full_reload_count
     result = command.apply(store)
     new_refs = store._resident_rows.rows[baseline_count:]
-    entries = store._owned_installed_delta(
-        tuple(store._resident_rows.stream_rows(new_refs))
-    )
+    entries = tuple(store._resident_rows.stream_rows(new_refs))
     baseline_parent_id = (
         store._resident_rows.rows[baseline_count - 1].id
         if 0 < baseline_count <= len(store._resident_rows.rows)
@@ -511,9 +509,7 @@ def _execute_store_command[ResultT](
         or bool(entries and entries[0].parent_id != baseline_parent_id)
     )
     if replace_entries:
-        entries = store._owned_installed_delta(
-            tuple(store._resident_rows.stream_rows(store._resident_rows.rows))
-        )
+        entries = tuple(store._resident_rows.stream_rows(store._resident_rows.rows))
     changed_patch = {
         field: _copy_patch_value(field, getattr(store, field))
         for field, old in baseline_patch.items()
@@ -538,14 +534,9 @@ def execute_mutation[ResultT](
     command: ConversationMutation[ResultT],
     expected_generation: int,
 ) -> CommittedDelta[ResultT]:
-    installed_callback = store.on_entries_installed
-    store.on_entries_installed = None
-    try:
-        if isinstance(command, AppendConversationRows):
-            return _execute_append(store, command, expected_generation)  # type: ignore[return-value]
-        return _execute_store_command(store, command, expected_generation)  # type: ignore[arg-type]
-    finally:
-        store.on_entries_installed = installed_callback
+    if isinstance(command, AppendConversationRows):
+        return _execute_append(store, command, expected_generation)  # type: ignore[return-value]
+    return _execute_store_command(store, command, expected_generation)  # type: ignore[arg-type]
 
 
 async def commit_conversation_async[ResultT](
