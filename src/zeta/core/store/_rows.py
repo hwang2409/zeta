@@ -134,11 +134,13 @@ def context_calibration_record(entry: ConversationEntry) -> ContextCalibrationRe
     if not isinstance(metadata, Mapping):
         return None
     persisted = metadata.get("context_calibration_ratio")
-    if type(persisted) in {int, float}:
-        return ContextCalibrationRecord(ratio=float(persisted))
-    usage = metadata.get("provider_usage")
     estimate = metadata.get("context_estimate_tokens")
-    if not isinstance(usage, Mapping) or type(estimate) is not int:
+    if type(estimate) is not int:
+        estimate = None
+    if type(persisted) in {int, float}:
+        return ContextCalibrationRecord(ratio=float(persisted), estimate=estimate)
+    usage = metadata.get("provider_usage")
+    if not isinstance(usage, Mapping) or estimate is None:
         return None
     values = [
         usage.get("input_tokens", usage.get("prompt_tokens")),
