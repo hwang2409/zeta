@@ -513,12 +513,13 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
             def card() -> list[str]:
                 lines = [line.strip(" │") for line in Text.from_ansi(tui._transcript.render(160)).plain.splitlines()]
                 header = next((i for i, line in enumerate(lines) if line.endswith(f"{model} · running")), None)
+                # The TUI shows the progress age only once it is stale; a slow run may show it.
                 body = [] if header is None else lines[header + 1:header + 5]
-                return [re.sub(r"^last progress .+ ago$", "last progress <age> ago", line) for line in body]
+                return [line for line in body if not re.fullmatch(r"last progress .+ ago", line)][:3]
 
-            # ZETA-95: the external child's durable progress age reaches serve and the TUI card.
+            # ZETA-95: the external child's durable progress age reaches serve.
             assert type(row["last_progress_at"]) is str and type(row["seconds_since_progress"]) is float, row
-            body = [row["current_step"], "last progress <age> ago", "user: Offline fixture.", f"user: {task}"]
+            body = [row["current_step"], "user: Offline fixture.", f"user: {task}"]
 
             while card() != body:
                 painted.clear()
@@ -841,7 +842,8 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert f":{run_id.rsplit(':', 1)[-1]} (agy)" in output.getvalue()
             assert event["data"].get("harness") == "agy"
             assert question in output.getvalue()
-            assert event["data"]["question_id"] in output.getvalue()
+            # The reply-prefix instruction (and its question id) is model text; the TUI card omits it.
+            assert event["data"]["question_id"] not in output.getvalue()
             queued = await client.request(8, "child_run_send", {
                 **scope, "run_id": run_id, "text": "ordinary follow-up",
             })

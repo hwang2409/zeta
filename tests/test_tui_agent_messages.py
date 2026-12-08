@@ -194,7 +194,8 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     assert ":159" in parent_output
     assert question in parent_output
     assert all(option in parent_output for option in options)
-    assert f'"Re {QUESTION_ID}: "' in parent_output
+    # The reply-prefix instruction is for the model, not the user.
+    assert f'"Re {QUESTION_ID}: "' not in parent_output
     assert "answer to" in answer_output
     assert QUESTION_ID in answer_output
     assert "answer to" in delivered_output
