@@ -939,7 +939,7 @@ class ProjectRegistry(
             raise ProjectRegistryError("project session reference is too large")
         try:
             return cls._decode_session_link(json.loads(line.decode("utf-8")))
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, KeyError) as exc:
             raise ProjectRegistryError("malformed project session reference") from exc
 
     @classmethod
@@ -1155,15 +1155,14 @@ class ProjectRegistry(
             for record in retained
             if not _is_represented_child_record(record, root_ids)
         ]
-        return filtered, root_ids, filtered != existing
+        return filtered, root_ids, filtered != retained
 
     @staticmethod
     def _apply_session_upserts(
         retained: list[dict[str, object]],
         root_ids: set[str],
         records: list[dict[str, object]],
-    ) -> tuple[list[dict[str, object]], bool]:
-        changed = False
+    ) -> list[dict[str, object]]:
         positions = {
             str(record["session_id"]): index
             for index, record in enumerate(retained)
@@ -1178,7 +1177,6 @@ class ProjectRegistry(
                     raise ProjectRegistryError("project session reference limit exceeded")
                 positions[session_id] = len(retained)
                 retained.append(record)
-                changed = True
                 continue
             current = retained[position]
             business = {
@@ -1189,8 +1187,7 @@ class ProjectRegistry(
             }
             if current_business != business:
                 retained[position] = record
-                changed = True
-        return retained, changed
+        return retained
 
     @classmethod
     def _coalesce_session_records(
@@ -1203,8 +1200,8 @@ class ProjectRegistry(
         retained, root_ids, compacted = cls._filter_represented_session_records(
             existing, remove_ids, records
         )
-        retained, changed = cls._apply_session_upserts(retained, root_ids, records)
-        return retained, compacted, compacted or changed
+        retained = cls._apply_session_upserts(retained, root_ids, records)
+        return retained, compacted, retained != existing
 
     def _update_sessions_locked(
         self,

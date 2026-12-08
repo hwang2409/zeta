@@ -538,6 +538,81 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
     await loop.close()
 
 
+# provider/estimator ratio x provider count x real limit, with a configured window
+# of 1000; the first request is 13 rows (520), so ratio 1 at limit 1000 never
+# overflows and is left out; the floor is the request (40) plus one range stub (1),
+# and at limit 200 5x or 8x of that is above the limit, so no retry can fit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ratio", "reports_count", "real_limit"),
+    [
+        (ratio, reports_count, real_limit)
+        for ratio in (1, 2, 3, 5, 8)
+        for reports_count in (True, False)
+        for real_limit in (1_000, 200)
+        if not (real_limit == 1_000 and ratio == 1)
+        and not (real_limit == 200 and ratio >= 5)
+    ],
+)
+async def test_overflow_retry_fits_the_limit_the_overflow_proved(
+    tmp_path: Path, ratio: int, reports_count: bool, real_limit: int
+) -> None:
+    # the configured window (1000) or the clamped calibration overstates what the
+    # provider takes; the one retry must still fit, or the session stays stuck
+    def count(message: Message) -> int:
+        return 1 if message.metadata.get("context_evicted") else 40
+
+    class WindowBackend(CompletionBackend):
+        def __init__(self) -> None:
+            self.provider_tokens: list[int] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            tokens = ratio * sum(map(count, messages))
+            self.provider_tokens.append(tokens)
+            if tokens > real_limit:
+                error = RuntimeError(
+                    f"prompt is too long: {tokens} tokens > {real_limit} maximum"
+                )
+                error.code = "context_length_exceeded"
+                if reports_count:
+                    error.provider_prompt_tokens = tokens
+                raise error
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
+            )
+
+    store = ConversationStore(tmp_path)
+    for index in range(12):
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"old answer {index}")])
+        )
+    backend = WindowBackend()
+    assembler = ContextAssembler(
+        store, token_budget=1_000, retained_tail=1, backend=backend, token_counter=count
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        context_assembler=assembler,
+        tool_schemas=[],
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        events = await _collect(
+            loop.run_turn("current request", origin=MessageOrigin.USER)
+        )
+
+        assert backend.provider_tokens[0] > real_limit, backend.provider_tokens
+        assert backend.provider_tokens[-1] <= real_limit, backend.provider_tokens
+        assert not any(event.type is StreamEventType.ERROR for event in events)
+    finally:
+        await loop.close()
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_provider_output_usage_is_persisted_on_assistant_message(
     tmp_path: Path,

@@ -25,6 +25,7 @@ from .core.session_files import (
     child_directory,
     open_session_file,
     reference_publication,
+    write_session_file_if_absent,
 )
 from .project_errors import ProjectNotFoundError, ProjectRegistryBusyError
 from .project_inbox_provenance import decorate, delegation_enabled, is_trusted
@@ -361,6 +362,8 @@ class ProjectInbox:
                 value = json.load(stream)
         except FileNotFoundError:
             return set()
+        except ValueError as exc:
+            raise InboxError("invalid inbox delegations") from exc
         if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
             raise InboxError("invalid inbox delegations")
         if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
@@ -1199,24 +1202,13 @@ class ProjectInbox:
 
     @staticmethod
     def _publish_once(directory_fd: int, name: str, data: bytes) -> None:
-        try:
-            fd = open_session_file(
-                directory_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            )
-        except FileExistsError:
-            with os.fdopen(
-                open_session_file(directory_fd, name, os.O_RDONLY), "rb"
-            ) as stream:
-                if stream.read() != data:
-                    raise InboxError(
-                        "existing inbox file has different content"
-                    ) from None
+        if write_session_file_if_absent(directory_fd, name, data):
             return
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.fsync(directory_fd)
+        with os.fdopen(
+            open_session_file(directory_fd, name, os.O_RDONLY), "rb"
+        ) as stream:
+            if stream.read() != data:
+                raise InboxError("existing inbox file has different content")
 
     def _read_record(
         self,
