@@ -108,10 +108,16 @@ def history_events(result: Mapping[str, object]) -> tuple[StreamEvent, ...]:
             events.append(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notification))
             continue
         try:
-            message = Message.from_dict(
-                # the server sends "tool_result": null on every non-tool row; Message rejects a null.
-                {key: row[key] for key in ("role", "content", "tool_result", "metadata") if row.get(key) is not None}
-            )
+            # the server sends "tool_result": null on every non-tool row; Message rejects a null.
+            fields = {key: row[key] for key in ("role", "content", "tool_result", "metadata") if row.get(key) is not None}
+            if isinstance(fields.get("content"), list):
+                # a stored image arrives as an attachment row, which Message cannot hold;
+                # the viewer shows a user row's text, as the local transcript does.
+                fields["content"] = [
+                    block for block in fields["content"]
+                    if not (isinstance(block, dict) and block.get("type") == "attachment")
+                ]
+            message = Message.from_dict(fields)
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         events.append(StreamEvent(StreamEventType.MESSAGE_END, message=message, data={"remote_history": True}))
