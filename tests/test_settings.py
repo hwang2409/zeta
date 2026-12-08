@@ -569,6 +569,18 @@ def test_project_and_global_pointing_to_same_dir_is_read_once(tmp_path: Path) ->
     assert loaded.notices == ()
 
 
+def test_project_dot_zeta_symlink_loop_gives_notice(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(home, 'provider = "claude"\n')
+    project = tmp_path / "repo" / ".zeta"
+    project.parent.mkdir()
+    project.symlink_to(project)
+    loaded = load_settings(home=home, project_dir=project)
+    assert loaded.settings.provider == "claude"
+    assert len(loaded.notices) == 1
+    assert "could not read" in loaded.notices[0]
+
+
 @pytest.mark.parametrize("value", ["", "\n", "   \n"])
 def test_empty_settings_file_is_silent(tmp_path: Path, value: str) -> None:
     home = tmp_path / "home"
