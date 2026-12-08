@@ -1174,9 +1174,9 @@ def test_non_agent_running_status_renders_result_and_closes_region(
 
 @pytest.mark.parametrize(
     ("lifecycle", "label"),
-    [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
+    [({"state": "idle"}, "fix bug :3 · idle · 0 turns"), ({}, "fix bug :3 · started")],
 )
-def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
+def test_replayed_background_start_shows_live_state_or_started_without_handoff_text(
     lifecycle: dict[str, object], label: str
 ) -> None:
     call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
@@ -1200,6 +1200,9 @@ def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
     plain = "\n".join(renderable_plain(unit) for unit in output)
     assert label in plain
     assert "completed" not in plain
+    assert "background agent started" not in plain
+    if not lifecycle:
+        assert "turns" not in plain
 
 
 @pytest.mark.asyncio
@@ -2989,13 +2992,9 @@ def test_edit_card_finds_a_late_change_before_capping_the_diff() -> None:
     assert "+changed-29" in plain
 
 
-@pytest.mark.parametrize(
-    ("changed_line", "expected_header"),
-    [(29, "@@ -27,7 +27,7 @@"), (149, "@@ -147,7 +147,7 @@")],
-)
-def test_edit_card_preserves_bounded_diff_coordinates(
-    changed_line: int, expected_header: str
-) -> None:
+@pytest.mark.parametrize("changed_line", [1, 149])
+def test_edit_card_shows_no_old_string_line_numbers(changed_line: int) -> None:
+    # old_string starts anywhere in the file, so its own line numbers are not file lines.
     old = "\n".join(f"line-{index}" for index in range(200))
     new_lines = old.splitlines()
     new_lines[changed_line] = "changed"
@@ -3017,7 +3016,9 @@ def test_edit_card_preserves_bounded_diff_coordinates(
     )
 
     assert rendered is not None
-    assert expected_header in renderable_plain(rendered)
+    plain = renderable_plain(rendered)
+    assert f"-line-{changed_line}" in plain and "+changed" in plain
+    assert re.search(r"@@ -\d", plain) is None, f"the edit card shows old_string line numbers:\n{plain}"
 
 
 def test_edit_card_omits_identical_input_diff() -> None:
@@ -8118,7 +8119,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\napproval enforcement: off\n"
+        "checkpoint_count: 2\nenforce_approvals (ask locked by policy): off\n"
         "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
@@ -11474,6 +11475,12 @@ def test_status_includes_provider_state_and_usage() -> None:
 
     assert "streaming" in status.plain
     assert "2 (0%)" in status.plain
+
+
+def test_status_keeps_the_thousands_unit_on_whole_context_sizes() -> None:
+    status = format_status("openai", "gpt-5.4", "idle", token_count=4_000, model_window=200_000)
+
+    assert "idle  4K (2%)" in status.plain
 
 
 def test_footer_builder_formats_context_usage_and_hints() -> None:
@@ -15837,7 +15844,7 @@ async def test_tui_model_command_respects_unknown_fence_and_uses_transition(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -15893,7 +15900,7 @@ async def test_tui_model_command_does_no_lock_work_on_loop(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -16000,6 +16007,8 @@ async def test_tui_accounts_open_and_session_switch_run_store_calls_off_loop(
     resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, opened.metadata
     )
+    # Composition pins the active account right after load.
+    await asyncio.to_thread(resolver.resolve, "codex")
     backend = FakeBackend([])
     loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty())
     loop.manager = manager

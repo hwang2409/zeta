@@ -22,7 +22,12 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
 
     parser = commands.add_parser("session", help="manage stored zeta sessions")
     verbs = parser.add_subparsers(dest="session_verb", required=True)
-    verbs.add_parser("list", help="list stored sessions (id, name, age, preview)")
+    listing = verbs.add_parser("list", help="list stored sessions (id, name, age, preview)")
+    listing.add_argument(
+        "--retention-dry-run",
+        action="store_true",
+        help="list only the sessions retention would delete now; read-only",
+    )
     rename = verbs.add_parser("rename", help="set a session name (empty clears it)")
     rename.add_argument("session_id", help="session id or unique prefix")
     rename.add_argument("name", help="display name; pass an empty string to clear")
@@ -68,6 +73,8 @@ def run(
     verb = args.session_verb
     if verb in {"push", "pull"}:
         return _run_transfer(args, out, err)
+    if verb == "list" and args.retention_dry_run:
+        return _run_retention_dry_run(out, err)
     manager = SessionManager(env_home())
     if verb == "list":
         return _run_list(manager, out)
@@ -113,6 +120,27 @@ def _run_list(manager: SessionManager, out: IO[str]) -> int:
             f"{preview.session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}",
             file=out,
         )
+    return 0
+
+
+def _run_retention_dry_run(out: IO[str], err: IO[str]) -> int:
+    # no SessionManager: opening it takes the home's writer lease
+    from ..config.settings import load_settings
+    from ..session_retention import RetentionPlannerError, retention_dry_run
+    from ..storage_format import StorageFormatError
+
+    home = env_home()
+    days = load_settings(home=home).settings.retention_days
+    try:
+        candidates = retention_dry_run(home, days=days)
+    except (OSError, RetentionPlannerError, StorageFormatError) as exc:
+        print(f"zeta: {exc}", file=err)
+        return 1
+    print(f"retention dry run: days={days}, {len(candidates)} sessions would be deleted", file=out)
+    print(f"{'ID':32}  {'AGE_DAYS':>8}  PREVIEW", file=out)
+    for candidate in sorted(candidates, key=lambda item: -item.age_days):
+        text = candidate.preview or "(no user message)"
+        print(f"{candidate.session_id:32}  {candidate.age_days:>8.1f}  {text}", file=out)
     return 0
 
 

@@ -868,6 +868,7 @@ class AgentLoop(
         provider_budget_prompt_id: str | None = None
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
+        delivery_announced = False
         while (
             self.max_turns is None
             or turn_number < self.max_turns
@@ -889,6 +890,7 @@ class AgentLoop(
                         await self._append_turn_message(warning)
                 provider_retry_budget = None
                 delivery_published = False
+                delivery_announced = False
                 self._turn_provider_retry_records = []
                 iteration_consuming_notifications = consuming_notifications
                 consuming_notifications = False
@@ -1095,6 +1097,13 @@ class AgentLoop(
                             StreamEventType.MESSAGE_END,
                         }:
                             provider_started = True
+                            # the provider accepted the staged inputs: show their cards before its answer
+                            if has_active_delivery and not delivery_announced:
+                                delivery_announced = True
+                                for publication in self._delivery_publication_events(
+                                    step_delivery.active_publications
+                                ):
+                                    yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
                             await owner.provider_replay_progress()
                         self.context_assembler.observe_event(event)
@@ -1221,10 +1230,7 @@ class AgentLoop(
                 if provider_retry_usage is None and isinstance(retry_usage, Mapping):
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
-                    async for publication in self._accepted_delivery_events(
-                        step_delivery, inbox_delivery,
-                    ):
-                        yield publication
+                    await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                 if self._can_recover_provider(owner, provider_retry_budget):
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in self._suspend_for_provider(
@@ -1272,8 +1278,7 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery, inbox_delivery):
-                    yield publication
+                await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()
                 if inspect.isawaitable(completion_result):

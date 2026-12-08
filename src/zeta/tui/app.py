@@ -581,6 +581,7 @@ class TUIApp(
             on_decisions_key=lambda key: app._decisions_key(key),
             on_page_up=lambda: app._page_history_up(),
             on_page_down=lambda: app._page_history_down(),
+            on_history_bottom=lambda: app._history_bottom(),
             on_finder_open=lambda: app._finder_open(),
             on_history_finder_open=lambda buffer: app._history_finder_open(buffer),
             on_history_previous=lambda buffer: app._history_previous(buffer),
@@ -780,6 +781,18 @@ class TUIApp(
 
     def _scroll_history_down(self) -> None:
         self._move_history("newer", lambda: self._viewed_transcript().scroll_down())
+
+    def _history_bottom(self) -> None:
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            navigation.child_bottom()
+            return
+        navigation.transcript_control.cancel_finder_return()
+        transcript = self._viewed_transcript()
+        transcript.scroll_to_bottom()
+        if transcript is self._transcript and navigation.transcript_control.history_pager.can_load_newer:
+            # The resident pages end before the session tail: read the tail page as a rebuild does.
+            self._rebuild_transcript()
 
     def _navigate_history_user(self, direction: str) -> None:
         self._agent_navigation.transcript_control.cancel_finder_return()
@@ -1266,6 +1279,7 @@ class TUIApp(
         pager = self._root_pager
         pending = self._pending_answer
         self._settle_pending_answer()
+        front = pager.descriptors[0].key if pager.descriptors else None
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
         position = self.loop.store.active_branch_length()
@@ -1302,6 +1316,9 @@ class TUIApp(
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
+        if front is not None and pager.descriptors[0].key != front:
+            # The pager evicted its oldest segment: the widget drops what it showed.
+            self._transcript.drop_older_than(pager.descriptors[0].page.units)
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
         """Settle the printed answer; repaint when that changed the pager's printed rows."""

@@ -6,10 +6,11 @@ the session directory. The user's ``.git`` — index, HEAD, branches, reflog,
 object DB — is never touched, so ``git log --all``, ``git for-each-ref``,
 ``git push --mirror``, and ``git fsck`` all stay quiet.
 
-Limits: snapshots respect ``.gitignore``, so ignored files are never captured
-and never deleted on restore. Repositories without a ``.git`` directory
-degrade to conversation-only checkpoints. Very large working sets trigger a
-size notice on the caller. The store keeps at most ``DEFAULT_SNAPSHOT_CAP``
+Limits: snapshots respect ``.gitignore``, so ignored files are never captured,
+and a restore that would overwrite or delete content no snapshot holds
+(ignored or excluded files, nested repos) refuses before it changes anything.
+Repositories without a ``.git`` directory degrade to conversation-only
+checkpoints. Very large working sets trigger a size notice on the caller. The store keeps at most ``DEFAULT_SNAPSHOT_CAP``
 snapshots per session (settings-overridable) and drops the oldest past the
 cap. Restores are atomic: a safety commit saves the current files first,
 stale files from that same list are pruned next, the target files are
@@ -69,6 +70,10 @@ SNAPSHOT_CORRUPTION_MESSAGE = (
 
 class WorkspaceSnapshotError(RuntimeError):
     """Raised when git shadow snapshot machinery fails."""
+
+
+class WorkspaceRestoreRefused(WorkspaceSnapshotError):
+    """Raised before any change when a restore would destroy unsaved paths."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,21 +326,18 @@ def _write_shadow_commit(
     return commit_sha, tree_sha, total_size, len(entries)
 
 
-def _stage_workspace(
-    env: dict[str, str], repo_root: str, extra: Iterable[str] = ()
-) -> list[str]:
+def _stage_workspace(env: dict[str, str], repo_root: str) -> list[str]:
     """Stage exactly the files the user's repo lists into the shadow index.
 
     The list comes from the user's repo (`ls-files -co --exclude-standard`),
     so tracked files that `.gitignore` matches are captured and files hidden
-    by `.git/info/exclude` are not. ``extra`` adds paths a restore will
-    overwrite, so their current content is saved first.
+    by `.git/info/exclude` are not.
     """
 
     root = Path(repo_root)
     entries = [
         entry
-        for entry in dict.fromkeys([*_tracked_and_untracked(repo_root), *extra])
+        for entry in _tracked_and_untracked(repo_root)
         if _workspace_path_kind(root, entry) == "file"
     ]
     _run_git(
@@ -383,14 +385,13 @@ def _write_current_shadow_commit(
     repo_root: str,
     *,
     message: str,
-    extra: Iterable[str] = (),
 ) -> tuple[str, str, list[str]]:
     """Snapshot the working tree into a shadow commit; return (commit, tree, files)."""
 
     index_path = _reserve_shadow_index_path(scratch_dir)
     try:
         env = {**_shadow_env(scratch_dir, repo_root), "GIT_INDEX_FILE": str(index_path)}
-        entries = _stage_workspace(env, repo_root, extra)
+        entries = _stage_workspace(env, repo_root)
         tree_result = _run_git(["write-tree"], cwd=repo_root, env=env)
         tree_sha = tree_result.stdout.strip()
         commit_result = _run_git(
@@ -437,8 +438,10 @@ def _restore_from_tree(
 ) -> None:
     """Restore the working tree to ``tree_sha`` without losing pre-restore blobs.
 
-    Ordering guarantees atomicity: before any mutation we pin the current
-    tree under a safety ref. Then we prune stale files while the tree is
+    Ordering guarantees atomicity: first we refuse if checkout would replace
+    content the listing does not hold, since no ref could bring it back.
+    Before any mutation we pin the current tree under a safety ref. Then we
+    prune stale files while the tree is
     still the one git just listed (a listed path has no symlinked parent and
     aliases no file checkout will write), and only then materialise the
     target files. Any interruption leaves the pre-restore blobs pinned in the
@@ -447,8 +450,21 @@ def _restore_from_tree(
 
     safety_ref = f"{SNAPSHOT_SAFETY_REF_NAMESPACE}/{uuid.uuid4().hex}"
     target_entries = _tree_files(scratch_dir, repo_root, tree_sha)
+    at_risk = _unsnapshotted_paths(
+        Path(repo_root), _tracked_and_untracked(repo_root), target_entries
+    )
+    if at_risk:
+        shown = ", ".join(at_risk[:5]) + (
+            f" and {len(at_risk) - 5} more" if len(at_risk) > 5 else ""
+        )
+        one = len(at_risk) == 1
+        raise WorkspaceRestoreRefused(
+            f"restore would overwrite or delete {len(at_risk)} "
+            f"{'path' if one else 'paths'} that no snapshot holds (ignored, excluded, "
+            f"or in a nested repo): {shown}; move {'it' if one else 'them'} out of the way"
+        )
     safety_commit, _safety_tree, saved_entries = _write_current_shadow_commit(
-        scratch_dir, repo_root, message="zeta pre-restore safety", extra=target_entries
+        scratch_dir, repo_root, message="zeta pre-restore safety"
     )
     _update_shadow_ref(scratch_dir, safety_ref, safety_commit)
     persist_safety()
@@ -465,6 +481,67 @@ def _restore_from_tree(
     finally:
         if committed:
             _delete_shadow_ref(scratch_dir, safety_ref)
+
+
+def _unsnapshotted_paths(
+    root: Path, listed: Iterable[str], target_entries: Iterable[str]
+) -> list[str]:
+    """Return paths `checkout-index --force` would destroy that are not listed.
+
+    Checkout replaces a non-directory where a target needs a directory,
+    removes a directory (with everything in it) where a target needs a file,
+    and overwrites a file at a target path. Only listed files are saved, so
+    anything else there (ignored, excluded, nested repo) would be lost.
+    """
+
+    names = set(listed)
+    inodes: set[tuple[int, int]] | None = None
+
+    def saved(rel: str) -> bool:
+        nonlocal inodes
+        if rel in names:
+            return True
+        # A case or Unicode alias of a listed file is that file.
+        if inodes is None:
+            inodes = set()
+            for name in names:
+                try:
+                    st = os.lstat(root / name)
+                except OSError:
+                    continue
+                inodes.add((st.st_dev, st.st_ino))
+        st = os.lstat(root / rel)
+        return (st.st_dev, st.st_ino) in inodes
+
+    at_risk: set[str] = set()
+    seen_dirs: set[str] = set()
+    for entry in target_entries:
+        parts = entry.split("/")
+        for depth in range(1, len(parts) + 1):
+            rel = "/".join(parts[:depth])
+            if rel in seen_dirs:
+                continue
+            try:
+                mode = os.lstat(root / rel).st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if not stat.S_ISDIR(mode):
+                if not saved(rel):
+                    at_risk.add(rel)
+                break
+            if depth < len(parts):
+                seen_dirs.add(rel)
+                continue
+            for dirpath, dirnames, filenames in os.walk(
+                root / rel,
+                onerror=lambda exc: at_risk.add(os.path.relpath(exc.filename, root)),
+            ):
+                links = [d for d in dirnames if os.path.islink(Path(dirpath, d))]
+                for name in [*filenames, *links]:
+                    inner = Path(dirpath, name).relative_to(root).as_posix()
+                    if not saved(inner):
+                        at_risk.add(inner)
+    return sorted(at_risk)
 
 
 def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
