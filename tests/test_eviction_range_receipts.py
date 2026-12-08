@@ -1270,7 +1270,8 @@ def test_persisted_raw_call_eviction_respects_protection() -> None:
     )
 
 
-def test_persisted_result_digest_names_the_source_call_path() -> None:
+@pytest.mark.parametrize("stale_result", [False, True])
+def test_persisted_result_digest_names_the_source_call_path(stale_result: bool) -> None:
     call = Message(
         MessageRole.ASSISTANT,
         [ToolUseContent(ToolCall("r1", "read", {"path": "src/deep/module.py"}))],
@@ -1282,8 +1283,18 @@ def test_persisted_result_digest_names_the_source_call_path() -> None:
         ),
         3: Message(MessageRole.ASSISTANT, [TextContent("ok")]),
     }
-    # An earlier pass evicted only the call row.
-    persisted = [(1, _tool_call_receipt(call, 1)), (2, source[2]), (3, source[3])]
+    # An earlier pass evicted the call row, and left the result raw or as an
+    # older-format receipt that the persisted pass must rebuild.
+    result_row = (
+        Message(
+            MessageRole.TOOL_RESULT,
+            tool_result=ToolResult("r1", "[old result receipt] " + "line of code\n" * 60),
+            metadata={"context_evicted": True, "source_seq": 2},
+        )
+        if stale_result
+        else source[2]
+    )
+    persisted = [(1, _tool_call_receipt(call, 1)), (2, result_row), (3, source[3])]
 
     result = evict_messages(
         persisted, fixed_tokens=0, target_tokens=200, source_messages=source

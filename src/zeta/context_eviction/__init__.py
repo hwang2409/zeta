@@ -138,6 +138,9 @@ def evict_messages(
         token_counter=token_counter or estimated_tokens,
         unconsumed_source_seqs=unconsumed_source_seqs,
         source_messages=source_messages,
+        source_calls=(
+            None if source_messages is None else _tool_calls(source_messages.values())
+        ),
     )
 
 
@@ -157,7 +160,7 @@ def _evict_deterministic(
     after the latest persisted assistant response. The module protects their
     required call records and adds its other workflow protections once, before
     any transformation. Result digests name the active-branch source call, not a
-    persisted call receipt (``source_calls``, or the calls in ``source_messages``).
+    persisted call receipt (``source_calls``, built from ``source_messages``).
     """
 
     messages = [message for _, message in records]
@@ -166,7 +169,7 @@ def _evict_deterministic(
     eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
     if source_messages is not None:
         records, regenerated = _evict_persisted_records(
-            records, source_messages, token_counter, eligibility
+            records, source_messages, source_calls or {}, token_counter, eligibility
         )
         messages = [message for _, message in records]
         changed.update(regenerated)
@@ -186,8 +189,6 @@ def _evict_deterministic(
         changed.update(range_candidate.coalesced_source_seqs)
         eligibility = _eviction_eligibility(records, unconsumed_source_seqs)
 
-    if source_messages is not None:
-        source_calls = _tool_calls(source_messages.values())
     calls = _tool_calls(messages) | dict(source_calls or {})
     call_indexes = _call_indexes(messages)
     message_tokens = [token_counter(message) for message in messages]
@@ -423,6 +424,7 @@ def _evict_deterministic(
 def _evict_persisted_records(
     records: Sequence[tuple[int, Message]],
     source_messages: Mapping[int, Message],
+    source_calls: Mapping[str, ToolCall],
     token_counter: Callable[[Message], int],
     eligibility: _EvictionEligibility,
 ) -> tuple[list[tuple[int, Message]], set[int]]:
@@ -432,8 +434,6 @@ def _evict_persisted_records(
     """
     from . import receipt_constructors as rc
     from .range_receipts import _is_receipt_kind
-
-    source_calls = _tool_calls(source_messages.values())
 
     def current_receipt(seq: int, message: Message) -> bool:
         marker = message.metadata.get(rc.RECEIPT_KIND_METADATA)

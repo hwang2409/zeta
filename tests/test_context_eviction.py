@@ -444,6 +444,7 @@ def test_eviction_rejects_tool_pair_when_combined_regeneration_is_not_smaller() 
     regenerated, changed = eviction_module._evict_persisted_records(
         records,
         dict(source_records),
+        eviction_module._tool_calls(dict(source_records).values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -487,6 +488,7 @@ def test_two_pass_eviction_keeps_current_call_and_raw_result_paired() -> None:
     persisted, changed = eviction_module._evict_persisted_records(
         mixed_records,
         source,
+        eviction_module._tool_calls(source.values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
@@ -646,6 +648,7 @@ def test_two_pass_eviction_keeps_raw_call_and_current_result_paired() -> None:
     persisted, changed = eviction_module._evict_persisted_records(
         mixed_records,
         source,
+        eviction_module._tool_calls(source.values()),
         token_count,
         eviction_module._EvictionEligibility(frozenset({1, 2})),
     )
