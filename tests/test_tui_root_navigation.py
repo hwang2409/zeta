@@ -3329,6 +3329,10 @@ async def test_an_answer_stored_while_a_rebuild_reads_comes_in_at_the_tail(
             gate_reads = False
             read_released.set()
             await driver.settle("idle after the rebuild")
+            assert "ui_error" not in driver.screen(), (
+                f"the newer edge failed with no stored page resident:\n{driver.screen()}"
+            )
+            assert not app._root_pager.can_load_newer, "the unread count outlived the read of its row"
             assert app._transcript.follow_tail and "zzanswer-1 line 24" in driver.screen(), (
                 f"the stored answer never came in at the tail:\n{driver.screen()}"
             )

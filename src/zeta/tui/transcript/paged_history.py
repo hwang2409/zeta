@@ -263,10 +263,10 @@ class PagedTranscriptHistory:
 
         if direction == "older":
             return self._older, False
-        if self._newer is None and self._unread_tail:
-            newest_durable = next(
-                d for d in reversed(self._segments) if not d.key.startswith("live:")
-            )
+        newest_durable = next(
+            (d for d in reversed(self._segments) if not d.key.startswith("live:")), None
+        )
+        if self._newer is None and self._unread_tail and newest_durable is not None:
             return newest_durable.page.older, True
         return self._newer, False
 
@@ -504,8 +504,9 @@ class PagedTranscriptHistory:
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
         cursor, reread = edge
-        if cursor is None and not reread and self._segments:
-            # The edge ended after the caller saw it open; a None cursor reads the far end.
+        if cursor is None and not reread and (self._segments or direction == "newer"):
+            # The edge ended after the caller saw it open, or no stored page is
+            # resident yet to read forward from; a None cursor reads the far end.
             return TUIHistoryPage(())
         key = (
             self.generation,
