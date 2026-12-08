@@ -538,11 +538,9 @@ class TranscriptVirtualMixin:
             and location_entry[0] is rendered_entry[2]
         ):
             lines = line_entry[1]
-            self._unit_heights[(width, unit.key, revision)] = len(lines)
             self._remember_unit_height(width, index, len(lines))
             return lines, [(unit, offset) for offset in location_entry[2]]
         lines = self._unit_parsed_lines(unit, width)
-        self._unit_heights[(width, unit.key, revision)] = len(lines)
         self._remember_unit_height(width, index, len(lines))
         # ``_unit_parsed_lines`` populated the render cache. Avoid even a
         # cached _render_unit call so count-based work remains viewport-bound.

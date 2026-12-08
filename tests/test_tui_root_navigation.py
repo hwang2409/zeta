@@ -2225,7 +2225,7 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
             app._print(Text(f"livemark {row}"))
         await driver.until(lambda: "livemark 599" in driver.screen(), what="the live tail")
         await driver.settle("idle at the live tail")
-        # The widget still shows the startup rows the pager evicted; the press
+        # At the tail the widget drops the rows the pager evicted; the press
         # at its top loads older rows and must keep the view where it was.
         pager = app._agent_navigation.transcript_control.history_pager
         oldest = pager.descriptors[0].key
@@ -2253,6 +2253,43 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
             if loaded_above == 3:
                 return
         raise AssertionError(f"PageUp never moved past an older load: {above_live} moves")
+
+
+@pytest.mark.asyncio
+async def test_a_long_live_burst_keeps_the_widget_bounded_and_pages_back_without_gaps(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        resident_rows = pager.max_pages * pager.max_segment_rows
+        call = ToolCall("zz193", "read", {"path": "x"})
+        app._transcript.start_tool(call.id, call, Text("running before the burst"))
+        rows = resident_rows + 300
+        _store_and_print(app, range(rows))
+        await driver.until(lambda: f"livemark {rows - 1}" in driver.screen(), what="the live tail")
+        await driver.settle("idle at the live tail")
+        units = app._transcript._units
+        assert len(units) <= resident_rows + 8, (
+            f"the widget kept {len(units)} units after the pager evicted down to {resident_rows} rows"
+        )
+        assert any(getattr(unit.value, "call", None) is call for unit in units), (
+            "the running tool card started before the burst left the widget"
+        )
+        seen: set[int] = set()
+        for _press in range(400):
+            marks = [int(mark) for mark in re.findall(r"livemark (\d+)", driver.screen())]
+            assert not marks or marks == list(range(marks[0], marks[0] + len(marks))), (
+                f"PageUp showed rows with a gap or a repeat: {marks}\n{driver.screen()}"
+            )
+            seen.update(marks)
+            if 0 in seen:
+                break
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        assert sorted(seen) == list(range(min(seen), rows)) and 0 in seen, (
+            f"PageUp to the top missed rows: {sorted(set(range(rows)) - seen)[:20]}"
+        )
 
 
 @pytest.mark.asyncio
@@ -2501,6 +2538,9 @@ async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: R
         # Any page load repaints the view from the pager; then the notice is its top row.
         app._render_active_resident_history()
         await driver.settle("idle after the repaint")
+        # Off the tail, the widget keeps the rows the pager evicts next.
+        await driver.send(PAGE_UP)
+        await driver.settle("idle after PageUp")
         # One more segment evicts the notice's segment; the view still shows it.
         _store_and_print(app, range(4 * segment, 5 * segment))
         await driver.settle("idle after more rows")
