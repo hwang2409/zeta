@@ -17,7 +17,7 @@ from tests.support.owned import await_or_fail
 from zeta.codex import CodexLoginRequiredError
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -1058,7 +1058,7 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
         started_count += 1
         if started_count == 2:
             started.set()
-        await blocked.wait()
+        await asyncio.wait_for(blocked.wait(), 10)
         raise AssertionError("blocked transport was not canceled")
 
     _mock_client(monkeypatch, handler)
@@ -1071,11 +1071,14 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
     if with_stream:
 
         async def run_streaming() -> list[object]:
-            return await asyncio.gather(
-                *(
-                    registry.execute(call, _stream_sink=lambda event: None)
-                    for call in calls
-                )
+            return await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        registry.execute(call, _stream_sink=lambda event: None)
+                        for call in calls
+                    )
+                ),
+                10,
             )
 
         task = asyncio.create_task(run_streaming())
@@ -1091,7 +1094,7 @@ async def test_parallel_fetches_cancel_on_production_dispatch_abort(
             return [
                 event
                 async for event in dispatch_tool_calls(
-                    loop, calls, _validated_tool_result
+                    ToolBatchOutcome(loop, calls, _validated_tool_result)
                 )
             ]
 
