@@ -276,6 +276,4 @@ def _pattern_may_match_namespace(pattern: str, prefix: str) -> bool:
     if first_glob < 0:
         return pattern.startswith(prefix)
     fixed_prefix = pattern[:first_glob]
-    if MCP_TOOL_SEPARATOR not in fixed_prefix:
-        return True
     return prefix.startswith(fixed_prefix) or fixed_prefix.startswith(prefix)
