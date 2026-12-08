@@ -989,14 +989,14 @@ async def test_file_span_expands_prompt_macro_arguments_as_shell_data(
     )
     ran: list[tuple[str, ...]] = []
 
+    def run_shell(command: str) -> str:
+        return subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
     async def runner(commands: tuple[str, ...]) -> tuple[str, ...]:
         ran.append(commands)
-        return tuple(
-            subprocess.run(
-                ["sh", "-c", command], capture_output=True, text=True, check=True
-            ).stdout.strip()
-            for command in commands
-        )
+        return (await asyncio.to_thread(run_shell, *commands),)
 
     envelope = await registry.resolve_for_model(f"/run {arguments}", runner)
 
