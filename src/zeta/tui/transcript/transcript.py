@@ -610,6 +610,14 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             self._bump_revision()
             self._prime_search_value(unit)
 
+    def card_units_for(self, child_session_path: str) -> list[_ToolUnit]:
+        """The resident agent cards of one child session."""
+        return [
+            unit
+            for unit in self._card_units.values()
+            if unit.card.child_session_path == child_session_path
+        ]
+
     def drop_older_than(self, front_units: Sequence[TUIHistoryUnit]) -> None:
         """Drop the units older than the pager's oldest resident segment ``front_units``.
 

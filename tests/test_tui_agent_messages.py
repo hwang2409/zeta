@@ -28,6 +28,7 @@ from zeta.tui import theme
 from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.render import NotificationDisposition, render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
+from zeta.tui.transcript.paged_history import TUIHistoryUnit
 from zeta.tui.transcript.transcript import _ToolUnit
 
 HANDLE = "86e3d775a40b42ceaa76ca571e27ff1b:159"
@@ -530,6 +531,34 @@ def test_scrollback_completion_keeps_its_box() -> None:
     output = Text.from_ansi(scrollback.getvalue()).plain
 
     assert REPLY in output.split("complete ←")[1]
+
+
+def test_scrollback_completion_keeps_its_box_while_the_transcript_holds_the_card() -> None:
+    # A full-screen prompt that ended leaves its cards in the transcript; scrollback prints once.
+    transcript, presenter, scrollback = _agent_card([_said("assistant", REPLY)])
+    presenter._full_screen_active = lambda: False
+    presenter._print_callback = presenter.console.print
+    assert transcript.card_units_for(str(CHILD_PATH))
+
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+
+    assert REPLY in Text.from_ansi(scrollback.getvalue()).plain.split("complete ←")[1]
+
+
+def test_completion_shows_the_reply_again_when_its_history_card_is_dropped() -> None:
+    transcript, presenter, _ = _agent_card(None)
+    transcript.set_tool_child_session_path((None, "spawn-1"), str(CHILD_PATH))
+    _show_child_tail(presenter, [_said("assistant", REPLY)])
+    transcript.finish_tool((None, "spawn-1"), Text("done"))  # a history card is finished, so it can drop
+    for index in range(3):
+        transcript.append(Text(f"parent work {index}"))
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    assert ONE_LINE in Text.from_ansi(transcript.render(120)).plain
+
+    transcript.drop_older_than([TUIHistoryUnit("parent-work-2", transcript._units[-3].value)])
+
+    assert REPLY in Text.from_ansi(transcript.render(120)).plain.split("complete ←")[1]
+    assert not transcript.card_units_for(str(CHILD_PATH))
 
 
 @pytest.mark.parametrize(

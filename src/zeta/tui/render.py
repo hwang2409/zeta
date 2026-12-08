@@ -650,7 +650,7 @@ def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
     *,
-    card_units: Sequence[_ToolUnit] = (),
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
     if event.data.get("tui_presented") is True:
@@ -702,7 +702,7 @@ def project_agent_notification(
         ):
             return NotificationDisposition.SUPPRESSED
         return (
-            render_agent_notification_message(event, identity_index, card_units=card_units)
+            render_agent_notification_message(event, identity_index, cards_for=cards_for)
             or _unavailable_notification()
         )
 

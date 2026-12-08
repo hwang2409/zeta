@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -470,11 +471,11 @@ def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
     *,
-    card_units: Sequence[_ToolUnit] = (),
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
 ) -> RenderableType | None:
     """Render child notification kinds owned by the shared agent card.
 
-    ``card_units``: the child's agent cards in this transcript; see ``AgentCompletion``.
+    ``cards_for``: a child session path's agent cards in this transcript; see ``AgentCompletion``.
     """
 
     kind = event.data.get("kind", "agent_completion")
@@ -486,7 +487,7 @@ def render_agent_notification_message(
     if kind == "child_hold":
         return _render_child_hold(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities, card_units)
+        return _render_child_completion(event, identities, cards_for)
     return None
 
 
@@ -666,31 +667,36 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
 class AgentCompletion:
     """A completed child's notice whose result shows once in the transcript.
 
-    While one of the child's agent cards shows the result in full at the render
-    width, this is a one-line receipt; otherwise it is the full box. It is decided
-    at each render, and ``revision`` follows the cards, so a tail update, a fold, or
-    a resize repaints it.
+    While one of the child's resident agent cards shows the result in full at the
+    render width, this is a one-line receipt; otherwise it is the full box. The
+    cards are looked up at each render, and ``revision`` follows them, so a tail
+    update, a fold, a resize, or a dropped card repaints it.
     """
 
-    def __init__(self, line: Text, box: Panel, result: str, card_units: Sequence[_ToolUnit]) -> None:
+    def __init__(self, line: Text, box: Panel, result: str, cards: Callable[[], Sequence[_ToolUnit]]) -> None:
         self._line = line
         self._box = box
         self._result = result
-        self._card_units = card_units
+        self._cards = cards
 
     @property
     def revision(self) -> int:
-        return sum(unit.revision for unit in self._card_units)
+        return hash(tuple((id(unit), unit.revision) for unit in self._cards()))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AgentCompletion:
+        # The search worker renders a copy off the event loop: look the cards up now.
+        units = copy.deepcopy(tuple(self._cards()), memo)
+        return AgentCompletion(copy.deepcopy(self._line, memo), copy.deepcopy(self._box, memo), self._result, lambda: units)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        shown = any(unit.card.shows_in_full(self._result, options.max_width) for unit in self._card_units)
+        shown = any(unit.card.shows_in_full(self._result, options.max_width) for unit in self._cards())
         yield self._line if shown else self._box
 
 
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
-    card_units: Sequence[_ToolUnit],
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
 ) -> RenderableType:
     try:
         identity = _notification_identity(event, identities)
@@ -738,8 +744,12 @@ def _render_child_completion(
             note = "[truncated]"
     box = render_agent_message(header, body=body, result=note, state=state)
     result = summary if isinstance(summary, str) and summary else text
-    if card_units and state == "completed" and not verdict and isinstance(result, str) and result:
-        return AgentCompletion(line, box, result, card_units)
+    path = event.data.get("child_session_path")
+    if (
+        cards_for and isinstance(path, str) and path
+        and state == "completed" and not verdict and isinstance(result, str) and result
+    ):
+        return AgentCompletion(line, box, result, lambda: cards_for(path))
     return box
 
 

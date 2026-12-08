@@ -400,14 +400,9 @@ class TranscriptPresenter:
         self, event: StreamEvent
     ) -> RenderableType | NotificationDisposition | None:
         self._agent_identities.observe(event)
-        path = event.data.get("child_session_path")
         # Scrollback prints the card only into an erasable live region: keep the box there.
-        card_units = (
-            [unit for unit in self.transcript._card_units.values() if unit.card.child_session_path == path]
-            if self._full_screen_active() and isinstance(path, str) and path
-            else []
-        )
-        return project_agent_notification(event, self._agent_identities, card_units=card_units)
+        cards_for = self.transcript.card_units_for if self._full_screen_active() else None
+        return project_agent_notification(event, self._agent_identities, cards_for=cards_for)
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)
