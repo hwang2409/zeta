@@ -107,10 +107,8 @@ async def test_relay_batch_turn_cause_survives_serve_restart(tmp_path: Path) -> 
             assert cause == [{
                 "kind": "project_inbox", "notification_id": notice.id, "messages": messages,
             }]
-            rendered = render_event(StreamEvent(StreamEventType.TURN_START, data=start["data"]))
-            assert rendered.plain == "turn started by project inbox: " + ", ".join(
-                item["sender"]["project"] for item in messages
-            )
+            # The TUI shows no wake-cause row; the cause stays in the served data.
+            assert render_event(StreamEvent(StreamEventType.TURN_START, data=start["data"])) is None
             assert all(
                 message.metadata.get("zeta_event") != "turn_start"
                 for message in backend.calls[0][0]

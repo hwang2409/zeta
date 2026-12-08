@@ -25,7 +25,6 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -869,13 +868,8 @@ class HistoryEntryRenderer:
         return None
 
     def _render_event_entry(self, entry: Any) -> str | None:
-        if (data := wake_turn_start_data(entry)) is not None:
-            rendered = self._presenter.render_event(
-                StreamEvent(StreamEventType.TURN_START, data=data)
-            )
-            if rendered is not None:
-                self._print_unit(rendered, blank_before=True)
-        elif entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
+        # A wake_start warning row keeps its cause for serve and the model; the TUI hides it.
+        if entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
             self._print_system(
                 "transcript recovered; preserved corrupt bytes in quarantine "
                 f"{entry.data['quarantine_id']}"
