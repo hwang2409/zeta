@@ -3529,7 +3529,7 @@ def test_background_footer_segment_stays_visible_at_narrow_width() -> None:
         "idle",
         background_count=2,
         vim_state="NORMAL",
-        width=30,
+        width=16,
     ).plain
     assert "bg 2" in narrow
     assert "NORMAL" not in narrow

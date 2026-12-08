@@ -31,7 +31,7 @@ from io import StringIO
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import httpx
@@ -8396,7 +8396,8 @@ def test_status_bar_supports_all_session_states(state: str) -> None:
         width=120,
     )
 
-    assert state in rendered.plain
+    # idle is the resting state, so the bar leaves it out.
+    assert (state in rendered.plain) is (state != "idle")
     assert "abcdef12" in rendered.plain
 
 
@@ -11544,7 +11545,31 @@ def test_status_includes_provider_state_and_usage() -> None:
 def test_status_keeps_the_thousands_unit_on_whole_context_sizes() -> None:
     status = format_status("openai", "gpt-5.4", "idle", token_count=4_000, model_window=200_000)
 
-    assert "idle  4K (2%)" in status.plain
+    assert status.plain == "4K (2%)"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "shown", "hidden"),
+    [
+        ({"approval_mode": "ask"}, ("claude-haiku-4-5",), ("ask", "claude/", "idle", "(0%)")),
+        ({"approval_mode": "allow"}, ("allow",), ()),
+        ({"approval_mode": "ask", "plan_state": "PLAN"}, ("PLAN",), ("ask",)),
+        ({"approval_mode": "ask", "token_count": 4_000}, ("4K (2%)",), ()),
+    ],
+)
+def test_quiet_status_bar_hides_only_defaults(
+    kwargs: dict[str, Any], shown: tuple[str, ...], hidden: tuple[str, ...]
+) -> None:
+    status = format_status(
+        "claude", "claude-haiku-4-5", "idle", session_id="abcdef12", cwd="/w", width=100, **kwargs
+    )
+
+    assert all(value in status.plain for value in (*shown, "abcdef12"))
+    assert all(value not in status.plain for value in hidden)
+    if "allow" in shown:
+        start = status.plain.index("allow")
+        assert status.spans[0].style == theme.WARNING
+        assert (status.spans[0].start, status.spans[0].end) == (start, start + 5)
 
 
 def test_footer_builder_formats_context_usage_and_hints() -> None:
@@ -11557,7 +11582,7 @@ def test_footer_builder_formats_context_usage_and_hints() -> None:
         session_id="abcdef12",
     )
 
-    assert footer.plain == ("idle  18.6K (9%)  /status · abcdef12")
+    assert footer.plain == ("18.6K (9%)  abcdef12")
     assert "ctrl+u undo" not in footer.plain
 
     undo_footer = format_status(
@@ -11630,7 +11655,7 @@ def test_footer_shows_vim_state_and_degrades_as_a_whole_segment() -> None:
         width=80,
         vim_state="NORMAL",
     )
-    assert footer.plain.startswith("NORMAL  idle")
+    assert footer.plain.startswith("NORMAL  14 (0%)")
 
     narrow = format_status(
         "fake",
@@ -11638,11 +11663,11 @@ def test_footer_shows_vim_state_and_degrades_as_a_whole_segment() -> None:
         "idle",
         token_count=14,
         session_id="abcdef12",
-        width=30,
+        width=20,
         vim_state="NORMAL",
     )
     assert "NORMAL" not in narrow.plain
-    assert "idle" in narrow.plain
+    assert "14 (0%)" in narrow.plain
 
 
 def test_status_bar_includes_session_context_and_streaming_indicator() -> None:
@@ -11661,7 +11686,7 @@ def test_status_bar_includes_session_context_and_streaming_indicator() -> None:
 
     assert len(status.plain) <= 120
     assert "42 (0%)" in status.plain
-    assert "/status" in status.plain
+    assert "abc12345" in status.plain
     assert "ctrl+c interrupt" not in status.plain
     assert "ctrl+d quit" not in status.plain
 
@@ -11678,7 +11703,7 @@ def test_status_bar_drops_whole_segments_at_narrow_widths() -> None:
         )
 
         assert cell_len(status.plain) <= width
-        assert "/stat" not in status.plain or "/status" in status.plain
+        assert "abcdef1" not in status.plain or "abcdef12" in status.plain
 
 
 def test_status_bar_fits_segments_and_pulses() -> None:
@@ -11704,8 +11729,8 @@ def test_status_bar_fits_segments_and_pulses() -> None:
     assert all(
         marker in statuses[index].plain for index, marker in enumerate(("·", "•", "●"))
     )
-    assert "/status" in statuses[1].plain
-    assert all(value in statuses[2].plain for value in ("abc12345", "/status"))
+    assert "abc12345" in statuses[1].plain
+    assert "abc12345" in statuses[2].plain
 
     narrow = format_status(
         "provider-with-a-long-name",
@@ -11729,8 +11754,7 @@ def test_status_bar_fits_segments_and_pulses() -> None:
         streaming=False,
         width=80,
     )
-    assert "idle" in cleared.plain
-    assert "abc12345" in cleared.plain
+    assert cleared.plain.strip() == "abc12345"
 
 
 @pytest.mark.asyncio
@@ -11839,7 +11863,7 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
         ),
         provider="codex",
         model="offline",
-        approval_policy=ApprovalPolicy(default="ask"),
+        approval_policy=ApprovalPolicy(default="allow"),
     )
     output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=160))
     monkeypatch.setattr("zeta.tui.app.get_app", lambda: SimpleNamespace(output=output))
@@ -11850,10 +11874,9 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
     meta = "".join(value for _, value in app._status_toolbar())
 
     assert "codex/offline" in meta
-    assert "ask" in meta
+    assert "allow" in meta
     assert "~" in meta
     assert "INSERT" in meta
-    assert "/status" in meta
 
 
 @pytest.mark.parametrize(
@@ -11862,7 +11885,7 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
         pytest.param(
             40,
             ("tool-running", "1.2K", "bg 1"),
-            ("claude/claude-opus-4-1", "ask", "…/"),
+            ("claude-opus-4-1", "ask", "…/"),
             id="composer-width-38",
         ),
         pytest.param(
@@ -11871,11 +11894,10 @@ def test_composer_meta_line_includes_model_approval_and_home_cwd(
                 "tool-running",
                 "1.2K",
                 "bg 1",
-                "claude/claude-opus-4-1",
-                "ask",
+                "claude-opus-4-1",
                 "INSERT",
             ),
-            ("…/composer-style", "/status"),
+            ("claude/", "ask"),
             id="composer-width-78",
         ),
     ],
@@ -12192,7 +12214,7 @@ async def test_pruned_agent_list_returns_focus_to_composer(
 @pytest.mark.parametrize(
     ("terminal_width", "right_segments"),
     [
-        (120, ("/status", "abcdef12")),
+        (120, ("abcdef12",)),
         (80, ()),
         (40, ()),
     ],
