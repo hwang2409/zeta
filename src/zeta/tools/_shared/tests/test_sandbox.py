@@ -468,6 +468,7 @@ def test_fifo_read_and_write_fail_fast(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f"FIFO tool call blocked: {exc.stdout!r}")
