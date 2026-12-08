@@ -294,9 +294,9 @@ async def test_symlinked_token_directory_is_unsafe_for_load_and_save(
     token = _write_token("other", tmp_path / "token-home")
     store = MCPCredentialStore(home=home)
 
-    for operation in (store.load("srv"), store.save_login("srv", token)):
+    for operation in (lambda: store.load("srv"), lambda: store.save_login("srv", token)):
         with pytest.raises(MCPCredentialStoreError) as caught:
-            await operation
+            await asyncio.wait_for(operation(), 10)
         assert caught.value.reason is CredentialStoreErrorReason.UNSAFE_FILE
     assert list(outside.iterdir()) == []
 
