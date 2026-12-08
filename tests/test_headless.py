@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import os
 import shlex
 import subprocess
 import sys
-import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -719,14 +719,19 @@ def test_headless_denies_exactly_the_calls_the_tui_would_prompt_for(
 
     monkeypatch.setattr(tui_app, "create_app", _wrapped_create_app)
 
-    codes: list[int] = []
-    runner = threading.Thread(target=lambda: codes.append(run_headless(args, args.prompt)), daemon=True)
-    runner.start()
-    runner.join(CLI_RUN_TIMEOUT)
-    assert not runner.is_alive(), "headless hung waiting for an approval answer"
+    from zeta.runtime import headless
+
+    real_drive = headless.drive_turn
+
+    async def _guarded_drive(*drive_args: Any, **drive_kwargs: Any) -> int:
+        # A hang on an approval wait times out here, inside run_headless's own loop.
+        return await asyncio.wait_for(real_drive(*drive_args, **drive_kwargs), CLI_RUN_TIMEOUT)
+
+    monkeypatch.setattr(headless, "drive_turn", _guarded_drive)
+
+    assert run_headless(args, args.prompt) == 0
     err = capsys.readouterr().err
 
-    assert codes == [0]
     results = {
         message.tool_result.tool_call_id: message.tool_result.content
         for message in branch_messages(stores[0])
@@ -738,6 +743,7 @@ def test_headless_denies_exactly_the_calls_the_tui_would_prompt_for(
         assert "unruled" in results["echo"]
     else:
         assert results["echo"] == DENIAL_MARKER
+    assert not stores[0].pending_approval_page_now().items, "headless left a durable approval request open"
     assert "denied tool call 'bash'" in err
 
 

@@ -51,7 +51,6 @@ import json
 import sys
 from typing import IO, Any
 
-from ..core.approval import ApprovalDecision
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
 from ..protocol.types import MessageOrigin
@@ -131,7 +130,6 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
                 stdout=sys.stdout,
                 origin=MessageOrigin.USER,
                 stderr=sys.stderr,
-                yolo=policy is not None and policy.default is ApprovalDecision.ALLOW,
             )
         finally:
             await app.close()
