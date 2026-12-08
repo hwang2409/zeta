@@ -784,10 +784,13 @@ async def test_live_notification_presentation_survives_tui_resume(
     try:
         await resumed_app._rebuild_transcript_async()
         # Shown once live, and once by the resume from its presentation marker.
-        for shown in (output.getvalue(), resumed_output.getvalue()):
-            assert shown.count("⏺ complete ← child child-presentation · completed") == 1
-            # The reply lives on the agent card and in the child view, not on this line.
-            assert "child presentation done" not in shown
+        # The reply shows once: live the agent card has it, so the completion is one
+        # line; a history agent card has no reply, so the stored completion keeps it.
+        live, resumed = output.getvalue(), resumed_output.getvalue()
+        assert live.count("⏺ complete ← child child-presentation · completed") == 1
+        assert "child presentation done" not in live
+        assert resumed.count("│ complete ← child child-presentation · completed") == 1
+        assert "child presentation done" in resumed
     finally:
         await resumed_app.loop.close()
         reopened.close()

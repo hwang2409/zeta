@@ -397,10 +397,10 @@ class TranscriptPresenter:
         return stop
 
     def project_agent_notification(
-        self, event: StreamEvent
+        self, event: StreamEvent, *, stored: bool = False
     ) -> RenderableType | NotificationDisposition | None:
         self._agent_identities.observe(event)
-        return project_agent_notification(event, self._agent_identities)
+        return project_agent_notification(event, self._agent_identities, stored=stored)
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)

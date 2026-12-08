@@ -646,8 +646,13 @@ class NotificationDisposition(Enum):
 def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
+    *,
+    stored: bool = False,
 ) -> RenderableType | NotificationDisposition | None:
-    """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
+    """Project a card, a cardless settlement, or an already handled/unrenderable notice.
+
+    ``stored``: rendered from its history row, where the agent card shows no reply.
+    """
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
@@ -696,7 +701,7 @@ def project_agent_notification(
             "agent_completion", "child_question", "child_idle", "child_hold"
         ):
             return NotificationDisposition.SUPPRESSED
-        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+        return render_agent_notification_message(event, identity_index, stored=stored) or _unavailable_notification()
 
     description = event.data.get("description")
     if type(description) is not str or not description:

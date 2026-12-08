@@ -466,6 +466,8 @@ def _render_agent_cancel(
 def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
+    *,
+    stored: bool = False,
 ) -> Panel | Text | None:
     """Render child notification kinds owned by the shared agent card."""
 
@@ -478,7 +480,7 @@ def render_agent_notification_message(
     if kind == "child_hold":
         return _render_child_hold(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities)
+        return _render_child_completion(event, identities, stored)
     return None
 
 
@@ -658,6 +660,7 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
+    stored: bool,
 ) -> Panel | Text:
     try:
         identity = _notification_identity(event, identities)
@@ -670,8 +673,8 @@ def _render_child_completion(
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
     verdict = event.data.get("verdict")
-    if state == "completed":
-        # The reply is already on the agent card and in the child view; show it once.
+    if state == "completed" and not stored:
+        # Live, the agent card already shows the reply; a history agent card does not.
         if isinstance(verdict, str) and verdict:
             header.append(f" · verdict: {verdict}", style=theme.NOTICE)
         return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")

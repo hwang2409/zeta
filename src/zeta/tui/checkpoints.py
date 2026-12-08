@@ -901,7 +901,7 @@ class HistoryEntryRenderer:
         """Print one stored notification card; False when it renders nothing at all."""
         data = {"notification_id": notification_id, **project_notification_data(stored)}
         projected = self._presenter.project_agent_notification(
-            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
+            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data), stored=True
         )
         if projected is None:
             return False
