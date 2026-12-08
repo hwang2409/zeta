@@ -217,7 +217,7 @@ def _commit_delivery_input(
     with store._append_lock(deadline=item.deadline):
         store.pending_prompt_queue._check_deadline(item.deadline)
         if (
-            store.pending_prompt_queue._drained
+            store.pending_prompt_queue.seal.drained
             and TERMINAL_DISPOSITION[durable_kind].late == "reroute"
         ):
             # The drain sealed this dead run's store; the producer re-resolves to
@@ -585,7 +585,7 @@ def _admit_terminal(
         if intent == "segment_end" and not pending:
             # A segment_end pass that finds nothing pending means the run ended
             # (run_consumer always breaks after it). Refuse any later prompt.
-            store.pending_prompt_queue._run_ended = True
+            store.pending_prompt_queue.seal.run_ended = True
         closed = False
         if (
             not pending
@@ -631,7 +631,7 @@ def _settle_terminal(
             rows.append(("notification_ack", {"notification_id": entry.id}))
         if not store.pending_prompt_queue._queue_closed_unlocked():
             rows.append(("pending_queue_closed", {}))
-        store.pending_prompt_queue._run_ended = True
+        store.pending_prompt_queue.seal.run_ended = True
         if rows:
             store._append_many_unlocked(rows)
         return TerminalSettlement(False, tuple(folded))
@@ -640,7 +640,7 @@ def _settle_terminal(
 def _drain_terminal(store: ConversationStore) -> tuple[ConversationEntry, ...]:
     """Seal a terminal run's store and return notifications that must reroute.
 
-    Sets ``_drained`` under the append lock, so any later notification producer
+    Sets ``seal.drained`` under the append lock, so any later notification producer
     is refused (``TerminalTargetSealedError``) and re-resolves to the live
     ancestor. Pending notifications are routed by ``TERMINAL_DISPOSITION[...]``.
     ``late``: "ack_moot" kinds are acked here; "reroute" kinds are returned for
@@ -648,7 +648,7 @@ def _drain_terminal(store: ConversationStore) -> tuple[ConversationEntry, ...]:
     """
 
     with store.pending_prompt_queue._lock():
-        store.pending_prompt_queue._drained = True
+        store.pending_prompt_queue.seal.drained = True
         rerouted: list[ConversationEntry] = []
         ack_rows: list[tuple[str, dict[str, Any]]] = []
         for entry in store._delivery_fold.active_notifications.values():
