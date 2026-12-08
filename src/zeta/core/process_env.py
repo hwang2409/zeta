@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -27,6 +28,8 @@ CREDENTIAL_ENV_NAMES = (
     "SET_COOKIE",
     "PASSWORD",
     "PASSWD",
+    "PGPASSWORD",
+    "MYSQL_PWD",
     "SECRET",
     "CLIENT_SECRET",
     "ACCESS_TOKEN",
@@ -74,7 +77,7 @@ _DENIED_ENV_NAMES = frozenset(_normalize_env_name(name) for name in CREDENTIAL_E
 
 def is_credential_env_name(name: str) -> bool:
     return _normalize_env_name(name) in _DENIED_ENV_NAMES or name.upper().endswith(
-        ("_TOKEN", "_KEY", "_SECRET")
+        ("_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_PASSWD", "_APIKEY")
     )
 
 
@@ -157,6 +160,9 @@ def _tmux_tmpdir() -> str:
     try:
         path = env_home() / "run" / "tmux"
         path.mkdir(parents=True, exist_ok=True)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError(f"{path} is not a directory owned by this user")
         path.chmod(0o700)
         return str(path)
     except OSError:

@@ -19,6 +19,7 @@ from ..providers.google_unavailable import (
     require_login_available,
 )
 from ..providers.login import LOGIN_PROVIDER_ERRORS, build_login_provider, pkce_values
+from ..storage_format import StorageFormatError
 from .store import AccountError, AccountId, AccountStore
 
 
@@ -34,7 +35,7 @@ def login_failure_message(exc: Exception) -> str:
     if isinstance(exc, GoogleIntegrationUnavailable):
         return str(exc)
     prefix = "login failed: "
-    if isinstance(exc, LoginPortInUseError | LoginPublicationError):
+    if isinstance(exc, LoginPortInUseError | LoginPublicationError | StorageFormatError):
         return prefix + str(exc)
     if isinstance(exc, AccountError):
         cause = str(exc)
