@@ -125,28 +125,6 @@ def test_restore_never_deletes_ignored_files(git_repo: Path, tmp_path: Path) -> 
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
 
 
-def test_undo_keeps_edits_to_tracked_files_that_gitignore_matches(
-    git_repo: Path, tmp_path: Path
-) -> None:
-    (git_repo / ".gitignore").write_text("secret.cfg\n")
-    (git_repo / "secret.cfg").write_text("committed\n")
-    subprocess.run(["git", "add", "-f", ".gitignore", "secret.cfg"], cwd=git_repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "force-add"], cwd=git_repo, check=True)
-    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
-    try:
-        before = store.take(git_repo, label="before")
-        (git_repo / "secret.cfg").write_text("uncommitted edit\n")
-        assert store.is_dirty(git_repo)
-        after = store.take(git_repo, label="after")
-
-        store.restore(before.id)
-        assert (git_repo / "secret.cfg").read_text() == "committed\n"
-        store.restore(after.id)
-        assert (git_repo / "secret.cfg").read_text() == "uncommitted edit\n"
-    finally:
-        store.close()
-
-
 def test_undo_leaves_excluded_files_and_nested_repos_alone(
     git_repo: Path, tmp_path: Path
 ) -> None:
@@ -172,94 +150,144 @@ def test_undo_leaves_excluded_files_and_nested_repos_alone(
         store.close()
 
 
-def test_undo_works_with_a_deinited_submodule(git_repo: Path, tmp_path: Path) -> None:
-    sub_source = tmp_path / "sub-source"
-    sub_source.mkdir()
-    _init_repo(sub_source)
-    (sub_source / "lib.txt").write_text("lib\n")
-    _commit_all(sub_source, "lib")
+def _tree_state(root: Path) -> dict[str, object]:
+    # Every path under root without following links: the file set undo must keep.
+    if not root.exists():
+        return {}
+    state: dict[str, object] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        if Path(dirpath) == root and ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            rel = str(path.relative_to(root))
+            if path.is_symlink():
+                state[rel] = ("link", os.readlink(path))
+            elif path.is_dir():
+                state[rel] = ("dir",)
+            else:
+                state[rel] = ("file", path.read_bytes())
+    return state
+
+
+def _replace_dir_with_link(repo: Path, target: Path) -> None:
+    target.mkdir()
+    (target / "b").write_text("link target work\n")
+    (repo / "a" / "b").unlink()
+    (repo / "a").rmdir()
+    (repo / "a").symlink_to(target)
+
+
+def _setup_tracked_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "a").mkdir()
+    (repo / "a" / "b").write_text("tracked\n")
+    _commit_all(repo, "dir")
+
+
+def _setup_dir_link(repo: Path, tmp: Path) -> None:
+    (tmp / "outside").mkdir()
+    (tmp / "outside" / "b").write_text("outside work\n")
+    (repo / "a").symlink_to(tmp / "outside")
+    _commit_all(repo, "link")
+
+
+def _setup_deinited_submodule(repo: Path, tmp: Path) -> None:
+    source = tmp / "sub-source"
+    source.mkdir()
+    _init_repo(source)
+    (source / "lib.txt").write_text("lib\n")
+    _commit_all(source, "lib")
     subprocess.run(
         ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q",
-         str(sub_source), "sub"],
-        cwd=git_repo,
+         str(source), "sub"],
+        cwd=repo,
         check=True,
     )
-    _commit_all(git_repo, "add submodule")
-    subprocess.run(["git", "submodule", "deinit", "-q", "-f", "sub"], cwd=git_repo, check=True)
-    assert (git_repo / "sub").is_dir() and not any((git_repo / "sub").iterdir())
-    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
-    try:
-        before = store.take(git_repo, label="before")
-        assert not store.is_dirty(git_repo)
-        (git_repo / "tracked.txt").write_text("edit\n")
-        assert store.is_dirty(git_repo)
-
-        store.restore(before.id)
-        assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
-        assert (git_repo / "sub").is_dir() and not any((git_repo / "sub").iterdir())
-    finally:
-        store.close()
+    _commit_all(repo, "add submodule")
+    subprocess.run(["git", "submodule", "deinit", "-q", "-f", "sub"], cwd=repo, check=True)
 
 
-def test_undo_keeps_a_directory_that_replaced_a_tracked_file(
-    git_repo: Path, tmp_path: Path
+def _setup_case_file(repo: Path, _tmp: Path) -> None:
+    (repo / "Foo.txt").write_text("user work\n")
+    if not (repo / "foo.txt").exists():
+        pytest.skip("case-sensitive filesystem")
+
+
+def _setup_force_added(repo: Path, _tmp: Path) -> None:
+    (repo / ".gitignore").write_text("secret.cfg\n")
+    (repo / "secret.cfg").write_text("committed\n")
+    subprocess.run(["git", "add", "-f", ".gitignore", "secret.cfg"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "force-add"], cwd=repo, check=True)
+
+
+def _dir_to_real_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "a").unlink()
+    (repo / "a").mkdir()
+    (repo / "a" / "b").write_text("repo work\n")
+
+
+def _file_to_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "tracked.txt").unlink()
+    (repo / "tracked.txt").mkdir()
+    (repo / "tracked.txt" / "inner.txt").write_text("user work\n")
+
+
+@pytest.mark.parametrize(
+    ("setup", "change"),
+    [
+        pytest.param(
+            _setup_tracked_dir,
+            lambda repo, tmp: _replace_dir_with_link(repo, tmp / "outside"),
+            id="tracked-dir-to-outside-link",
+        ),
+        pytest.param(
+            _setup_tracked_dir,
+            lambda repo, _tmp: _replace_dir_with_link(repo, repo / "d"),
+            id="tracked-dir-to-in-repo-link",
+        ),
+        pytest.param(
+            _setup_deinited_submodule,
+            lambda repo, _tmp: (repo / "tracked.txt").write_text("edit\n"),
+            id="deinited-submodule",
+        ),
+        pytest.param(lambda _repo, _tmp: None, _file_to_dir, id="tracked-file-to-dir"),
+        pytest.param(_setup_dir_link, _dir_to_real_dir, id="dir-link-to-real-dir"),
+        pytest.param(
+            _setup_case_file,
+            lambda repo, _tmp: (repo / "Foo.txt").rename(repo / "foo.txt"),
+            id="untracked-case-only-rename",
+        ),
+        pytest.param(
+            _setup_force_added,
+            lambda repo, _tmp: (repo / "secret.cfg").write_text("uncommitted edit\n"),
+            id="force-added-ignored-file",
+        ),
+    ],
+)
+def test_undo_and_redo_keep_every_file(
+    git_repo: Path, tmp_path: Path, setup, change
 ) -> None:
+    setup(git_repo, tmp_path)
+    outside = tmp_path / "outside"
     store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
     try:
+        before_state = _tree_state(git_repo)
         before = store.take(git_repo, label="before")
-        (git_repo / "tracked.txt").unlink()
-        (git_repo / "tracked.txt").mkdir()
-        (git_repo / "tracked.txt" / "inner.txt").write_text("user work\n")
+        change(git_repo, tmp_path)
+        assert store.is_dirty(git_repo)
+        after_state = _tree_state(git_repo)
+        outside_state = _tree_state(outside)
         after = store.take(git_repo, label="after")
         assert not store.is_dirty(git_repo)
 
         store.restore(before.id)
-        assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
+        assert _tree_state(git_repo) == before_state
+        assert _tree_state(outside) == outside_state
+        assert not store.is_dirty(git_repo)
         store.restore(after.id)
-        assert (git_repo / "tracked.txt" / "inner.txt").read_text() == "user work\n"
+        assert _tree_state(git_repo) == after_state
+        assert _tree_state(outside) == outside_state
         assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []
-    finally:
-        store.close()
-
-
-def test_undo_keeps_files_behind_a_restored_directory_symlink(
-    git_repo: Path, tmp_path: Path
-) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "b").write_text("outside work\n")
-    (git_repo / "a").symlink_to(outside)
-    _commit_all(git_repo, "link")
-    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
-    try:
-        before = store.take(git_repo, label="before")
-        (git_repo / "a").unlink()
-        (git_repo / "a").mkdir()
-        (git_repo / "a" / "b").write_text("repo work\n")
-        store.take(git_repo, label="after")
-
-        store.restore(before.id)
-        assert (outside / "b").read_text() == "outside work\n"
-        assert (git_repo / "a").is_symlink()
-    finally:
-        store.close()
-
-
-def test_undo_restores_an_untracked_file_after_a_case_only_rename(
-    git_repo: Path, tmp_path: Path
-) -> None:
-    (git_repo / "Foo.txt").write_text("user work\n")
-    if not (git_repo / "foo.txt").exists():
-        pytest.skip("case-sensitive filesystem")
-    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
-    try:
-        before = store.take(git_repo, label="before")
-        (git_repo / "Foo.txt").rename(git_repo / "foo.txt")
-        store.take(git_repo, label="after")
-
-        store.restore(before.id)
-        assert "Foo.txt" in os.listdir(git_repo)
-        assert (git_repo / "Foo.txt").read_text() == "user work\n"
     finally:
         store.close()
 

@@ -11,15 +11,17 @@ and never deleted on restore. Repositories without a ``.git`` directory
 degrade to conversation-only checkpoints. Very large working sets trigger a
 size notice on the caller. The store keeps at most ``DEFAULT_SNAPSHOT_CAP``
 snapshots per session (settings-overridable) and drops the oldest past the
-cap. Restores are atomic: a safety commit is written first, the destructive
-prune of stale files happens last, and any interruption leaves both the
-partial state and the pre-restore blobs recoverable from shadow refs.
+cap. Restores are atomic: a safety commit saves the current files first,
+stale files from that same list are pruned next, the target files are
+written last, and any interruption leaves both the partial state and the
+pre-restore blobs recoverable from shadow refs.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -331,14 +333,10 @@ def _stage_workspace(
     """
 
     root = Path(repo_root)
-    # Stage only files and symlinks. A directory (an untracked nested repo
-    # "dir/", a deinited submodule, a tracked file replaced by a directory)
-    # cannot be staged as content; its own files are listed separately.
     entries = [
         entry
         for entry in dict.fromkeys([*_tracked_and_untracked(repo_root), *extra])
-        if os.path.lexists(root / entry)
-        and (os.path.islink(root / entry) or not os.path.isdir(root / entry))
+        if _workspace_path_kind(root, entry) == "file"
     ]
     _run_git(
         ["update-index", "--add", "--remove", "-z", "--stdin"],
@@ -347,6 +345,37 @@ def _stage_workspace(
         input_text="".join(f"{entry}\x00" for entry in entries),
     )
     return entries
+
+
+def _workspace_path_kind(
+    root: Path, entry: str
+) -> Literal["file", "behind_symlink", "directory", "absent"]:
+    """Classify a repo-relative path with lstat on every component.
+
+    Only a ``"file"`` (a regular file or a symlink) can be staged, saved, and
+    pruned. A path under a symlinked parent is not a file at that path (git
+    rejects it as "beyond a symbolic link"). A directory (an untracked nested
+    repo, a deinited submodule, a tracked file replaced by a directory) holds
+    no content of its own; its files are listed separately.
+    """
+
+    parts = Path(entry).parts
+    path = root
+    for part in parts[:-1]:
+        path = path / part
+        try:
+            mode = os.lstat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        if stat.S_ISLNK(mode):
+            return "behind_symlink"
+        if not stat.S_ISDIR(mode):
+            return "absent"
+    try:
+        mode = os.lstat(root / entry).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    return "directory" if stat.S_ISDIR(mode) else "file"
 
 
 def _write_current_shadow_commit(
@@ -428,6 +457,11 @@ def _restore_from_tree(
         _prune_stale_entries(repo_root, saved_entries, target_entries)
         _materialise_tree(scratch_dir, repo_root, tree_sha)
         committed = True
+    except (WorkspaceSnapshotError, OSError) as exc:
+        raise WorkspaceSnapshotError(
+            f"{exc}; the files from before this restore are saved in shadow ref "
+            f"{safety_ref}; re-run the command with --force to retry"
+        ) from exc
     finally:
         if committed:
             _delete_shadow_ref(scratch_dir, safety_ref)
@@ -450,15 +484,14 @@ def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
 def _prune_stale_entries(
     repo_root: str, saved_entries: Iterable[str], target_entries: Iterable[str]
 ) -> None:
-    # Delete only files and symlinks the safety commit saved, before
-    # checkout changes the tree. unlink never follows the last component;
-    # an entry whose parent became a symlink since git listed it is skipped,
-    # so prune never reaches through a link out of its path.
+    # Delete only files the safety commit saved, before checkout changes the
+    # tree. The kind is checked again so a path that changed since staging
+    # (for example a parent that became a symlink) is never reached through.
     root = Path(repo_root)
     pruned = [
         entry
         for entry in set(saved_entries) - set(target_entries)
-        if not any((root / parent).is_symlink() for parent in Path(entry).parents[:-1])
+        if _workspace_path_kind(root, entry) == "file"
     ]
     for entry in pruned:
         (root / entry).unlink(missing_ok=True)
