@@ -1,6 +1,7 @@
 """stream event handling for the full-screen terminal UI."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 from prompt_toolkit.application import get_app
@@ -97,13 +98,18 @@ class StreamEventMixin:
         if not self._defer_startup_runtime_event(event):
             self._handle_background_event_now(event)
 
+    async def _present_background_notification(self, event: StreamEvent) -> None:
+        if await self._present_agent_notification(event, blank_before=False):
+            self._invalidate_background_prompt()
+
     def _handle_background_event_now(self, event: StreamEvent) -> None:
         """Render child progress while keeping completion notices at turn boundaries."""
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.AGENT_NOTIFICATION:
-            visible, _ = self._present_agent_notification(event, blank_before=False)
-            if visible:
-                self._invalidate_background_prompt()
+            # The card prints after its marker write; history loads wait for this task.
+            task = asyncio.create_task(self._present_background_notification(event))
+            self._history_marker_tasks.add(task)
+            task.add_done_callback(self._history_marker_tasks.discard)
             return
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)

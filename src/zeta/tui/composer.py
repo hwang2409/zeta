@@ -309,9 +309,7 @@ class TurnConsumerMixin:
                             self._print_notice(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
                     if event.type is StreamEventType.AGENT_NOTIFICATION:
-                        _, marker = self._present_agent_notification(event, blank_before=True)
-                        if marker is not None:
-                            await self._await_notification_presentation(marker)
+                        await self._present_agent_notification(event, blank_before=True)
                     elif event.type not in {
                         StreamEventType.TOOL_APPROVAL_START,
                         StreamEventType.TOOL_APPROVAL_END,
@@ -375,9 +373,14 @@ class TurnConsumerMixin:
             self._finish_stream_invalidation()
         return notification_failure
 
-    def _present_agent_notification(
+    async def _present_agent_notification(
         self, event: StreamEvent, *, blank_before: bool
-    ) -> tuple[bool, asyncio.Task[None] | None]:
+    ) -> bool:
+        """Show a notification card once; return whether it printed a visible row.
+
+        A durable card writes its presentation marker first and prints as an echo
+        of that row, where history shows it again. A failed write prints a notice.
+        """
         notification_id = event.data.get("notification_id")
         store = self.loop.store
         durable = (
@@ -385,26 +388,31 @@ class TurnConsumerMixin:
             and notification_id in store.delivery_fold.notification_ids
         )
         if durable and store.is_agent_notification_presented_to_tui(notification_id):
-            return False, None
+            return False
         projected = self._presenter.project_agent_notification(event)
         if projected is None:
-            return False, None
+            return False
         visible = projected is not NotificationDisposition.SUPPRESSED
-        if visible:
-            self._print_event_row(event, projected, blank_before=blank_before)
         marker = self._settle_tui_notifications([notification_id]) if durable else None
-        return visible, marker
-
-    async def _await_notification_presentation(self, marker: asyncio.Task[None]) -> None:
         cancelled = False
-        while not marker.done():
-            try:
-                await asyncio.shield(marker)
-            except asyncio.CancelledError:
-                cancelled = True
-        marker.result()
+        if marker is not None:
+            # Off the loop; a cancel waits for the write, so the card is never lost.
+            while not marker.done():
+                try:
+                    await asyncio.shield(marker)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if marker.exception() is None and not marker.result():
+                # Another presentation wrote the marker first and printed the card.
+                visible = False
+        if visible:
+            stored = marker is not None and marker.exception() is None
+            self._print_event_row(event, projected, blank_before=blank_before, stored=stored)
+        if marker is not None:
+            marker.result()
         if cancelled:
             raise asyncio.CancelledError
+        return visible
 
     async def _print_special_event(
         self,

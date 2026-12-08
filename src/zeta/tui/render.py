@@ -605,9 +605,9 @@ def _retry_row(event: StreamEvent, stored: bool) -> EventRow:
 
 
 def _notification_row(event: StreamEvent, stored: bool) -> EventRow:
-    # A relay notice is a stored visible harness row; history skips a presented
-    # notification card, so the pager keeps the live card.
-    return EventRow.ECHO if event.data.get("kind") == "harness_notice" else EventRow.NOTICE
+    # A relay notice is a stored visible harness row. ``stored``: the card's
+    # presentation marker is the row just written, and history shows the card there.
+    return EventRow.ECHO if stored or event.data.get("kind") == "harness_notice" else EventRow.NOTICE
 
 
 # The one owner of echo versus notice for every event row render_event or the
@@ -740,6 +740,12 @@ def project_agent_notification(
         overflow="ellipsis",
         no_wrap=True,
     )
+
+
+def approval_row_text(decision: str, tool_name: str) -> str | None:
+    """The settled approval row, live and from its stored resolution; None for an abort."""
+    verb = {"allow": "approved", "deny": "denied"}.get(decision)
+    return None if verb is None else f"approval · {verb} {tool_name}"
 
 
 def system_row(output: str) -> Text:

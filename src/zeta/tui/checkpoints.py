@@ -51,6 +51,7 @@ from .cards.base import strip_terminal_controls
 from .render import (
     BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
     NotificationDisposition,
+    approval_row_text,
     is_retryable_error,
     render_error_card,
     render_markdown,
@@ -828,6 +829,8 @@ class HistoryEntryRenderer:
         self._replay_tool_results = replay_tool_results
         self._replay_tool_starts = replay_tool_starts
         self._tool_calls: dict[str, ToolCall] = {}
+        # A card first shown at its notification row is not shown again at its marker.
+        self._shown_notifications: set[str] = set()
         self._last_user: Message | None = None
         self._rendered_users: set[str] = set()
         self._settled_notifications = {
@@ -877,15 +880,33 @@ class HistoryEntryRenderer:
                 f"{entry.data['quarantine_id']}"
             )
         elif entry.type == "notification" and entry.id not in self._settled_notifications:
-            data = {"notification_id": entry.id, **project_notification_data(entry.data)}
-            projected = self._presenter.project_agent_notification(
-                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
-            )
-            if projected is not None:
-                if projected is not NotificationDisposition.SUPPRESSED:
-                    self._print_unit(projected, blank_before=True)
+            self._shown_notifications.add(entry.id)
+            if self._render_notification(entry.id, entry.data):
                 return entry.id
+        elif (
+            entry.type in {"notification_tui_presented", "notification_ack"}
+            and "notification" in entry.data
+            and entry.data["notification_id"] not in self._shown_notifications
+        ):
+            self._shown_notifications.add(entry.data["notification_id"])
+            self._render_notification(entry.data["notification_id"], entry.data["notification"])
+        elif entry.type == "approval_resolution" and "tool_name" in entry.data:
+            text = approval_row_text(entry.data["decision"], entry.data["tool_name"])
+            if text is not None:
+                self._print_system(text)
         return None
+
+    def _render_notification(self, notification_id: str, stored: Any) -> bool:
+        """Print one stored notification card; False when it renders nothing at all."""
+        data = {"notification_id": notification_id, **project_notification_data(stored)}
+        projected = self._presenter.project_agent_notification(
+            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
+        )
+        if projected is None:
+            return False
+        if projected is not NotificationDisposition.SUPPRESSED:
+            self._print_unit(projected, blank_before=True)
+        return True
 
     def _render_message(self, entry: Any) -> None:
         message = entry.message

@@ -11,6 +11,7 @@ import asyncio
 
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.context_parts.code_audit import nested_call_data
+from ..tui.render import approval_row_text, system_row
 from .messages import _ApprovalAction, _ApprovalLifecycle, _DurableToolDone
 from .model import SubmissionState, _Entry
 
@@ -78,17 +79,27 @@ class ApprovalPipelineMixin:
                     self._ack_action(message)
                     return
             policy.approve(request.key)
-            verb = (
-                f"always allowed {rule} for this session · request" if message.always else "approved"
-            )
+            decision = "allow"
         else:
             policy.deny(request.key)
-            verb = "denied"
+            decision = "deny"
             entry = self._entry_for(owner)
             if entry is not None:
                 entry.denied = True
                 entry.state = SubmissionState.DENIED
-        self._host._print_system(f"approval · {verb} {_request_label(request)}")
+        row = approval_row_text(decision, request.tool_call.name)
+        if self._host.loop.store.approval_state_now(request.request_id) == (
+            request.tool_call,
+            decision,
+        ):
+            # The resolution row just written is the head: print its echo, which
+            # history shows again from that row.
+            self._host._print_unit(system_row(row))
+        else:
+            # Ephemeral and delegated resolutions have no row in this store.
+            self._host._print_system(row)
+        if message.decision is ApprovalDecision.ALLOW and message.always:
+            self._host._print_system(f"approval · always allowed {rule} for this session")
         self._host._present_pending_approvals()
         self._host._invalidate_prompt()
         batch = (
