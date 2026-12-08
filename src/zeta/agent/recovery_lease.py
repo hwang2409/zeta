@@ -12,7 +12,6 @@ from typing import Any, Protocol
 from ..core.agent_state import BrokenAgentLifecycle, read_agent_lifecycle_state
 from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
-from ..protocol.types import ToolResult
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,12 +22,6 @@ class AgentLoopForRecovery(Protocol):
     _children_recovered: bool
     manager: Any
 
-    def _canceled_agent_result(
-        self, tool_call_id: str, **kwargs: Any
-    ) -> ToolResult: ...
-
-    def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None: ...
-
 
 class _RecoveryOwner:
     def __init__(self, notification_store: ConversationStore) -> None:
@@ -36,21 +29,9 @@ class _RecoveryOwner:
 
 
 class _DetachedRecoveryLoop:
-    def __init__(
-        self,
-        source: AgentLoopForRecovery,
-        store: ConversationStore,
-        notification_store: ConversationStore,
-    ) -> None:
+    def __init__(self, store: ConversationStore, notification_store: ConversationStore) -> None:
         self.store = store
         self._background_owner = _RecoveryOwner(notification_store)
-        self._source = source
-
-    def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
-        return self.store.tool_result(tool_call_id)
-
-    def _canceled_agent_result(self, tool_call_id: str, **kwargs: Any) -> ToolResult:
-        return self._source._canceled_agent_result(tool_call_id, **kwargs)
 
 
 def open_child_store(store: ConversationStore, path: Path) -> ConversationStore | None:
@@ -193,7 +174,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
         ) as worker_root:
             if notification is root:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(loop, worker_root, worker_root),
+                    _DetachedRecoveryLoop(worker_root, worker_root),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
@@ -205,7 +186,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
                 _execution_lease=notification.execution_lease,
             ) as worker_notification:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(loop, worker_root, worker_notification),
+                    _DetachedRecoveryLoop(worker_root, worker_notification),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
