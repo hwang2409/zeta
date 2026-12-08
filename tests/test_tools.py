@@ -1778,8 +1778,8 @@ async def test_read_retains_only_bounded_output_from_large_file(
     real_capture = read_module._BoundedText
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int, save_limit: int) -> None:
-            super().__init__(limit, save_limit)
+        def __init__(self, limit: int) -> None:
+            super().__init__(limit)
             captures.append(self)
 
     monkeypatch.setattr(read_module, "_BoundedText", TrackingCapture)
