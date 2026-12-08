@@ -680,6 +680,47 @@ async def test_observer_credential_cannot_claim_controller_before_or_after_disco
 
 
 @pytest.mark.asyncio
+async def test_observer_credential_controller_hello_is_refused_before_admission(
+    tmp_path: Path,
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
+    await server.start()
+    assert server._websocket is not None
+    controller = await _connect(
+        server, token=None, protocol_token=server._websocket.controller_token
+    )
+    observer = None
+    try:
+        await _send_json(
+            controller[1],
+            {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.0"}},
+        )
+        assert (await _read_json(controller[0]))["result"]["server"] == "zeta"
+        observer = await _connect(
+            server, token=None, protocol_token=server._websocket.observer_token
+        )
+        await _send_json(
+            observer[1],
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "hello",
+                "params": {"protocol_version": "1.1", "role": "controller", "features": ["serve_observers"]},
+            },
+        )
+        assert (await _read_json(observer[0]))["error"] == {
+            "code": -32602,
+            "message": "credential permits observer role only",
+        }
+    finally:
+        for connection in (controller, observer):
+            if connection is not None:
+                connection[1].close()
+                await connection[1].wait_closed()
+        await close_serve(server)
+
+
+@pytest.mark.asyncio
 async def test_websocket_discovery_file_has_one_owner(tmp_path: Path) -> None:
     token_path = tmp_path / "run" / "serve.ws.json"
     first = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")

@@ -317,3 +317,29 @@ async def test_on_loop_contention_rejects_before_request_flock(
             os.close(active_fd)
         except OSError:
             pass
+
+
+def test_user_open_polls_instead_of_sleeping_out_the_deadline(tmp_path: Path) -> None:
+    # The planner yields at its next check; one long sleep would hold the
+    # user open for the whole deadline after the planner already yielded.
+    _prepare(tmp_path)
+    holder = _start_holder(tmp_path)
+    target = _target(tmp_path)
+    now = [0.0]
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+        if now[0] >= 0.05:
+            holder.release()
+
+    try:
+        assert acquire_after_retention_yield(
+            tmp_path, _blocked(target), lambda exc: exc,
+            clock=lambda: now[0], wait=wait,
+        ) == target
+        assert max(waits) <= 0.01, f"slept {max(waits)} s in one wait"
+    finally:
+        os.close(target)
+        holder.release()

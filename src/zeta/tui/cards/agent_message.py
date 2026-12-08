@@ -347,6 +347,9 @@ def _agent_status_row(
         if len(line) > MAX_RESULT:
             line = line[: MAX_RESULT - 3] + "..."
         row += f"\n  result: {line}"
+    handoff_path = child.get("handoff_path")
+    if child.get("state") == "turn_limit" and isinstance(handoff_path, str):
+        row += f"\n  handoff: {handoff_path}"
     account = project_account_status(child.get("account_status"))
     if account is not None and account["held"]:
         row += "\n  " + account_status_text(account)

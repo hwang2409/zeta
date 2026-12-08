@@ -230,10 +230,8 @@ def test_interrupted_publication_is_not_discoverable(
         manager.create(provider="codex", model="offline")
 
     assert interrupted is not None
-    assert interrupted.is_dir()
+    assert not interrupted.exists()
     assert manager.list_sessions() == []
-    with pytest.raises(SessionError, match="has no meta.json"):
-        manager.open(interrupted.name)
 
 
 def test_shared_session_json_depth_limit() -> None:

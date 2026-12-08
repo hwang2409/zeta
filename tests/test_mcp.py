@@ -1948,6 +1948,88 @@ async def test_discovery_resource_read_is_bounded_and_child_activation_is_local(
     await mount.close()
 
 
+_DISCOVER_ACTIONS = {
+    "search": {"query": "read"},
+    "activate": {"action": "activate", "names": ["{server}__read"]},
+    "resources": {"action": "resources", "server": "{server}"},
+    "read_resource": {
+        "action": "read_resource",
+        "server": "{server}",
+        "uri": "mem://{server}",
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", sorted(_DISCOVER_ACTIONS))
+@pytest.mark.parametrize("server", ["bound", "open"])
+async def test_child_mcp_discover_hides_excluded_server_on_every_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, server: str
+) -> None:
+    class ResourceClient(_ListedClient):
+        async def list_resources(
+            self, abort_signal: AbortSignal | None = None
+        ) -> list[MCPResource]:
+            return [MCPResource(f"mem://{self.config.name}", name="res")]
+
+        async def read_resource(
+            self, uri: str, abort_signal: AbortSignal | None = None
+        ) -> str:
+            return f"payload-{self.config.name}"
+
+    # test-contract: seam _build_client is the mount's fake-server test seam
+    monkeypatch.setattr(
+        mount_module,
+        "_build_client",
+        lambda config: ResourceClient(
+            config,
+            [MCPTool("read", "read", {"type": "object"})]
+            + [MCPTool(f"pad_{i}", "pad", {"type": "object"}) for i in range(40)],
+        ),
+    )
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(
+            tmp_path / "mcp.json",
+            {
+                name: MCPServerConfig(name, "stdio", "unused")
+                for name in ("bound", "open")
+            },
+        ),
+    )
+    store = ConversationStore(tmp_path / "child")
+    child = registry.clone_for_session(store, exclude_mcp_servers={"bound"})
+    try:
+        arguments = {
+            key: (
+                [name.format(server=server) for name in value]
+                if isinstance(value, list)
+                else value.format(server=server)
+            )
+            for key, value in _DISCOVER_ACTIONS[action].items()
+        }
+        result = await child.execute(ToolCall("c", "mcp_discover", arguments))
+        text = result["content"][0]["text"]
+        visible = {
+            "search": f"{server}__read:",
+            "activate": "Activated for the next turn",
+            "resources": f"mem://{server}",
+            "read_resource": f"payload-{server}",
+        }[action]
+        if server == "open":
+            assert visible in text
+        else:
+            assert visible not in text
+            assert "bound" not in text or "excluded" in text
+            assert "bound__read" not in child.registered_names
+    finally:
+        await child.close()
+        store.close()
+        await mount.close()
+        await registry.close()
+
+
 def _resources_error_stdio_config(
     name: str, *, advertise_resources: bool
 ) -> MCPServerConfig:
@@ -2801,8 +2883,6 @@ async def test_failed_auto_remount_drops_client_before_next_attempt(
     assert failed_result["isError"] is True
     assert mount.clients == ()
     await mount.reconnect("retry")
-    assert mount.statuses["retry"].state == "degraded"
-    await mount.reconnect("retry")
     assert mount.statuses["retry"].state == "mounted"
     assert mount.clients == (replacement,)
     await mount.close()
@@ -3012,6 +3092,46 @@ async def test_degraded_calls_use_bounded_auto_remount_backoff(
     await registry.execute(ToolCall("third", "retry__echo", {}))
     assert attempts == 3
     await mount.close()
+
+
+@pytest.mark.asyncio
+async def test_first_manual_replace_after_failed_auto_reconnect_applies_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = _LifecycleClient(MCPServerConfig("retry", "stdio", "old_cmd"))
+    built: list[str] = []
+
+    def build_client(config: MCPServerConfig) -> _LifecycleClient | _FakeClient:
+        built.append(config.command)
+        if len(built) == 1:
+            return initial
+        if len(built) == 2:
+            return _FakeClient(config, fail_connect=True)
+        return _LifecycleClient(config)
+
+    monkeypatch.setattr(mount_module, "_build_client", build_client)
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    mount = await mount_mcp_servers(
+        registry,
+        MCPConfig(tmp_path / "mcp.json", {"retry": initial.config}),
+    )
+    try:
+        initial.fail_transport("server exited")
+        failed = await registry.execute(ToolCall("first", "retry__echo", {}))
+        assert failed["isError"] is True
+        assert built == ["old_cmd", "old_cmd"]
+
+        status = await mount.replace_server(
+            MCPServerConfig("retry", "stdio", "new_cmd"), source=tmp_path / "mcp.json"
+        )
+
+        assert status.state == "mounted", status
+        assert built == ["old_cmd", "old_cmd", "new_cmd"]
+    finally:
+        await mount.close()
+        await registry.close()
 
 
 @pytest.mark.asyncio
@@ -4818,7 +4938,7 @@ async def test_child_activation_appears_in_child_provider_schemas_not_root(
             skip_mcp_mount=True,
         )
 
-        activated, rejected = mount.activate_tools(child_registry, ["srv__tool_39"])
+        activated, rejected = mount.discovery(child_registry).activate_tools(["srv__tool_39"])
         assert activated == ["srv__tool_39"]
         assert rejected == []
 
@@ -4848,7 +4968,7 @@ async def test_server_name_with_double_underscore_activates_exact_tool(
     )
     try:
         assert "team__prod__tool_39" not in registry.registered_names
-        activated, rejected = mount.activate_tools(registry, ["team__prod__tool_39"])
+        activated, rejected = mount.discovery(registry).activate_tools(["team__prod__tool_39"])
         assert activated == ["team__prod__tool_39"]
         assert rejected == []
         assert "team__prod__tool_39" in registry.registered_names
@@ -4931,18 +5051,24 @@ async def test_reconnect_republishes_deferred_child_activation(
         assert "srv__tool_7" not in registry.registered_names
         child_store = ConversationStore(tmp_path / "child")
         child = registry.clone_for_session(child_store)
-        activated, rejected = mount.activate_tools(child, ["srv__tool_7"])
+        activated, rejected = mount.discovery(child).activate_tools(["srv__tool_7"])
         assert activated == ["srv__tool_7"]
         assert rejected == []
         assert "srv__tool_7" in child.registered_names
+        assert mount.discovery(registry).activate_tools(["srv__tool_3"]) == (
+            ["srv__tool_3"],
+            [],
+        )
 
         actor = mount._actors["srv"]
         generation_before = actor.generation
         await mount.reconnect("srv")
         assert actor.generation != generation_before
 
-        # The child's activated tool survives reconnect at the new generation;
-        # tools it never activated stay absent and the primary stays deferred.
+        # Each registry's activated tool survives reconnect at the new
+        # generation; tools it never activated stay absent.
+        assert "srv__tool_3" in registry.registered_names
+        assert registry.is_mcp_owned("srv__tool_3", actor, actor.generation)
         assert "srv__tool_7" in child.registered_names
         assert child.is_mcp_owned("srv__tool_7", actor, actor.generation)
         assert "srv__tool_8" not in child.registered_names

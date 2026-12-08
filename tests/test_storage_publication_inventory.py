@@ -119,6 +119,8 @@ _RAW_DELETION = {
     ("core/checkpoints/workspace.py", "reset_corruption", "unlink"),
     ("core/project_context.py", "_load_home_identity", "unlink"),
     ("core/session.py", "_reconcile_project_link", "unlink"),
+    # Removes only the unpublished generation temp after a failed write.
+    ("core/session_files.py", "bump_generation", "unlink"),
     ("core/session_files.py", "copy_session_tree", "unlink"),
     ("core/session_files.py", "unlink_session_file", "unlink"),
     ("core/session_files.py", "write_session_file", "unlink"),
