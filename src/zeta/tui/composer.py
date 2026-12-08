@@ -381,39 +381,50 @@ class TurnConsumerMixin:
         A durable card writes its presentation marker first and prints as an echo
         of that row, where history shows it again. A failed write prints a notice.
         """
-        notification_id = event.data.get("notification_id")
-        store = self.loop.store
-        durable = (
-            isinstance(notification_id, str)
-            and notification_id in store.delivery_fold.notification_ids
-        )
-        if durable and store.is_agent_notification_presented_to_tui(notification_id):
+        notification_id = self._stored_notification_id(event)
+        if notification_id is None:
+            return self._present_unstored_notification(event, blank_before=blank_before)
+        if self.loop.store.is_agent_notification_presented_to_tui(notification_id):
             return False
         projected = self._presenter.project_agent_notification(event)
         if projected is None:
             return False
         visible = projected is not NotificationDisposition.SUPPRESSED
-        marker = self._settle_tui_notifications([notification_id]) if durable else None
+        marker = self._settle_tui_notifications([notification_id])
         cancelled = False
-        if marker is not None:
-            # Off the loop; a cancel waits for the write, so the card is never lost.
-            while not marker.done():
-                try:
-                    # wait, unlike await, never raises the write's own error here.
-                    await asyncio.wait((marker,))
-                except asyncio.CancelledError:
-                    cancelled = True
-        stored = marker is not None and not marker.cancelled() and marker.exception() is None
+        # Off the loop; a cancel waits for the write, so the card is never lost.
+        while not marker.done():
+            try:
+                # wait, unlike await, never raises the write's own error here.
+                await asyncio.wait((marker,))
+            except asyncio.CancelledError:
+                cancelled = True
+        stored = not marker.cancelled() and marker.exception() is None
         if stored and not marker.result():
             # Another presentation wrote the marker first and printed the card.
             visible = False
         if visible:
             self._print_event_row(event, projected, blank_before=blank_before, stored=stored)
-        if marker is not None:
-            marker.result()
+        marker.result()
         if cancelled:
             raise asyncio.CancelledError
         return visible
+
+    def _stored_notification_id(self, event: StreamEvent) -> str | None:
+        notification_id = event.data.get("notification_id")
+        if isinstance(notification_id, str) and (
+            notification_id in self.loop.store.delivery_fold.notification_ids
+        ):
+            return notification_id
+        return None
+
+    def _present_unstored_notification(self, event: StreamEvent, *, blank_before: bool) -> bool:
+        """Print a card the store does not hold, as a notice; return whether it showed."""
+        projected = self._presenter.project_agent_notification(event)
+        if projected is None or projected is NotificationDisposition.SUPPRESSED:
+            return False
+        self._print_event_row(event, projected, blank_before=blank_before)
+        return True
 
     async def _print_special_event(
         self,

@@ -106,7 +106,11 @@ class StreamEventMixin:
         """Render child progress while keeping completion notices at turn boundaries."""
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.AGENT_NOTIFICATION:
-            # The card prints after its marker write; history loads wait for this task.
+            if self._stored_notification_id(event) is None:
+                if self._present_unstored_notification(event, blank_before=False):
+                    self._invalidate_background_prompt()
+                return
+            # A stored card prints after its marker write; history loads wait for this task.
             task = asyncio.create_task(self._present_background_notification(event))
             self._history_marker_tasks.add(task)
             task.add_done_callback(self._history_marker_tasks.discard)
