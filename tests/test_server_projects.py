@@ -20,9 +20,9 @@ from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
 from zeta.project_errors import ProjectRegistryBusyError
-from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
+from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.protocol import FrameCodec
