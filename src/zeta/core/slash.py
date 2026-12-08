@@ -902,7 +902,7 @@ def _run_keys(_session: SlashSession, _args: str) -> str:
     return """ctrl+r search prompt history
 ctrl+f find transcript messages
 ctrl+up/down jump between user messages
-pageup/pagedown scroll transcript
+pageup/pagedown scroll transcript · end jump to the bottom
 enter submit · ctrl+j insert newline
 esc cancel popup · tab toggle finder preview"""
 

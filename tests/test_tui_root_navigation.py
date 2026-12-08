@@ -86,6 +86,7 @@ UP = "\x1b[A"
 DOWN = "\x1b[B"
 PAGE_UP = "\x1b[5~"
 PAGE_DOWN = "\x1b[6~"
+END = "\x1b[F"
 CTRL_F = "\x06"
 CTRL_R = "\x12"
 ENTER = "\r"
@@ -3142,10 +3143,8 @@ async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome)
         pager = app._agent_navigation.transcript_control.history_pager
         assert pager.can_load_newer, "the resident pages reach the session tail"
         keys = tuple(descriptor.key for descriptor in pager.descriptors)
-        # What End and G do in a child view (and an answer end at root): go to the
-        # bottom, then load the newer page past the resident tail.
-        app._viewed_transcript().scroll_to_bottom()
-        app._request_history_edge("newer")
+        # End in the empty composer goes to the bottom and reads the session tail page.
+        await driver.send(END)
         await driver.until(
             lambda: tuple(descriptor.key for descriptor in pager.descriptors) != keys,
             what="End loaded the newer page",
@@ -3154,6 +3153,7 @@ async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome)
         assert app._viewed_transcript().follow_tail, (
             f"End left the view off the tail; top={driver.top()!r}\n{driver.screen()}"
         )
+        assert _answer(TURNS - 1) in driver.screen(), f"End did not show the last answer:\n{driver.screen()}"
 
 
 @pytest.mark.asyncio
