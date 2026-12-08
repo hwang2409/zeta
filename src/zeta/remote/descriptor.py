@@ -82,6 +82,12 @@ def socket_path(home: Path, session_id: str) -> Path:
     return path
 
 
+def _clip_display(value: str) -> str:
+    """Cut to MAX_DISPLAY_BYTES of UTF-8 on a character boundary, the bound ``decode`` checks.
+    Lone surrogates (undecodable path bytes) drop out, since ``decode`` cannot encode them."""
+    return value.encode("utf-8", "surrogatepass")[:MAX_DISPLAY_BYTES].decode("utf-8", "ignore")
+
+
 @dataclass(frozen=True, slots=True)
 class Descriptor:
     socket: str
@@ -99,10 +105,10 @@ class Descriptor:
             "socket": self.socket,
             "session_id": self.session_id,
             "pid": self.pid,
-            "name": self.name[:MAX_DISPLAY_BYTES],
-            "cwd": self.cwd[:MAX_DISPLAY_BYTES],
-            "provider": self.provider[:MAX_DISPLAY_BYTES],
-            "model": self.model[:MAX_DISPLAY_BYTES],
+            "name": _clip_display(self.name),
+            "cwd": _clip_display(self.cwd),
+            "provider": _clip_display(self.provider),
+            "model": _clip_display(self.model),
             "instance_id": self.instance_id,
         }
 

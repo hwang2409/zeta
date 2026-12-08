@@ -17,6 +17,7 @@ from ...core.transcript_recovery.runtime import (
 from ...session_display import normalize_session_name
 from ..protocol import ErrorDescriptor, ProtocolError
 from ..runtime import ServerRuntime
+from ..session_controllers import SessionControllers
 from ..session_mutation import rename_session
 from ..session_visibility import require_stored_visible
 from . import validation
@@ -84,13 +85,14 @@ async def repair_stored_transcript(
 
 async def delete_session(
     runtime: ServerRuntime,
+    controllers: SessionControllers,
     session_id: str,
     require_idle: Callable[[], Awaitable[None]],
 ) -> dict[str, object]:
     session_id = await asyncio.to_thread(runtime.manager.resolve_id, session_id)
     await require_stored_visible(runtime, session_id, corrupt_ok=True)
     await require_idle()
-    if runtime.opened is not None and session_id == runtime.session_id:
+    if controllers.resident(session_id) is not None:
         raise ProtocolError(
             ErrorDescriptor.ACTIVE_SESSION,
             "select another session before deleting this session",
@@ -100,7 +102,7 @@ async def delete_session(
 
 
 async def rename(
-    runtime: ServerRuntime, session_id: str, name: object
+    runtime: ServerRuntime, controllers: SessionControllers, session_id: str, name: object
 ) -> dict[str, object]:
     if not isinstance(name, str):
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "name must be a string")
@@ -108,7 +110,9 @@ async def rename(
         await asyncio.to_thread(normalize_session_name, name)
     session_id = await asyncio.to_thread(runtime.manager.resolve_id, session_id)
     await require_stored_visible(runtime, session_id)
-    metadata = await rename_session(runtime, session_id, name)
+    # The resident owner's in-memory metadata follows the stored rename.
+    resident = controllers.resident(session_id)
+    metadata = await rename_session(runtime if resident is None else resident.runtime, session_id, name)
     return {"session": metadata.to_dict()}
 
 

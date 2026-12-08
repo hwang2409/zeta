@@ -228,6 +228,7 @@ def _fit_history_groups(
                 include_delivery_id=include_delivery_id,
                 fidelity=fidelity,
                 content_read=content_read,
+                approval_origin=approval_origin,
             )
             if fits or rows or not reserve:
                 break
