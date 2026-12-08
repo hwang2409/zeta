@@ -32,6 +32,7 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
+from ._rule import ApprovalRule, parse_approval_rule
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
@@ -109,71 +110,6 @@ class Authorization:
     decision: ApprovalDecision
     execution: ApprovedExecution | None = None
     reason: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ApprovalRule:
-    """One allow/deny/ask entry with optional action and subject scope.
-
-    ``read`` matches every ``read`` call. ``bash(git status*)`` matches a
-    ``bash`` call whose declared subject argument (``command`` for ``bash``)
-    satisfies ``fnmatch.fnmatchcase`` against the pattern. That is the only
-    matching mode: a misread pattern is an unintended auto-approval, so
-    predictability beats expressiveness here.
-    """
-
-    tool: str
-    subject_pattern: str | None = None
-    action: str | None = None
-
-    @property
-    def pattern(self) -> str | None:
-        """Compatibility spelling for the subject glob."""
-
-        return self.subject_pattern
-
-    def __str__(self) -> str:
-        if self.action is not None:
-            scope = self.action
-            if self.subject_pattern is not None:
-                scope += f" {self.subject_pattern}"
-            return f"{self.tool}({scope})"
-        if self.subject_pattern is None:
-            return self.tool
-        return f"{self.tool}({self.subject_pattern})"
-
-
-def parse_approval_rule(text: str) -> ApprovalRule:
-    """Parse ``tool`` or ``tool(pattern)``; anything else is a ``ValueError``.
-
-    The tool name may not be empty or contain whitespace or parentheses, and
-    the pattern may not be empty. The pattern is taken verbatim.
-    """
-
-    if type(text) is not str:
-        raise ValueError(
-            f"invalid approval rule {text!r}: expected a string, "
-            f"got {type(text).__name__}"
-        )
-    if "(" not in text:
-        tool, pattern = text, None
-    elif text.endswith(")"):
-        tool, pattern = text[:-1].split("(", 1)
-        if not pattern:
-            raise ValueError(f"invalid approval rule {text!r}: empty argument pattern")
-        if pattern.endswith(" ") and "(" not in pattern and ")" not in pattern:
-            raise ValueError(f"invalid approval rule {text!r}: empty subject pattern")
-    else:
-        raise ValueError(
-            f"invalid approval rule {text!r}: missing closing parenthesis; "
-            "expected 'tool' or 'tool(pattern)'"
-        )
-    if not tool or "(" in tool or ")" in tool or any(ch.isspace() for ch in tool):
-        raise ValueError(
-            f"invalid approval rule {text!r}: tool name must be nonempty "
-            "with no whitespace or parentheses"
-        )
-    return ApprovalRule(tool, pattern)
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,9 +722,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> tuple[ApprovalDecision, bool]:
         if not (deny or ask or allow):
             return fallback, False
-        subjects, allow_subjects = (
+        subjects, allow_subjects, opaque = (
             _bash_subjects(command, restrictive=bool(deny or ask))
-            if command is not None else (set(), [])
+            if command is not None else (set(), [], False)
         )
         for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
             if not patterns:
@@ -803,6 +739,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 for subject in subjects
             ):
                 return decision, False
+        if opaque:
+            # A deny or ask rule may match a command the text hides, so no allow applies.
+            return _stricter_than_ask(fallback), False
         if None in allow:
             return ApprovalDecision.ALLOW, False
         if allow_scoped and allow and allow_subjects and all(
@@ -833,6 +772,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             (self._always_ask, ApprovalDecision.ASK),
             (self.always_allow, ApprovalDecision.ALLOW),
         )
+        fallback = ApprovalDecision.ASK if deny_only else self.default
         for rules, decision in tiers[:1] if deny_only else tiers:
             result = self._match_path_tier(
                 rules,
@@ -843,8 +783,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 raw=value if preserve_raw_restrictions and isinstance(value, str) else None,
             )
             if result is not None:
+                if result[0] is None:
+                    # An unresolvable rule could have matched; never answer looser than default.
+                    return _stricter_than_ask(fallback), target, False
                 return result[0], target, result[1]
-        return (self.default if target is not None and not deny_only else ApprovalDecision.ASK), target, False
+        return (fallback if target is not None else _stricter_than_ask(fallback)), target, False
 
     @staticmethod
     def _match_path_tier(
@@ -855,7 +798,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target: str | None,
         rule_cwd: str | None,
         raw: str | None,
-    ) -> tuple[ApprovalDecision, bool] | None:
+    ) -> tuple[ApprovalDecision | None, bool] | None:
+        """Return the tier's decision, `(None, False)` when only an unresolvable rule could match."""
         restrictive = decision is not ApprovalDecision.ALLOW
         unsafe = False
         for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
@@ -870,7 +814,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 unsafe = True
             elif matches:
                 return decision, not restrictive
-        return (ApprovalDecision.ASK, False) if unsafe else None
+        return (None, False) if unsafe else None
 
     @staticmethod
     def _matches(
@@ -1479,6 +1423,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if self._store is None:
             raise RuntimeError("approval policy requires a conversation store")
         return self._store
+
+
+def _stricter_than_ask(decision: ApprovalDecision) -> ApprovalDecision:
+    return ApprovalDecision.DENY if decision is ApprovalDecision.DENY else ApprovalDecision.ASK
 
 
 def _decision(value: ApprovalDecision | str) -> ApprovalDecision:

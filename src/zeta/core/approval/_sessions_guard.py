@@ -17,7 +17,11 @@ from itertools import pairwise
 from pathlib import PurePath
 from typing import Protocol
 
-from ..bash_commands import _BASH_COMMAND_SEPARATORS, _parse_bash_commands
+from ..bash_commands import (
+    _BASH_COMMAND_SEPARATORS,
+    BASH_WRAPPERS,
+    _parse_bash_commands,
+)
 from ._path import _canonical_path
 
 SESSIONS_PROTECTED = (
@@ -27,7 +31,6 @@ SESSIONS_PROTECTED = (
 )
 
 _WRITE_TOOLS = frozenset({"write", "edit"})
-_WRAPPERS = frozenset({"sudo", "env", "nohup", "nice", "time", "command", "exec"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
 
@@ -91,14 +94,26 @@ def command_mutates_sessions(command: str, cwd: str | None, sessions: str) -> bo
         # A redirect writes one file, so only the root or a path inside it counts.
         if any(path_in_sessions(target, cwd, sessions, ancestor=False) for target in redirects):
             return True
-        if argv and argv[0] == "cd" and len(argv) == 2 and argv[1] != "-":
-            try:
-                cwd = _canonical_path(argv[1], cwd)
-            except (OSError, ValueError, RecursionError):
-                pass
+        if argv and argv[0] == "cd":
+            cwd = _cd(argv[1:], cwd)
         elif argv and _argv_mutates(argv, cwd, sessions):
             return True
     return False
+
+
+def _cd(args: list[str], cwd: str | None) -> str | None:
+    """Follow `cd [-L|-P] [--] [dir]`; a bare `cd` goes home, other forms keep the cwd."""
+    while args and args[0] in ("-L", "-P"):
+        args = args[1:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    target = args[0] if args else "~"
+    if len(args) > 1 or target == "-":
+        return cwd
+    try:
+        return _canonical_path(target, cwd)
+    except (OSError, ValueError, RecursionError):
+        return cwd
 
 
 def _simple_commands(
@@ -127,7 +142,7 @@ def _simple_commands(
 def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
     words = list(argv)
     while words and (
-        os.path.basename(words[0]) in _WRAPPERS
+        os.path.basename(words[0]) in BASH_WRAPPERS
         or (words[0][:1].isalpha() and "=" in words[0])
         or (len(words) < len(argv) and words[0].startswith("-"))
     ):
@@ -161,12 +176,16 @@ def _dd(command: _Command) -> bool:
 
 def _find(command: _Command) -> bool:
     args, guarded = command.args, command.guarded
+    start = 0
+    while start < len(args) and args[start] in ("-H", "-L", "-P"):
+        start += 1
     roots = []
-    for arg in args:
+    for arg in args[start:]:
         if arg.startswith(("-", "(", "!")):
             break
         roots.append(arg)
-    return bool(_FIND_ACTIONS.intersection(args)) and any(guarded(root) for root in roots)
+    # GNU find searches `.` when no root is given.
+    return bool(_FIND_ACTIONS.intersection(args)) and any(guarded(root) for root in roots or ["."])
 
 
 def _copier(command: _Command) -> bool:
@@ -176,6 +195,11 @@ def _copier(command: _Command) -> bool:
     values = [arg.split("=", 1)[1] for arg in options if arg.startswith("--") and "=" in arg]
     destinations = [paths[-1]] if len(paths) >= 2 else []
     destinations += [value for flag, value in pairwise(args) if flag == "-t"]
+    if command.name == "cp":
+        # GNU cp bundles `-t` (`-rt DIR`, `-tDIR`); rsync's `-t` keeps times instead.
+        for flag, value in pairwise([*args, ""]):
+            if flag[:1] == "-" and flag[1:2] != "-" and "t" in flag:
+                destinations.append(flag.partition("t")[2] or value)
     destinations += [
         arg.split("=", 1)[1] for arg in options if arg.startswith("--target-directory=")
     ]

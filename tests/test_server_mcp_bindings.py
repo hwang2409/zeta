@@ -1422,6 +1422,39 @@ async def test_session_mcp_binding_rejects_project_definition(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_session_mcp_binding_checks_cwd_type_before_resolving(tmp_path: Path) -> None:
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:9"}}}))
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings", "session_cwd"]})
+        error = (await _request(reader, writer, 2, "new_session", {"cwd": 12345, "mcp_bindings": [{"server": "page", "headers": {}}]}))[-1]
+        assert error["error"] == {"code": -32602, "message": "cwd must be an absolute directory path"}
+    finally:
+        writer.close(); await writer.wait_closed(); await server.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_mcp_binding_resolves_against_stored_session_cwd(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".zeta").mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:8"}}}))
+    (project / ".zeta" / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:9"}}}))
+    server = ZetaServer(home=tmp_path, cwd=plain, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["session_mcp_bindings", "session_cwd"]})
+        stored = (await _request(reader, writer, 2, "new_session", {"cwd": str(project)}))[-1]["result"]["session"]
+        assert "result" in (await _request(reader, writer, 3, "new_session"))[-1]
+        resumed = (await _request(reader, writer, 4, "resume", {"session_id": stored["session_id"], "mcp_bindings": [{"server": "page", "headers": {}}]}))[-1]
+        assert resumed.get("error") == {"code": -32602, "message": "MCP server is not a trusted global server: page"}
+    finally:
+        writer.close(); await writer.wait_closed(); await server.close()
+
+
+@pytest.mark.asyncio
 async def test_session_mcp_binding_rejects_control_header_without_leak(tmp_path: Path) -> None:
     secret = "nul-secret-should-not-appear"
     (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {"transport": "streamable-http", "url": "http://127.0.0.1:9"}}}))

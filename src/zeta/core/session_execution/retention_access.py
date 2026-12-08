@@ -122,7 +122,8 @@ def acquire_after_retention_yield(
                     remaining = deadline - clock()
                     if remaining <= 0:
                         break
-                    wait(remaining)
+                    # poll: the planner yields at its next check, not at the deadline.
+                    wait(min(0.01, remaining))
         try:
             return acquire()
         except BlockingIOError as second:

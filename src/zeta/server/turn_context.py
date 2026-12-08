@@ -53,11 +53,6 @@ class PendingTurnContexts:
         session_id = runtime.session_id if runtime.opened is not None else None
         return self.set(session_id, params)
 
-    def add_request(self, requests: list[str], features: set[str]) -> None:
-        """Advertise the request only when its feature was negotiated."""
-        if "turn_context" in features:
-            requests.append("set_turn_context")
-
     async def run_notification_turn(
         self,
         session_id: str,
