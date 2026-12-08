@@ -1551,7 +1551,7 @@ _AGY_STEP = "turn 1: thinking"
 _AGY_TOOL_STEP = "turn 1: tool: external_operation "
 _AGY_PROGRESS = "last progress <age> ago"  # ZETA-95 progress age line; the age itself varies
 _AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
-_AGY_CANCEL_RESULT = "tool execution canceled"  # the cancel winner's lifecycle final_result on serve rows
+_AGY_CANCEL_RESULT = "background child canceled"  # the receipt reason a canceled serve row carries in final_result
 
 
 @dataclass(frozen=True, slots=True)
