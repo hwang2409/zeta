@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from ..config.tool_policy import MCP_TOOL_SEPARATOR
 from ..core.process_env import credential_env_passthrough, is_credential_env_name
 from ..core.session import env_home, login_home
+from ..path_identity import same_physical_path
 from .filename import encode_mcp_filename
 
 logger = logging.getLogger(__name__)
@@ -134,14 +135,6 @@ def project_config_path(project_dir: str | Path) -> Path:
     return Path(project_dir).expanduser() / ".zeta" / "mcp.json"
 
 
-def _same_directory(left: Path, right: Path) -> bool:
-    try:
-        # samefile compares inodes, so symlinks and APFS case variants match.
-        return os.path.samefile(left, right)
-    except OSError:
-        return left.resolve() == right.resolve()
-
-
 def project_overlay_path(
     project_dir: str | Path, *, home: str | Path | None = None
 ) -> Path | None:
@@ -158,7 +151,7 @@ def project_overlay_path(
             homes.append(user_home() / ".zeta")
         except (KeyError, RuntimeError):
             pass  # No `$HOME` or passwd entry (some containers); skip that candidate.
-    if any(_same_directory(path.parent, candidate) for candidate in homes):
+    if any(same_physical_path(path.parent, candidate) for candidate in homes):
         return None
     return path
 
@@ -605,26 +598,6 @@ def server_to_json(config: MCPServerConfig) -> dict[str, object]:
     return payload
 
 
-def resolve_server_config(config: MCPServerConfig) -> MCPServerConfig:
-    """Resolve environment values for a live server config."""
-
-    try:
-        resolved, missing = _interpolate(server_to_json(config), set(), config.project_env_passthrough)
-    except ValueError as exc:
-        return replace(config, malformed_reason=str(exc))
-    if missing:
-        return replace(
-            _server_config_for_missing_env(config.name, resolved),
-            missing_env=tuple(sorted(missing)),
-        )
-    try:
-        return replace(
-            _parse_server(config.name, resolved), project_env_passthrough=config.project_env_passthrough
-        )
-    except ValueError as exc:
-        return replace(config, malformed_reason=str(exc))
-
-
 __all__ = [
     "MCPConfig",
     "MCPConfigError",
@@ -639,6 +612,5 @@ __all__ = [
     "project_config_path",
     "project_overlay_path",
     "read_mcp_config_file",
-    "resolve_server_config",
     "server_to_json",
 ]

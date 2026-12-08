@@ -166,6 +166,29 @@ def test_project_settings_can_only_lower_limits(tmp_path: Path) -> None:
     assert getattr(settings, "mcp_spill_after_bytes", None) == 524288
 
 
+def test_lower_project_wire_cap_also_caps_global_spill(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    _write(home, "[mcp]\nmax_wire_bytes = 1000000\nspill_after_bytes = 500000\n")
+    _write(project, "[mcp]\nmax_wire_bytes = 300000\n")
+
+    settings = load_settings(home=home, project_dir=project).settings
+
+    assert getattr(settings, "mcp_max_wire_bytes", None) == 300000
+    assert getattr(settings, "mcp_spill_after_bytes", None) == 300000
+
+
+def test_home_reached_through_a_symlink_is_one_layer(tmp_path: Path) -> None:
+    real = tmp_path / "real" / "home"
+    _write(real, '[otel]\nendpoint = "http://127.0.0.1:4318"\n')
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real")
+
+    settings = load_settings(home=link / "home", project_dir=real).settings
+
+    assert settings.otel_endpoint == "http://127.0.0.1:4318"
+
+
 def test_global_and_project_merge_with_project_wins(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
@@ -544,6 +567,18 @@ def test_project_and_global_pointing_to_same_dir_is_read_once(tmp_path: Path) ->
     loaded = load_settings(home=tmp_path, project_dir=tmp_path)
     assert loaded.settings.provider == "claude"
     assert loaded.notices == ()
+
+
+def test_project_dot_zeta_symlink_loop_gives_notice(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(home, 'provider = "claude"\n')
+    project = tmp_path / "repo" / ".zeta"
+    project.parent.mkdir()
+    project.symlink_to(project)
+    loaded = load_settings(home=home, project_dir=project)
+    assert loaded.settings.provider == "claude"
+    assert len(loaded.notices) == 1
+    assert "could not read" in loaded.notices[0]
 
 
 @pytest.mark.parametrize("value", ["", "\n", "   \n"])
