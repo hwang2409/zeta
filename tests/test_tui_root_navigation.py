@@ -2488,8 +2488,11 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
     def order(driver: Driver) -> list[str]:
         found = [mark for line in _lines(driver) for mark in marks if mark in line]
         # The live tool card's in-place update can show it twice until the next
-        # repaint (also on main); this test checks where rows are, not that.
-        return [mark for index, mark in enumerate(found) if index == 0 or found[index - 1] != mark]
+        # repaint (also on main); only that repeat is collapsed, so a doubled
+        # card or approval row still fails.
+        tool = "bash echo zz-out"
+        return [mark for index, mark in enumerate(found)
+                if mark != tool or index == 0 or found[index - 1] != tool]
 
     async with running_tui(root_home, backend, ask_approval=True) as driver:
         app = driver.app

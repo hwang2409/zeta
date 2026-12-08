@@ -111,7 +111,8 @@ class StreamEventMixin:
             event.type is StreamEventType.AGENT_NOTIFICATION
             and self._stored_notification_id(event) is not None
         )
-        if not stored_card and self._background_drain is None:
+        # Rows left by a cancelled or failed drain still go first.
+        if not stored_card and not self._background_queue and self._background_drain is None:
             self._render_background_event(event)
             return
         self._background_queue.append(event)

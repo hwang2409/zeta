@@ -401,10 +401,11 @@ class TurnConsumerMixin:
                 cancelled = True
         stored = not marker.cancelled() and marker.exception() is None
         if stored and (
-            not marker.result() or self._root_pager.holds(notification_id)
+            not marker.result()
+            or any(self._root_pager.holds(row) for row in (notification_id, *marker.result()))
         ):
             # Another presentation printed the card first, or a repaint during the
-            # write showed it at its own row.
+            # write showed it at its own row or at its marker row.
             visible = False
         if visible:
             self._print_event_row(event, projected, blank_before=blank_before, stored=stored)

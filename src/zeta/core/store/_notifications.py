@@ -390,7 +390,8 @@ class NotificationStateMixin:
     ) -> list[str]:
         """Persist presentation markers in one append batch without acknowledging.
 
-        Returns the ids this call marked; an id another caller marked first is left out.
+        Returns the marker row ids this call wrote; an id another caller marked
+        first gets no row.
         """
 
         ordered_ids = list(dict.fromkeys(notification_ids))
@@ -405,14 +406,17 @@ class NotificationStateMixin:
             if unknown is not None:
                 raise ValueError(f"unknown agent notification: {unknown}")
             marked = [item for item in ordered_ids if item not in fold.presented]
-            if marked:
-                self._append_many_unlocked(
+            if not marked:
+                return []
+            return [
+                entry.id
+                for entry in self._append_many_unlocked(
                     [
                         ("notification_tui_presented", {"notification_id": notification_id})
                         for notification_id in marked
                     ]
                 )
-            return marked
+            ]
 
     async def mark_agent_notifications_presented_to_tui_async(
         self: ConversationStore, notification_ids: list[str]
