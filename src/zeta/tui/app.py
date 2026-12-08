@@ -412,7 +412,9 @@ class TUIApp(
             invalidate=lambda: app._invalidate_prompt(),
         )
         self._agent_navigation.transcript_control.on_history_edge = (
-            lambda direction: app._request_history_edge(direction)
+            lambda direction, keep_view=False: app._request_history_edge(
+                direction, keep_view=keep_view
+            )
         )
         self._init_fork_view()
         self._todo_widget = TodoWidget(
@@ -732,7 +734,7 @@ class TUIApp(
             self._approval_units.clear()
             self._present_pending_approvals()
 
-    def _request_history_edge(self, direction: str) -> None:
+    def _request_history_edge(self, direction: str, *, keep_view: bool = False) -> None:
         """Load the page at the edge the viewed transcript met."""
 
         transcript = self._viewed_transcript()
@@ -742,7 +744,9 @@ class TUIApp(
                 return
         elif not pager.can_load_newer or not transcript.follow_tail:
             return
-        asyncio.create_task(self._load_transcript_page(direction=direction))
+        asyncio.create_task(
+            self._load_transcript_page(direction=direction, keep_view=keep_view)
+        )
 
     def _move_history(self, direction: str, move: Callable[[], None]) -> None:
         """Own scrolling: move the view and load the page at the edge it meets."""
@@ -756,7 +760,7 @@ class TUIApp(
                 # The resident tail is not the session tail: load first so this
                 # press moves into the newer rows instead of doing nothing.
                 asyncio.create_task(
-                    self._load_transcript_page(direction="newer", then=move)
+                    self._load_transcript_page(direction="newer", then=move, keep_view=True)
                 )
                 return
             move()

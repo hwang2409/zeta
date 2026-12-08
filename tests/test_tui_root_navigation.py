@@ -3012,9 +3012,38 @@ def _small_root_home(path: Path) -> RootHome:
         store.close()
 
 
+async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome) -> None:
+    async with running_tui(await shared_root_home.clean()) as driver:
+        await _ctrl_up_past(driver, TURNS - 30)
+        await driver.settle("idle in old history")
+        app = driver.app
+        pager = app._agent_navigation.transcript_control.history_pager
+        assert pager.can_load_newer, "the resident pages reach the session tail"
+        keys = tuple(descriptor.key for descriptor in pager.descriptors)
+        # What End and G do in a child view (and an answer end at root): go to the
+        # bottom, then load the newer page past the resident tail.
+        app._viewed_transcript().scroll_to_bottom()
+        app._request_history_edge("newer")
+        await driver.until(
+            lambda: tuple(descriptor.key for descriptor in pager.descriptors) != keys,
+            what="End loaded the newer page",
+        )
+        await driver.settle("idle after End")
+        assert app._viewed_transcript().follow_tail, (
+            f"End left the view off the tail; top={driver.top()!r}\n{driver.screen()}"
+        )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["back-at-tail", "turns-after-scroll", "mid-transcript"])
-async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize(
+    "case", ["back-at-tail", "turns-after-scroll", "mid-transcript", "end-past-evicted-tail"]
+)
+async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
+    tmp_path: Path, shared_root_home: SharedRootHome, case: str
+) -> None:
+    if case == "end-past-evicted-tail":
+        await _end_past_an_evicted_tail_follows_it(shared_root_home)
+        return
     home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
     # Blank lines keep each line of the two first answers its own row: 49 rows each.
     long = [

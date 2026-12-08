@@ -166,7 +166,7 @@ class AgentTranscriptControl(UIControl):
         self._finish_path: Callable[[int], None] | None = None
         self._render_active: Callable[[], None] | None = None
         self._invalidate: Callable[[], None] | None = None
-        self.on_history_edge: Callable[[str], None] | None = None
+        self.on_history_edge: Callable[..., None] | None = None
     @property
     def history_pager(self) -> Any:
         if self._root_pager is not None and self._path in (None, self._root_path):
@@ -773,7 +773,7 @@ class AgentTranscriptControl(UIControl):
         if amount < 0 and self.transcript.at_resident_top and self.on_history_edge:
             self.on_history_edge("older")
         elif amount > 0 and self.transcript.follow_tail and self.on_history_edge:
-            self.on_history_edge("newer")
+            self.on_history_edge("newer", keep_view=True)
 
     def half_page(self, amount: int) -> None:
         self.scroll(amount * max(1, self.transcript._viewport_height // 2))
