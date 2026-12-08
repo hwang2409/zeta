@@ -746,7 +746,10 @@ async def test_agent_status_tool_projects_nested_turn_limit_child_path(
             session_store=child_store,
             skill_catalog=SkillCatalog.empty(),
         )
-        event = await _agent_status_tool(registry, "root:1:1")
+        try:
+            event = await _agent_status_tool(registry, "root:1:1")
+        finally:
+            await registry.close()
         status = event.tool_result.structured_content["children"][0]
 
         assert status["state"] == "turn_limit"
