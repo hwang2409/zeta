@@ -48,6 +48,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.providers import PROVIDER_MODELS
 from zeta.providers.usage import normalize_usage
 from zeta.skills import discover_session_skills
+from zeta.tui import layout
 from zeta.tui.app import TUIApp
 from zeta.tui.composer import build_key_bindings
 from zeta.tui.composer import ComposerCompleter, DollarSkillCompleter, SlashCompleter
@@ -526,7 +527,7 @@ skill_catalog=SkillCatalog.empty(),
         f"tokens_used_this_session: {loop.context_assembler.tokens_used_this_session}"
     ) in output
     assert (
-        f"tokens_in_current_context: {loop.context_assembler.token_count}"
+        f"tokens_in_current_context: {loop.context_assembler.display_context_tokens}"
     ) in output
     assert f"compaction_marker_count: {store.compaction_marker_count()}" in output
     assert "compaction_marker_count: 2" in output
@@ -648,6 +649,71 @@ async def test_manual_compact_avoids_summarization_cost(tmp_path: Path) -> None:
     assert snapshot.input_tokens == baseline_input
     assert snapshot.output_tokens == baseline_output
     assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resumed_status_shows_stored_request_estimate_until_compact(
+    tmp_path: Path,
+) -> None:
+    def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
+        return ContextAssembler(
+            store,
+            backend=backend,
+            token_budget=1_000_000,
+            retained_tail=1,
+            token_counter=_compaction_token_count,
+        )
+
+    def toolbar(app: TUIApp) -> str:
+        return "".join(text for _style, text in layout.status_toolbar(app, 160))
+
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
+    root = tmp_path / "sessions"
+    backend = FakeBackend(
+        [ScriptedTurn([TextContent("one")]), ScriptedTurn([TextContent("two")])]
+    )
+    store = ConversationStore(root)
+    loop = AgentLoop(
+        backend, store, context_assembler=assembler(store, backend),
+        skill_catalog=SkillCatalog.empty(),
+    )
+    app = TUIApp(loop, provider="claude", model="claude-haiku-4-5")
+    try:
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        stored = branch_messages(store)[-1].metadata["context_estimate_tokens"]
+        live = await registry.dispatch(app, "/status")
+    finally:
+        await asyncio.wait_for(app.close(), 10)
+        store.close()
+    assert isinstance(stored, int)
+    assert f"tokens_in_current_context: {stored}\n" in live
+
+    resumed_backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    resumed_assembler = assembler(resumed_store, resumed_backend)
+    resumed = TUIApp(
+        AgentLoop(
+            resumed_backend, resumed_store, context_assembler=resumed_assembler,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    try:
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {stored}\n" in status
+        assert f" {stored} (0%) " in toolbar(resumed)
+
+        # a /compact after the stored request is newer, so its count wins
+        assert await resumed.slash_compact() != "compact: nothing to compact"
+        compacted = resumed_assembler.last_context
+        assert compacted is not None and compacted.token_count < stored
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {compacted.token_count}\n" in status
+    finally:
+        await asyncio.wait_for(resumed.close(), 10)
+        resumed_store.close()
 
 
 @pytest.mark.asyncio

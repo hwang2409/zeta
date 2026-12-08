@@ -112,7 +112,7 @@ _zeta() {
                     ;;
                 session)
                     case ${original_words[command_index+1]} in
-                        list) _message 'no arguments' ;;
+                        list) _arguments '--retention-dry-run[list sessions retention would delete now]' ;;
                         rename) _arguments '1:session id:' '2:display name:' ;;
                         delete) _arguments '--force[skip confirmation]' '1:session id:' ;;
                         export) _arguments '--out=[output file]:file:_files' '1:session id:' ;;
@@ -262,6 +262,7 @@ def bash_script() -> str:
                 COMPREPLY=( $(compgen -W "list rename delete export stats push pull" -- "$cur") )
             else
                 case "$verb" in
+                    list) COMPREPLY=( $(compgen -W "--retention-dry-run" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--force" -- "$cur") ) ;;
                     export) COMPREPLY=( $(compgen -W "--out" -- "$cur") ) ;;
                     push) COMPREPLY=( $(compgen -W "--force --remote-home" -- "$cur") ) ;;
