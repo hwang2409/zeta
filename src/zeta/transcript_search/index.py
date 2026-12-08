@@ -47,7 +47,7 @@ from zeta.transcript_search.render import (
     render_transcript_units,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SANITIZER_VERSION = 3
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_ACTIVE_TAIL_BYTES = 1024 * 1024
@@ -56,6 +56,8 @@ _MAX_APPEND_PREPARE_ATTEMPTS = 3
 MAX_DIRTY_SOURCES = 1024
 _REQUIRED_SAFE_OPEN_NAMES = ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
 _TOKEN = re.compile(r"[\w.-]+", re.UNICODE)
+# FTS5 unicode61 keeps only letters and digits; a term without one matches nothing.
+_TOKEN_CHARACTER = re.compile(r"[^\W_]")
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
 _PROJECT_LOCKS: dict[tuple[Path, str], threading.RLock] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
@@ -897,10 +899,23 @@ class TranscriptIndex:
         connection: sqlite3.Connection, units: Sequence[TranscriptUnit]
     ) -> None:
         connection.executemany(
-            """INSERT OR REPLACE INTO units(
+            """INSERT INTO units(
                 unit_id, turn_id, project_id, session_id, seq_start, seq_end,
                 started_at, ended_at, origin, kind, chunk_index, chunk_count, text
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(unit_id) DO UPDATE SET
+                turn_id=excluded.turn_id,
+                project_id=excluded.project_id,
+                session_id=excluded.session_id,
+                seq_start=excluded.seq_start,
+                seq_end=excluded.seq_end,
+                started_at=excluded.started_at,
+                ended_at=excluded.ended_at,
+                origin=excluded.origin,
+                kind=excluded.kind,
+                chunk_index=excluded.chunk_index,
+                chunk_count=excluded.chunk_count,
+                text=excluded.text""",
             [
                 (
                     unit.unit_id,
@@ -991,7 +1006,7 @@ class TranscriptIndex:
     def _version_state(self) -> tuple[int, int, int, str | None]:
         try:
             with closing(
-                sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+                sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
             ) as connection:
                 metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             version = int(metadata.get("schema_version", -1))
@@ -1186,7 +1201,11 @@ def _remove_sqlite_sidecars(path: Path) -> None:
 
 
 def _tokens(value: str) -> list[str]:
-    return [match.group().casefold() for match in _TOKEN.finditer(value)][:64]
+    return [
+        match.group().casefold()
+        for match in _TOKEN.finditer(value)
+        if _TOKEN_CHARACTER.search(match.group())
+    ][:64]
 
 
 def _quote(term: str) -> str:

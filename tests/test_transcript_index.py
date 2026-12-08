@@ -395,6 +395,53 @@ def test_deletion_and_reassignment(tmp_path: Path) -> None:
     assert new.search("moving canary")
 
 
+def test_reindexed_tail_unit_leaves_no_ghost_hit_after_deletion(tmp_path: Path) -> None:
+    report = {
+        "seq": 2,
+        "id": "r-2",
+        "parent_id": "r-1",
+        "lane": "main",
+        "type": "notification",
+        "data": {"kind": "agent_completion", "text": "ghostword report"},
+    }
+    rows = [_row(1, "user", "question"), report]
+    first = _source(tmp_path / "sessions", "first", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(first)
+    # The open turn's tail re-renders the child report unit on the next append.
+    _write_rows(first, [*rows, _row(3, "assistant", "answer", state="completed")])
+    index.append(first)
+    index.delete_session(first.session_id)
+    index.append(
+        _source(
+            tmp_path / "sessions",
+            "second",
+            [
+                _row(1, "user", "unrelated"),
+                _row(2, "assistant", "other text", state="completed"),
+                _row(3, "user", "more"),
+                _row(4, "assistant", "words", state="completed"),
+            ],
+        )
+    )
+    assert index.search("ghostword") == ()
+
+
+def test_index_under_project_path_with_uri_characters(tmp_path: Path) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "uri path canary"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "a#b?c%41d" / "project", PROJECT_A)
+    index.append(source)
+    assert index.status().ready
+    assert index.search("uri path canary")
+
+
 def test_v4_and_v5_processes_search_the_same_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,7 +533,7 @@ print('v4-found', flush=True)
         error = process.stderr.read()
         assert result == "v4-found", error
         assert returncode == 0, error
-        assert v5.path.name == "transcript-index-v5.sqlite3"
+        assert v5.path.name == "transcript-index-v6.sqlite3"
     finally:
         if process.poll() is None:
             process.kill()
@@ -588,6 +635,22 @@ def test_relaxed_search_uses_distinctive_partial_terms(tmp_path: Path) -> None:
     assert hits
     assert "platypus" in hits[0].unit.text
     assert hits[0].match == "partial"
+
+
+def test_punctuation_only_query_terms_do_not_block_all_term_match(
+    tmp_path: Path,
+) -> None:
+    source = _source(
+        tmp_path / "sessions",
+        "one",
+        [
+            _row(1, "user", "run git commit -- amend now"),
+            _row(2, "assistant", "answer", state="completed"),
+        ],
+    )
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    index.append(source)
+    assert [hit.match for hit in index.search("git -- amend")] == ["all"]
 
 
 def test_missing_receipts_verify_bounded_prefix_then_read_only_tail(
