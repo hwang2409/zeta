@@ -195,7 +195,6 @@ class MCPServerActor(MCPDefinitionPublisher):
         self._prompts: tuple[MCPPrompt, ...] = ()
         self._generation = 0
         self._failure_count = 0
-        self._manual_recovery_probe = False
         # suspended because its session binding left; cleared by any later status.
         self._binding_detached = False
         # calls made while detached wait in _requests (no task) until this ends.
@@ -479,17 +478,6 @@ class MCPServerActor(MCPDefinitionPublisher):
             if message.waiter is not None:
                 _set_result(message.waiter.result, _unavailable_result(self.name))
             return
-        if (
-            message.kind == "manual"
-            and self._manual_recovery_probe
-            and self._status.state == "degraded"
-        ):
-            self._manual_recovery_probe = False
-            if message.request is not None:
-                _set_result(message.request, self._status)
-            if message.waiter is not None:
-                _set_result(message.waiter.result, self._status)
-            return
         if message.kind == "initial" and self._operation is not None:
             if message.request is not None:
                 _set_result(message.request, self._status)
@@ -709,7 +697,6 @@ class MCPServerActor(MCPDefinitionPublisher):
             self._prompts = outcome.prompts
             self._generation = operation.generation
             self._failure_count = 0
-            self._manual_recovery_probe = False
             self._set_status(
                 MCPServerStatus(
                     self.name,
@@ -758,7 +745,6 @@ class MCPServerActor(MCPDefinitionPublisher):
             return
         if operation.kind == "auto":
             self._failure_count += 1
-            self._manual_recovery_probe = True
             exponent = min(max(self._failure_count - 1, 0), 30)
             delay = min(
                 self._auto_max_delay,
