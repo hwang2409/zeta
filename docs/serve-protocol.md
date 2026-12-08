@@ -3837,8 +3837,9 @@ error code and message. Provider status and origin remain internal.
   connection, or the connection's close; it also ends with `evicted` when a late
   event's history row is too old to place against the join's history, and with
   `session_replaced` when the session's stored rows were reloaded in a way that
-  can renumber them. Observers' streams are not ended by a
-  controller disconnect; a controller's own stream ends with its connection, and a
+  can renumber them, or when a `multi_controller` resident session closes (for
+  example its owner's reconnect grace ends). Observers' streams are not ended by a
+  controller disconnect alone; a controller's own stream ends with its connection, and a
   reconnecting controller must join again.
   A join that is still pending when its stream ends returns `-32009` with data
   code `stale_event_sequence` and gets no event. A join may also return this

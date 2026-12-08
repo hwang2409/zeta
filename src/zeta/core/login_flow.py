@@ -495,10 +495,12 @@ async def run_login(
     callback_ready = asyncio.Event()
     receiver = _CallbackReceiver(state, provider.callback_path, callback_ready.set)
     published = False
+    connections: set[asyncio.StreamWriter] = set()
 
     async def handle_callback(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        connections.add(writer)
         try:
             request_line = await reader.readline()
             try:
@@ -525,6 +527,7 @@ async def run_login(
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
+            connections.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -572,6 +575,10 @@ async def run_login(
         return provider.token_handle(tokens)
     finally:
         server.close()
+        # wait_closed() waits for every handler; an idle client (browser preconnect) never sends a
+        # request, so drop open connections instead of waiting for the peer to close them.
+        for writer in connections:
+            writer.transport.abort()
         try:
             await server.wait_closed()
         except asyncio.CancelledError:

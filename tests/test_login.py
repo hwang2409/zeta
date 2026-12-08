@@ -592,6 +592,49 @@ async def test_login_rejects_state_mismatch() -> None:
 
 
 @pytest.mark.asyncio
+async def test_login_returns_while_an_idle_client_holds_a_callback_connection() -> None:
+    store = _Store()
+    idle: list[socket.socket] = []
+
+    def build_url(state: str, challenge: str, redirect_uri: str) -> str:
+        del challenge
+        # A browser preconnect: a connection that never sends a request or closes.
+        idle.append(socket.create_connection(("127.0.0.1", urlsplit(redirect_uri).port)))
+        threading.Thread(
+            target=_post_callback,
+            args=(redirect_uri, {"code": "code", "state": state}),
+            daemon=True,
+        ).start()
+        return "https://authorize.invalid/"
+
+    async def exchange(
+        client: httpx.AsyncClient,
+        code: str,
+        state: str,
+        verifier: str,
+        redirect_uri: str,
+    ) -> OAuthTokens:
+        del client, code, state, verifier, redirect_uri
+        return OAuthTokens("fake-access", "fake-refresh", 4_000_000_000)
+
+    try:
+        result = await await_or_fail(
+            run_login(
+                _provider(store, build_url, exchange),
+                lambda: ("verifier", "challenge", "state"),
+                timeout_seconds=5,
+            ),
+            what="login waiting for an idle callback connection to close",
+        )
+    finally:
+        for client_socket in idle:
+            client_socket.close()
+
+    assert result == "fake-access"
+    assert store.saved is not None
+
+
+@pytest.mark.asyncio
 async def test_login_times_out() -> None:
     store = _Store()
 

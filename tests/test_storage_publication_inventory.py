@@ -100,6 +100,8 @@ _RAW_DELETION = {
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
     ("accounts/publication.py", "discard_credential_temps", "unlink"),
+    # Only a new login or import removes a credential that does not parse, then publishes its own.
+    ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),

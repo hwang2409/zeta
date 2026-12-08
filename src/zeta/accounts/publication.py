@@ -11,7 +11,10 @@ from os import PathLike
 from typing import Any
 
 from ..core.session_files import open_session_file
+from ..oauth import OAuthTokens
 from ..storage_format import mapping_mutations, open_writer
+from .files import read_optional_bytes
+from .registry import AccountError
 
 
 def atomic_publish(directory_fd: int, name: str, data: bytes) -> None:
@@ -64,6 +67,22 @@ def discard_credential_temps(directory_fd: int) -> None:
                 continue
     if removed:
         os.fsync(directory_fd)
+
+
+def discard_unparseable_credential(
+    directory_fd: int, parse: Callable[[bytes], OAuthTokens]
+) -> None:
+    """A new login replaces a credential that does not parse: no field of it can be kept.
+
+    Only a new login or import publication calls this; a refresh over a bad file still fails closed.
+    """
+    credential = read_optional_bytes(directory_fd, "oauth.json")
+    if credential is None:
+        return
+    try:
+        parse(credential)
+    except AccountError:
+        os.unlink("oauth.json", dir_fd=directory_fd)
 
 
 def publish_mapping(
