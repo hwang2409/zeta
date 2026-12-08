@@ -13,7 +13,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from zeta.oauth import ProviderLoginRequiredError
@@ -285,7 +285,11 @@ def _temporal(value: object, label: str, index: int) -> str | None:
         raise _ProposalError((f"operations[{index}].{label} is invalid",)) from exc
     if parsed.tzinfo is None:
         raise _ProposalError((f"operations[{index}].{label} requires a timezone",))
-    return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return (
+        parsed.astimezone(UTC)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def _operation_expiry(

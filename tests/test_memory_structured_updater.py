@@ -2582,3 +2582,25 @@ async def test_continuous_turns_fire_by_default_max_wait_and_repeat(
         assert fired_at == [300, 600]
     finally:
         await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_offset_validity_timestamps_are_stored_in_utc(tmp_path: Path) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(1, "The freeze runs from Oct 9 noon Berlin time.")),
+        [
+            _proposal(
+                {
+                    **_add("brief", "Release freeze is active."),
+                    "valid_from": "2026-10-09T12:00:00+02:00",
+                }
+            )
+        ],
+    )
+
+    assert result.rejected_groups == ()
+    (entry,) = await asyncio.to_thread(_entries, registry, project_id)
+    assert entry.valid_from == "2026-10-09T10:00:00.000000Z"
