@@ -439,7 +439,7 @@ def test_slash_checkpoint_soft_fails_on_git_error(
         if (
             len(cmd) >= 2
             and cmd[0] == "git"
-            and cmd[1] == "add"
+            and cmd[1] == "update-index"
             and kwargs.get("check")
         ):
             raise subprocess.CalledProcessError(
