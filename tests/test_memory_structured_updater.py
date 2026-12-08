@@ -2681,8 +2681,10 @@ async def test_persistent_cas_contention_backs_off_to_retry_pace(
         await runner.close()
 
     # 11 doubling waits reach 60 s after ~102 s; then one cycle of
-    # cas_retries paid calls per 60 s: 20 cycles start inside 600 s.
-    assert calls <= 20 * runner.config.cas_retries
+    # cas_retries paid calls per 60 s: the steady pace starts 20 cycles
+    # (60 calls) inside 600 s. Allow 25 cycles of margin for await
+    # ordering; an unthrottled retry loop makes 300+ calls here.
+    assert calls <= 25 * runner.config.cas_retries
     assert not runner.failure_log_path.exists()
 
 
