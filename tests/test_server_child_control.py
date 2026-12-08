@@ -700,7 +700,15 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
     async with _session(tmp_path, backend) as (server, client, session_id):
         assert (await client.request(3, "session_history_and_subscribe", {"session_id": session_id}))["result"]
         loop = server.controllers.attached().runtime.loop
+        sink = loop._background_event_sink
         tui = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=160))
+
+        def publish(event):
+            sink(event)
+            tui._handle_background_event(event)
+
+        # serve keeps its events (approval requests among them) while the TUI also renders them
+        loop.set_background_event_sink(publish)
         # test-contract: seam select the full-screen render target without starting a prompt session
         monkeypatch.setattr(tui, "_full_screen_active", lambda: True)
         painted = asyncio.Event()
@@ -730,6 +738,7 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
             for release in ("release-text", "release-step"):
                 (tmp_path / release).touch()
             stop_watch()
+            loop.set_background_event_sink(sink)
             await close_owned_app(tui)
 
 
@@ -747,13 +756,13 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
 async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
     (tmp_path / "hold-step").touch()
     async with _watched_agy_child(tmp_path, monkeypatch, scenario, settings) as (_server, client, _scope, run_id, wait_card):
-        try:
-            progress = await asyncio.wait_for(
-                client.event("child_progress", {"run_id": run_id, "child.current_step": step}), 10,
-            )
-        except TimeoutError:
-            steps = [frame["params"].get("child", {}).get("current_step") for frame in client.buffered]
-            raise AssertionError(f"no child step {step!r} within 10 s (asked, not decided?); steps {steps}") from None
+        def steps() -> str:
+            seen = [frame["params"].get("child", {}).get("current_step") for frame in client.buffered]
+            return f"child step {step!r} (asked, not decided?); steps {seen}"
+
+        progress = await await_or_fail(
+            client.event("child_progress", {"run_id": run_id, "child.current_step": step}), what=steps,
+        )
         assert progress["child"]["tool_count"] == 1
         await wait_card(step)
         (tmp_path / "release-step").touch()

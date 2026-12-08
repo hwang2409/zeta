@@ -2474,7 +2474,8 @@ unknown option kinds fail validation. Zeta never infers vendor-always scope
 or remembers these decisions as Zeta rules. Zeta decides the request without
 asking, like its own tools, in two cases. When a deny rule names
 `external_operation` (in every approval mode, including under
-`enforce_approvals`) or the session's effective approval mode is `deny`, zeta
+`enforce_approvals`) or the session's effective approval mode is `deny` and no
+allow or ask rule names `external_operation` (such a rule makes it prompt), zeta
 selects the one unambiguous offered `reject_once`,
 or returns `cancelled` when there is none. When the session's effective
 approval mode is `allow` (never under `enforce_approvals`), no ask rule names
