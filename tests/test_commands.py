@@ -2152,6 +2152,7 @@ def test_exec_macro_approval_card_keeps_script_and_every_argv_value() -> None:
             "bash",
             {"command": "sh -c 'printf ...'"},
             trusted_display=trusted,
+            execution_display=(None, None),
         )
     )
 
@@ -2173,7 +2174,7 @@ def test_render_approval_card_ignores_provider_supplied_display_fields() -> None
 
     output = StringIO()
     Console(file=output, force_terminal=False, width=120).print(
-        render_approval_card("bash", arguments)
+        render_approval_card("bash", arguments, execution_display=(None, None))
     )
 
     card = output.getvalue()
