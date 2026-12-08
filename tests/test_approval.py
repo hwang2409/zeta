@@ -1445,6 +1445,7 @@ def test_bash_deny_rules_fail_toward_stricter_on_hidden_commands(
     # Without deny or ask rules nothing changes.
     assert ApprovalPolicy(**_BARE_BASH).decide(capability) is ALLOW
 
+
 def test_bare_rules_still_match_any_valid_subject() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}
@@ -1586,6 +1587,7 @@ def test_unresolvable_path_rule_keeps_default_deny(tmp_path: Path, tier: str) ->
 
     assert ApprovalPolicy(default=DENY, **{tier: {f"read({broken}/*)"}}).decide(capability) is DENY
     assert ApprovalPolicy(default=ALLOW, **{tier: {f"read({broken}/*)"}}).decide(capability) is ASK
+
 
 async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> None:
     target = tmp_path / "target"
