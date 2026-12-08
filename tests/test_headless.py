@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import os
@@ -18,7 +19,7 @@ from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.agent.presets import GENERAL_PRESET
 from zeta.cli.main import build_parser, main
-from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRule
+from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.session import SessionManager, env_home
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -37,26 +38,9 @@ from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools import ToolRegistry
-from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 
 # hang guard for a cold full cli start on loaded CI runners
 CLI_RUN_TIMEOUT = 60
-
-
-def _capability(
-    tool: str, arguments: dict[str, object]
-) -> ResolvedCapability:
-    subject = "command" if tool == "bash" else None
-    return ResolvedCapability(
-        tool,
-        None,
-        True,
-        subject,
-        None if subject is None else arguments.get(subject),
-        ApprovalBinding.NONE,
-        None,
-        arguments,
-    )
 
 
 async def _drive(loop: AgentLoop, prompt: str, output_format: str) -> tuple[int, str, str]:
@@ -607,48 +591,6 @@ async def test_headless_hook_rejection_does_not_show_yolo_hint(tmp_path: Path) -
     assert tool_results[0].content == "tool execution denied by hook"
 
 
-def test_headless_run_headless_hard_denies_always_ask_tools(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Governance: headless must never block on ASK prompts.
-
-    Even if a caller populates always_ask, the headless driver must strip it
-    so the run terminates instead of polling for a UI answer that will never
-    come.
-    """
-
-    from zeta.runtime.headless import run_headless
-
-    monkeypatch.chdir(tmp_path)
-    args = build_parser().parse_args(["--provider", "codex", "-p", "hi"])
-
-    import zeta.tui.app as tui_app
-
-    original_create_app = tui_app.create_app
-    captured: list[Any] = []
-
-    def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
-        app = original_create_app(parsed)
-        policy = app.approval_policy
-        assert policy is not None
-        policy.always_ask = frozenset({"anything"})
-        captured.append(policy)
-        return app
-
-    monkeypatch.setattr(tui_app, "create_app", _wrapped_create_app)
-
-    code = run_headless(args, args.prompt)
-    capsys.readouterr()
-
-    assert code == 0
-    assert captured, "wrapped create_app should have been called"
-    policy = captured[0]
-    assert policy.always_ask == frozenset()
-    assert policy.default is ApprovalDecision.DENY
-
-
 def test_headless_respects_settings_yolo_without_cli_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -656,7 +598,7 @@ def test_headless_respects_settings_yolo_without_cli_flag(
 ) -> None:
     """settings.toml yolo=true must reach the headless policy the same way
     it reaches the TUI: no --yolo on the command line, no --no-yolo, but the
-    resolved default is ALLOW so headless does not clobber it to DENY.
+    resolved default is ALLOW.
     """
 
     from zeta.runtime.headless import run_headless
@@ -697,8 +639,8 @@ def test_headless_no_yolo_flag_beats_settings_yolo(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--no-yolo on the CLI must override settings.toml yolo=true and force
-    the headless policy back to DENY.
+    """--no-yolo on the CLI must override settings.toml yolo=true and put
+    the headless policy back on ASK (which headless settles as deny).
     """
 
     from zeta.runtime.headless import run_headless
@@ -731,55 +673,78 @@ def test_headless_no_yolo_flag_beats_settings_yolo(
     assert code == 0
     assert captured_policies, "wrapped create_app should have been called"
     policy = captured_policies[0]
-    assert policy.default is ApprovalDecision.DENY
+    assert policy.default is ApprovalDecision.ASK
 
 
-def test_headless_hard_denies_argument_scoped_ask_rules(
+@pytest.mark.parametrize("yolo", [True, False])
+def test_headless_denies_exactly_the_calls_the_tui_would_prompt_for(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    yolo: bool,
 ) -> None:
-    """Regression (ZETA-86): a scoped ask rule from settings is neutralised too.
-
-    The override assigns an empty rule set; if the rule representation ever
-    stops flowing through that assignment, a ``bash(git push*)`` ask rule
-    would survive and headless would poll for a UI answer that never comes.
+    """Regression (AR-002, ZETA-86): headless cannot answer a prompt, so a
+    call the TUI would prompt for is denied at once instead of waiting
+    forever, under yolo too. An approval-free tool named by an ask rule
+    still runs, as it does in the TUI.
     """
-
-    from zeta.runtime.headless import run_headless
 
     home = tmp_path / "home"
     home.mkdir()
-    (home / "settings.toml").write_text('[approval]\nask = ["bash(git push*)"]\n', encoding="utf-8")
+    (home / "settings.toml").write_text(
+        f'yolo = {str(yolo).lower()}\n[approval]\nask = ["bash(git push*)", "todo"]\n',
+        encoding="utf-8",
+    )
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
-    args = build_parser().parse_args(["--provider", "codex", "-p", "hi"])
+    args = build_parser().parse_args(["--provider", "codex", "-p", "go"])
 
     import zeta.tui.app as tui_app
 
     original_create_app = tui_app.create_app
-    captured_policies: list[ApprovalPolicy] = []
+    stores: list[ConversationStore] = []
 
     def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
         app = original_create_app(parsed)
-        policy = app.approval_policy
-        assert policy is not None
-        assert policy.always_ask == {ApprovalRule("bash", "git push*")}
-        assert policy.decide(_capability("bash", {"command": "git push"})) is ApprovalDecision.ASK
-        captured_policies.append(policy)
+        app.loop.backend = FakeBackend([
+            ScriptedTurn(tool_calls=[
+                ToolCall("push", "bash", {"command": "git push"}),
+                ToolCall("echo", "bash", {"command": "echo unruled"}),
+                ToolCall("todo", "todo", {"items": []}),
+            ]),
+            ScriptedTurn(content=[TextContent("done")]),
+        ])
+        stores.append(app.loop.store)
         return app
 
     monkeypatch.setattr(tui_app, "create_app", _wrapped_create_app)
 
-    code = run_headless(args, args.prompt)
-    capsys.readouterr()
+    from zeta.runtime import headless
 
-    assert code == 0
-    policy = captured_policies[0]
-    assert policy.always_ask == frozenset()
-    assert policy.default is ApprovalDecision.DENY
-    assert policy.decide(_capability("bash", {"command": "git push origin main"})) is ApprovalDecision.DENY
-    assert policy.decide(_capability("bash", {"command": "git status"})) is ApprovalDecision.DENY
+    real_drive = headless.drive_turn
+
+    async def _guarded_drive(*drive_args: Any, **drive_kwargs: Any) -> int:
+        # A hang on an approval wait times out here, inside run_headless's own loop.
+        return await asyncio.wait_for(real_drive(*drive_args, **drive_kwargs), CLI_RUN_TIMEOUT)
+
+    monkeypatch.setattr(headless, "drive_turn", _guarded_drive)
+
+    assert run_headless(args, args.prompt) == 0
+    err = capsys.readouterr().err
+
+    results = {
+        message.tool_result.tool_call_id: message.tool_result.content
+        for message in branch_messages(stores[0])
+        if message.tool_result
+    }
+    assert results["push"] == DENIAL_MARKER
+    assert results["todo"] != DENIAL_MARKER
+    if yolo:
+        assert "unruled" in results["echo"]
+    else:
+        assert results["echo"] == DENIAL_MARKER
+    assert not stores[0].pending_approval_page_now().items, "headless left a durable approval request open"
+    assert "denied tool call 'bash'" in err
 
 
 def test_headless_reports_dropped_scoped_rules_on_stderr(
@@ -823,7 +788,7 @@ async def test_headless_denies_ask_tool_and_writes_stderr_note(tmp_path: Path) -
     assert code == 0
     assert "recovered" in out
     assert "denied tool call 'danger'" in err
-    assert "--yolo" in err
+    assert "headless cannot ask for approval" in err
     tool_results = [message.tool_result for message in branch_messages(store) if message.tool_result]
     assert tool_results[0].content == DENIAL_MARKER
 

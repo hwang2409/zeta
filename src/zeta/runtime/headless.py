@@ -51,7 +51,6 @@ import json
 import sys
 from typing import IO, Any
 
-from ..core.approval import ApprovalDecision
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
 from ..protocol.types import MessageOrigin
@@ -93,12 +92,9 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
             if policy is not None:
                 for notice in policy.notices:
                     print(f"zeta: {notice}", file=sys.stderr)
-            if policy is not None and policy.default is not ApprovalDecision.ALLOW:
-                # Headless has no UI to answer ASK prompts.
-                policy.default = ApprovalDecision.DENY
-                if loop.tool_registry.enforce_approvals:
-                    policy.always_deny |= policy.always_ask
-                policy.always_ask = frozenset()
+            if policy is not None:
+                # Headless has no UI to answer prompts: every ask settles as deny.
+                policy.asks_deny = True
 
             # Detach the TUI sinks the create_app path wired up; without a running
             # prompt_toolkit app they call into ``get_app()`` and raise.

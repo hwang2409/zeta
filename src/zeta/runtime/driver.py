@@ -55,7 +55,6 @@ async def drive_turn(
     stdout: IO[str],
     stderr: IO[str],
     origin: MessageOrigin,
-    denial_hint: str = "headless approval-required tools are denied; pass --yolo to allow",
 ) -> int:
     """Drain one turn against ``loop`` and write results to the given streams.
 
@@ -122,7 +121,7 @@ async def drive_turn(
             if result.is_error and result.content == DENIAL_MARKER:
                 stderr.write(
                     f"zeta: denied tool call {name!r} "
-                    f"({denial_hint})\n"
+                    "(headless cannot ask for approval, so calls that would prompt are denied)\n"
                 )
                 stderr.flush()
         elif event.type is StreamEventType.TURN_END:

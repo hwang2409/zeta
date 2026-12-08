@@ -164,13 +164,15 @@ def _coarse_receipt_unit(
         "compaction_summary"
     ):
         return _ReceiptUnit((records[index],), "assistant"), index + 1
-    return _receipt_unit(records, index, allows)
+    return _receipt_unit(records, index, allows, coarse=True)
 
 
 def _receipt_unit(
     records: Sequence[tuple[int, Message]],
     index: int,
     allows: Callable[[int], bool],
+    *,
+    coarse: bool = False,
 ) -> tuple[_ReceiptUnit | None, int]:
     seq, message = records[index]
     if (
@@ -188,10 +190,13 @@ def _receipt_unit(
         if isinstance(block, ToolUseContent)
     ]
     if calls:
-        if any(not isinstance(block, ToolUseContent) for block in message.content):
-            if not _is_compacted_tool_call_receipt(message, seq):
-                return None, index + 1
-        elif not _is_receipt_kind(message, seq, "tool_call"):
+        mixed = any(not isinstance(block, ToolUseContent) for block in message.content)
+        if not _is_compacted_tool_call_receipt(message, seq) and (
+            not _is_receipt_kind(message, seq, "tool_call")
+            # A call receipt keeps the turn's text and thinking; only the
+            # coarse fallback may fold them, like plain assistant text.
+            or (mixed and not coarse)
+        ):
             return None, index + 1
         expected = {call.id: call.name for call in calls}
         grouped = [records[index]]
