@@ -987,13 +987,6 @@ async def test_finalization_cancel_completes_commit_adopt_publish_once(
     grandchild_watcher = asyncio.create_task(
         asyncio.wait_for(release_grandchild_registration.wait(), 10)
     )
-    owner.register(
-        "grandchild-1",
-        grandchild_watcher.cancel,
-        grandchild_watcher,
-        child_store,
-        parent_instance_id="child-1",
-    )
 
     async def child_result() -> dict[str, object]:
         return {"content": [{"text": "done"}], "isError": False}
@@ -1031,7 +1024,15 @@ async def test_finalization_cancel_completes_commit_adopt_publish_once(
             background_owner=owner,
         )
     )
+    # A parent registers before its child, as in a live spawn.
     owner.register("child-1", watcher.cancel, watcher, parent_store)
+    owner.register(
+        "grandchild-1",
+        grandchild_watcher.cancel,
+        grandchild_watcher,
+        child_store,
+        parent_instance_id="child-1",
+    )
 
     await asyncio.wait_for(finalization_committed.wait(), 10)
     watcher.cancel()
@@ -1108,13 +1109,6 @@ async def _assert_failed_child_waits_for_owned_descendant(
     grandchild_watcher = asyncio.create_task(await_or_fail(
         release_grandchild.wait(), what="release grandchild watcher",
     ))
-    owner.register(
-        "grandchild-1",
-        grandchild_watcher.cancel,
-        grandchild_watcher,
-        child_store,
-        parent_instance_id="child-1",
-    )
     drain_entered = asyncio.Event()
     completion_published = asyncio.Event()
     original_wait = owner.conversation_channel.wait
@@ -1179,7 +1173,15 @@ async def _assert_failed_child_waits_for_owned_descendant(
     finish_kwargs["run_owner"].run_id = "child-1"
     owner._runs["child-1"] = finish_kwargs["run_owner"]
     watcher = asyncio.create_task(finish_background_child(**finish_kwargs))
+    # A parent registers before its child, as in a live spawn.
     owner.register("child-1", watcher.cancel, watcher, parent_store)
+    owner.register(
+        "grandchild-1",
+        grandchild_watcher.cancel,
+        grandchild_watcher,
+        child_store,
+        parent_instance_id="child-1",
+    )
 
     drain_wait = asyncio.create_task(await_or_fail(
         drain_entered.wait(), what="owned-work drain",

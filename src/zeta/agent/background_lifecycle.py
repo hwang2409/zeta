@@ -204,16 +204,14 @@ def _recoverable_marker(
     return not (lifecycle and lifecycle.get("finished_at")) and owner.recovered_report() is None
 
 
-def _canceled_child_result(marker: dict[str, Any]) -> ToolResult:
+def _canceled_child_result(marker: dict[str, Any], child_instance_id: str) -> ToolResult:
     structured_content: dict[str, object] = {
         "turns_used": marker.get("turns_used", 0),
         "child_session_path": marker["child_session_path"],
+        "child_instance_id": child_instance_id,
     }
     if type(marker.get("agent_type")) is str:
         structured_content["agent_type"] = marker["agent_type"]
-    child_instance_id = marker.get("child_instance_id")
-    if type(child_instance_id) is str:
-        structured_content["child_instance_id"] = child_instance_id
     result = build_agent_receipt(
         "canceled",
         "tool execution canceled",
@@ -359,7 +357,7 @@ def _settle_recovered_child(
         if child_store is not None
         else None
     )
-    result = recovered or _canceled_child_result(marker)
+    result = recovered or _canceled_child_result(marker, child_instance_id)
     if run_owner is not None:
         _settle_recovered_child_from_receipt(run_owner, result)
     receipt = parent.append_message(
