@@ -137,6 +137,9 @@ def _path_open_error(
 ) -> ValueError:
     if error.errno in {errno.ELOOP, errno.EPERM, errno.ENOTDIR}:
         return _escape_error(policy)
+    if error.errno == errno.ENXIO:
+        # O_NONBLOCK open of a FIFO with no peer, or of a socket or absent device.
+        return ValueError(f"not a file: {path}")
     return ValueError(f"could not open path: {path}: {error}")
 
 
@@ -294,7 +297,10 @@ def _open_target_in_cwd(
     ) as (parent_fd, fallback_path):
         parent_identity = _fd_identity(parent_fd, policy)
         try:
-            target_fd = os.open(components[-1], flags, mode, dir_fd=parent_fd)
+            # O_NONBLOCK: a FIFO must fail at fstat below, not block in open(2).
+            target_fd = os.open(
+                components[-1], flags | os.O_NONBLOCK, mode, dir_fd=parent_fd
+            )
         except FileExistsError:
             raise
         except OSError as exc:
@@ -322,6 +328,11 @@ def _open_target_in_cwd(
                 raise ValueError(
                     f"could not resolve path: {fallback_path}: {exc}"
                 ) from exc
+            # A leaf symlink is followed; restricted sessions must stay in cwd.
+            if not policy.allow_outside and not resolved_path.is_relative_to(
+                os.path.realpath(registry.cwd)
+            ):
+                raise _escape_error(policy)
             yield target_fd, resolved_path
         finally:
             try:
@@ -346,7 +357,7 @@ def _open_target_outside(
             raise ValueError(
                 f"could not create parent directory: {absolute.parent}: {exc}"
             ) from exc
-    open_flags = flags & ~os.O_NOFOLLOW
+    open_flags = (flags & ~os.O_NOFOLLOW) | os.O_NONBLOCK
     try:
         target_fd = os.open(absolute, open_flags, mode)
     except FileExistsError:
@@ -358,6 +369,8 @@ def _open_target_outside(
             ) from exc
         raise ValueError(f"could not open path: {absolute}: {exc}") from exc
     except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise ValueError(f"not a file: {absolute}") from exc
         raise ValueError(f"could not open path: {absolute}: {exc}") from exc
 
     try:
