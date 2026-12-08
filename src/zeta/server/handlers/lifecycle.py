@@ -289,8 +289,10 @@ async def _resume(
         commands = host_commands(self, params)
         park = "session_park" in self.features
         session_id, exempt = await _resolve_session_id(self, params, controller)
-        stored = await asyncio.to_thread(controller.runtime.manager.read_metadata, session_id)
-        bindings = await mcp_bindings(self, params, controller, stored.cwd)
+        bindings = None
+        if "mcp_bindings" in params:
+            stored = await asyncio.to_thread(controller.runtime.manager.read_metadata, session_id)
+            bindings = await mcp_bindings(self, params, controller, stored.cwd)
         if self.server.controllers.controller_mode == "multi":
             resident = await _multi_resident(self, params, session_id, controller)
         else:
