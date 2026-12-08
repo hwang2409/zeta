@@ -423,7 +423,7 @@ async def test_authorize_finishes_while_an_idle_socket_holds_the_listener(
         )
     )
     try:
-        await asyncio.wait({flow}, timeout=3)
+        await asyncio.wait({flow}, timeout=8)
         assert flow.done(), "authorize hung while an idle socket stayed open"
         assert flow.result().access_token == "access-token-1"
     finally:

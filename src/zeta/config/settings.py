@@ -53,9 +53,9 @@ from typing import Any, Literal, cast
 
 from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
 from ..core.approval import parse_approval_rule
-from ..mcp.config import same_directory
 from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
+from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
 SETTINGS_FILENAME = "settings.toml"
@@ -273,7 +273,7 @@ def load_settings(
     project_data = (
         {}
         if project_path is None
-        or (global_path is not None and same_directory(project_path.parent, global_path.parent))
+        or (global_path is not None and same_physical_path(project_path.parent, global_path.parent))
         else _parse(project_path, notices)
     )
     return _load_layers(global_data, global_path, project_data, project_path, notices)

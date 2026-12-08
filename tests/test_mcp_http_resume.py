@@ -286,7 +286,8 @@ async def test_http_notification_stream_tolerates_quiet_ping_and_split_id() -> N
     listed = b'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
 
     async def chunks():
-        for chunk in (b"data: ping\n\n", b"id:", b" evt-1\n" + listed):
+        # The stream ends on an `id:` line with no newline: EOF still applies it.
+        for chunk in (b"data: ping\n\n", b"id:", b" evt-1\n" + listed, b"id: evt-2"):
             yield chunk
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -337,4 +338,4 @@ async def test_http_notification_stream_tolerates_quiet_ping_and_split_id() -> N
     assert failures == []
     assert notifications == ["notifications/tools/list_changed"]
     assert gets[0].extensions["timeout"]["read"] is None
-    assert gets[1].headers["last-event-id"] == "evt-1"
+    assert gets[1].headers["last-event-id"] == "evt-2"
