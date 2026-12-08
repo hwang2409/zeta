@@ -25,6 +25,7 @@ from tests.support.server_client import event as _event
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _request
 from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
 from zeta.mcp import MCPMount, MCPServerConfig, StreamableHTTPMCPClient
 from zeta.mcp.call_deadline import MCPCallDeadline
 from zeta.mcp.client import MCPHTTPError
@@ -35,9 +36,11 @@ from zeta.protocol.types import (
     ToolCall,
     ToolUseContent,
 )
+from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.mcp_session import MCPSession
 from zeta.server import ZetaServer
 from zeta.server.protocol import EventDescriptor
+from zeta.skills import SkillCatalog
 
 SECRET = "page-secret-never-persisted"
 _REAL_ASYNC_HTTP_REQUEST = httpx.AsyncHTTPTransport.handle_async_request
@@ -1390,6 +1393,29 @@ async def test_mcp_refresh_expired_deadline_does_not_wait(
 
     assert not mount.waited
     assert "MCP tool refresh was late" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_bindings_for_a_server_the_failed_mount_lacks_clear_and_rebind(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "mcp.json").write_text("{not json", encoding="utf-8")
+    config = MCPServerConfig("page", "streamable-http", url="http://127.0.0.1:9/mcp")
+    notices: list[str] = []
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        loop.set_mcp_scope(home=home, project_dir=tmp_path)
+        loop.set_mcp_notice_sink(notices.append)
+        try:
+            await loop.set_mcp_bindings({"page": {"x-page": SECRET}}, {"page": config})
+            await loop.ensure_mcp_servers()
+            assert loop._mcp_config_error is not None
+            await loop.clear_mcp_bindings()
+            await loop.set_mcp_bindings({"page": {"x-page": SECRET}}, {"page": config})
+            assert notices == ["MCP bindings skipped for unmounted servers: page"]
+            await loop.clear_mcp_bindings()
+        finally:
+            await await_or_fail(loop.close(), what="close loop")
 
 
 @pytest.mark.asyncio

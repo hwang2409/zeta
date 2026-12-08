@@ -3804,3 +3804,38 @@ async def test_close_children_joins_registered_watchers_before_a_stuck_registrat
             asyncio.gather(*pending, return_exceptions=True), what="cleanup"
         )
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_loop_close_still_closes_hooks_and_mcp_when_close_children_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # test-contract: seam shorten the 5 s shutdown bound so the stuck registration times out fast
+    monkeypatch.setattr("zeta.agent.background_owner._CHILD_REGISTRATION_SHUTDOWN_TIMEOUT", 0.05)
+    closed: list[str] = []
+    commit = asyncio.Event()
+
+    async def stuck_registration() -> None:
+        await asyncio.wait_for(commit.wait(), 10)
+
+    async def close_hooks() -> None:
+        closed.append("hooks")
+
+    async def close_mount() -> None:
+        closed.append("mcp")
+
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        loop.hooks = SimpleNamespace(stop=lambda: None, close=close_hooks)
+        loop._mcp_mount = SimpleNamespace(close=close_mount)
+        registration = loop._background_owner.register_child_setup(stuck_registration)  # type: ignore[arg-type]
+        try:
+            with pytest.raises(TimeoutError, match="child registration did not settle"):
+                await await_or_fail(loop.close(), what="close loop")
+            assert closed == ["hooks", "mcp"]
+        finally:
+            commit.set()
+            await await_or_fail(
+                asyncio.gather(registration, return_exceptions=True), what="cleanup"
+            )
+            await await_or_fail(loop.close(), what="close loop after the registration settles")
