@@ -12592,6 +12592,47 @@ async def test_accepted_delivery_publishes_exact_staged_ids_before_acknowledgeme
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [False, True], ids=["before-acceptance", "after-acceptance"])
+async def test_provider_failure_publishes_and_acks_only_after_acceptance(
+    tmp_path: Path, accepted: bool
+) -> None:
+    class FailingBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            del messages, tool_schemas
+            if accepted:
+                yield StreamEvent(StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                StreamEventType.ERROR,
+                error=ErrorInfo("http_error", "unauthorized", status_code=401),
+            )
+
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(FailingBackend(), store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    notification = await loop.step_delivery.produce(_task_exit_input("task-failure"))
+    notification_id = notification.entries[0].id
+
+    events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+
+    types = [event.type for event in events]
+    published = [
+        event.data["notification_id"]
+        for event in events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ]
+    if accepted:
+        assert published == [notification_id]
+        assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
+        assert store.agent_notifications() == []
+    else:
+        assert published == []
+        assert [entry.id for entry in store.agent_notifications()] == [notification_id]
+        assert loop.step_delivery.has_pending_edge
+    await loop.close()
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_mid_turn_delivery_publishes_before_the_next_answer(
     tmp_path: Path,
 ) -> None:
