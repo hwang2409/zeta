@@ -1422,6 +1422,29 @@ def test_bash_command_policy_limits_parsing() -> None:
     assert ApprovalPolicy(default=ALLOW, always_ask={"bash(rm *)"}).decide(restricted) is ASK
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (r"\rm -rf x", DENY),
+        ("command rm -rf x", DENY),
+        ("sudo -u root env FOO=1 rm -rf x", DENY),
+        ("echo \"a;b\" && 'rm' -rf x", ASK),
+        ("x=rm; $x -rf x", ASK),
+        ("bash -c 'rm -rf x'", ASK),
+        ("eval rm -rf x", ASK),
+        ("git status", ALLOW),
+    ],
+)
+def test_bash_deny_rules_fail_toward_stricter_on_hidden_commands(
+    command: str, expected: ApprovalDecision
+) -> None:
+    capability = _capability("bash", {"command": command})
+
+    assert ApprovalPolicy(**(_BARE_BASH | _RM_DENY)).decide(capability) is expected
+    assert ApprovalPolicy(default=ALLOW, **_RM_DENY).decide(capability) is expected
+    # Without deny or ask rules nothing changes.
+    assert ApprovalPolicy(**_BARE_BASH).decide(capability) is ALLOW
+
 def test_bare_rules_still_match_any_valid_subject() -> None:
     policy = _scoped_policy(
         always_allow={"read"}, always_deny={"write"}, always_ask={"edit"}
@@ -1552,6 +1575,17 @@ def test_parent_unresolvable_path_cannot_use_default_allow(tmp_path: Path) -> No
 
     assert policy.decide(_capability("write", {"path": str(loop / "new.txt")})) is ASK
 
+
+@pytest.mark.parametrize("tier", ["always_allow", "always_deny"])
+def test_unresolvable_path_rule_keeps_default_deny(tmp_path: Path, tier: str) -> None:
+    broken = tmp_path / "broken"
+    broken.symlink_to(tmp_path / "nope" / "deeper")
+    target = tmp_path / "f.txt"
+    target.write_text("")
+    capability = _capability("read", {"path": str(target)})
+
+    assert ApprovalPolicy(default=DENY, **{tier: {f"read({broken}/*)"}}).decide(capability) is DENY
+    assert ApprovalPolicy(default=ALLOW, **{tier: {f"read({broken}/*)"}}).decide(capability) is ASK
 
 async def test_parent_relative_paths_use_live_session_cwd(tmp_path: Path) -> None:
     target = tmp_path / "target"
