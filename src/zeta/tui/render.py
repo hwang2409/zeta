@@ -407,9 +407,8 @@ def render_thought(
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    trace = Text(trace_value, style=theme.THOUGHT)
-    rendered = Text.assemble(format_thought(duration), "\n", trace)
-    return rendered
+    trace = linkify(Text(trace_value, style=theme.THOUGHT))
+    return Text.assemble(format_thought(duration), "\n", trace)
 
 
 def render_thought_live(value: str, *, provider: str | None = None) -> Text:
@@ -420,7 +419,7 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    return Text(trace_value, style=theme.THOUGHT)
+    return linkify(Text(trace_value, style=theme.THOUGHT))
 
 
 def _incomplete_control_start(value: str) -> int | None:
