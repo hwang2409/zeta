@@ -1525,13 +1525,13 @@ async def test_resources_list_and_attach_round_trip(
     from tests.test_mcp import _FakeClient
 
     class _ResourceClient(_FakeClient):
-        async def list_resources(self) -> list[MCPResource]:
+        async def list_resources(self, abort_signal=None) -> list[MCPResource]:
             return [
                 MCPResource(uri="mcp://doc/1", name="doc1", mime_type="text/plain"),
                 MCPResource(uri="mcp://doc/2", name="doc2"),
             ]
 
-        async def read_resource(self, uri: str) -> str:
+        async def read_resource(self, uri: str, abort_signal=None) -> str:
             return f"payload for {uri}"
 
     home = tmp_path / "home"

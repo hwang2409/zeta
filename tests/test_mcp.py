@@ -4907,6 +4907,38 @@ async def test_resource_read_times_out_on_unresponsive_stdio_server(
 
 
 @pytest.mark.asyncio
+async def test_slash_resource_attach_times_out_through_the_actor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.mcp import server_actor
+    from zeta.mcp.commands import run_mcp_resource_attach
+
+    monkeypatch.setenv("WIKI_AGENT_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server_actor, "RESOURCE_REQUEST_TIMEOUT_SECONDS", 0.3)
+    config = MCPServerConfig(
+        "slow", "stdio", sys.executable, ("-u", "-c", _unresponsive_resource_script())
+    )
+    registry = ToolRegistry(
+        tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty()
+    )
+    mount = await mount_mcp_servers(
+        registry, MCPConfig(tmp_path / "mcp.json", {"slow": config})
+    )
+    attach = asyncio.create_task(run_mcp_resource_attach(mount, "slow", "mem://one"))
+    try:
+        await asyncio.wait({attach}, timeout=5)
+        assert attach.done(), "/mcp resources read hung on an unresponsive server"
+        result = attach.result()
+        assert isinstance(result, str) and "timed out" in result, result
+        assert mount._actors["slow"].status.state == "degraded"
+    finally:
+        attach.cancel()
+        await asyncio.wait_for(asyncio.gather(attach, return_exceptions=True), 10)
+        await mount.close()
+        await registry.close()
+
+
+@pytest.mark.asyncio
 async def test_child_activation_appears_in_child_provider_schemas_not_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
