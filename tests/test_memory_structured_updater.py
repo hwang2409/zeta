@@ -1807,6 +1807,101 @@ async def test_contradiction_resolution_and_expiry_fixtures(tmp_path: Path) -> N
     )
 
 
+async def _add_expired(registry: ProjectRegistry, project_id: str, count: int) -> None:
+    for offset in range(0, count, 100):
+        snapshot = await asyncio.to_thread(registry._entry_memory_state, project_id)
+        await asyncio.to_thread(
+            registry._compare_and_swap_entries,
+            project_id,
+            expected_digest=snapshot.digest,
+            operations=tuple(
+                AddOperation(
+                    "state",
+                    f"Expired fact {index:03d}.",
+                    (
+                        MemorySource(
+                            SESSION, 1, 1, ("user",), "2026-10-08T10:00:00.000000Z", 2
+                        ),
+                    ),
+                    expires_at="2026-10-08T11:00:00.000000Z",
+                )
+                for index in range(offset, min(offset + 100, count))
+            ),
+            reconciliation_key=_key(f"expired-{offset}"),
+            now="2026-10-08T10:00:00.000000Z",
+        )
+
+
+@pytest.mark.asyncio
+async def test_more_expired_entries_than_one_group_expire_over_passes(
+    tmp_path: Path,
+) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    await _add_expired(registry, project_id, 130)
+
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(2, "Fresh fact.")),
+        [_proposal(_add("brief", "Fresh fact.", 2))],
+        key="expiry-cap-1",
+    )
+
+    statuses = Counter(
+        (entry.kind, entry.status)
+        for entry in await asyncio.to_thread(_entries, registry, project_id)
+    )
+    assert statuses == {
+        ("state", "expired"): 127,
+        ("state", "active"): 3,
+        ("brief", "active"): 1,
+    }
+    assert len(result.changed_entry_ids) == 128
+    await _run(
+        registry,
+        project_id,
+        _transcript(_row(3, "No new durable memory.")),
+        [_proposal()],
+        key="expiry-cap-2",
+    )
+    entries = await asyncio.to_thread(_entries, registry, project_id)
+    assert Counter((entry.kind, entry.status) for entry in entries) == {
+        ("state", "expired"): 130,
+        ("brief", "active"): 1,
+    }
+    assert len({entry.text for entry in entries}) == 131
+
+
+@pytest.mark.asyncio
+async def test_model_update_of_expiring_entry_commits(tmp_path: Path) -> None:
+    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
+    await _add_expired(registry, project_id, 1)
+    (target,) = await asyncio.to_thread(_entries, registry, project_id)
+
+    result, _ = await _run(
+        registry,
+        project_id,
+        _transcript(_row(2, "The fact still holds.")),
+        [
+            _proposal(
+                {
+                    "op": "update",
+                    "target": target.id,
+                    "text": "Refreshed fact.",
+                    "expires_in_days": 7,
+                    "sources": [{"seq_start": 2, "seq_end": 2}],
+                    "reason": "user confirmed",
+                }
+            )
+        ],
+        key="expiry-overlap",
+    )
+
+    assert result.rejected_groups == ()
+    (entry,) = await asyncio.to_thread(_entries, registry, project_id)
+    assert (entry.id, entry.status, entry.text) == (target.id, "active", "Refreshed fact.")
+
+
 @pytest.mark.asyncio
 async def test_direct_user_validated_procedure_is_stored_as_data(
     tmp_path: Path,

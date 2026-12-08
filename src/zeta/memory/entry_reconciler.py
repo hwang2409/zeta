@@ -28,6 +28,7 @@ from .entry_request import (
 )
 from .entry_store import (
     MAX_ENTRY_TEXT_BYTES,
+    MAX_OPERATIONS,
     UNSET,
     AddOperation,
     ExpireOperation,
@@ -642,8 +643,9 @@ def _select_groups(
     key: str,
     now: str,
     visible_entry_ids: frozenset[str],
-) -> tuple[tuple[MemoryOperation, ...], tuple[str, ...]]:
+) -> tuple[tuple[MemoryOperation, ...], frozenset[str], tuple[str, ...]]:
     accepted: list[MemoryOperation] = []
+    targets: set[str] = set()
     rejected: list[str] = []
     working_state = state
     for group_index, group in enumerate(_dependency_groups(items)):
@@ -668,7 +670,8 @@ def _select_groups(
             rejected.append(f"group[{group_index}]: {error}"[:512])
         else:
             accepted.extend(item.operation for item in group)
-    return tuple(accepted), tuple(rejected)
+            targets.update(target for item in group for target in item.targets)
+    return tuple(accepted), frozenset(targets), tuple(rejected)
 
 
 def _expired_operations(state: MemoryState, now: str) -> tuple[ExpireOperation, ...]:
@@ -799,10 +802,17 @@ async def reconcile_entry_range(
                 raise
             except Exception as exc:
                 raise EntryReconciliationFailure(str(exc), usage) from exc
-        operations, rejected = _select_groups(
+        operations, targets, rejected = _select_groups(
             parsed, snapshot.state, key, now, request.visible_entry_ids
         )
-        operations = (*_expired_operations(snapshot.state, now), *operations)
+        # A model operation on an expiring entry wins; expiries beyond one
+        # group wait for the next pass.
+        expired = tuple(
+            operation
+            for operation in _expired_operations(snapshot.state, now)
+            if operation.entry_id not in targets
+        )
+        operations = (*expired[: MAX_OPERATIONS - len(operations)], *operations)
         if not operations:
             return EntryReconciliationResult(
                 (), rejected, usage, selected_start, selected_end, key
