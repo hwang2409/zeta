@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -370,7 +370,7 @@ class AnthropicApiKeyCredential:
     OAuth refresh-on-401 dance from ZETA-11.
     """
 
-    api_key: str
+    api_key: str = field(repr=False)
 
     async def access_token(self, client: httpx.AsyncClient) -> str:
         del client
