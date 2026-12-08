@@ -1614,7 +1614,9 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         await _wait_for_controller_release(server)
         mount = loop._mcp_mount
         assert mount is not None
-        assert mount.client_for("page") is None, "credential-bearing MCP client remained mounted"
+        assert all(client.config.name != "page" for client in mount.clients), (
+            "credential-bearing MCP client remained mounted"
+        )
         try:
             await asyncio.wait_for(mcp.notification_closed.wait(), 10)
             stream_closed = True
