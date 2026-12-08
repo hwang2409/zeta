@@ -7,7 +7,11 @@ from collections.abc import Callable, Iterator, Sequence
 
 from ..protocol.types import Message, ToolCall, ToolUseContent
 from .range_receipts import range_receipt_candidate
-from .receipt_constructors import _generic_result_receipt, _tool_call_receipt
+from .receipt_constructors import (
+    RECEIPT_KIND_METADATA,
+    _generic_result_receipt,
+    _tool_call_receipt,
+)
 
 Record = tuple[int, Message]
 
@@ -116,10 +120,13 @@ def _convert_exchange(
 def _exchange_receipt(
     message: Message, seq: int, calls: dict[str, ToolCall]
 ) -> Message:
+    if message.tool_result is None:
+        # A reasoning-evicted call still has raw arguments and no receipt kind.
+        if message.metadata.get(RECEIPT_KIND_METADATA):
+            return message
+        return _tool_call_receipt(message, seq)
     if message.metadata.get("context_evicted"):
         return message
-    if message.tool_result is None:
-        return _tool_call_receipt(message, seq)
     call = calls.get(message.tool_result.tool_call_id)
     if call is None:
         return message

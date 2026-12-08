@@ -1653,6 +1653,59 @@ def test_persisted_reasoning_tool_call_is_canonicalized_then_coarsely_folded() -
     assert result.messages[0].metadata.get("eviction_range") is True
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        TextContent("Detailed explanation " * 40),
+        TextContent("Let me read it."),
+        ThinkingContent("reasoning " * 40, "sig"),
+    ],
+    ids=["text", "short-text", "thinking"],
+)
+def test_consumed_calls_with_text_or_thinking_fold_across_evictions(
+    prefix: TextContent | ThinkingContent,
+) -> None:
+    # MEM-001: Claude puts text or thinking and tool_use in one assistant message.
+    records: list[tuple[int, Message]] = [
+        (1, Message(MessageRole.USER, [TextContent("start")]))
+    ]
+    for exchange in range(20):
+        seq = exchange * 2 + 2
+        call = ToolCall(f"c{exchange}", "read", {"path": f"f{exchange}.py"})
+        records.append(
+            (seq, Message(MessageRole.ASSISTANT, [prefix, ToolUseContent(call)]))
+        )
+        records.append(
+            (
+                seq + 1,
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    tool_result=ToolResult(call.id, "line\n" * 200),
+                ),
+            )
+        )
+    records.append((42, Message(MessageRole.ASSISTANT, [TextContent("done")])))
+    source = dict(records)
+
+    results = []
+    current = records
+    for _ in range(3):
+        result = evict_messages(
+            current, fixed_tokens=0, target_tokens=100, source_messages=source
+        )
+        results.append(result)
+        current = list(zip(result.source_seqs, result.messages, strict=True))
+
+    assert [result.reached_target for result in results] == [True, True, True]
+    assert all(len(result.messages) <= 2 for result in results)
+    assert results[2].tokens_after == results[0].tokens_after
+    assert all(
+        message.tool_result is None
+        and not any(isinstance(block, ToolUseContent) for block in message.content)
+        for message in results[2].messages
+    )
+
+
 @pytest.mark.asyncio
 async def test_short_assistant_replies_stay_bounded_across_evictions(
     tmp_path: Path,

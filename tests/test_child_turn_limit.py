@@ -971,6 +971,8 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
             release_grandchild_watcher.wait(), what="grandchild watcher release"
         )
     )
+    # A parent registers before its child, as in a live spawn.
+    owner.register("child-1", watcher.cancel, watcher, parent_store)
     owner.register(
         "child-1:1",
         grandchild_watcher.cancel,
@@ -978,7 +980,6 @@ async def test_turn_limit_finalization_defers_cancel_at_each_await(
         child_store,
         parent_instance_id="child-1",
     )
-    owner.register("child-1", watcher.cancel, watcher, parent_store)
     try:
         await asyncio.wait_for(phase_started.wait(), timeout=10)
         watcher.cancel()

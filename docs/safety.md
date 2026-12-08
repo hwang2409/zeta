@@ -42,8 +42,9 @@ or an action-specific subject: `task`, `task(output)`, and
 as `bash(git status*)` is unchanged. The default interactive behavior asks before
 tools that need approval. `--yolo` sets the default approval decision to allow;
 explicit approval rules still apply. `--no-yolo` sets the default to ask; it does
-not force every call to prompt. In headless mode, calls that need approval are
-denied unless `--yolo` is set.
+not force every call to prompt. In headless mode, every call that would prompt
+in the terminal UI is denied, including calls that match an ask rule under
+`--yolo`.
 
 In the terminal UI, `/permissions` shows the active default, deny/ask/allow
 rules, and grants from `/always`. Rules take precedence in that order:
