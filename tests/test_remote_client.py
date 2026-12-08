@@ -237,6 +237,22 @@ async def test_configured_remote_keeps_ssh_user_and_port(tmp_path: Path) -> None
     assert seen == [("henry@laptop", 2222)], f"ssh target lost the URL's user or port: {seen}"
 
 
+@pytest.mark.asyncio
+async def test_two_aliases_of_one_machine_list_each_session_once(tmp_path: Path) -> None:
+    base = _scripted_transport([])
+
+    class SameMachine(base):
+        def start(self, command: str) -> None:
+            # the bridge's list output: the host line names the machine, rows follow.
+            self.callback(TransportItem("stdout", b'{"kind":"host","bridge_version":1,"machine_id":"m1"}\n'))
+            super().start(command)
+
+    rows, errors = await RemoteSessionClient(tmp_path, transport_factory=SameMachine).discover(("alias-a", "alias-b"))
+    assert errors == ()
+    assert [row.session_id for row in rows] == ["abc123", "def456"], rows
+    assert {row.machine_id for row in rows} == {"m1"}
+
+
 def test_attach_history_replays_prompt_text_and_named_tool_card(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     try:
