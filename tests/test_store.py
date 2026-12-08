@@ -12,6 +12,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -2878,6 +2879,72 @@ async def test_async_write_failure_discards_writer_before_next_write(
 
     assert open_count == 2
     assert [entry.data["text"] for entry in resident_entries(store)] == ["failed", "succeeds"]
+
+
+_REAL_FSYNC = os.fsync
+
+
+def _fsync_then_fail(fd: int) -> None:
+    _REAL_FSYNC(fd)
+    raise OSError("injected fault")
+
+
+def _tear_then_fail(fd: int) -> None:
+    os.ftruncate(fd, os.fstat(fd).st_size - 10)
+    raise OSError("injected fault")
+
+
+def _fail_after_write(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected fault")
+
+
+@pytest.mark.parametrize(
+    ("fault", "landed"),
+    [
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_fsync_then_fail),
+            True,
+            id="fsync-fails-after-full-write",
+        ),
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_tear_then_fail),
+            False,
+            id="torn-partial-write",
+        ),
+        pytest.param(
+            # test-contract: seam any error between the write and the resident install
+            lambda: patch.object(
+                ConversationStore, "_apply_history_index_entries", _fail_after_write
+            ),
+            True,
+            id="error-after-the-write-returned",
+        ),
+    ],
+)
+def test_failed_append_never_reuses_a_seq_on_disk(
+    tmp_path: Path, fault: Callable[[], AbstractContextManager[object]], landed: bool
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        store.append_message(message(MessageRole.USER, "one"))
+        with fault(), pytest.raises(OSError, match="injected fault"):
+            store.append_message(message(MessageRole.USER, "two"))
+        store.append_message(message(MessageRole.USER, "three"))
+    finally:
+        store.close()
+
+    # test-contract: durability the duplicate seq is the on-disk corruption reopen rejects
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()[1:]]
+    assert [row["seq"] for row in rows] == list(range(1, len(rows) + 1)), (
+        "an append after a failed write reused a seq on disk"
+    )
+    expected = ["one", "two", "three"] if landed else ["one", "three"]
+    reopened = ConversationStore(tmp_path, session_id=store.session_id)
+    try:
+        assert [item.content[0].text for item in branch_messages(reopened)] == expected
+    finally:
+        reopened.close()
 
 
 @pytest.mark.asyncio
