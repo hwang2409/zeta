@@ -286,6 +286,7 @@ class ConversationChannel:
         self._root_store = root_store
         self._wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._delivery_targets: dict[str | None, _DeliveryTarget] = {}
+        self._released_deliveries: dict[ConversationStore, set[asyncio.Future[Any]]] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
         self._root_wake: Callable[[], None] | None = None
 
@@ -298,11 +299,17 @@ class ConversationChannel:
     def release(self, instance_id: str) -> None:
         """Drop a child's wake and delivery target together.
 
-        Every child flow is on the tree's loop, so no cross-loop produce can be
-        pending on it; a ``close_questions`` reservation is resolved by its owner.
+        A sibling's ``close_questions`` can still be producing into the released
+        target; ``released_deliveries`` hands that work to the store's close.
         """
         self._wakes.pop(instance_id, None)
-        self._delivery_targets.pop(instance_id, None)
+        target = self._delivery_targets.pop(instance_id, None)
+        if target is not None and target.accepted:
+            self._released_deliveries[target.flow.store] = target.accepted
+
+    def released_deliveries(self, store: ConversationStore) -> tuple[asyncio.Future[Any], ...]:
+        """Take the deliveries still producing into ``store``'s released target."""
+        return tuple(self._released_deliveries.pop(store, ()))
 
     def register_delivery_flow(
         self,

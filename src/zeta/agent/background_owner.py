@@ -42,6 +42,15 @@ class _CancellationConfirmation:
     instance_id: str
     task: asyncio.Task[bool] | asyncio.Task[None]
 
+
+async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
+    """Close a released store after every delivery still producing into it."""
+    if deliveries:
+        # wait, not gather: canceling the close must not cancel the producer.
+        await asyncio.wait(deliveries)
+    await store._to_thread_store(store.close)
+
+
 class BackgroundAgentOwner:
     """Own cancellation and watcher state for one complete agent tree."""
 
@@ -342,7 +351,7 @@ class BackgroundAgentOwner:
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
             close_task = asyncio.create_task(
-                store._to_thread_store(store.close),
+                _close_store(store, self.conversation_channel.released_deliveries(store)),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)

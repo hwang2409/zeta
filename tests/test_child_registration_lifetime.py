@@ -176,6 +176,57 @@ async def test_background_finalize_failure_still_releases_everything(tmp_path, m
             await await_or_fail(loop.close(), what="close root")
 
 
+@pytest.mark.asyncio
+async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_path, monkeypatch, registry):
+    """X's close_questions produces into every live target; B ends in that window."""
+    from zeta.agent.conversation_channel import ConversationChannel
+
+    gates = [asyncio.Event(), asyncio.Event()]
+    backends = [
+        _codex(GatedBackend([ScriptedTurn([TextContent(f"{name} done")])], gate, asyncio.Event()))
+        for name, gate in zip("XB", gates, strict=True)
+    ]
+    monkeypatch.setattr(runner, "resolve_child_backend", lambda *_a, **_kw: (backends.pop(0), None))
+    held, hold = asyncio.Event(), asyncio.Event()
+    produce = ConversationChannel._produce_to_target
+    ids = {}
+
+    async def hold_first_close(self, target, item, /):
+        if item.kind == "child_question_close" and item.data["child_instance_id"] == ids["X"] and not held.is_set():
+            held.set()
+            await await_or_fail(hold.wait(), what="test releases X's close_questions")
+        return await produce(self, target, item)
+
+    # test-contract: seam hold X's first close_questions produce (into the root target).
+    monkeypatch.setattr(ConversationChannel, "_produce_to_target", hold_first_close)
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        loop = _root(store)
+        owner = loop._background_owner
+        try:
+            for name in "XB":
+                ids[name] = await await_or_fail(
+                    runner.spawn_child(loop, agent_type="general", task=name, cwd=None), what=f"spawn {name}",
+                )
+            b_watcher = owner._watchers[ids["B"]]
+            gates[0].set()
+            await await_or_fail(held.wait(), what="X closes its questions")
+            gates[1].set()
+            # Before the fix B's cleanup waits for X here; either order must keep both notices.
+            await asyncio.wait({b_watcher}, timeout=3)
+            hold.set()
+            await await_or_fail(owner.wait(), what="both children complete")
+            notices = store.agent_completion_notifications_by_child()
+            assert {name: notices[run_id].data["status"] for name, run_id in ids.items() if run_id in notices} == {
+                "X": "completed", "B": "completed",
+            }, "a sibling's store close dropped X's completion notice"
+            await assert_released(owner, registry)
+        finally:
+            hold.set()
+            for gate in gates:
+                gate.set()
+            await await_or_fail(loop.close(), what="close root")
+
+
 def _account_session(tmp_path):
     """A root session with a real pinned codex account, so each child gets a failover owner."""
     from tests.support.credentials import named_account_credentials
@@ -248,8 +299,9 @@ async def test_adopted_grandchild_follows_its_live_parent(tmp_path, monkeypatch,
                 # test-contract: seam drive the provider-recovery owner the completion run calls.
                 suspending = asyncio.create_task(run.provider_suspend("server_error", 0.0))
                 try:
-                    while run._provider_phase != "provider_suspended":
-                        await await_or_fail(asyncio.sleep(0), what="C suspends")
+                    async with asyncio.timeout(10):  # C suspends
+                        while run._provider_phase != "provider_suspended":
+                            await asyncio.sleep(0)
                     await await_or_fail(
                         run.provider_probe_result(run._provider_episode, "probe_success", run._retry_schedule),
                         what="C recovers",
@@ -385,18 +437,20 @@ async def test_resume_interrupted_at_each_await_leaks_nothing(tmp_path, monkeypa
             return await original(*args, **kwargs)
         return wrapped
 
+    # The retry row undoes only these seams, not the registry fixture's.
+    seams = pytest.MonkeyPatch()
     # test-contract: seam interrupt resume at one real await of its owner.
     if point == "reconcile_after_restart":
-        monkeypatch.setattr(resume_child, point, before(resume_child.reconcile_after_restart))
+        seams.setattr(resume_child, point, before(resume_child.reconcile_after_restart))
     else:
-        monkeypatch.setattr(ChildRunTransitionOwner, point, before(getattr(ChildRunTransitionOwner, point)))
+        seams.setattr(ChildRunTransitionOwner, point, before(getattr(ChildRunTransitionOwner, point)))
     if point == "hold_at_limit":
         def exhausted_control(limit, path):
             control = ChildTurnControl(1, path)
             control.restore_used = lambda used: ChildTurnControl.restore_used(control, 1)
             return control
 
-        monkeypatch.setattr(resume_child, "turn_control_for", exhausted_control)
+        seams.setattr(resume_child, "turn_control_for", exhausted_control)
 
     with ConversationStore(tmp_path / "sessions", session_id=session_id, cwd=tmp_path) as store:
         loop = _root(store)
@@ -411,7 +465,7 @@ async def test_resume_interrupted_at_each_await_leaks_nothing(tmp_path, monkeypa
                 await await_or_fail(resuming, what="interrupted resume ends")
             if action == "retry":
                 # The same run id registers again in this process.
-                monkeypatch.undo()
+                seams.undo()
                 _resumed_backend(monkeypatch)
                 await await_or_fail(resume_child.resume_agent_children(loop), what="resume again")
                 assert owner.owns_running(run_id), "the second resume of a released id is refused"
@@ -423,5 +477,6 @@ async def test_resume_interrupted_at_each_await_leaks_nothing(tmp_path, monkeypa
                 await assert_released(owner, registry)
             assert not backend.calls or point in INSTALLED
         finally:
+            seams.undo()
             if not closed:
                 await await_or_fail(loop.close(), what="close root")
