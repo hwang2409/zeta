@@ -951,6 +951,9 @@ async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
         if reads == 1:
             raise StaleHistorySnapshot("fixture moved")
         page = await original_page(*args, **kwargs)
+        if reads > 2:
+            # A child refresh read (1 s timer, reached on a slow runner) is not the held recovery read.
+            return page
         started.set()
         try:
             await await_or_fail(release.wait(), what="release stale recovery")
