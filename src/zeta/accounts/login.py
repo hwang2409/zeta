@@ -35,9 +35,7 @@ def login_failure_message(exc: Exception) -> str:
     if isinstance(exc, GoogleIntegrationUnavailable):
         return str(exc)
     prefix = "login failed: "
-    if isinstance(exc, LoginPortInUseError | LoginPublicationError):
-        return prefix + str(exc)
-    if isinstance(exc, StorageFormatError):
+    if isinstance(exc, LoginPortInUseError | LoginPublicationError | StorageFormatError):
         return prefix + str(exc)
     if isinstance(exc, AccountError):
         cause = str(exc)
