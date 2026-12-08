@@ -366,7 +366,10 @@ async def test_child_setup_failure_after_marker_records_failed_and_finishes_mark
                 task = asyncio.create_task(
                     runner.spawn_child(loop, agent_type="general", task="test child", cwd=None)
                 )
-                await await_or_fail(marker_write.wait(), what="failed spawn finishes its marker")
+                marker = asyncio.create_task(asyncio.wait_for(marker_write.wait(), 10))
+                await asyncio.wait({marker, task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                marker.cancel()
+                assert marker_write.is_set(), "failed spawn did not finish its marker"
                 setup, = owner._setup_tasks
                 setup.cancel()
                 release.set()
