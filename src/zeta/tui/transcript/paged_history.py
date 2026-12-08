@@ -322,10 +322,12 @@ class PagedTranscriptHistory:
     def mark_unread(self) -> None:
         """A stored row the resident pages miss: the newer edge reads it.
 
-        With no stored page resident, the next page read starts at the tail.
+        With no stored page resident and no read in flight, the next page read
+        starts at the tail. A read in flight may have read before the row was
+        stored, so the row counts as unread once its page lands.
         """
 
-        if any(not descriptor.key.startswith("live:") for descriptor in self._segments):
+        if self._loads or any(not descriptor.key.startswith("live:") for descriptor in self._segments):
             self._unread_tail += 1
 
     def drop_live(self, units: list[tuple[str, int]]) -> None:
