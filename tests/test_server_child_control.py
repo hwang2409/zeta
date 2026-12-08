@@ -649,7 +649,7 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
                 assert not request.capability_resolved
                 output = StringIO()
                 Console(file=output, width=160).print(_approval_card(
-                    OwnedApproval(None, request), True, request.label,
+                    OwnedApproval(None, request), True, request.label, str(tmp_path),
                 ))
                 assert f"{run_id} (agy)" in output.getvalue()
                 assert approval.get("harness") == "agy"
