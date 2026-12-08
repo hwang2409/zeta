@@ -950,6 +950,11 @@ class RetentionPlanner:
                 sweep.root_scan.close()
             self._sweep = None
         prepared = copy.deepcopy(self._state_payload())
+        carried = self._commit_baseline["preview"] if self._commit_baseline is not None else None
+        if prepared["preview"] is None and type(carried) is dict and carried.get("days") == days:
+            # a planner that started mid-removal has no preview of its own; keep the stored
+            # same-days preview so the arm still binds its days (it never picks deletions here)
+            prepared["preview"] = copy.deepcopy(carried)
         self._prepared_commit = (copy.deepcopy(self._commit_baseline), prepared)
         with _coordinator_authority(self.home) as token:
             if commit_state:
