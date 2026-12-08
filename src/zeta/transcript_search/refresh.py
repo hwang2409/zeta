@@ -2,7 +2,7 @@
 
 Retry is durable: the project index marks each source dirty before a refresh
 and clears the mark only after commit. This module only batches requests and
-remembers the last failure for status.
+remembers each session's last failure for status.
 """
 
 from __future__ import annotations
@@ -35,8 +35,7 @@ class _RefreshState:
     pending: dict[str, TranscriptSource] = field(default_factory=dict)
     waiters: list[asyncio.Future[None]] = field(default_factory=list)
     task: asyncio.Task[None] | None = None
-    failure: str | None = None
-    failed_sessions: set[str] = field(default_factory=set)
+    failures: dict[str, str] = field(default_factory=dict)
     registry: ProjectRegistry | None = None
 
 
@@ -54,9 +53,7 @@ def transcript_index_refresh_failure(
     except RuntimeError:
         return None
     state = states.get((registry.writer_root, project_id))
-    if state is None or session_id not in state.failed_sessions:
-        return None
-    return state.failure
+    return None if state is None else state.failures.get(session_id)
 
 
 async def refresh_transcript_index(
@@ -100,13 +97,11 @@ async def _refresh_pending(
         ValueError,
     ) as exc:
         logger.warning("could not refresh transcript index: %s", exc)
-        state.failed_sessions.update(source.session_id for source in pending)
-        state.failure = (
-            f"{exc}; pending changes will retry on the next transcript refresh or search"
-        )
+        message = f"{exc}; pending changes will retry on the next transcript refresh or search"
+        state.failures.update((source.session_id, message) for source in pending)
         return TranscriptIndexError(f"could not refresh transcript index: {exc}")
-    state.failed_sessions.clear()
-    state.failure = None
+    for source in pending:
+        state.failures.pop(source.session_id, None)
     return None
 
 
@@ -117,14 +112,14 @@ async def _drain_refreshes(
 ) -> None:
     failure: TranscriptIndexError | None = None
     try:
+        # A failed batch does not stop the drain: sources queued behind it still get marked dirty.
         while state.pending:
-            failure = await _refresh_pending(key, state)
-            if failure is not None:
-                break
+            batch_failure = await _refresh_pending(key, state)
+            failure = failure or batch_failure
     finally:
         waiters, state.waiters = state.waiters, []
         state.task = None
-        if not state.pending and state.failure is None:
+        if not state.pending and not state.failures:
             states.pop(key, None)
         for waiter in waiters:
             if waiter.done():
