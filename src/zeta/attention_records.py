@@ -334,6 +334,21 @@ class AttentionStore:
             if record.status != "resolved" and record.fork_session_id == fork_session_id:
                 self._write_at(attention_fd, replace(record, fork_session_id=None))
 
+    def bind_fork(self, expected: AttentionRecord, fork_session_id: str) -> None:
+        """bind `fork_session_id` to the record only if it still equals `expected` and is open."""
+        with self._resolution_lock() as attention_fd:
+            current = self._read_at(attention_fd, expected.id)
+            if current != expected or current.status == "resolved":
+                raise ValueError("source changed during fork allocation")
+            self._write_at(attention_fd, replace(current, fork_session_id=fork_session_id))
+
+    def drop_fork_link(self, attention_id: str, fork_session_ids: set[str]) -> None:
+        """clear the record's fork binding, resolved or not, if it names one of `fork_session_ids`."""
+        with self._resolution_lock() as attention_fd:
+            record = self._read_at(attention_fd, attention_id)
+            if record.fork_session_id in fork_session_ids:
+                self._write_at(attention_fd, replace(record, fork_session_id=None))
+
     @contextmanager
     def _resolution_lock(self) -> Iterator[int]:
         with (
@@ -537,7 +552,7 @@ def _remove_store_fork_links(store, remove_ids, charge) -> None:
         if isinstance(record, Broken):
             raise TypeError(f"broken attention record: {record.reason}")
         if record.fork_session_id in remove_ids:
-            store.replace(replace(record, fork_session_id=None))
+            store.drop_fork_link(record.id, remove_ids)
 
 
 def _check_id(attention_id: str) -> None:

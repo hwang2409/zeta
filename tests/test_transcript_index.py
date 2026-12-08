@@ -2263,6 +2263,91 @@ async def test_refreshes_coalesce_per_project(
     assert batches == [(source.session_id,)]
 
 
+def _project_sources(tmp_path: Path, *names: str) -> list[TranscriptSource]:
+    sources = []
+    for name in names:
+        source = _source(
+            tmp_path / "sessions",
+            name,
+            [_row(1, "user", f"{name} question"), _row(2, "assistant", "answer", state="completed")],
+        )
+        (source.session_dir / "meta.json").write_text(
+            json.dumps({"project_id": PROJECT_A}), encoding="utf-8"
+        )
+        sources.append(source)
+    return sources
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_stays_reported_after_another_session_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    first, second = _project_sources(tmp_path, "one", "two")
+    original = refresh_module._refresh_sources
+
+    def fail_first(root: Path, project_id: str, sources) -> None:
+        if [item.session_id for item in sources] == [first.session_id]:
+            raise sqlite3.OperationalError("disk full")
+        original(root, project_id, sources)
+
+    # test-contract: seam inject the refresh worker boundary
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_first)
+    with pytest.raises(index_module.TranscriptIndexError, match="disk full"):
+        await refresh_transcript_index(registry, PROJECT_A, first.session_id, first.session_dir)
+    await refresh_transcript_index(registry, PROJECT_A, second.session_id, second.session_dir)
+
+    failure = transcript_index_refresh_failure(registry, PROJECT_A, first.session_id)
+    assert failure is not None and failure.startswith("disk full"), (
+        "a later refresh of another session hid the first session's failure"
+    )
+    assert transcript_index_refresh_failure(registry, PROJECT_A, second.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_queued_behind_a_failed_batch_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    first, second = _project_sources(tmp_path, "one", "two")
+    original = refresh_module._refresh_sources
+    started = threading.Event()
+    release = threading.Event()
+    batches: list[tuple[str, ...]] = []
+
+    def fail_first_after_release(root: Path, project_id: str, sources) -> None:
+        batch = tuple(item.session_id for item in sources)
+        batches.append(batch)
+        if batch == (first.session_id,):
+            started.set()
+            if not release.wait(10):
+                raise AssertionError("first refresh batch was not released")
+            raise sqlite3.OperationalError("disk full")
+        original(root, project_id, sources)
+
+    # test-contract: seam hold the first batch in its worker until the second is queued
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail_first_after_release)
+    first_refresh = asyncio.ensure_future(
+        refresh_transcript_index(registry, PROJECT_A, first.session_id, first.session_dir)
+    )
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), 11)
+    second_refresh = asyncio.ensure_future(
+        refresh_transcript_index(registry, PROJECT_A, second.session_id, second.session_dir)
+    )
+    await asyncio.sleep(0)  # let the second request join the pending queue
+    release.set()
+    await asyncio.wait_for(
+        asyncio.gather(first_refresh, second_refresh, return_exceptions=True), 10
+    )
+
+    assert batches == [(first.session_id,), (second.session_id,)], (
+        "a source queued behind a failed batch was never refreshed"
+    )
+    index = TranscriptIndex(tmp_path / "projects" / PROJECT_A, PROJECT_A)
+    assert index.search("two question")
+    assert transcript_index_refresh_failure(registry, PROJECT_A, second.session_id) is None
+
+
 @pytest.mark.asyncio
 async def test_refresh_sqlite_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

@@ -686,9 +686,6 @@ class ConversationChannel:
         from .pending_delivery import NotificationInput
 
         rerouted = await dead_parent.drain_step_delivery_terminal()
-        # Resident flag for _live_parent; the writer flag set in the command is
-        # the authority at commit time.
-        dead_parent.pending_prompt_queue._drained = True
         moved = 0
         dead_parent_id = self._target_for_store(dead_parent)
         settled_ids: list[str] = []
@@ -877,7 +874,7 @@ class ConversationChannel:
         store, parent_id = self._owner.parent_edge(child_instance_id, self._root_store)
         visited = {child_instance_id}
         while parent_id is not None and (
-            parent_id not in self._wakes or store.pending_prompt_queue._drained
+            parent_id not in self._wakes or store.pending_prompt_queue.seal.drained
         ):
             if parent_id in visited:
                 return self._root_store, None

@@ -10,8 +10,9 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -47,8 +48,13 @@ from zeta.core.store._history_index import (
     HistoryIndexUnavailableError,
     StaleHistorySnapshot,
 )
+from zeta.core.store._pending_prompts import PendingPromptsClosedError
 from zeta.core.store._rows import ResidentRows
-from zeta.core.store._step_delivery import PromptInput
+from zeta.core.store._step_delivery import (
+    NotificationInput,
+    PromptInput,
+    TerminalTargetSealedError,
+)
 from zeta.core.store._validation import (
     NOTIFICATION_KINDS,
     NOTIFICATION_VALIDATORS,
@@ -1916,6 +1922,47 @@ async def test_async_appends_encode_only_new_rows(
     assert encoded_rows == 25
 
 
+def _late_completion(index: int) -> NotificationInput:
+    data = {**notification_payloads()["agent_completion"], "child_instance_id": f"root:{index}"}
+    return NotificationInput("agent_completion", data)
+
+
+async def _replace_durable_writer(store: ConversationStore) -> None:
+    writer = store._durable_writer
+    assert writer is not None
+    # Any failed write closes and drops the durable writer; the next commit opens a new one.
+    with pytest.raises(ValueError):
+        await store.commit_delivery_input(NotificationInput("agent_completion", {}))
+    assert store._durable_writer is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_seal_survives_durable_writer_replacement(tmp_path: Path) -> None:
+    drained = ConversationStore(tmp_path, session_id="drained")
+    ended = ConversationStore(tmp_path, session_id="ended")
+    drained.bind_owner_thread()
+    ended.bind_owner_thread()
+    try:
+        await drained.drain_step_delivery_terminal()
+        await _replace_durable_writer(drained)
+        for index in range(3):
+            with pytest.raises(TerminalTargetSealedError):
+                await drained.commit_delivery_input(_late_completion(index))
+        assert "notification" not in {entry.type for entry in resident_entries(drained)}
+
+        await ended.commit_delivery_input(_late_completion(9))
+        ended.pending_prompt_queue.end_run()
+        await _replace_durable_writer(ended)
+        with pytest.raises(PendingPromptsClosedError):
+            await ended.commit_delivery_input(
+                PromptInput("late", MessageOrigin.USER, None)
+            )
+        assert "pending_prompt" not in {entry.type for entry in resident_entries(ended)}
+    finally:
+        drained.close()
+        ended.close()
+
+
 def test_installed_hook_emits_batch_in_log_order(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path, session_id="installed-batch")
     observed: list[tuple[ConversationEntry, ...] | str] = []
@@ -2878,6 +2925,98 @@ async def test_async_write_failure_discards_writer_before_next_write(
 
     assert open_count == 2
     assert [entry.data["text"] for entry in resident_entries(store)] == ["failed", "succeeds"]
+
+
+_REAL_FSYNC = os.fsync
+
+
+def _fsync_then_fail(fd: int) -> None:
+    _REAL_FSYNC(fd)
+    raise OSError("injected fault")
+
+
+def _tear_then_fail(fd: int) -> None:
+    os.ftruncate(fd, os.fstat(fd).st_size - 10)
+    raise OSError("injected fault")
+
+
+def _fail_after_write(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected fault")
+
+
+def _fail_check(*_args: object, **_kwargs: object) -> None:
+    raise OSError("injected check error")
+
+
+@contextmanager
+def _both(
+    first: AbstractContextManager[object], second: AbstractContextManager[object]
+) -> Iterator[None]:
+    with first, second:
+        yield
+
+
+@pytest.mark.parametrize(
+    ("fault", "landed"),
+    [
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_fsync_then_fail),
+            True,
+            id="fsync-fails-after-full-write",
+        ),
+        pytest.param(
+            lambda: patch("zeta.core.store._log.os.fsync", side_effect=_tear_then_fail),
+            False,
+            id="torn-partial-write",
+        ),
+        pytest.param(
+            # test-contract: seam any error between the write and the resident install
+            lambda: patch.object(
+                ConversationStore, "_apply_history_index_entries", _fail_after_write
+            ),
+            True,
+            id="error-after-the-write-returned",
+        ),
+        pytest.param(
+            lambda: _both(
+                # test-contract: seam any error between the write and the resident install
+                patch.object(
+                    ConversationStore, "_apply_history_index_entries", _fail_after_write
+                ),
+                # test-contract: seam the recovery's own log check fails under the same disk fault
+                patch.object(
+                    ConversationStore, "_log_metadata_matches", _fail_check
+                ),
+            ),
+            True,
+            id="recovery-check-fails-after-a-written-row",
+        ),
+    ],
+)
+def test_failed_append_never_reuses_a_seq_on_disk(
+    tmp_path: Path, fault: Callable[[], AbstractContextManager[object]], landed: bool
+) -> None:
+    store = ConversationStore(tmp_path, cwd=tmp_path)
+    store.bind_owner_thread()
+    try:
+        store.append_message(message(MessageRole.USER, "one"))
+        with fault(), pytest.raises(OSError, match="injected fault"):
+            store.append_message(message(MessageRole.USER, "two"))
+        store.append_message(message(MessageRole.USER, "three"))
+    finally:
+        store.close()
+
+    # test-contract: durability the duplicate seq is the on-disk corruption reopen rejects
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()[1:]]
+    assert [row["seq"] for row in rows] == list(range(1, len(rows) + 1)), (
+        "an append after a failed write reused a seq on disk"
+    )
+    expected = ["one", "two", "three"] if landed else ["one", "three"]
+    reopened = ConversationStore(tmp_path, session_id=store.session_id)
+    try:
+        assert [item.content[0].text for item in branch_messages(reopened)] == expected
+    finally:
+        reopened.close()
 
 
 @pytest.mark.asyncio

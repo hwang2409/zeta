@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import io
 import json
 import multiprocessing
@@ -291,6 +292,84 @@ def test_send_is_idempotent_and_large_body_spills(tmp_path: Path) -> None:
     assert raw["body"] == {"file": f"bodies/{first}.txt"}
     listed = inbox.list(project_b.project_id)
     assert listed["new"][0]["body"] == body
+
+
+def test_send_retry_delivers_after_spilled_body_write_failed_midway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    body = "large body\n" * 10_000
+    real_fdopen = os.fdopen
+    # the sender spill is the first large write; the recipient body is the second.
+    large_writes: list[int] = []
+
+    class ShortWrite:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.stream.close()
+
+        def write(self, data):
+            if len(data) == len(body.encode()):
+                large_writes.append(len(data))
+            if len(large_writes) == 2 and len(data) == len(body.encode()):
+                self.stream.write(data[: len(data) // 2])
+                self.stream.flush()
+                raise OSError(errno.ENOSPC, "disk full")
+            return self.stream.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    def fdopen(fd, mode="r", *args, **kwargs):
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        return ShortWrite(stream) if mode == "wb" else stream
+
+    def send():
+        return inbox.send_user(
+            from_project=project_a.project_id,
+            from_session="a" * 32,
+            to_project="beta",
+            kind="bug_report",
+            title="A bug",
+            body=body,
+            message_id="b" * 32,
+        )
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    with pytest.raises(Exception):  # noqa: B017 - only the retry below is asserted
+        send()
+    assert len(large_writes) == 2
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+
+    try:
+        delivered = send()
+    except InboxError as exc:
+        pytest.fail(f"retry after a partial spilled-body write did not deliver: {exc}")
+    assert delivered == "b" * 32
+    assert inbox.list(project_b.project_id)["new"][0]["body"] == body
+
+
+def test_corrupt_delegations_file_is_an_inbox_error(tmp_path: Path) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    inbox.send(
+        from_project=project_a.project_id,
+        from_session="a" * 32,
+        to_project=project_b.project_id,
+        kind="question",
+        title="title",
+        body="body",
+    )
+    (registry.root / project_b.project_id / "inbox" / "delegations.json").write_text("{not json")
+
+    with pytest.raises(InboxError, match="invalid inbox delegations"):
+        inbox.list(project_b.project_id)
 
 
 def test_resend_below_delegation_epoch_is_idempotent(tmp_path: Path) -> None:
