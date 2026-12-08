@@ -326,6 +326,7 @@ def build_key_bindings(
     on_decisions_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
+    on_history_bottom: Callable[[], None] | None = None,
     on_finder_open: Callable[[], None] | None = None,
     on_history_previous: Callable[[Buffer], None],
     on_history_next: Callable[[Buffer], None],
@@ -1012,6 +1013,16 @@ def build_key_bindings(
         def page_down(event: KeyPressEvent) -> None:
             del event
             on_page_down()
+
+    if on_history_bottom is not None:
+        # At the composer's end these keys have nothing to edit, so they go to the transcript tail.
+        composer_at_end = Condition(lambda: get_app().current_buffer.document.is_cursor_at_the_end)
+
+        @bindings.add("end", filter=composer_at_end & ~panel_mode)
+        @bindings.add("c-end", filter=composer_at_end & ~panel_mode)
+        def history_bottom(event: KeyPressEvent) -> None:
+            del event
+            on_history_bottom()
 
     if on_finder_open is not None:
 

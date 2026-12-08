@@ -253,6 +253,11 @@ def offset_hunk_header(line: str, old_start: int, new_start: int) -> str:
     )
 
 
+def unnumbered_hunks(lines: list[str]) -> list[str]:
+    # An edit diffs old_string, not the file, so its hunk line numbers are not file lines.
+    return ["@@" if HUNK_RE.match(line) else line for line in lines]
+
+
 def bounded_unified_diff(old: str, new: str, path: str) -> tuple[list[str], int]:
     if old == new:
         return [], 0
@@ -316,7 +321,7 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
         new = call.arguments.get("new_string")
         if isinstance(old, str) and isinstance(new, str):
             visible, omitted = bounded_unified_diff(old, new, path)
-            return visible, "", omitted
+            return unnumbered_hunks(visible), "", omitted
         edits = call.arguments.get("edits")
         if isinstance(edits, list):
             lines: list[str] = []
@@ -330,7 +335,10 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
                     continue
                 snippet, skipped = bounded_unified_diff(old, new, path)
                 if snippet:
-                    lines.extend((f"@@ replacement {index} @@", *snippet[2:]))
+                    body = unnumbered_hunks(snippet[2:])
+                    if body[:1] == ["@@"]:
+                        body = body[1:]
+                    lines.extend((f"@@ replacement {index} @@", *body))
                     omitted += skipped
             visible, hidden = cap_diff_lines(lines)
             return visible, f"{len(edits)} replacements", omitted + hidden

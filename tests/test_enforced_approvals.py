@@ -234,7 +234,7 @@ async def test_tui_status_renders_effective_enforcement(tmp_path, monkeypatch):
             "".join(screen.data_buffer[y][x].char for x in range(width))
             for y in range(height)
         )
-        assert "approval enforcement: on" in text
+        assert "enforce_approvals (ask locked by policy): on" in text
         assert app.approval_policy.default.value == "ask"
     finally:
         await asyncio.wait_for(app.close(), 10)

@@ -769,7 +769,7 @@ def _format_status(status: SlashStatus) -> str:
         f"compaction_marker_count: {status.compaction_marker_count}",
         f"checkpoint_count: {status.checkpoint_count}",
         "unavailable_accounts: " + (", ".join(status.unavailable_accounts) or "none"),
-        f"approval enforcement: {'on' if status.enforce_approvals else 'off'}",
+        f"enforce_approvals (ask locked by policy): {'on' if status.enforce_approvals else 'off'}",
         f"live_pending_approvals: {len(status.pending_approvals)} ({pending})",
         status.mcp_summary,
         "usage:",
@@ -902,7 +902,7 @@ def _run_keys(_session: SlashSession, _args: str) -> str:
     return """ctrl+r search prompt history
 ctrl+f find transcript messages
 ctrl+up/down jump between user messages
-pageup/pagedown scroll transcript
+pageup/pagedown scroll transcript · end jump to the bottom
 enter submit · ctrl+j insert newline
 esc cancel popup · tab toggle finder preview"""
 
