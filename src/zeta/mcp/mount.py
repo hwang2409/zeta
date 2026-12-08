@@ -180,11 +180,6 @@ class MCPMount:
             generation=actor.generation,
         )
 
-    def client_for(self, name: str) -> MCPClient | None:
-        """Return the live client for non-tool operations."""
-
-        return self._clients.get(name)
-
     @property
     def clients(self) -> tuple[MCPClient, ...]:
         """Return connected-client snapshots in configured order."""
@@ -231,15 +226,20 @@ class MCPMount:
         return MCPDiscovery(self, registry)
 
     async def list_resources(
-        self, server: str, *, limit: int = 50, abort_signal: AbortSignal | None = None
+        self,
+        server: str,
+        *,
+        limit: int | None = 50,
+        abort_signal: AbortSignal | None = None,
     ) -> list[MCPResource]:
+        """List resources; ``limit=None`` keeps every one (the user's slash view)."""
         actor = self._actors.get(server)
         if actor is None:
             raise ValueError(f"{server} is not connected")
         resources = await fetch_resources(
             _ActorResourceClient(actor, abort_signal), server=server
         )
-        return resources[: max(1, min(limit, 50))]
+        return resources if limit is None else resources[: max(1, min(limit, 50))]
 
     async def read_resource(
         self, server: str, uri: str, *, abort_signal: AbortSignal | None = None

@@ -52,7 +52,7 @@ def owning_entry_id(unit_id: str) -> str:
     return unit_id.rpartition(_DEPENDENCY)[2]
 
 
-def _project_entry(entry: Any) -> TUIReplayEntry:
+def project_entry(entry: Any) -> TUIReplayEntry:
     message = None
     if entry.type == "message":
         parsed = Message.from_dict(entry.data["message"])
@@ -165,7 +165,7 @@ class RootTUIHistorySource:
             units: list[TUIHistoryUnit] = []
             decoded_bytes = 0
             for entry_id, item in projected:
-                value = _project_entry(item)
+                value = project_entry(item)
                 units.append(TUIHistoryUnit(entry_id, value))
                 decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
             return units, decoded_bytes

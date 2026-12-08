@@ -186,8 +186,18 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_context: AssembledContext | None = None
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
+        calibration_records = self.store.context_calibration_records()
+        self._request_context: AssembledContext | None = None
+        self._request_tokens = next(
+            (
+                record.estimate
+                for record in reversed(calibration_records)
+                if record.estimate is not None
+            ),
+            None,
+        )
         self._request_budget = ContextRequestBudget(
-            self.store.context_calibration_records(),
+            calibration_records,
             provider_limit=self.token_budget,
             safety_margin=self.safety_margin,
             normal_target_ratio=TARGET_RATIO,
@@ -226,8 +236,16 @@ class ContextAssembler(ContextMarkerMixin):
         return self._prompt_generation, self.system_prompt
 
     @property
-    def token_count(self) -> int | None:
-        return self.last_context.token_count if self.last_context is not None else None
+    def display_context_tokens(self) -> int | None:
+        """Return the context size the user sees; no budget decision reads it.
+
+        It is the whole-request estimate (tool schemas included) of the last
+        provider request, or the stored one after resume, unless a newer
+        assembly (for example a /compact) has replaced that request's context.
+        """
+        if self.last_context is not None and self.last_context is not self._request_context:
+            return self.last_context.token_count
+        return self._request_tokens
     @property
     def calibration_ratio(self) -> float:
         return self._request_budget.ratio
@@ -377,6 +395,8 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> None:
         self.last_usage = {}
         self._request_budget.begin_attempt(messages, estimated_tokens)
+        self._request_context = self.last_context
+        self._request_tokens = self._request_budget.provider_attempt_estimate
 
     def record_usage(self, usage: Mapping[str, Any]) -> None:
         self.last_usage = dict(usage)

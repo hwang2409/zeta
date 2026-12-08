@@ -55,6 +55,7 @@ from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
 from ..core.approval import parse_approval_rule
 from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
+from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
 SETTINGS_FILENAME = "settings.toml"
@@ -270,7 +271,10 @@ def load_settings(
     project_path = _settings_path(project_dir)
     global_data = _parse(global_path, notices)
     project_data = (
-        _parse(project_path, notices) if project_path != global_path else {}
+        {}
+        if project_path is None
+        or (global_path is not None and same_physical_path(project_path.parent, global_path.parent))
+        else _parse(project_path, notices)
     )
     return _load_layers(global_data, global_path, project_data, project_path, notices)
 
@@ -331,6 +335,12 @@ def _load_layers(
     global_deadline = global_limits.deadline_seconds
     global_wire = global_limits.max_wire_bytes
     global_spill = global_limits.spill_after_bytes
+    max_wire_bytes = min(
+        global_wire,
+        project_limits.max_wire_bytes
+        if "max_wire_bytes" in project_mcp
+        else global_wire,
+    )
     merged["mcp"] = {
         "call_deadline_seconds": min(
             global_deadline,
@@ -338,13 +348,10 @@ def _load_layers(
             if "call_deadline_seconds" in project_mcp
             else global_deadline,
         ),
-        "max_wire_bytes": min(
-            global_wire,
-            project_limits.max_wire_bytes
-            if "max_wire_bytes" in project_mcp
-            else global_wire,
-        ),
+        "max_wire_bytes": max_wire_bytes,
+        # Each layer is valid alone; a lower project wire cap also caps the spill.
         "spill_after_bytes": min(
+            max_wire_bytes,
             global_spill,
             project_limits.spill_after_bytes
             if "spill_after_bytes" in project_mcp

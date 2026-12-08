@@ -16,7 +16,6 @@ class StoreLifecycleMixin:
 
     def close(self) -> None:
         """Drain durable writers, then release this store's activity leases."""
-        self.on_entries_installed = None
         if getattr(self, "_history_index_owner", False):
             settle_history_rebuild(self)
         if self._drain_durable_writes_for_close():

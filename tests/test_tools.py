@@ -1531,8 +1531,8 @@ async def test_bash_accepts_host_cap_without_preallocating_it(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1566,8 +1566,8 @@ async def test_bash_rejects_max_output_above_host_cap_before_spawn_or_capture(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1616,8 +1616,8 @@ async def test_repeated_rejected_bash_output_limits_retain_no_captures(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)
@@ -1663,8 +1663,8 @@ async def test_bash_retains_only_bounded_output_from_large_command(
     real_capture = bash_module._OutputCapture
 
     class TrackingCapture(real_capture):
-        def __init__(self, limit: int) -> None:
-            super().__init__(limit)
+        def __init__(self, limit: int, save_limit: int) -> None:
+            super().__init__(limit, save_limit)
             captures.append(self)
 
     monkeypatch.setattr(bash_module, "_OutputCapture", TrackingCapture)

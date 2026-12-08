@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import errno
 import fcntl
 import logging
@@ -42,19 +43,15 @@ def _fit_stderr_data(data: bytes, available: int) -> bytes:
     candidate = data[: max(available, 0)]
     newline = candidate.rfind(b"\n")
     if newline >= 0:
-        candidate = candidate[: newline + 1]
-    else:
-        if available <= 0:
-            return b""
-        candidate = candidate[: available - 1] + b"\n"
-    while candidate:
-        try:
-            candidate.decode("utf-8")
-        except UnicodeDecodeError:
-            candidate = candidate[:-2] + candidate[-1:]
-        else:
-            break
-    return candidate
+        return candidate[: newline + 1]
+    if available <= 0:
+        return b""
+    candidate = candidate[: available - 1]
+    # Drop only a split multibyte character at the cut (at most 3 bytes).
+    decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+    decoder.decode(candidate)
+    partial_tail = decoder.getstate()[0]
+    return candidate[: len(candidate) - len(partial_tail)] + b"\n"
 
 
 class RotatingStderrLog:
@@ -177,7 +174,8 @@ class RotatingStderrLog:
                 marker = _loss_marker(dropped_bytes) if dropped_bytes else b""
                 fd = self._open_log(0, create=True)
                 try:
-                    if os.fstat(fd).st_size + len(marker) > MCP_STDERR_LOG_FILE_BYTES:
+                    size = os.fstat(fd).st_size
+                    if size and size + len(marker) + len(data) > MCP_STDERR_LOG_FILE_BYTES:
                         os.close(fd)
                         fd = -1
                         self._rotate()

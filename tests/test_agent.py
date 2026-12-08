@@ -124,7 +124,11 @@ from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
 from zeta.tui.agent_card import AgentRunCommandMixin
 from zeta.tui.app import TUIApp
-from zeta.tui.render import render_approval_card, render_event
+from zeta.tui.render import (
+    project_agent_notification,
+    render_approval_card,
+    render_event,
+)
 from zeta.tui.session_prompt_history import SessionPromptHistory
 from zeta.tui.todo import TodoWidget
 
@@ -536,6 +540,81 @@ async def test_context_overflow_forces_emergency_eviction_and_retries_once(
     assert completed.metadata["context_calibration_ratio"] == pytest.approx(1.5)
     assert not any(event.type is StreamEventType.ERROR for event in events)
     await loop.close()
+
+
+# provider/estimator ratio x provider count x real limit, with a configured window
+# of 1000; the first request is 13 rows (520), so ratio 1 at limit 1000 never
+# overflows and is left out; the floor is the request (40) plus one range stub (1),
+# and at limit 200 5x or 8x of that is above the limit, so no retry can fit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ratio", "reports_count", "real_limit"),
+    [
+        (ratio, reports_count, real_limit)
+        for ratio in (1, 2, 3, 5, 8)
+        for reports_count in (True, False)
+        for real_limit in (1_000, 200)
+        if not (real_limit == 1_000 and ratio == 1)
+        and not (real_limit == 200 and ratio >= 5)
+    ],
+)
+async def test_overflow_retry_fits_the_limit_the_overflow_proved(
+    tmp_path: Path, ratio: int, reports_count: bool, real_limit: int
+) -> None:
+    # the configured window (1000) or the clamped calibration overstates what the
+    # provider takes; the one retry must still fit, or the session stays stuck
+    def count(message: Message) -> int:
+        return 1 if message.metadata.get("context_evicted") else 40
+
+    class WindowBackend(CompletionBackend):
+        def __init__(self) -> None:
+            self.provider_tokens: list[int] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            tokens = ratio * sum(map(count, messages))
+            self.provider_tokens.append(tokens)
+            if tokens > real_limit:
+                error = RuntimeError(
+                    f"prompt is too long: {tokens} tokens > {real_limit} maximum"
+                )
+                error.code = "context_length_exceeded"
+                if reports_count:
+                    error.provider_prompt_tokens = tokens
+                raise error
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
+            )
+
+    store = ConversationStore(tmp_path)
+    for index in range(12):
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"old answer {index}")])
+        )
+    backend = WindowBackend()
+    assembler = ContextAssembler(
+        store, token_budget=1_000, retained_tail=1, backend=backend, token_counter=count
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        context_assembler=assembler,
+        tool_schemas=[],
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        events = await _collect(
+            loop.run_turn("current request", origin=MessageOrigin.USER)
+        )
+
+        assert backend.provider_tokens[0] > real_limit, backend.provider_tokens
+        assert backend.provider_tokens[-1] <= real_limit, backend.provider_tokens
+        assert not any(event.type is StreamEventType.ERROR for event in events)
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -2768,14 +2847,15 @@ async def test_cancel_before_tool_dispatch_persists_canceled_receipt(
         skill_catalog=SkillCatalog.empty(),
     )
     assistant_persisted = asyncio.Event()
-    original_append = store.append_message_with_approval_requests
+    original_append = store.append_message_with_approval_requests_async
 
-    def append_and_signal(message, approval_requests):
-        original_append(message, approval_requests)
+    async def append_and_signal(message, approval_requests):
+        entry = await original_append(message, approval_requests)
         assistant_persisted.set()
+        return entry
 
     monkeypatch.setattr(
-        store, "append_message_with_approval_requests", append_and_signal
+        store, "append_message_with_approval_requests_async", append_and_signal
     )
 
     async def stalled_dispatch(*args, **kwargs):
@@ -2884,7 +2964,7 @@ async def test_notification_batch_reaches_provider_context(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_aborted_notification_wake_commits_durable_notifications(
+async def test_aborted_notification_wake_keeps_unacknowledged_notifications_pending(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
@@ -2929,8 +3009,10 @@ async def test_aborted_notification_wake_commits_durable_notifications(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(wake_task, 10)
     try:
+        # the abort came after acceptance but before the acknowledgement
         assert [entry.data["text"] for entry in store.agent_notifications()] == [
-            "done 2"
+            "done 1",
+            "done 2",
         ]
         assert (
             sum(
@@ -2942,6 +3024,7 @@ async def test_aborted_notification_wake_commits_durable_notifications(
         assert wake.is_set()
     finally:
         await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -3273,6 +3356,11 @@ async def test_parent_abort_cancels_background_agent(tmp_path: Path) -> None:
         "tool_call_id": call.id,
         "content": "tool execution canceled",
     }
+    lifecycle = child_store.agent_lifecycle()
+    assert lifecycle is not None
+    assert lifecycle["state"] == "canceled"
+    assert lifecycle["final_result"] == notification.data["text"]
+    assert lifecycle.get("final_result_is_receipt") is True
     await loop.close()
 
 
@@ -7398,35 +7486,40 @@ async def test_delegated_approvals_use_child_instance_keys(tmp_path: Path) -> No
     child_b = ConversationStore(tmp_path / "children", session_id="b")
     policy_a = ChildApprovalPolicy(policy, child_a, "a", "child-a")
     policy_b = ChildApprovalPolicy(policy, child_b, "b", "child-b")
+    try:
 
-    child_a_signal = AbortGenerationRegistry().new_generation()
-    child_b_signal = AbortGenerationRegistry().new_generation()
-    task_a = asyncio.create_task(
-        policy_a.authorize(
-            call_a,
-            child_a_signal,
-            capability=_approval_capability(call_a.name, call_a.arguments),
+        child_a_signal = AbortGenerationRegistry().new_generation()
+        child_b_signal = AbortGenerationRegistry().new_generation()
+        task_a = asyncio.create_task(
+            policy_a.authorize(
+                call_a,
+                child_a_signal,
+                capability=_approval_capability(call_a.name, call_a.arguments),
+            )
         )
-    )
-    task_b = asyncio.create_task(
-        policy_b.authorize(
-            call_b,
-            child_b_signal,
-            capability=_approval_capability(call_b.name, call_b.arguments),
+        task_b = asyncio.create_task(
+            policy_b.authorize(
+                call_b,
+                child_b_signal,
+                capability=_approval_capability(call_b.name, call_b.arguments),
+            )
         )
-    )
-    async with asyncio.timeout(10):
-        while len(await asyncio.wait_for(policy.pending_requests(), 10)) < 2:
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            while len(await asyncio.wait_for(policy.pending_requests(), 10)) < 2:
+                await asyncio.sleep(0)
 
-    pending = {request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))}
-    assert pending == {("child-a", "same-request"), ("child-b", "same-request")}
-    assert policy.approve(("child-a", "same-request"))
-    assert policy.deny(("child-b", "same-request"))
-    assert await asyncio.wait_for(task_a, 10) == ApprovalDecision.ALLOW
-    assert await asyncio.wait_for(task_b, 10) == ApprovalDecision.DENY
-    child_a_signal.abort()
-    child_b_signal.abort()
+        pending = {request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))}
+        assert pending == {("child-a", "same-request"), ("child-b", "same-request")}
+        assert policy.approve(("child-a", "same-request"))
+        assert policy.deny(("child-b", "same-request"))
+        assert await asyncio.wait_for(task_a, 10) == ApprovalDecision.ALLOW
+        assert await asyncio.wait_for(task_b, 10) == ApprovalDecision.DENY
+        child_a_signal.abort()
+        child_b_signal.abort()
+    finally:
+        child_a.close()
+        child_b.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -7741,23 +7834,27 @@ async def test_child_approval_cleanup_removes_pending_requests(tmp_path: Path) -
     policy = ApprovalPolicy(store=parent_store)
     child_store = ConversationStore(tmp_path / "children", session_id="child")
     child_policy = ChildApprovalPolicy(policy, child_store, "child", "child-1")
-    signal = AbortGenerationRegistry().new_generation()
-    call = ToolCall("pending", "bash", {"cmd": "wait"})
-    task = asyncio.create_task(
-        child_policy.authorize(
-            call,
-            signal,
-            capability=_approval_capability(call.name, call.arguments),
+    try:
+        signal = AbortGenerationRegistry().new_generation()
+        call = ToolCall("pending", "bash", {"cmd": "wait"})
+        task = asyncio.create_task(
+            child_policy.authorize(
+                call,
+                signal,
+                capability=_approval_capability(call.name, call.arguments),
+            )
         )
-    )
-    async with asyncio.timeout(10):
-        while not (await asyncio.wait_for(policy.pending_requests(), 10)):
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            while not (await asyncio.wait_for(policy.pending_requests(), 10)):
+                await asyncio.sleep(0)
 
-    await child_policy.cleanup()
-    assert await asyncio.wait_for(task, 10) == ApprovalDecision.DENY
-    assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
-    signal.abort()
+        await child_policy.cleanup()
+        assert await asyncio.wait_for(task, 10) == ApprovalDecision.DENY
+        assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+        signal.abort()
+    finally:
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -7774,44 +7871,48 @@ async def test_child_policy_inherits_scoped_rules_and_delegates_prompts(
     )
     child_store = ConversationStore(tmp_path / "children", session_id="child")
     child_policy = ChildApprovalPolicy(policy, child_store, "child", "child-1")
+    try:
 
-    assert (
-        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
-        is ApprovalDecision.ALLOW
-    )
-    assert (
-        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "rm -rf /"}))
-        is ApprovalDecision.DENY
-    )
-    prepared_call = ToolCall("ok", "bash", {"command": "git status"})
-    assert (
-        await child_policy.prepare(
-            prepared_call,
-            capability=_approval_capability(
-                prepared_call.name, prepared_call.arguments
-            ),
+        assert (
+            await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
+            is ApprovalDecision.ALLOW
         )
-        is None
-    )
-    assert child_policy.notices == ()
-
-    signal = AbortGenerationRegistry().new_generation()
-    call = ToolCall("pending", "bash", {"command": "git push"})
-    task = asyncio.create_task(
-        child_policy.authorize(
-            call, signal, capability=_approval_capability(call.name, call.arguments)
+        assert (
+            await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "rm -rf /"}))
+            is ApprovalDecision.DENY
         )
-    )
-    async with asyncio.timeout(10):
-        while not (await asyncio.wait_for(policy.pending_requests(), 10)):
-            await asyncio.sleep(0)
+        prepared_call = ToolCall("ok", "bash", {"command": "git status"})
+        assert (
+            await child_policy.prepare(
+                prepared_call,
+                capability=_approval_capability(
+                    prepared_call.name, prepared_call.arguments
+                ),
+            )
+            is None
+        )
+        assert child_policy.notices == ()
 
-    assert [request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))] == [
-        ("child-1", "pending")
-    ]
-    assert policy.approve(("child-1", "pending"))
-    assert await asyncio.wait_for(task, 10) is ApprovalDecision.ALLOW
-    signal.abort()
+        signal = AbortGenerationRegistry().new_generation()
+        call = ToolCall("pending", "bash", {"command": "git push"})
+        task = asyncio.create_task(
+            child_policy.authorize(
+                call, signal, capability=_approval_capability(call.name, call.arguments)
+            )
+        )
+        async with asyncio.timeout(10):
+            while not (await asyncio.wait_for(policy.pending_requests(), 10)):
+                await asyncio.sleep(0)
+
+        assert [request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))] == [
+            ("child-1", "pending")
+        ]
+        assert policy.approve(("child-1", "pending"))
+        assert await asyncio.wait_for(task, 10) is ApprovalDecision.ALLOW
+        signal.abort()
+    finally:
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -12209,10 +12310,11 @@ async def test_early_close_commits_staged_delivery_only_after_successful_retry(
         if event.type is StreamEventType.AGENT_NOTIFICATION
         and event.data.get("notification_id") == notification.entries[0].id
     ]
+    # published once at the first accepted attempt; the reset does not publish again
     assert len(delivered) == 1
-    assert delivered[0] > reset
+    assert delivered[0] < reset
     assert len(delivered_notification) == 1
-    assert delivered_notification[0] > reset
+    assert delivered_notification[0] < reset
     assert (
         sum(
             message.metadata.get("zeta.pending_prompt_id") == prompt_id
@@ -12262,14 +12364,16 @@ async def test_cancel_during_early_close_backoff_keeps_staged_delivery_pending(
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(turn, what="turn")
 
-    assert not any(
+    # the accepted attempt showed the cards once; the cancel left both inputs pending
+    assert [
         event.type
+        for event in first_events
+        if event.type
         in {
             StreamEventType.CHILD_MESSAGE_DELIVERED,
             StreamEventType.AGENT_NOTIFICATION,
         }
-        for event in first_events
-    )
+    ] == [StreamEventType.AGENT_NOTIFICATION, StreamEventType.CHILD_MESSAGE_DELIVERED]
     assert [entry.id for entry in await asyncio.to_thread(store.pending_prompts)] == [
         prompt.entries[0].id
     ]
@@ -12280,8 +12384,20 @@ async def test_cancel_during_early_close_backoff_keeps_staged_delivery_pending(
     async def retry_now(*_args, **_kwargs) -> bool:
         return True
 
+    # the TUI marks a card presented when it prints it
+    await store.mark_agent_notifications_presented_to_tui_async([notification.entries[0].id])
     backend._completion_wait = retry_now
     retry_events = await _collect(loop.run_turn("resume", origin=MessageOrigin.USER))
+    shown_cards = [
+        event
+        for event in [*first_events, *retry_events]
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+        and event.data.get("notification_id") == notification.entries[0].id
+        and project_agent_notification(event) is not None
+    ]
+    assert shown_cards == [
+        event for event in first_events if event.type is StreamEventType.AGENT_NOTIFICATION
+    ]
 
     assert (
         sum(
@@ -12351,7 +12467,7 @@ async def test_stall_commits_staged_prompt_only_after_successful_retry(
     ]
     assert len(backend.calls) == 2
     assert len(delivered) == 1
-    assert delivered[0] > reset
+    assert delivered[0] < reset
     await loop.close()
 
 
@@ -12390,46 +12506,171 @@ async def test_provider_error_root_exit_admits_terminal_producer(
     await loop.close()
 
 
+def _step_notification_ids(messages: Sequence[Message]) -> list[str]:
+    return [
+        notification_id
+        for message in messages
+        for notification_id in message.metadata.get("zeta.step_delivery", {}).get(
+            "notification_ids", []
+        )
+    ]
+
+
+class _AcceptThenHoldBackend(CompletionBackend):
+    """Accepts the first request, then holds its stream until the test cancels."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[Message]] = []
+        self.held = asyncio.Event()
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        del tool_schemas
+        self.calls.append(list(messages))
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        if len(self.calls) == 1:
+            self.held.set()
+            await await_or_fail(asyncio.Event().wait(), what="the test cancel")
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=Message(MessageRole.ASSISTANT, [TextContent("done")]),
+        )
+
+
 @pytest.mark.asyncio
 async def test_accepted_delivery_publishes_exact_staged_ids_before_acknowledgement(
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    prompt = await flow.produce(
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn([TextContent("done")])]),
+        store,
+        max_turns=1,
+        agent_instance_id="root:1",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    prompt = await loop.step_delivery.produce(
         pending_delivery_module.PromptInput("follow up", MessageOrigin.AGENT_SEND, None)
     )
-    notification = await flow.produce(_task_exit_input("task-atomic"))
-    prepared = await flow.prepare_request("terminal_fallback", [])
-    assert prepared.prompt_id == prompt.entries[0].id
-    assert prepared.notification_ids == (notification.entries[0].id,)
-    publication_checked = False
+    first = await loop.step_delivery.produce(_task_exit_input("task-atomic-1"))
+    second = await loop.step_delivery.produce(_task_exit_input("task-atomic-2"))
+    notification_ids = [first.entries[0].id, second.entries[0].id]
+    events: list[StreamEvent] = []
+    async for event in loop.run_turn("start", origin=MessageOrigin.USER):
+        if event.type is StreamEventType.AGENT_NOTIFICATION:
+            # published at acceptance, before the acknowledgement
+            assert prompt.entries[0].id in store.delivery_fold.active_prompts
+            assert set(notification_ids) <= set(store.delivery_fold.active_notifications)
+        events.append(event)
 
-    def publications(value: object):
-        nonlocal publication_checked
-        assert isinstance(value, pending_delivery_module.DeliveryPublications)
-        assert asyncio.get_running_loop() is loop
-        assert prompt.entries[0].id in store.delivery_fold.active_prompts
-        assert notification.entries[0].id in store.delivery_fold.active_notifications
-        assert value.delivered_prompt is not None
-        assert [entry.id for entry in value.notifications] == [
-            notification.entries[0].id
-        ]
-        publication_checked = True
-        return iter((StreamEvent(StreamEventType.CHILD_MESSAGE_DELIVERED),))
-
-    loop = asyncio.get_running_loop()
-    events = await _collect(
-        pending_delivery_module.complete_delivery(
-            flow.active_publications,
-            flow.acknowledge_active,
-            publications,
-        )
+    published = [
+        index
+        for index, event in enumerate(events)
+        if event.type
+        in {StreamEventType.AGENT_NOTIFICATION, StreamEventType.CHILD_MESSAGE_DELIVERED}
+    ]
+    first_message = next(
+        index
+        for index, event in enumerate(events)
+        if event.type is StreamEventType.MESSAGE_START
     )
-    assert publication_checked
-    assert events[0].type is StreamEventType.CHILD_MESSAGE_DELIVERED
+    assert [
+        event.data["notification_id"]
+        for event in events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ] == notification_ids
+    assert [
+        event.data["prompt_id"]
+        for event in events
+        if event.type is StreamEventType.CHILD_MESSAGE_DELIVERED
+    ] == [prompt.entries[0].id]
+    assert published and max(published) < first_message
     assert prompt.entries[0].id not in store.delivery_fold.active_prompts
-    assert notification.entries[0].id not in store.delivery_fold.active_notifications
+    assert store.agent_notifications() == []
+    await loop.close()
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [False, True], ids=["before-acceptance", "after-acceptance"])
+async def test_provider_failure_publishes_and_acks_only_after_acceptance(
+    tmp_path: Path, accepted: bool
+) -> None:
+    class FailingBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            del messages, tool_schemas
+            if accepted:
+                yield StreamEvent(StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                StreamEventType.ERROR,
+                error=ErrorInfo("http_error", "unauthorized", status_code=401),
+            )
+
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(FailingBackend(), store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    notification = await loop.step_delivery.produce(_task_exit_input("task-failure"))
+    notification_id = notification.entries[0].id
+
+    events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+
+    types = [event.type for event in events]
+    published = [
+        event.data["notification_id"]
+        for event in events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ]
+    if accepted:
+        assert published == [notification_id]
+        assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
+        assert store.agent_notifications() == []
+    else:
+        assert published == []
+        assert [entry.id for entry in store.agent_notifications()] == [notification_id]
+        assert loop.step_delivery.has_pending_edge
+    await loop.close()
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_delivery_publishes_before_the_next_answer(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    produced: list[str] = []
+
+    async def finish_background_task(_arguments: dict[str, object]) -> str:
+        delivery = await loop.step_delivery.produce(_task_exit_input("task-mid-turn"))
+        produced.append(delivery.entries[0].id)
+        return "started"
+
+    loop = AgentLoop(
+        FakeBackend(
+            [
+                ScriptedTurn(tool_calls=[ToolCall("call-mid-turn", "work", {})]),
+                ScriptedTurn([TextContent("after the tool")]),
+            ]
+        ),
+        store,
+        tools={"work": finish_background_task},
+        max_turns=2,
+        skill_catalog=SkillCatalog.empty(),
+    )
+
+    events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+
+    types = [event.type for event in events]
+    notification = types.index(StreamEventType.AGENT_NOTIFICATION)
+    tool_result = types.index(StreamEventType.TOOL_EXECUTION_END)
+    second_message = [
+        index for index, kind in enumerate(types) if kind is StreamEventType.MESSAGE_START
+    ][1]
+    assert events[notification].data["notification_id"] == produced[0]
+    assert types.count(StreamEventType.AGENT_NOTIFICATION) == 1
+    assert tool_result < notification < second_message
+    assert store.agent_notifications() == []
+    await loop.close()
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -12437,9 +12678,16 @@ async def test_cancel_after_notification_ack_commit_keeps_completion_visible(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ConversationStore(tmp_path)
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    notification = await flow.produce(_task_exit_input("task-cancel-publication"))
-    await flow.prepare_request("terminal_fallback", [])
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn([TextContent("done")])]),
+        store,
+        max_turns=1,
+        agent_instance_id="root:1",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    notification = await loop.step_delivery.produce(
+        _task_exit_input("task-cancel-publication")
+    )
     original_durable_write = type(store)._run_committed_mutation
     ack_committed = threading.Event()
     release_ack = threading.Event()
@@ -12457,31 +12705,28 @@ async def test_cancel_after_notification_ack_commit_keeps_completion_visible(
 
     # test-contract: seam pauses after durable acknowledgement commit
     monkeypatch.setattr(type(store), "_run_committed_mutation", pause_after_ack_commit)
+    events: list[StreamEvent] = []
 
-    def publications(value: object):
-        assert isinstance(value, pending_delivery_module.DeliveryPublications)
-        assert [entry.id for entry in value.notifications] == [
-            notification.entries[0].id
-        ]
-        return iter((StreamEvent(StreamEventType.AGENT_NOTIFICATION),))
+    async def consume() -> None:
+        async for event in loop.run_turn("start", origin=MessageOrigin.USER):
+            events.append(event)
 
-    stream = pending_delivery_module.complete_delivery(
-        flow.active_publications,
-        flow.acknowledge_active,
-        publications,
-    )
-    publication = await anext(stream)
-    assert publication.type is StreamEventType.AGENT_NOTIFICATION
-    next_event = asyncio.create_task(anext(stream))
-    assert await asyncio.to_thread(ack_committed.wait, 2)
-    next_event.cancel()
-    release_ack.set()
+    turn = asyncio.create_task(consume())
+    try:
+        assert await asyncio.to_thread(ack_committed.wait, 5)
+        turn.cancel()
+    finally:
+        release_ack.set()
     with pytest.raises(asyncio.CancelledError):
-        await await_or_fail(next_event, what="test await")
-    await stream.aclose()
+        await await_or_fail(turn, what="turn")
 
+    assert [
+        event.data["notification_id"]
+        for event in events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ] == [notification.entries[0].id]
     assert store.agent_notifications() == []
-    await flow.initialize()
+    await loop.close()
     store.close()
 
 
@@ -12490,59 +12735,48 @@ async def test_cancel_after_notification_publication_retries_model_delivery_once
     tmp_path: Path,
 ) -> None:
     store = ConversationStore(tmp_path)
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    notification = await flow.produce(_task_exit_input("task-cancel-before-ack"))
-    prepared = await flow.prepare_request("terminal_fallback", [])
-    assert prepared.notification_ids == (notification.entries[0].id,)
-
-    assert (
-        sum(
-            notification.entries[0].id
-            in message.metadata.get("zeta.step_delivery", {}).get(
-                "notification_ids", []
-            )
-            for message in prepared.messages
-        )
-        == 1
+    backend = _AcceptThenHoldBackend()
+    loop = AgentLoop(
+        backend,
+        store,
+        max_turns=1,
+        agent_instance_id="root:1",
+        skill_catalog=SkillCatalog.empty(),
     )
-
-    def publications(value: object):
-        assert isinstance(value, pending_delivery_module.DeliveryPublications)
-        assert [entry.id for entry in value.notifications] == [
-            notification.entries[0].id
-        ]
-        return iter(
-            (
-                StreamEvent(
-                    StreamEventType.AGENT_NOTIFICATION,
-                    data={"notification_id": notification.entries[0].id},
-                ),
-            )
-        )
-
-    first = pending_delivery_module.complete_delivery(
-        flow.active_publications,
-        flow.acknowledge_active,
-        publications,
+    notification = await loop.step_delivery.produce(
+        _task_exit_input("task-cancel-before-ack")
     )
-    first_publication = await anext(first)
-    assert first_publication.data["notification_id"] == notification.entries[0].id
-    await first.aclose()
-    assert [entry.id for entry in store.agent_notifications()] == [
-        notification.entries[0].id
-    ]
+    notification_id = notification.entries[0].id
+    first_events: list[StreamEvent] = []
 
-    retry = pending_delivery_module.complete_delivery(
-        flow.active_publications,
-        flow.acknowledge_active,
-        publications,
-    )
-    retry_publication = await anext(retry)
-    assert retry_publication.data["notification_id"] == notification.entries[0].id
-    with pytest.raises(StopAsyncIteration):
-        await anext(retry)
+    async def consume_first_turn() -> None:
+        async for event in loop.run_turn("start", origin=MessageOrigin.USER):
+            first_events.append(event)
 
+    turn = asyncio.create_task(consume_first_turn())
+    await await_or_fail(backend.held.wait(), what="the accepted request")
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await await_or_fail(turn, what="turn")
+
+    assert [
+        event.data["notification_id"]
+        for event in first_events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ] == [notification_id]
+    assert [entry.id for entry in store.agent_notifications()] == [notification_id]
+
+    retry_events = await _collect(loop.run_turn("resume", origin=MessageOrigin.USER))
+
+    assert _step_notification_ids(backend.calls[0]) == [notification_id]
+    assert _step_notification_ids(backend.calls[1]) == [notification_id]
+    assert [
+        event.data["notification_id"]
+        for event in retry_events
+        if event.type is StreamEventType.AGENT_NOTIFICATION
+    ] == [notification_id]
     assert store.agent_notifications() == []
+    await loop.close()
     store.close()
 
 
@@ -16204,7 +16438,20 @@ async def test_parent_abort_cancels_child_waiting_on_task_output_cleanly(
             session_id=child_store.session_id,
         )
         try:
-            assert refreshed_child.agent_lifecycle()["state"] == "canceled"
+            lifecycle = refreshed_child.agent_lifecycle()
+            assert lifecycle["state"] == "canceled"
+            # the canceled lifecycle keeps the receipt the parent saw, not the cancel marker's text
+            assert {key: lifecycle.get(key) for key in (
+                "final_result", "final_result_is_receipt", "turns_used",
+                "killed_task_ids", "killed_task_count",
+            )} == {
+                "final_result": notification.data["text"],
+                "final_result_is_receipt": True,
+                "turns_used": notification.data["stats"]["turns_used"],
+                "killed_task_ids": notification.data["killed_task_ids"],
+                "killed_task_count": 1,
+            }
+            assert lifecycle["turns_used"] > 0
         finally:
             refreshed_child.close()
     finally:
@@ -21043,6 +21290,17 @@ async def test_cancel_confirmed_makes_idle_child_tree_terminal_immediately(
         assert all(thread != loop_thread for thread in cancellation_write_threads)
 
         await asyncio.wait_for(loop._background_owner.wait(), 10)
+        canceled_store = ConversationStore(
+            child_path.parent, session_id=child_path.name, _read_only=True
+        )
+        try:
+            canceled_lifecycle = canceled_store.agent_lifecycle() or {}
+        finally:
+            canceled_store.close()
+        receipt = store.agent_notifications(pending_only=False)[-1].data
+        assert canceled_lifecycle.get("final_result_is_receipt") is True
+        assert canceled_lifecycle["final_result"] == receipt["text"]
+        assert canceled_lifecycle["turns_used"] == receipt["stats"]["turns_used"] > 0
         if grandchild_path is not None:
             grandchild_store = ConversationStore(
                 grandchild_path.parent,
@@ -22720,7 +22978,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     )
     assert pending_task["isError"] is True
     assert "pending notification" in pending_task["content"][0]["text"]
-    store.acknowledge_agent_notifications([store.agent_notifications()[0].id])
+    store.append_many([("notification_ack", {"notification_id": store.agent_notifications()[0].id})])
 
     seed_completion_once(store,
         "root:1:1",
@@ -22734,7 +22992,7 @@ async def test_pending_task_or_child_notification_rejects_finish(
     )
     assert pending_child["isError"] is True
 
-    store.acknowledge_agent_notifications([store.agent_notifications()[0].id])
+    store.append_many([("notification_ack", {"notification_id": store.agent_notifications()[0].id})])
     flow = await loop._ensure_step_delivery()
     await flow.produce(
         pending_delivery_module.NotificationInput(

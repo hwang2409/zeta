@@ -21,6 +21,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
@@ -2691,7 +2692,7 @@ async def test_child_approval_surfaces_when_view_is_closed_or_open(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-1", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     child_instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(
@@ -2742,7 +2743,7 @@ async def test_child_approval_exits_navigation_in_full_screen(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-full-screen", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(

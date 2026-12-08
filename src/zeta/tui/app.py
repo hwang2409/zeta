@@ -43,7 +43,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import Message, MessageRole, StreamEvent
+from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
@@ -103,6 +103,7 @@ from .transcript import (
 from .transcript.finder_runtime import FinderRuntimeMixin
 from .transcript.history_finder import HistoryFinder
 from .transcript.paged_history import PagedTranscriptHistory
+from .transcript.pending_answer import UNSTORED_ANSWER, PendingAnswer
 from .transcript.root_history_source import RootTUIHistorySource, owning_entry_id
 from .user import displayed_user_text
 
@@ -302,18 +303,15 @@ class TUIApp(
         self._root_rebuild: object | None = None
         self._user_nav_presses: deque[str] = deque()
         self._user_nav_task: asyncio.Task[None] | None = None
-        # Root view from before the finder opened: (follow tail, top row, pages).
-        self._finder_return: tuple[bool, Any, tuple[str, ...]] | None = None
+        # Root view from before the finder opened: (top row, None at the tail; pages).
+        self._finder_return: tuple[Any, tuple[str, ...]] | None = None
         self._history_marker_tasks: set[asyncio.Task[None]] = set()
         self._rendering_history = False
         self._live_sequence = 0
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
         self._printing_notice = False
-        # Branch length at the first delta of an answer that is on screen but not
-        # stored yet, and the ids of the notices printed under that answer.
-        self._answer_position: int | None = None
-        self._notices_under_answer: list[str] = []
+        self._pending_answer = PendingAnswer(self._root_pager)
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -414,7 +412,9 @@ class TUIApp(
             invalidate=lambda: app._invalidate_prompt(),
         )
         self._agent_navigation.transcript_control.on_history_edge = (
-            lambda direction: app._request_history_edge(direction)
+            lambda direction, keep_view=False: app._request_history_edge(
+                direction, keep_view=keep_view
+            )
         )
         self._init_fork_view()
         self._todo_widget = TodoWidget(
@@ -734,7 +734,7 @@ class TUIApp(
             self._approval_units.clear()
             self._present_pending_approvals()
 
-    def _request_history_edge(self, direction: str) -> None:
+    def _request_history_edge(self, direction: str, *, keep_view: bool = False) -> None:
         """Load the page at the edge the viewed transcript met."""
 
         transcript = self._viewed_transcript()
@@ -744,7 +744,9 @@ class TUIApp(
                 return
         elif not pager.can_load_newer or not transcript.follow_tail:
             return
-        asyncio.create_task(self._load_transcript_page(direction=direction))
+        asyncio.create_task(
+            self._load_transcript_page(direction=direction, keep_view=keep_view)
+        )
 
     def _move_history(self, direction: str, move: Callable[[], None]) -> None:
         """Own scrolling: move the view and load the page at the edge it meets."""
@@ -758,7 +760,7 @@ class TUIApp(
                 # The resident tail is not the session tail: load first so this
                 # press moves into the newer rows instead of doing nothing.
                 asyncio.create_task(
-                    self._load_transcript_page(direction="newer", then=move)
+                    self._load_transcript_page(direction="newer", then=move, keep_view=True)
                 )
                 return
             move()
@@ -860,11 +862,7 @@ class TUIApp(
         self._finder_return = (
             None
             if navigation is None
-            else (
-                transcript.follow_tail,
-                transcript.durable_scroll_anchor,
-                self._resident_page_keys(),
-            )
+            else (transcript.durable_scroll_anchor, self._resident_page_keys())
         )
         FinderRuntimeMixin._finder_open(self)
 
@@ -878,16 +876,16 @@ class TUIApp(
         owner = navigation.transcript_control
         if owner.search_task is not None:
             owner.search_task.cancel()
-        if saved is not None and saved[2] != self._resident_page_keys():
+        if saved is not None and saved[1] != self._resident_page_keys():
             # A durable preview replaced the pages: the line index no longer
             # points at the old rows, so load them back.
             owner.start_finder_return(
-                lambda: self._return_to_view(saved[0], saved[1])
+                lambda: self._return_to_view(saved[0])
             )
 
-    async def _return_to_view(self, follow_tail: bool, anchor: Any) -> None:
+    async def _return_to_view(self, anchor: Any) -> None:
         transcript = self._viewed_transcript()
-        tail = follow_tail or anchor is None
+        tail = anchor is None
         pager = self._agent_navigation.transcript_control.history_pager
         if not (await pager.reveal(None if tail else anchor[0])).segments:
             return
@@ -939,9 +937,9 @@ class TUIApp(
         # Pages an earlier query's search revealed do not belong to this query:
         # rank it over the view the finder opened on, as a burst of keys would.
         saved = getattr(self, "_finder_return", None)
-        if saved is None or saved[2] == self._resident_page_keys():
+        if saved is None or saved[1] == self._resident_page_keys():
             return
-        await self._return_to_view(saved[0], saved[1])
+        await self._return_to_view(saved[0])
         self._publish_history_search_target(transcript, None, query)
 
     def _navigate_history_search(self, delta: int) -> bool:
@@ -1266,17 +1264,26 @@ class TUIApp(
             self._transcript.append(renderable)
             return
         pager = self._root_pager
-        self._anchor_notices_under_answer()
+        pending = self._pending_answer
+        self._settle_pending_answer()
+        front = pager.descriptors[0].key if pager.descriptors else None
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
         position = self.loop.store.active_branch_length()
         unit_ordinal = 0
         if self._printing_notice:
-            entry_id = pager.append_notice(renderable, after=entry_id, position=position)
-            if self._answer_position is not None:
-                # The answer above is not stored yet: its row is the anchor.
-                self._notices_under_answer.append(entry_id)
-        elif entry_id is None or entry_id == pager.endpoint_id:
+            # Under an answer not stored yet, the answer's row becomes the anchor.
+            after = UNSTORED_ANSWER if pending.active else entry_id
+            entry_id = pager.append_notice(renderable, after=after, position=position)
+            if pending.active:
+                pending.noticed(entry_id, renderable)
+        elif (
+            entry_id is None
+            or entry_id == pager.endpoint_id
+            # A print under an answer not stored yet is no copy of the head row; behind
+            # the tail, the newer edge reads the stored answer instead.
+            or (pending.printing and not pager.can_load_newer)
+        ):
             self._live_sequence += 1
             entry_id = f"live:{self._live_sequence}"
             pager.append_live(entry_id, renderable, position=position)
@@ -1284,51 +1291,31 @@ class TUIApp(
             position -= 1
             if entry_id != self._live_entry_id:
                 self._live_entry_id = entry_id
-                self._live_unit_ordinal = 0
+                # A collapsed answer already holds the row's first ordinal.
+                self._live_unit_ordinal = pager.next_ordinal(entry_id)
             unit_ordinal = self._live_unit_ordinal
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
+        if not self._printing_notice:
+            pending.printed(entry_id, unit_ordinal, renderable)
         # The row names its place now, as a repaint would, so a reload restores the view to it.
         if not entry_id.startswith("live:"):
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
+        if front is not None and pager.descriptors[0].key != front:
+            # The pager evicted its oldest segment: the widget drops what it showed.
+            self._transcript.drop_older_than(pager.descriptors[0].page.units)
 
-    def _anchor_notices_under_answer(self) -> None:
-        """Anchor notices printed under a streamed answer to its row once stored.
+    def _settle_pending_answer(self, *, end: bool = False) -> None:
+        """Settle the printed answer; repaint when that changed the pager's printed rows."""
 
-        Delivery turns store acknowledgement rows before the answer, so the answer
-        is the first assistant message at or after the recorded position.
-        """
-
-        position = self._answer_position
         store = self.loop.store
-        if position is None or store.active_branch_length() <= position:
-            return
-        answer = next(
-            (
-                ref
-                for ref in store.branch_refs()[position:]
-                if ref.type == "message"
-                and store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
-            ),
-            None,
-        )
-        if answer is None:
-            return
-        # The notices are root rows: a child view may be on screen.
-        pager = self._root_pager
-        for notice_id in self._notices_under_answer:
-            pager.anchor_notice(notice_id, after=answer.id)
-        self._notices_under_answer.clear()
-        self._answer_position = None
-
-    def _end_answer_anchoring(self) -> None:
-        """At a new answer or turn end: an answer row not stored by now never will be."""
-
-        self._anchor_notices_under_answer()
-        self._notices_under_answer.clear()
-        self._answer_position = None
+        if self._pending_answer.end(store) if end else self._pending_answer.settle(store):
+            self._paint_loaded_history(self._transcript, active=False)
+        if end and not self._agent_navigation.child_view_active:
+            # A stored answer no page shows yet comes in at the newer edge.
+            self._request_history_edge("newer")
 
     def _print_notice(
         self, renderable: RenderableType | None, *, blank_before: bool | None = False

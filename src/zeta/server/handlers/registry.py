@@ -327,6 +327,7 @@ async def status(client, request_id, params, controller):
 async def rename_session(client, request_id, params, controller):
     return await session.rename(
         controller.runtime,
+        client.server.controllers,
         validation.required_string(params, "session_id"),
         params.get("name"),
     )
@@ -335,6 +336,7 @@ async def rename_session(client, request_id, params, controller):
 async def delete_session(client, request_id, params, controller):
     operation = lambda: session.delete_session(
         controller.runtime,
+        client.server.controllers,
         validation.required_string(params, "session_id"),
         controller.control.require_idle,
     )

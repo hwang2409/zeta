@@ -20,6 +20,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.tui_child_view_home import (
@@ -591,7 +592,7 @@ async def _run_root_paint_case(
                             nested = ToolCall("nested", "bash", {"command": "true"})
                             data = {"code_parent_id": call.id}
                             tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
-                            store.append_approval_request(nested.id, nested)
+                            seed_approval_request(store, nested.id, nested)
                             inner = ToolResult(nested.id, "root-B5R-inner")
                             store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=inner))
                             tool_event(StreamEventType.TOOL_EXECUTION_END, nested, data=data, tool_result=inner)
@@ -600,7 +601,7 @@ async def _run_root_paint_case(
                         tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=result)
                     elif producer == "approval":
                         request = ToolCall("approval-call", "bash", {"command": f"printf {rows[1]}"})
-                        store.append_approval_request(request.id, request)
+                        seed_approval_request(store, request.id, request)
                         tool_event(StreamEventType.TOOL_APPROVAL_START, request, data={"inline_shell": True})
                         await _wait_until(lambda: not app._agent_navigation.child_view_active, what="approval returns to root")
                     elif producer == "sustained":
@@ -611,7 +612,10 @@ async def _run_root_paint_case(
                                 notice(f"fixture output {batch}/{index}")
                             await asyncio.sleep(0)  # let the runtime publish this batch
                         rows_now = sum(unit is not None for unit in app._transcript.units)
-                        assert rows_now == initial_units + 1500, "live output must not evict painted rows"
+                        # At the tail the widget drops what the pager evicted: printed-only rows past it are gone.
+                        assert initial_units < rows_now <= app._root_pager.max_pages * app._root_pager.max_segment_rows, (
+                            f"live output grew the widget past the pager: {rows_now} rows"
+                        )
                         assert app._transcript.follow_tail
                         assert 0 < len(app._root_pager.descriptors) <= 4
                         if hidden:
@@ -725,7 +729,8 @@ async def _visit_discussion_fork(app, run_task, home, publish_root_notice) -> No
 
 async def _check_sustained_scrollback(app, pipe) -> None:
     assert "fixture output 19/74" in await _terminal_text(app), "sustained tail sentinel is missing"
-    for sentinel in ("fixture output 10/36", "fixture output 0/0"):
+    # The oldest notices left with the pager's evicted segments; rows the pager still holds come back.
+    for sentinel in ("fixture output 16/0",):
         for _ in range(60):
             previous = await _terminal_text(app)
             if sentinel in previous:
@@ -978,13 +983,13 @@ async def test_finder_return_respects_new_navigation(
     restore = app._return_to_view
     restore_task = None
 
-    async def held_restore(follow_tail, anchor):
+    async def held_restore(anchor):
         nonlocal restore_task
         restore_task = asyncio.current_task()
         restore_task.add_done_callback(lambda _: finished.set())
         started.set()
         await asyncio.wait_for(release.wait(), 10)
-        await restore(follow_tail, anchor)
+        await restore(anchor)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
         session = app._make_session()

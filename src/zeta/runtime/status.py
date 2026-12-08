@@ -47,7 +47,7 @@ def capture_slash_status(
             model=model,
             retained_tail=context_assembler.retained_tail,
             tokens_used_this_session=context_assembler.tokens_used_this_session,
-            tokens_in_current_context=context_assembler.token_count,
+            tokens_in_current_context=context_assembler.display_context_tokens,
             compaction_marker_count=0,
             pending_approvals=pending_approvals,
             enforce_approvals=loop.tool_registry.enforce_approvals,

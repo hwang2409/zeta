@@ -7,6 +7,7 @@ from pathlib import Path
 import asyncio
 import base64
 import hashlib
+from itertools import pairwise
 import json
 import re
 import threading
@@ -2461,6 +2462,33 @@ async def test_compaction_reduces_chunk_size_after_provider_context_error() -> N
     assert len(backend.sources) > 2
     assert len(backend.sources[0]) > 220
     assert all(len(source) <= 220 for source in backend.sources[1:])
+
+
+@pytest.mark.asyncio
+async def test_provider_context_error_never_retries_the_same_source_unchanged() -> None:
+    sources: list[str] = []
+
+    class SmallWindowBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            sources.append(messages[-1].content[0].text.split("\n\n", 1)[1])
+            if len(sources[-1]) > 2_000:
+                yield StreamEvent(
+                    StreamEventType.ERROR,
+                    error=ErrorInfo("context_length_exceeded", "stream error"),
+                )
+                return
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, "s"),
+            )
+
+    result = await CompactionPolicy(SmallWindowBackend()).summarize_chunked(
+        [text(MessageRole.USER, "x" * 40_000)]
+    )
+
+    assert result == "s"
+    assert all(len(b) < len(a) for a, b in pairwise(sources) if len(a) > 2_000)
 
 
 @pytest.mark.asyncio

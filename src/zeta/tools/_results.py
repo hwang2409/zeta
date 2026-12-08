@@ -242,12 +242,18 @@ def _spill_preview(
     limit: int,
     *,
     tail: str | None = None,
+    partial: str | None = None,
 ) -> str:
     if limit <= 0:
         return ""
+    saved = (
+        f"full output saved to {path}"
+        if partial is None
+        else f"output saved to {path} ({partial})"
+    )
     note = (
-        f"\n\n[output truncated: {full_size} bytes total; full output saved to "
-        f"{path}. Read it with read using offset/limit.]\n\n"
+        f"\n\n[output truncated: {full_size} bytes total; {saved}. "
+        "Read it with read using offset/limit.]\n\n"
     )
     if len(note) >= limit:
         return text[:limit]

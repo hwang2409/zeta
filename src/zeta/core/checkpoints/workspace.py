@@ -6,21 +6,23 @@ the session directory. The user's ``.git`` — index, HEAD, branches, reflog,
 object DB — is never touched, so ``git log --all``, ``git for-each-ref``,
 ``git push --mirror``, and ``git fsck`` all stay quiet.
 
-Limits: snapshots respect ``.gitignore``, so ignored files are never captured
-and never deleted on restore. Repositories without a ``.git`` directory
-degrade to conversation-only checkpoints. Very large working sets trigger a
-size notice on the caller. The store keeps at most ``DEFAULT_SNAPSHOT_CAP``
+Limits: snapshots respect ``.gitignore``, so ignored files are never captured,
+and a restore that would overwrite or delete content no snapshot holds
+(ignored or excluded files, nested repos) refuses before it changes anything.
+Repositories without a ``.git`` directory degrade to conversation-only
+checkpoints. Very large working sets trigger a size notice on the caller. The store keeps at most ``DEFAULT_SNAPSHOT_CAP``
 snapshots per session (settings-overridable) and drops the oldest past the
-cap. Restores are atomic: a safety commit is written first, the destructive
-prune of stale files happens last, and any interruption leaves both the
-partial state and the pre-restore blobs recoverable from shadow refs.
+cap. Restores are atomic: a safety commit saves the current files first,
+stale files from that same list are pruned next, the target files are
+written last, and any interruption leaves both the partial state and the
+pre-restore blobs recoverable from shadow refs.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
-import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -307,7 +309,9 @@ def _write_shadow_commit(
     """
 
     _ensure_shadow_repo(scratch_dir)
-    entries = _tracked_and_untracked(repo_root)
+    commit_sha, tree_sha, entries = _write_current_shadow_commit(
+        scratch_dir, repo_root, message=f"zeta shadow checkpoint: {label}"
+    )
     total_size = 0
     for entry in entries:
         path = Path(repo_root) / entry
@@ -315,11 +319,61 @@ def _write_shadow_commit(
             total_size += path.stat().st_size
         except (FileNotFoundError, OSError):
             continue
-
-    commit_sha, tree_sha = _write_current_shadow_commit(
-        scratch_dir, repo_root, message=f"zeta shadow checkpoint: {label}"
-    )
     return commit_sha, tree_sha, total_size, len(entries)
+
+
+def _stage_workspace(env: dict[str, str], repo_root: str) -> list[str]:
+    """Stage exactly the files the user's repo lists into the shadow index.
+
+    The list comes from the user's repo (`ls-files -co --exclude-standard`),
+    so tracked files that `.gitignore` matches are captured and files hidden
+    by `.git/info/exclude` are not.
+    """
+
+    root = Path(repo_root)
+    entries = [
+        entry
+        for entry in _tracked_and_untracked(repo_root)
+        if _workspace_path_kind(root, entry) == "file"
+    ]
+    _run_git(
+        ["update-index", "--add", "--remove", "-z", "--stdin"],
+        cwd=repo_root,
+        env=env,
+        input_text="".join(f"{entry}\x00" for entry in entries),
+    )
+    return entries
+
+
+def _workspace_path_kind(
+    root: Path, entry: str
+) -> Literal["file", "behind_symlink", "directory", "absent"]:
+    """Classify a repo-relative path with lstat on every component.
+
+    Only a ``"file"`` (a regular file or a symlink) can be staged, saved, and
+    pruned. A path under a symlinked parent is not a file at that path (git
+    rejects it as "beyond a symbolic link"). A directory (an untracked nested
+    repo, a deinited submodule, a tracked file replaced by a directory) holds
+    no content of its own; its files are listed separately.
+    """
+
+    parts = Path(entry).parts
+    path = root
+    for part in parts[:-1]:
+        path = path / part
+        try:
+            mode = os.lstat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        if stat.S_ISLNK(mode):
+            return "behind_symlink"
+        if not stat.S_ISDIR(mode):
+            return "absent"
+    try:
+        mode = os.lstat(root / entry).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    return "directory" if stat.S_ISDIR(mode) else "file"
 
 
 def _write_current_shadow_commit(
@@ -327,13 +381,13 @@ def _write_current_shadow_commit(
     repo_root: str,
     *,
     message: str,
-) -> tuple[str, str]:
-    """Snapshot the working tree into a shadow commit; return (commit, tree)."""
+) -> tuple[str, str, list[str]]:
+    """Snapshot the working tree into a shadow commit; return (commit, tree, files)."""
 
     index_path = _reserve_shadow_index_path(scratch_dir)
     try:
         env = {**_shadow_env(scratch_dir, repo_root), "GIT_INDEX_FILE": str(index_path)}
-        _run_git(["add", "--all"], cwd=repo_root, env=env)
+        entries = _stage_workspace(env, repo_root)
         tree_result = _run_git(["write-tree"], cwd=repo_root, env=env)
         tree_sha = tree_result.stdout.strip()
         commit_result = _run_git(
@@ -346,7 +400,7 @@ def _write_current_shadow_commit(
         index_path.unlink(missing_ok=True)
     if not tree_sha or not commit_sha:
         raise WorkspaceSnapshotError("git produced empty tree or commit sha")
-    return commit_sha, tree_sha
+    return commit_sha, tree_sha, entries
 
 
 def _update_shadow_ref(scratch_dir: Path, ref: str, commit_sha: str) -> None:
@@ -380,27 +434,109 @@ def _restore_from_tree(
 ) -> None:
     """Restore the working tree to ``tree_sha`` without losing pre-restore blobs.
 
-    Ordering guarantees atomicity: before any mutation we pin the current
-    tree under a safety ref; then we materialise target files (writes and
-    overwrites only); the destructive prune of stale files is the last step.
-    Any interruption leaves the pre-restore blobs pinned in the shadow repo,
-    so nothing is permanently lost.
+    Ordering guarantees atomicity: first we refuse if checkout would replace
+    content the listing does not hold, since no ref could bring it back.
+    Before any mutation we pin the current tree under a safety ref. Then we
+    prune stale files while the tree is
+    still the one git just listed (a listed path has no symlinked parent and
+    aliases no file checkout will write), and only then materialise the
+    target files. Any interruption leaves the pre-restore blobs pinned in the
+    shadow repo, so nothing is permanently lost.
     """
 
     safety_ref = f"{SNAPSHOT_SAFETY_REF_NAMESPACE}/{uuid.uuid4().hex}"
-    safety_commit, _safety_tree = _write_current_shadow_commit(
+    target_entries = _tree_files(scratch_dir, repo_root, tree_sha)
+    at_risk = _unsnapshotted_paths(
+        Path(repo_root), _tracked_and_untracked(repo_root), target_entries
+    )
+    if at_risk:
+        shown = ", ".join(at_risk[:5]) + (
+            f" and {len(at_risk) - 5} more" if len(at_risk) > 5 else ""
+        )
+        raise WorkspaceSnapshotError(
+            f"restore refused: it would overwrite or delete {len(at_risk)} "
+            f"path(s) that no snapshot holds (ignored, excluded, or in a nested "
+            f"repo): {shown}; move them out of the way and retry"
+        )
+    safety_commit, _safety_tree, saved_entries = _write_current_shadow_commit(
         scratch_dir, repo_root, message="zeta pre-restore safety"
     )
     _update_shadow_ref(scratch_dir, safety_ref, safety_commit)
     persist_safety()
     committed = False
     try:
+        _prune_stale_entries(repo_root, saved_entries, target_entries)
         _materialise_tree(scratch_dir, repo_root, tree_sha)
-        _prune_stale_entries(scratch_dir, repo_root, tree_sha)
         committed = True
+    except (WorkspaceSnapshotError, OSError) as exc:
+        raise WorkspaceSnapshotError(
+            f"{exc}; the files from before this restore are saved in shadow ref "
+            f"{safety_ref}; re-run the command with --force to retry"
+        ) from exc
     finally:
         if committed:
             _delete_shadow_ref(scratch_dir, safety_ref)
+
+
+def _unsnapshotted_paths(
+    root: Path, listed: Iterable[str], target_entries: Iterable[str]
+) -> list[str]:
+    """Return paths `checkout-index --force` would destroy that are not listed.
+
+    Checkout replaces a non-directory where a target needs a directory,
+    removes a directory (with everything in it) where a target needs a file,
+    and overwrites a file at a target path. Only listed files are saved, so
+    anything else there (ignored, excluded, nested repo) would be lost.
+    """
+
+    names = set(listed)
+    inodes: set[tuple[int, int]] | None = None
+
+    def saved(rel: str) -> bool:
+        nonlocal inodes
+        if rel in names:
+            return True
+        # A case or Unicode alias of a listed file is that file.
+        if inodes is None:
+            inodes = set()
+            for name in names:
+                try:
+                    st = os.lstat(root / name)
+                except OSError:
+                    continue
+                inodes.add((st.st_dev, st.st_ino))
+        st = os.lstat(root / rel)
+        return (st.st_dev, st.st_ino) in inodes
+
+    at_risk: set[str] = set()
+    seen_dirs: set[str] = set()
+    for entry in target_entries:
+        parts = entry.split("/")
+        for depth in range(1, len(parts) + 1):
+            rel = "/".join(parts[:depth])
+            if rel in seen_dirs:
+                continue
+            try:
+                mode = os.lstat(root / rel).st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if not stat.S_ISDIR(mode):
+                if not saved(rel):
+                    at_risk.add(rel)
+                break
+            if depth < len(parts):
+                seen_dirs.add(rel)
+                continue
+            for dirpath, dirnames, filenames in os.walk(
+                root / rel,
+                onerror=lambda exc: at_risk.add(os.path.relpath(exc.filename, root)),
+            ):
+                links = [d for d in dirnames if os.path.islink(Path(dirpath, d))]
+                for name in [*filenames, *links]:
+                    inner = Path(dirpath, name).relative_to(root).as_posix()
+                    if not saved(inner):
+                        at_risk.add(inner)
+    return sorted(at_risk)
 
 
 def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
@@ -417,19 +553,21 @@ def _materialise_tree(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
         index_path.unlink(missing_ok=True)
 
 
-def _prune_stale_entries(scratch_dir: Path, repo_root: str, tree_sha: str) -> None:
-    current_entries = set(_tracked_and_untracked(repo_root))
-    target_entries = set(_tree_files(scratch_dir, repo_root, tree_sha))
-    stale = current_entries - target_entries
-    for entry in stale:
-        target = Path(repo_root) / entry
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            continue
-        except IsADirectoryError:
-            shutil.rmtree(target, ignore_errors=True)
-    _prune_empty_parents(Path(repo_root), stale)
+def _prune_stale_entries(
+    repo_root: str, saved_entries: Iterable[str], target_entries: Iterable[str]
+) -> None:
+    # Delete only files the safety commit saved, before checkout changes the
+    # tree. The kind is checked again so a path that changed since staging
+    # (for example a parent that became a symlink) is never reached through.
+    root = Path(repo_root)
+    pruned = [
+        entry
+        for entry in set(saved_entries) - set(target_entries)
+        if _workspace_path_kind(root, entry) == "file"
+    ]
+    for entry in pruned:
+        (root / entry).unlink(missing_ok=True)
+    _prune_empty_parents(root, pruned)
 
 
 def _prune_empty_parents(repo_root: Path, entries: Iterable[str]) -> None:
@@ -449,7 +587,7 @@ def _current_tree_sha(scratch_dir: Path, repo_root: str) -> str:
     index_path = _reserve_shadow_index_path(scratch_dir)
     try:
         env = {**_shadow_env(scratch_dir, repo_root), "GIT_INDEX_FILE": str(index_path)}
-        _run_git(["add", "--all"], cwd=repo_root, env=env)
+        _stage_workspace(env, repo_root)
         tree_result = _run_git(["write-tree"], cwd=repo_root, env=env)
     finally:
         index_path.unlink(missing_ok=True)
@@ -720,7 +858,6 @@ class WorkspaceSnapshotStore:
 
         if self._is_corrupt:
             raise WorkspaceSnapshotError(self.corruption_message)
-        self._truncate_tail_from_current()
         repo_root = git_repo_root(cwd)
         snapshot_id = uuid.uuid4().hex
         if repo_root is None:
@@ -754,10 +891,15 @@ class WorkspaceSnapshotStore:
                 label=label,
                 checkpoint_entry_id=checkpoint_entry_id,
             )
+        # Drop the redo tail only after the new snapshot is pinned, and its
+        # refs only after the manifest stops naming it.
+        dropped = self._truncate_tail_from_current()
         self._snapshots.append(snapshot)
         self._current_id = snapshot.id
-        self._enforce_cap()
+        dropped += self._enforce_cap()
         self._persist()
+        for old in dropped:
+            self._delete_snapshot_ref(old)
         return snapshot
 
     def restore(
@@ -849,11 +991,11 @@ class WorkspaceSnapshotStore:
             return None
         return self._snapshots[index + 1]
 
-    def _truncate_tail_from_current(self) -> None:
+    def _truncate_tail_from_current(self) -> list[WorkspaceSnapshot]:
         """Drop any snapshots after ``_current_id`` so /undo can't jump to them."""
 
         if self._current_id is None or not self._snapshots:
-            return
+            return []
         try:
             index = next(
                 i
@@ -861,28 +1003,24 @@ class WorkspaceSnapshotStore:
                 if snap.id == self._current_id
             )
         except StopIteration:
-            return
+            return []
         tail = self._snapshots[index + 1 :]
-        if not tail:
-            return
         self._snapshots = self._snapshots[: index + 1]
-        for dropped in tail:
-            self._delete_snapshot_ref(dropped)
+        return tail
 
-    def _enforce_cap(self) -> None:
+    def _enforce_cap(self) -> list[WorkspaceSnapshot]:
         if len(self._snapshots) <= self._cap:
-            return
+            return []
         overflow = len(self._snapshots) - self._cap
         dropped = self._snapshots[:overflow]
         self._snapshots = self._snapshots[overflow:]
-        for old in dropped:
-            self._delete_snapshot_ref(old)
         if self._current_id is not None and not any(
             snap.id == self._current_id for snap in self._snapshots
         ):
             # The current snapshot was the one we dropped; anchor to the
             # oldest survivor so undo/redo remain coherent.
             self._current_id = self._snapshots[0].id if self._snapshots else None
+        return dropped
 
     def _delete_snapshot_ref(self, snapshot: WorkspaceSnapshot) -> None:
         if snapshot.mode != SNAPSHOT_MODE_GIT:

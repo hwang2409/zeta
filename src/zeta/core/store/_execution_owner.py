@@ -82,16 +82,21 @@ class ExecutionOwnerStoreMixin:
                                 time.sleep(max(0, min(0.01, deadline - time.monotonic())))
                             else:
                                 break
-                    self._start_entries_installed()
+                    self._start_append_unlock_work()
                     started = True
                     try:
                         self._load()
-                        yield True
+                        synced = self._log_sync_point()
+                        try:
+                            yield True
+                        except BaseException:
+                            self._resync_after_failed_append(synced)
+                            raise
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 if after_shape is not None:
                     after_shape()
         finally:
-            # Callbacks may append again, so they run after every ranked lock is released.
+            # Unlock work may append again, so it runs after every ranked lock is released.
             if started:
-                self._finish_entries_installed()
+                self._finish_append_unlock_work()

@@ -49,6 +49,7 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
     names = ", ".join(sorted(exposed)) or "none"
     code["description"] = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
+        "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
     )
 

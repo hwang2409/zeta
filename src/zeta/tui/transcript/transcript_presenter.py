@@ -69,6 +69,8 @@ class TranscriptPresenter:
         self._assistant_stream: _StreamingText | None = None
         self._assistant_unit: _TranscriptUnit | None = None
         self._assistant_message_units: list[_TranscriptUnit] = []
+        # What each message unit printed: a repaint shows that again in a new unit.
+        self._assistant_message_printed: list[RenderableType] = []
         self._assistant_message_region: list[_TranscriptUnit] = []
 
     @property
@@ -141,6 +143,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(self._assistant_stream)
             else:
                 self.transcript.touch(self._assistant_unit)
         else:
@@ -156,6 +159,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(rendered)
             else:
                 self._assistant_unit = self.transcript.replace(
                     self._assistant_unit, rendered
@@ -228,9 +232,28 @@ class TranscriptPresenter:
             if rendered is not None:
                 self.print_unit(rendered)
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self._assistant_unit = None
         self._assistant_stream = None
+
+    @property
+    def answer_rows(self) -> tuple[RenderableType, ...]:
+        """What the in-flight assistant message printed: its text, no thought or tool rows."""
+
+        return tuple(self._assistant_message_printed)
+
+    def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
+        """After a repaint, the message still in flight owns the rows showing it again."""
+
+        if unit.value is not None and unit.value is self._thinking_stream:
+            self._thinking_unit = unit
+            self._assistant_message_region.append(unit)
+        elif any(unit.value is printed for printed in self._assistant_message_printed):
+            self._assistant_message_units.append(unit)
+            self._assistant_message_region.append(unit)
+            if unit.value is self._assistant_stream:
+                self._assistant_unit = unit
 
     def reset_assistant_unit(self) -> None:
         self._assistant_unit = None
@@ -240,6 +263,7 @@ class TranscriptPresenter:
         """Forget ownership after a completed assistant message."""
 
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
 
@@ -259,6 +283,7 @@ class TranscriptPresenter:
         self._thinking_unit = None
         self._thinking_stream = None
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
         self.discard_tool_region()

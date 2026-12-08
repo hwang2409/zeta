@@ -121,6 +121,14 @@ def test_migration_splits_overlong_blocks_at_paragraph_boundaries() -> None:
     assert all(not entry.text.startswith("#") for entry in entries)
 
 
+def test_migration_splits_an_indented_overlong_token() -> None:
+    plan = _plan(_contents(**{"brief.md": "# Brief\n\n  " + "x" * 5000 + "\n"}))
+
+    texts = [entry.text for entry in active_entries(plan.state, kind="brief")]
+    assert "".join(texts) == "x" * 5000
+    assert all(0 < len(text.encode()) <= MAX_ENTRY_TEXT_BYTES for text in texts)
+
+
 @pytest.mark.parametrize(
     ("lead_in", "item"),
     (

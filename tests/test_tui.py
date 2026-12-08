@@ -1174,9 +1174,9 @@ def test_non_agent_running_status_renders_result_and_closes_region(
 
 @pytest.mark.parametrize(
     ("lifecycle", "label"),
-    [({"state": "idle"}, "fix bug :3 · idle"), ({}, "fix bug :3 · running")],
+    [({"state": "idle"}, "fix bug :3 · idle · 0 turns"), ({}, "fix bug :3 · started")],
 )
-def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
+def test_replayed_background_start_shows_live_state_or_started_without_handoff_text(
     lifecycle: dict[str, object], label: str
 ) -> None:
     call = ToolCall("agent-1", "agent", {"prompt": "x", "description": "fix bug"})
@@ -1200,6 +1200,9 @@ def test_replayed_running_agent_receipt_shows_stored_lifecycle_state(
     plain = "\n".join(renderable_plain(unit) for unit in output)
     assert label in plain
     assert "completed" not in plain
+    assert "background agent started" not in plain
+    if not lifecycle:
+        assert "turns" not in plain
 
 
 @pytest.mark.asyncio
@@ -11476,6 +11479,12 @@ def test_status_includes_provider_state_and_usage() -> None:
     assert "2 (0%)" in status.plain
 
 
+def test_status_keeps_the_thousands_unit_on_whole_context_sizes() -> None:
+    status = format_status("openai", "gpt-5.4", "idle", token_count=4_000, model_window=200_000)
+
+    assert "idle  4K (2%)" in status.plain
+
+
 def test_footer_builder_formats_context_usage_and_hints() -> None:
     footer = format_status(
         "openai",
@@ -15837,7 +15846,7 @@ async def test_tui_model_command_respects_unknown_fence_and_uses_transition(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -15893,7 +15902,7 @@ async def test_tui_model_command_does_no_lock_work_on_loop(
         manager.create, provider="codex", model="gpt-5.6-luna", cwd=tmp_path
     )
     context = SessionAccountContext.load(
-        manager.home, manager, opened.metadata, validate=False
+        manager.home, manager, opened.metadata
     )
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
     loop.account_context = context
@@ -16000,6 +16009,8 @@ async def test_tui_accounts_open_and_session_switch_run_store_calls_off_loop(
     resolver = await asyncio.to_thread(
         SessionAccountContext.load, home, manager, opened.metadata
     )
+    # Composition pins the active account right after load.
+    await asyncio.to_thread(resolver.resolve, "codex")
     backend = FakeBackend([])
     loop = AgentLoop(backend, opened.store, skill_catalog=SkillCatalog.empty())
     loop.manager = manager

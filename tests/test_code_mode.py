@@ -12,6 +12,7 @@ import httpx
 import pytest
 from rich.console import Console
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from zeta.agent.tool_results import validated_tool_result
@@ -101,6 +102,13 @@ async def test_code_gets_full_contents_of_ten_concurrent_reads(tmp_path):
         output(replies.map((reply, i) => reply.content === `${i}"`.repeat(3100)));
     ''')
     assert not result.is_error and json.loads(result.content) == [True] * 10, result.content
+
+
+async def test_output_keeps_non_bmp_character_on_frame_boundary(tmp_path):
+    # The JSON text is '"' + 8190 a's + emoji: the surrogate pair straddles the 8192-unit frame edge.
+    result, _, _ = await run_script(tmp_path, 'output("a".repeat(8190) + "\\u{1F600}");')
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == "a" * 8190 + "\U0001F600"
 
 
 async def test_uncaught_bash_nonzero_preserves_exit_diagnostic(tmp_path):
@@ -297,7 +305,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 460, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 566, f"code adds {delta} bytes to the Responses tool list"
 
     limited = await wire_tools(True, allow=["code", "read", "todo"])
     restricted, = (tool for tool in limited if tool["name"] == "code")
@@ -446,7 +454,7 @@ async def test_restart_does_not_resume_inner_call(tmp_path):
     inner = ToolCall("outer:code:1", "write", {"path": "never", "content": "changed"})
     try:
         store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(outer)]))
-        store.append_approval_request(inner.id, inner)
+        seed_approval_request(store, inner.id, inner)
     finally:
         store.close()
     store = ConversationStore(root, session_id="interrupted")

@@ -97,7 +97,11 @@ class ErrorDescriptor(Enum):
         "corrupt_transcript",
         "transcript is corrupt or uses an unsupported format",
     )
-    ACTIVE_SESSION = (-32005, "active_session", "the active session cannot be deleted")
+    ACTIVE_SESSION = (
+        -32005,
+        "active_session",
+        "a session that is active or held by another controller cannot be deleted",
+    )
     ACCOUNT_LOCK_TIMEOUT = (
         -32008,
         "account_lock_timeout",

@@ -292,7 +292,10 @@ def _pull_session(
     safe_id = _safe_component(session_id, "session id")
     sessions = local_home / "sessions"
     sessions.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(prefix="zeta-session-pull-") as temporary:
+    # stage beside the destination: the final rename cannot cross filesystems
+    with tempfile.TemporaryDirectory(
+        dir=sessions, prefix=f".{safe_id}.pull-staging-"
+    ) as temporary:
         snapshot = Path(temporary) / safe_id
         transport.fetch_session(safe_id, snapshot)
         _validate_snapshot(snapshot, safe_id, storage_lease)

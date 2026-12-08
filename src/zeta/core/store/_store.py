@@ -32,7 +32,7 @@ from ...locking import shape_lock
 from ...protocol.types import (
     Message,
     MessageRole,
-    ToolCall,
+    ToolCall,  # noqa: F401 - re-exported by the store facade
     ToolResult,
     ToolUseContent,
     require_new_message_origin,
@@ -73,7 +73,11 @@ from ..transcript_recovery import (
 from ..transcript_recovery.stream import TranscriptObservation
 from ._approval_display import ApprovalAuditRequest, normalize_approval_requests
 from ._approval_history import ApprovalHistoryStoreMixin
-from ._async_writes import AsyncDurableWritesMixin, _AppendMessageCommand
+from ._async_writes import (
+    AsyncDurableWritesMixin,
+    _AppendMessageCommand,
+    _AppendMessageWithApprovalsCommand,
+)
 from ._child_runs import ChildRunStoreMixin
 from ._client_delivery import ClientDeliveryMixin
 from ._delivery_fold import DeliveryFold
@@ -192,7 +196,7 @@ class ConversationStore(
                 else open_writer(home)
             )
             self.on_persisted_activity: Callable[[int], None] | None = None
-            self._initialize_entries_installed()
+            self._initialize_append_unlock_work()
             self.session_dir = self.root_dir / self.session_id
             if _observer_snapshot and not _read_only:
                 raise ValueError("observer snapshots must be read-only")
@@ -751,7 +755,6 @@ class ConversationStore(
         self._record_client_delivery_entries(entries)
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entries[-1].seq)
-        self._publish_entries_installed(tuple(entries))
         return entries
 
     def _append_row_unlocked(
@@ -796,20 +799,29 @@ class ConversationStore(
             validated_payload if isinstance(validated_payload, Message) else None
         )
         linear = not self._resident_rows.rows or entry.parent_id == self._resident_rows.rows[-1].id
-        touched = _ApprovalValidationOverlay.touched([entry])
-        if touched or entry.type == "approval_request":
-            if linear:
-                self._full_branch_approval_overlay().record(entry)
+        if linear:
+            # Stage the fold first: it raises the relation errors, and it is
+            # swapped in only after the write.
+            fold = self._delivery_fold.staged()
+            if validated_message is None:
+                fold.apply(entry)
             else:
-                # A fork re-selects the active branch, so the active-branch
-                # index cannot seed a sibling branch. Validate the whole
-                # candidate branch before any bytes reach disk.
-                resident_length = len(self._resident_rows.rows)
-                self._resident_rows.append(entry)
-                try:
-                    self._validate_entries()
-                finally:
-                    self._resident_rows.truncate_to(resident_length)
+                fold.apply_validated(entry, None, validated_message)
+            if _ApprovalValidationOverlay.touched([entry]) or entry.type == "approval_request":
+                self._full_branch_approval_overlay().record(entry)
+        else:
+            # A fork re-selects the active branch, so the active-branch
+            # index cannot seed a sibling branch. Validate the whole
+            # candidate branch before any bytes reach disk.
+            resident_length = len(self._resident_rows.rows)
+            self._resident_rows.append(entry)
+            try:
+                self._validate_entries(
+                    _ApprovalValidationOverlay(),
+                    {row.id for row in self._resident_rows.rows},
+                )
+            finally:
+                self._resident_rows.truncate_to(resident_length)
         encoded_length = len(encode_json(entry.to_dict())) + 1
         previous_deadline = self._write_deadline
         self._write_deadline = deadline
@@ -840,17 +852,9 @@ class ConversationStore(
         self._entry_ids.add(entry.id)
         self._sent_message_receipts.extend(sent_message_receipts(entry))
         if linear:
-            fold = self._delivery_fold.staged()
-            if validated_message is None:
-                fold.apply(entry)
-            else:
-                fold.apply_validated(entry, None, validated_message)
             self._delivery_fold = fold
         else:
             # Explicit branch appends are rare; rebuild active-branch indexes.
-            self._validate_entries(
-                _ApprovalValidationOverlay(), {row.id for row in self._resident_rows.rows}
-            )
             self._rebuild_incremental_validation_state()
             self._sync_history_index(
                 self._resident_rows.stream_rows(self._resident_rows.rows)
@@ -858,7 +862,6 @@ class ConversationStore(
         if self.on_persisted_activity is not None:
             self.on_persisted_activity(entry.seq)
         self._record_physical_entry(entry)
-        self._publish_entries_installed((entry,))
         return entry
 
     def append_message(
@@ -996,6 +999,24 @@ class ConversationStore(
             data["pinned_message"] = pinned_message.to_dict()
         return data
 
+    async def append_message_with_approval_requests_async(
+        self,
+        message: Message,
+        approval_requests: Iterable[ApprovalAuditRequest] = (),
+    ) -> ConversationEntry:
+        """Append off-loop; a cancel during the write returns the committed entry.
+
+        The caller owns delivering that deferred cancel after its follow-up
+        work for the committed row (receipts, aborts).
+        """
+        return await self._commit_storage_command(
+            _AppendMessageWithApprovalsCommand(
+                message=message,
+                approval_requests=tuple(approval_requests),
+                return_committed_on_cancel=True,
+            )
+        )
+
     def append_message_with_approval_requests(
         self,
         message: Message,
@@ -1106,23 +1127,6 @@ class ConversationStore(
                 else None
             )
         return list(self._resident_rows.stream_rows(reversed(branch)))
-
-    def append_approval_request(
-        self,
-        request_id: str,
-        tool_call: ToolCall,
-        *,
-        parent_id: str | None = None,
-    ) -> ConversationEntry:
-        return self.append_message_with_approval_requests(
-            Message(
-                MessageRole.ASSISTANT,
-                [ToolUseContent(tool_call)],
-                metadata={"response_state": "synthetic"},
-            ),
-            [(request_id, tool_call)],
-            parent_id=parent_id,
-        )
 
     def append_approval_resolution(
         self,

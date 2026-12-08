@@ -33,6 +33,10 @@ class ContextRequestBudget:
         )
         self.provider_budgets = self.calibration.provider_budgets
         self.provider_attempt_estimate: int | None = None
+        # set by a too-long request until the next dispatch: the one overflow
+        # retry evicts to the floor (as before MEM-002); normal and other
+        # emergency eviction keep MEM-002's early stop at the target
+        self._overflow_retry = False
         self._token_counter = token_counter
 
     @property
@@ -99,10 +103,17 @@ class ContextRequestBudget:
             if estimated_tokens is None
             else estimated_tokens
         )
+        self._overflow_retry = False
 
     def record_overflow(self, provider_prompt_tokens: int | None) -> None:
         estimate = self.provider_attempt_estimate
-        if provider_prompt_tokens is not None and estimate is not None:
+        if estimate is None:
+            return
+        # the rejected request proves only that the real limit is lower, not
+        # by how much (the window or the clamped calibration can overstate it):
+        # the one retry evicts to the floor
+        self._overflow_retry = True
+        if provider_prompt_tokens:
             self.provider_budgets = self.calibration.calibrate(
                 estimate, provider_prompt_tokens
             )
@@ -135,9 +146,12 @@ class ContextRequestBudget:
         return self.calibration.calibrated_tokens(estimator_tokens)
 
     def target_budget(self, *, emergency: bool) -> int:
-        target = (
+        if not emergency:
+            return self.calibration.estimator_budget(
+                self.provider_budgets.normal_target
+            )
+        if self._overflow_retry:
+            return 1
+        return self.calibration.estimator_budget(
             self.provider_budgets.emergency_target
-            if emergency
-            else self.provider_budgets.normal_target
         )
-        return self.calibration.estimator_budget(target)

@@ -551,43 +551,46 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
-        await self._close_project_context_recovery()
-        if self.memory_reconciler is not None:
-            await self.memory_reconciler.close()
-        if self.agent_depth == 0:
-            self._background_owner.set_wake_callback(None)
         try:
-            await self._close_relay()
-            await self._drain_transcript_refreshes()
-            if cancel_background and self.agent_depth == 0:
-                self.tool_registry.background_tasks.begin_shutdown(
-                    background_task_cause
+            # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
+            try:
+                await self._close_project_context_recovery()
+                if self.memory_reconciler is not None:
+                    await self.memory_reconciler.close()
+                if self.agent_depth == 0:
+                    self._background_owner.set_wake_callback(None)
+                await self._close_relay()
+                await self._drain_transcript_refreshes()
+                if cancel_background and self.agent_depth == 0:
+                    self.tool_registry.background_tasks.begin_shutdown(
+                        background_task_cause
+                    )
+                    await self._background_owner.close_children()
+                elif cancel_background:
+                    for cancel in tuple(self._background_child_cancellers.values()):
+                        cancel()
+                    watchers = tuple(self._background_child_watchers.values())
+                    await asyncio.gather(*watchers, return_exceptions=True)
+            finally:
+                tracked_tasks = tuple(
+                    task
+                    for task in self._tracked_tasks
+                    if cancel_background
+                    or task not in self._background_child_watchers.values()
                 )
-                await self._background_owner.close_children()
-            elif cancel_background:
-                for cancel in tuple(self._background_child_cancellers.values()):
-                    cancel()
-                watchers = tuple(self._background_child_watchers.values())
-                await asyncio.gather(*watchers, return_exceptions=True)
-            tracked_tasks = tuple(
-                task
-                for task in self._tracked_tasks
-                if cancel_background
-                or task not in self._background_child_watchers.values()
-            )
-            for task in tracked_tasks:
-                task.cancel()
-            await asyncio.gather(*tracked_tasks, return_exceptions=True)
-            if self.hooks is not None:
-                self.hooks.stop()
-                await self.hooks.close()
-            if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
-                self._mcp_mount_task.cancel()
-                await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
-            await self.close_mcp_management()
-            if self._mcp_mount is not None:
-                await self._mcp_mount.close()
-                self._mcp_mount = None
+                for task in tracked_tasks:
+                    task.cancel()
+                await asyncio.gather(*tracked_tasks, return_exceptions=True)
+                if self.hooks is not None:
+                    self.hooks.stop()
+                    await self.hooks.close()
+                if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
+                    self._mcp_mount_task.cancel()
+                    await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
+                await self.close_mcp_management()
+                if self._mcp_mount is not None:
+                    await self._mcp_mount.close()
+                    self._mcp_mount = None
         finally:
             await self.close_backend_owners(stage="runtime_close")
             killed = await self._close_delivery_resources(
@@ -865,6 +868,7 @@ class AgentLoop(
         provider_budget_prompt_id: str | None = None
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
+        delivery_announced = False
         while (
             self.max_turns is None
             or turn_number < self.max_turns
@@ -886,6 +890,7 @@ class AgentLoop(
                         await self._append_turn_message(warning)
                 provider_retry_budget = None
                 delivery_published = False
+                delivery_announced = False
                 self._turn_provider_retry_records = []
                 iteration_consuming_notifications = consuming_notifications
                 consuming_notifications = False
@@ -1092,6 +1097,13 @@ class AgentLoop(
                             StreamEventType.MESSAGE_END,
                         }:
                             provider_started = True
+                            # the provider accepted the staged inputs: show their cards before its answer
+                            if has_active_delivery and not delivery_announced:
+                                delivery_announced = True
+                                for publication in self._delivery_publication_events(
+                                    step_delivery.active_publications
+                                ):
+                                    yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
                             await owner.provider_replay_progress()
                         self.context_assembler.observe_event(event)
@@ -1218,10 +1230,7 @@ class AgentLoop(
                 if provider_retry_usage is None and isinstance(retry_usage, Mapping):
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
-                    async for publication in self._accepted_delivery_events(
-                        step_delivery, inbox_delivery,
-                    ):
-                        yield publication
+                    await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                 if self._can_recover_provider(owner, provider_retry_budget):
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in self._suspend_for_provider(
@@ -1269,8 +1278,7 @@ class AgentLoop(
                 return
             redispatch = None
             if provider_started and has_active_delivery:
-                async for publication in self._accepted_delivery_events(step_delivery, inbox_delivery):
-                    yield publication
+                await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()
                 if inspect.isawaitable(completion_result):
@@ -1329,6 +1337,9 @@ class AgentLoop(
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
             completion.commit()
+            if not calls and task_is_cancelling():
+                # The append deferred this cancel until the row was durable.
+                raise asyncio.CancelledError
             provider_retry_budget = None
             provider_budget_prompt_id = None
             self._turn_provider_retry_records = []
@@ -1431,6 +1442,9 @@ class AgentLoop(
                 host_environment=host_environment,
             )
             try:
+                if task_is_cancelling():
+                    # Deferred by the append: abort the durable approvals below.
+                    raise asyncio.CancelledError
                 async for event in dispatch:
                     recovery_state.record_event(event)
                     yield event
