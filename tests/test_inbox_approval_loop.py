@@ -187,7 +187,7 @@ async def test_prepared_call_that_never_dispatches_leaves_no_call_state(
     reached: list[str] = []
 
     def append(message, approval_requests):
-        # The durable append is synchronous, so a cancellation here surfaces from inside it.
+        # A cancellation that surfaces from inside the durable append.
         reached.extend(call.arguments["project"] for _id, call, *_rest in approval_requests)
         raise asyncio.CancelledError
 
@@ -196,7 +196,7 @@ async def test_prepared_call_that_never_dispatches_leaves_no_call_state(
         raise RuntimeError("prepare_approval failed")
 
     if failure == "cancel_durable_append":
-        monkeypatch.setattr(store, "append_message_with_approval_requests", append)
+        monkeypatch.setattr(store, "append_message_with_approval_requests_async", append)
     else:
         monkeypatch.setattr(loop.tool_registry, "prepare_approval", prepare_approval)
     try:

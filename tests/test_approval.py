@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
@@ -341,14 +342,16 @@ async def test_abort_pending_request_cancels_and_closes_tool_call_history(
     registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
     registry.register("step", lambda arguments: "ran")
     approval_published = asyncio.Event()
-    append_with_approvals = store.append_message_with_approval_requests
+    append_with_approvals = store.append_message_with_approval_requests_async
 
-    def publish_approval(*args: object, **kwargs: object) -> object:
-        result = append_with_approvals(*args, **kwargs)
+    async def publish_approval(*args: object, **kwargs: object) -> object:
+        result = await append_with_approvals(*args, **kwargs)
         approval_published.set()
         return result
 
-    monkeypatch.setattr(store, "append_message_with_approval_requests", publish_approval)
+    monkeypatch.setattr(
+        store, "append_message_with_approval_requests_async", publish_approval
+    )
     task = asyncio.create_task(
         collect(
             AgentLoop(
@@ -408,7 +411,7 @@ skill_catalog=SkillCatalog.empty(),
 
 @pytest.mark.asyncio
 async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
-    approval_root: Path,
+    approval_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call = ToolCall("call-1", "echo", {})
     store = ConversationStore(approval_root)
@@ -416,19 +419,21 @@ async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
     policy = ApprovalPolicy(default="ask", store=store)
     registry = ToolRegistry(approval_root, approval_policy=policy, register_builtin=False, skill_catalog=SkillCatalog.empty())
     registry.register("echo", lambda arguments: "must not run")
-    original_write = store._write_line
+    original_write = ConversationStore._write_line
 
-    def torn_write(row: dict[str, object]) -> None:
+    def torn_write(writer: ConversationStore, row: dict[str, object]) -> None:
+        # The approval append runs on the store's off-loop durable writer.
         if row.get("type") == "message" and row.get("data", {}).get(
             "approval_requests"
         ):
-            with store.path.open("ab") as handle:
+            with writer.path.open("ab") as handle:
                 handle.write(b'{"seq":2,"id":"torn"')
                 handle.flush()
             raise RuntimeError("simulated crash")
-        original_write(row)
+        original_write(writer, row)
 
-    store._write_line = torn_write  # type: ignore[method-assign]
+    # test-contract: durability tear the request row on the off-loop writer
+    monkeypatch.setattr(ConversationStore, "_write_line", torn_write)
     events: list[StreamEvent] = []
     with pytest.raises(RuntimeError, match="simulated crash"):
         async for event in AgentLoop(
@@ -454,7 +459,8 @@ def test_resolution_rejects_a_parent_outside_the_request_ancestry(
 ) -> None:
     store = ConversationStore(approval_root, session_id="invalid-resolution-parent")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
-    store.append_approval_request(
+    seed_approval_request(
+        store,
         "call-1",
         ToolCall("call-1", "echo", {}),
         parent_id=root.id,
@@ -476,7 +482,7 @@ def test_resolution_rejects_a_parent_outside_the_request_ancestry(
 def test_approval_resolution_reason_is_bounded_and_abort_only(approval_root: Path) -> None:
     store = ConversationStore(approval_root, session_id="reason")
     call = ToolCall("reason-call", "echo", {})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     store.append_approval_resolution(call.id, "abort", reason="controller_disconnected")
     assert resident_entries(store)[-1].data["reason"] == "controller_disconnected"
     with pytest.raises(ValueError):
@@ -486,7 +492,7 @@ def test_approval_resolution_reason_is_bounded_and_abort_only(approval_root: Pat
 def test_unknown_approval_resolution_reason_is_rejected(approval_root: Path) -> None:
     store = ConversationStore(approval_root, session_id="unknown-reason")
     call = ToolCall("unknown-reason-call", "echo", {})
-    store.append_approval_request(call.id, call)
+    seed_approval_request(store, call.id, call)
     with pytest.raises(ValueError):
         store.append_approval_resolution(call.id, "abort", reason="not-a-reason")
 
@@ -846,34 +852,38 @@ async def test_parallel_pending_approval_abort_wakes_every_waiter(
     loop = AgentLoop(
         FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty()
     )
+    try:
 
-    event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
-    approval_events = [await anext(event_stream), await anext(event_stream)]
-    assert {event.tool_call.id for event in approval_events if event.tool_call} == {
-        call.id for call in calls
-    }
-    assert all(
-        event.type is StreamEventType.TOOL_APPROVAL_START
-        for event in approval_events
-    )
-    assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
-        call.id for call in calls
-    }
+        event_stream = dispatch_tool_calls(loop, calls, _validated_tool_result)
+        approval_events = [await anext(event_stream), await anext(event_stream)]
+        assert {event.tool_call.id for event in approval_events if event.tool_call} == {
+            call.id for call in calls
+        }
+        assert all(
+            event.type is StreamEventType.TOOL_APPROVAL_START
+            for event in approval_events
+        )
+        assert {request.request_id for request in (await asyncio.wait_for(policy.pending_requests(), 10))} == {
+            call.id for call in calls
+        }
 
-    registry.abort()
+        registry.abort()
 
-    events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
-    results = [
-        event.tool_result
-        for event in events
-        if event.type is StreamEventType.TOOL_EXECUTION_END
-    ]
-    assert [result.content for result in results if result is not None] == [
-        "tool execution canceled",
-        "tool execution canceled",
-    ]
-    assert all(result is not None and result.is_error for result in results)
-    assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+        events = approval_events + await asyncio.wait_for(collect(event_stream), timeout=10)
+        results = [
+            event.tool_result
+            for event in events
+            if event.type is StreamEventType.TOOL_EXECUTION_END
+        ]
+        assert [result.content for result in results if result is not None] == [
+            "tool execution canceled",
+            "tool execution canceled",
+        ]
+        assert all(result is not None and result.is_error for result in results)
+        assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+    finally:
+        await loop.close()
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -921,7 +931,7 @@ def test_abandoned_branch_approval_does_not_leak_into_active_branch(
     call = ToolCall("dead-call", "echo", {})
     store = ConversationStore(approval_root)
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
-    store.append_approval_request(call.id, call, parent_id=root.id)
+    seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("active")]), parent_id=root.id)
 
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -988,7 +998,7 @@ def test_append_uses_the_target_parent_branch(
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call_a = ToolCall("target-a", "echo", {})
     call_b = ToolCall("target-b", "echo", {})
-    target = store.append_approval_request(call_a.id, call_a, parent_id=root.id)
+    target = seed_approval_request(store, call_a.id, call_a, parent_id=root.id)
     store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
@@ -1044,13 +1054,13 @@ def test_abandoned_exact_sibling_is_not_deduped(
     store = ConversationStore(approval_root, session_id="approval-exact-sibling")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("exact-sibling-call", "echo", {})
-    abandoned = store.append_approval_request(call.id, call, parent_id=root.id)
+    abandoned = seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
     )
 
-    current = store.append_approval_request(call.id, call, parent_id=root.id)
+    current = seed_approval_request(store, call.id, call, parent_id=root.id)
 
     assert current.id != abandoned.id
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -1063,13 +1073,13 @@ def test_off_branch_duplicate_request_is_not_reused(
     store = ConversationStore(approval_root, session_id="approval-off-branch")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("off-branch-call", "echo", {})
-    abandoned = store.append_approval_request(call.id, call, parent_id=root.id)
+    abandoned = seed_approval_request(store, call.id, call, parent_id=root.id)
     active = store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("active")]),
         parent_id=root.id,
     )
 
-    current = store.append_approval_request(call.id, call, parent_id=active.id)
+    current = seed_approval_request(store, call.id, call, parent_id=active.id)
 
     assert current.id != abandoned.id
     reopened = ConversationStore(approval_root, session_id=store.session_id)
@@ -1082,7 +1092,7 @@ def test_rewound_resolution_reopens_with_active_branch_scope(
     store = ConversationStore(approval_root, session_id="approval-rewind")
     root = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("start")]), MessageOrigin.USER))
     call = ToolCall("rewound-call", "echo", {})
-    request = store.append_approval_request(call.id, call, parent_id=root.id)
+    request = seed_approval_request(store, call.id, call, parent_id=root.id)
     store.append_approval_resolution(call.id, "allow", parent_id=request.id)
     rewind = store.append_message(
         Message(MessageRole.ASSISTANT, [TextContent("rewound")]),
@@ -1821,15 +1831,17 @@ async def test_terminal_approval_claims_do_not_accumulate_across_turns(
     )
     registry.register("echo", lambda arguments: "ran")
     approval_published = asyncio.Event()
-    append_with_approvals = store.append_message_with_approval_requests
+    append_with_approvals = store.append_message_with_approval_requests_async
 
-    def publish_approval(*args: object, **kwargs: object) -> object:
-        result = append_with_approvals(*args, **kwargs)
+    async def publish_approval(*args: object, **kwargs: object) -> object:
+        result = await append_with_approvals(*args, **kwargs)
         if len(args) > 1 and args[1]:
             approval_published.set()
         return result
 
-    monkeypatch.setattr(store, "append_message_with_approval_requests", publish_approval)
+    monkeypatch.setattr(
+        store, "append_message_with_approval_requests_async", publish_approval
+    )
     loop = AgentLoop(
         backend,
         store,
