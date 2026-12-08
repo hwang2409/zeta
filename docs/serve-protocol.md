@@ -4295,7 +4295,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
-| `multi_controller` | none | none | enables up to sixteen session-holding controllers with exclusive ownership of attached and parked sessions, sessionless controllers that do not count toward that cap, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
+| `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->
 

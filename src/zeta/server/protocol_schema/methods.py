@@ -350,7 +350,7 @@ _SESSION = {
         **_SESSION_START["properties"], **_SESSION_ID,
     }}, _SESSION_RESULT),
     "rename_session": (_object({**_SESSION_ID, "name": STRING}), _SESSION_RESULT),
-    "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(OBJECT)})),
+    "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(STRING)})),
     "repair_transcript": (
         _object({**_SESSION_ID, "confirm": {"const": True}}, {"child_run_id": _nullable(STRING)}),
         _object({
@@ -384,7 +384,7 @@ _SESSION = {
     "send_images": (
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(
             {"name": {"type": "string", "minLength": 1, "maxLength": 128}, "mime_type": STRING, "data": STRING},
-        )}}, {"text": STRING}),
+        )}}, {"text": STRING, "delivery_id": STRING}),
         _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
     ),
     "approve": (

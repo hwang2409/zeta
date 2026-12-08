@@ -34,6 +34,9 @@
     },
     "Attachment": {
       "properties": {
+        "handle": {
+          "type": "string"
+        },
         "mime_type": {
           "type": "string"
         },
@@ -49,10 +52,12 @@
               "type": "null"
             }
           ]
+        },
+        "type": {
+          "const": "attachment"
         }
       },
       "required": [
-        "mime_type",
         "name",
         "size"
       ],
@@ -6539,7 +6544,7 @@
           "index_repair": {
             "anyOf": [
               {
-                "type": "object"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -9066,6 +9071,9 @@
       "feature": null,
       "params": {
         "properties": {
+          "delivery_id": {
+            "type": "string"
+          },
           "images": {
             "items": {
               "properties": {
