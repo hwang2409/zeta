@@ -24,11 +24,16 @@ untracked non-ignored files. It runs `git worktree remove` without --force,
 then deletes the receipt. The branch stays. Worktrees without a receipt are
 never touched.
 
-`stale` is a dry run unless --apply. It runs cleanup for every receipt whose
-owner_pid has no live process, with two more checks: HEAD is contained in a
-remote-tracking ref, and no running process has its cwd inside the worktree.
-A receipt without owner_pid (written before owner_pid existed) has an unknown
-owner and is refused. Run it from a checkout outside the worktrees it cleans.
+`stale` is a dry run unless --apply. It runs the cleanup checks for every
+receipt whose owner_pid has no live process, with three more checks: HEAD is
+contained in a remote-tracking ref, no running process has its cwd inside the
+worktree, and the receipt is older than GRACE_HOURS (6h; a receipt without
+created_at counts as young). A receipt without owner_pid (written before
+owner_pid existed) has an unknown owner and is refused. owner_pid is the
+top-level zeta process, so when it exits (for example a TUI restart), the
+clean, pushed worktrees of all its children older than 6h become removable,
+even if the session is resumed later. Ignored files (.env, .venv) are deleted
+with the worktree. Run it from a checkout outside the worktrees it cleans.
 
 `list` prints each receipt with its state (present, dirty, mismatched,
 missing, gone, invalid) and each orphan. cleanup refuses every state but
@@ -44,6 +49,7 @@ Standard library only, so it runs without the zeta install.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import fcntl
 import hashlib
@@ -61,7 +67,10 @@ SYNC_COMMAND = ("uv", "sync", "--locked")
 RECEIPT_KEYS = ("path", "owner", "branch")
 GIT_TIMEOUT = 120
 # launchers between the owner and this script; macOS ps prints login shells as "-zsh"
-LAUNCHERS = {"sh", "bash", "zsh", "dash", "fish", "uv", "env"}
+# and short-lived forking wrappers, whose pid dies as soon as prepare returns
+LAUNCHERS = {"sh", "bash", "zsh", "dash", "fish", "uv", "env", "timeout", "gtimeout", "xargs", "time", "nohup", "caffeinate", "script", "make", "gmake"}
+# stale keeps a receipt younger than this, so a wrong owner_pid (for example a python helper that ran prepare) cannot remove a fresh worktree
+GRACE_HOURS = 6
 
 
 class Refused(Exception):
@@ -153,9 +162,12 @@ def owner_pid() -> int:
     """The nearest ancestor that is not a launcher; pid 1 (always alive) when the walk finds none."""
     pid = os.getppid()
     while pid > 1:
-        fields = subprocess.run(
-            ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False,
-        ).stdout.split(None, 1)
+        try:
+            fields = subprocess.run(
+                ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False,
+            ).stdout.split(None, 1)
+        except (OSError, subprocess.TimeoutExpired):
+            return 1
         if len(fields) < 2 or Path(fields[1].strip()).name.lstrip("-") not in LAUNCHERS:
             return pid
         pid = int(fields[0])
@@ -168,7 +180,7 @@ def alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
+    except (PermissionError, OverflowError):
         return True
     return True
 
@@ -239,8 +251,16 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
     print(f"prepared {path} on {branch} from {base_sha[:12]} for {owner}; zeta imports from {imported}")
 
 
-def cleanup(repo: Repo, name: str, owner: str | None, apply: bool, cwds: list[Path] | None = None) -> None:
-    """owner None is the stale cleanup: it needs the process cwds and a dead owner_pid instead of a name."""
+def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
+    def owned(receipt: dict, state: str) -> None:
+        if receipt.get("owner") != owner:
+            raise Refused(f"{name} is owned by {receipt.get('owner')!r}, not {owner!r}")
+
+    remove(repo, name, apply, owned)
+
+
+def remove(repo: Repo, name: str, apply: bool, allowed) -> None:
+    """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals."""
     path = repo.path(name)
     no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
     # check before the lock so a receipt-less name gets no lock file (list reads lock files as prepare attempts)
@@ -250,13 +270,10 @@ def cleanup(repo: Repo, name: str, owner: str | None, apply: bool, cwds: list[Pa
         receipt = repo.read_receipt(name)
         if receipt is None:
             raise Refused(no_receipt)
-        if owner is not None and receipt.get("owner") != owner:
-            raise Refused(f"{name} is owned by {receipt.get('owner')!r}, not {owner!r}")
         if Path(receipt.get("path", "")) != path:
             raise Refused(f"receipt path {receipt.get('path')!r} is not {path}")
         state = repo.state(receipt)
-        if owner is None and state == "gone":
-            check_stale_owner(name, receipt)
+        allowed(receipt, state)
         if state == "gone":
             # e.g. a cleanup killed between `git worktree remove` and the receipt delete
             if not apply:
@@ -276,15 +293,6 @@ def cleanup(repo: Repo, name: str, owner: str | None, apply: bool, cwds: list[Pa
         nested = sorted(str(p) for p in repo.registered() if p != path.resolve() and p.is_relative_to(path.resolve()))
         if nested:
             raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
-        if owner is None:
-            if path.resolve() == repo.root:
-                raise Refused(f"refusing: {path} is the primary checkout")
-            if not git(path, "for-each-ref", "--contains", "HEAD", "refs/remotes/"):
-                raise Refused(f"refusing: HEAD of {path} is in no remote-tracking ref (unpushed commits)")
-            users = [c for c in cwds if c.resolve().is_relative_to(path.resolve())]
-            if users:
-                raise Refused(f"refusing: {path} is the cwd of a running process ({users[0]})")
-            check_stale_owner(name, receipt)
         if not apply:
             print(f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply")
             return
@@ -293,21 +301,47 @@ def cleanup(repo: Repo, name: str, owner: str | None, apply: bool, cwds: list[Pa
     print(f"removed {path} and its receipt; branch {receipt['branch']} stays")
 
 
-def check_stale_owner(name: str, receipt: dict) -> None:
-    pid = receipt.get("owner_pid")
-    if not isinstance(pid, int) or pid < 1:
-        raise Refused(f"refusing: {name} has no owner_pid, so its owner {receipt['owner']!r} may be alive")
-    if alive(pid):
-        raise Refused(f"refusing: {name} owner {receipt['owner']!r} is alive (pid {pid})")
+def stale_one(repo: Repo, name: str, apply: bool, cwds: list[Path]) -> None:
+    path = repo.path(name).resolve()
+
+    def abandoned(receipt: dict, state: str) -> None:
+        if state == "present":
+            if path == repo.root:
+                raise Refused(f"refusing: {path} is the primary checkout")
+            if not git(path, "for-each-ref", "--contains", "HEAD", "refs/remotes/"):
+                raise Refused(f"refusing: HEAD of {path} is in no remote-tracking ref (unpushed commits)")
+            users = [c for c in cwds if c.resolve().is_relative_to(path)]
+            if users:
+                raise Refused(f"refusing: {path} is the cwd of a running process ({users[0]})")
+        if state not in ("present", "gone"):
+            return  # remove refuses every other state
+        pid = receipt.get("owner_pid")
+        if not isinstance(pid, int) or pid < 1:
+            raise Refused(f"refusing: {name} has no owner_pid, so its owner {receipt['owner']!r} may be alive")
+        if not old(receipt.get("created_at")):
+            raise Refused(f"refusing: {name} is younger than {GRACE_HOURS}h, so its owner_pid may be wrong")
+        if alive(pid):
+            raise Refused(f"refusing: {name} owner {receipt['owner']!r} is alive (pid {pid})")
+
+    remove(repo, name, apply, abandoned)
+
+
+def old(created_at: object) -> bool:
+    """A missing or unreadable created_at counts as young."""
+    try:
+        created = calendar.timegm(time.strptime(str(created_at), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return False
+    return time.time() - created >= GRACE_HOURS * 3600
 
 
 def stale(repo: Repo, apply: bool) -> None:
-    """cleanup of every receipt with a dead owner; a kept worktree is reported, not an error."""
+    """stale_one for every receipt; a kept worktree is reported, not an error."""
     names = sorted(p.stem for p in repo.receipts.glob("*.json")) if repo.receipts.is_dir() else []
     cwds = process_cwds()
     for name in names:
         try:
-            cleanup(repo, name, None, apply, cwds)
+            stale_one(repo, name, apply, cwds)
         except Refused as error:
             print(f"kept {name}: {error}")
 
@@ -339,7 +373,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     clean.add_argument("name")
     clean.add_argument("--owner", required=True)
     clean.add_argument("--apply", action="store_true")
-    old = commands.add_parser("stale", help="clean up every worktree whose owner process has ended (dry run without --apply)")
+    old = commands.add_parser("stale", help=(
+        f"clean up every clean, pushed worktree older than {GRACE_HOURS}h whose owner process has ended (dry run"
+        " without --apply); when a top-level zeta process exits (for example a TUI restart), its children's"
+        f" clean, pushed worktrees older than {GRACE_HOURS}h become removable"
+    ))
     old.add_argument("--apply", action="store_true")
     commands.add_parser("list", help="show receipts with their state, and orphans")
     return parser.parse_args(argv)
