@@ -34,7 +34,7 @@ from zeta.agent.tool_results import validated_tool_result
 from zeta.core import agent_progress, tool_dispatch
 from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import dispatch_tool_calls
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -950,9 +950,9 @@ async def _terminal_agent_event(
     events = [
         event
         async for event in dispatch_tool_calls(
-            loop,
-            [ToolCall("agent-terminal", "agent", {})],
-            validated_tool_result,
+            ToolBatchOutcome(
+                loop, [ToolCall("agent-terminal", "agent", {})], validated_tool_result
+            )
         )
     ]
     return loop, next(

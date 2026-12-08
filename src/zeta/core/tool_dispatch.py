@@ -111,6 +111,78 @@ class _AgentLoop(Protocol):
     ) -> list[ToolResult]: ...
 
 
+class ToolBatchOutcome:
+    """Record exactly one result per call of a tool batch, however the batch stops.
+
+    Every route (normal end, turn close, turn cancel, resumed-tool abort) ends
+    here: a call that finished keeps its real result, a call that raised keeps
+    its error, and every other call gets one cancel result.
+    """
+
+    def __init__(
+        self,
+        loop: _AgentLoop,
+        calls: Sequence[ToolCall],
+        validate_result: Callable[[object, str], ToolResult],
+    ) -> None:
+        self.loop = loop
+        self.calls = tuple(calls)
+        self.validate_result = validate_result
+        self.results: list[ToolResult | None] = [None] * len(self.calls)
+        self._tasks: dict[int, asyncio.Task[Any]] = {}
+        self._recorded: set[int] = set()
+
+    def start(self, index: int, work: Coroutine[Any, Any, TaskResult]) -> asyncio.Task[TaskResult]:
+        task = self.loop._create_task(work)
+        self._tasks[index] = task
+        return task
+
+    def record(self, index: int, result: ToolResult) -> ToolResult:
+        self._recorded.add(index)
+        recorded = self.loop._finalize_tool_results([self.calls[index]], [result])[0]
+        self.results[index] = recorded
+        return recorded
+
+    async def stop(self) -> None:
+        unfinished = [
+            task for index, task in self._tasks.items()
+            if index not in self._recorded and not task.done()
+        ]
+        for task in unfinished:
+            task.cancel()
+        try:
+            await asyncio.gather(*unfinished, return_exceptions=True)
+        finally:
+            # a second cancel can end the wait early; the outcome is still recorded
+            self.settle()
+
+    def settle(self) -> None:
+        pending = [index for index in range(len(self.calls)) if index not in self._recorded]
+        self._recorded.update(pending)
+        recorded = self.loop._finalize_tool_results(
+            [self.calls[index] for index in pending],
+            [self._settled_result(index) for index in pending],
+        )
+        for index, result in zip(pending, recorded, strict=True):
+            self.results[index] = result
+
+    def settle_if_stopped(self, task: asyncio.Task[Any]) -> None:
+        """Done callback for a task that runs this batch: a cancel before the
+        task's first step runs none of its code, so settle here."""
+        if task.cancelled() or task.exception() is not None:
+            self.settle()
+
+    def _settled_result(self, index: int) -> ToolResult | None:
+        task = self._tasks.get(index)
+        if task is None or not task.done() or task.cancelled():
+            return None
+        call_id = self.calls[index].id
+        error = task.exception()
+        if error is None:
+            return self.validate_result(task.result(), call_id)
+        return ToolResult(call_id, str(error), is_error=True) if isinstance(error, Exception) else None
+
+
 async def _prepare_tool_result(call: ToolCall, result: ToolResult) -> ToolResult:
     if call.name.casefold() != "agent" or result.lifecycle_projection is not None:
         return result
@@ -182,16 +254,18 @@ def _json_bytes(value: object) -> int:
 
 
 async def dispatch_tool_calls(
-    loop: _AgentLoop,
-    calls: Sequence[ToolCall],
-    validate_result: Callable[[object, str], ToolResult],
+    batch: ToolBatchOutcome,
     *,
     abort_signal: AbortSignal | None = None,
     host_environment: Mapping[str, str] | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    """Execute one tool batch and yield its lifecycle and result events."""
+    """Execute one tool batch and yield its lifecycle and result events.
 
-    completed_tool_indexes: set[int] = set()
+    The caller stops ``batch`` when it stops consuming; that records every
+    call this generator did not finish.
+    """
+
+    loop, calls, validate_result = batch.loop, batch.calls, batch.validate_result
     execution_owner = asyncio.current_task()
     # Advisory output is capped below; lifecycle events must never be dropped.
     stream_updates: asyncio.Queue[StreamEvent] = asyncio.Queue()
@@ -253,9 +327,6 @@ async def dispatch_tool_calls(
     coordinator = ToolDispatchCoordinator(max_parallel=max(1, len(calls)))
 
     update_task: asyncio.Task[StreamEvent] | None = None
-    active_task: asyncio.Task[ToolResult] | None = None
-    parallel_tasks: dict[asyncio.Task[StructuredToolResult], tuple[int, ToolCall]] = {}
-    parallel_results: list[ToolResult | None] = [None] * len(calls)
     try:
         call_index = 0
         while call_index < len(calls):
@@ -266,8 +337,7 @@ async def dispatch_tool_calls(
                     f"tool execution denied in plan mode: {tool_call.name} is not allowed",
                     is_error=True,
                 )
-                result = loop._finalize_tool_results([tool_call], [result])[0]
-                completed_tool_indexes.add(call_index)
+                result = batch.record(call_index, result)
                 yield StreamEvent(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=tool_call,
@@ -302,10 +372,10 @@ async def dispatch_tool_calls(
                             loop, tool_call, **execution_options(tool_call),
                         )
 
-                parallel_tasks = {
-                    loop._create_task(
-                        run_parallel(tool_call),
-                    ): (call_index + offset, tool_call)
+                parallel_tasks: dict[asyncio.Task[StructuredToolResult], tuple[int, ToolCall]] = {
+                    batch.start(call_index + offset, run_parallel(tool_call)): (
+                        call_index + offset, tool_call,
+                    )
                     for offset, tool_call in enumerate(parallel_calls)
                 }
                 while parallel_tasks:
@@ -343,8 +413,7 @@ async def dispatch_tool_calls(
                         )
                         # durable as each call ends, so a crash keeps every
                         # finished result; context assembly restores call order
-                        result = loop._finalize_tool_results([tool_call], [result])[0]
-                        completed_tool_indexes.add(index)
+                        result = batch.record(index, result)
                         finished.append((tool_call, result))
                     if finished:
                         while not stream_updates.empty():
@@ -380,7 +449,7 @@ async def dispatch_tool_calls(
                         **({"_nested_tool_executor": nested} if nested is not None else {}),
                     )
 
-            active_task = loop._create_task(run_single(tool_call))
+            active_task = batch.start(call_index, run_single(tool_call))
             try:
                 while True:
                     update_task = loop._create_task(stream_updates.get())
@@ -401,47 +470,15 @@ async def dispatch_tool_calls(
                             yield stream_updates.get_nowait()
                         break
                 result = active_task.result()
-                active_task = None
             except Exception as exc:
                 result = ToolResult(tool_call.id, str(exc), is_error=True)
-            result = loop._finalize_tool_results([tool_call], [result])[0]
-            completed_tool_indexes.add(call_index)
+            result = batch.record(call_index, result)
             yield StreamEvent(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=tool_call,
                 tool_result=result,
             )
             call_index += 1
-    except (asyncio.CancelledError, GeneratorExit):
-        pending_tasks: list[asyncio.Task[StructuredToolResult]] = []
-        if update_task is not None and not update_task.done():
+    finally:
+        if update_task is not None:
             update_task.cancel()
-        if active_task is not None:
-            if not active_task.done():
-                active_task.cancel()
-                pending_tasks.append(active_task)
-            elif not active_task.cancelled() and active_task.exception() is None:
-                # finished before the close; keep the result it already has
-                parallel_results[call_index] = active_task.result()
-        for task, (index, tool_call) in list(parallel_tasks.items()):
-            parallel_tasks.pop(task)
-            if task.done():
-                if task.cancelled():
-                    continue
-                try:
-                    result = validate_result(task.result(), tool_call.id)
-                except BaseException:
-                    continue
-                parallel_results[index] = result
-            else:
-                task.cancel()
-                pending_tasks.append(task)
-        await asyncio.gather(*pending_tasks, *([update_task] if update_task else []), return_exceptions=True)
-        pending_indexes = [
-            index for index in range(len(calls)) if index not in completed_tool_indexes
-        ]
-        loop._finalize_tool_results(
-            [calls[index] for index in pending_indexes],
-            [parallel_results[index] for index in pending_indexes],
-        )
-        raise

@@ -51,7 +51,11 @@ from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
-from ...core.tool_dispatch import dispatch_tool_calls, execute_owned_tool
+from ...core.tool_dispatch import (
+    ToolBatchOutcome,
+    dispatch_tool_calls,
+    execute_owned_tool,
+)
 from ...mcp import MCPManagementService, MCPMount
 from ...memory.auto import AutoMemoryReconciler
 from ...prompts import load_identity
@@ -491,16 +495,20 @@ class AgentLoop(
             coordinator=coordinator,
         )
 
-    def prepare_resume_pending_tool(self, tool_call: ToolCall) -> bool:
-        """Reserve the abort generation before resuming an approved tool."""
+    def prepare_resume_pending_tool(self, tool_call: ToolCall) -> ToolBatchOutcome | None:
+        """Reserve the abort generation before resuming an approved tool.
+
+        The returned batch records the call's outcome; the caller settles it
+        if the resume task is cancelled before it runs.
+        """
         if self._existing_tool_result(tool_call.id) is not None:
-            return False
+            return None
         if ":code:" in tool_call.id and tool_call.id in self._nested_approval_ids():
-            return False
+            return None
         if not self.store.prepare_pending_approval_execution(tool_call.id):
-            return False
+            return None
         self.tool_registry.start_batch()
-        return True
+        return ToolBatchOutcome(self, (tool_call,), _validated_tool_result)
 
     async def _close_delivery_resources(
         self, *, background_task_cause: str
@@ -651,67 +659,15 @@ class AgentLoop(
 
     async def resume_pending_tool(
         self,
-        request_id: str,
+        batch: ToolBatchOutcome,
         *,
-        prepared: bool = False,
         event_sink: Callable[[StreamEvent], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
     ) -> ToolResult | None:
         """Finish a durable approval request before starting another turn."""
-        await self._ensure_mcp_servers()
-        state = await self.store.approval_state(request_id)
-        if state is None or state[1] is None:
-            return None
-        tool_call = state[0]
-        # Only now, with MCP mounted, is the identity real after a restart.
-        self.store.bind_pending_approval_definition(
-            tool_call.id, self.tool_registry.approval_definition_identity(tool_call.name)
-        )
-        existing = self._existing_tool_result(tool_call.id)
-        if existing is not None:
-            return existing
-        if ":code:" in request_id and request_id in self._nested_approval_ids():
-            return None
-        if not self.plan_mode_allows(tool_call):
-            result = ToolResult(
-                tool_call.id,
-                f"tool execution denied in plan mode: {tool_call.name} is not allowed",
-                is_error=True,
-            )
-            return self._finalize_tool_results([tool_call], [result])[0]
-        if not prepared:
-            self.tool_registry.start_batch()
-        abort_signal = self.tool_registry.abort_signal
-        def lifecycle(kind: str, data: dict[str, object] | None = None) -> None:
-            if event_sink is None:
-                return
-            event_type = {
-                "approval_start": StreamEventType.TOOL_APPROVAL_START,
-                "approval_end": StreamEventType.TOOL_APPROVAL_END,
-                "execution_start": StreamEventType.TOOL_EXECUTION_START,
-            }.get(kind)
-            if event_type is not None:
-                event_sink(
-                    StreamEvent(
-                        event_type,
-                        tool_call=tool_call,
-                        data={} if data is None else data,
-                    )
-                )
-        try:
-            result = await execute_owned_tool(
-                self, tool_call, _validated_tool_result,
-                abort_signal=abort_signal,
-                _scope_signal=abort_signal,
-                _host_environment=host_environment,
-                _stream_sink=event_sink,
-                _lifecycle_sink=lifecycle,
-                _lifecycle_payload_sink=lifecycle,
-                _retain_approval_origin=True,
-                _pending_execution_claimed=prepared,
-            )
-        except asyncio.CancelledError:
-            result = self.finalize_canceled(tool_call)
+        tool_call = batch.calls[0]
+
+        def emit_end(result: ToolResult | None) -> None:
             if event_sink is not None and result is not None:
                 event_sink(
                     StreamEvent(
@@ -720,21 +676,63 @@ class AgentLoop(
                         tool_result=result,
                     )
                 )
+
+        try:
+            await self._ensure_mcp_servers()
+            state = await self.store.approval_state(tool_call.id)
+            if state is None or state[1] is None:
+                return None
+            # Only now, with MCP mounted, is the identity real after a restart.
+            self.store.bind_pending_approval_definition(
+                tool_call.id, self.tool_registry.approval_definition_identity(tool_call.name)
+            )
+            existing = self._existing_tool_result(tool_call.id)
+            if existing is not None:
+                return existing
+            if not self.plan_mode_allows(tool_call):
+                return batch.record(0, ToolResult(
+                    tool_call.id,
+                    f"tool execution denied in plan mode: {tool_call.name} is not allowed",
+                    is_error=True,
+                ))
+            abort_signal = self.tool_registry.abort_signal
+            def lifecycle(kind: str, data: dict[str, object] | None = None) -> None:
+                if event_sink is None:
+                    return
+                event_type = {
+                    "approval_start": StreamEventType.TOOL_APPROVAL_START,
+                    "approval_end": StreamEventType.TOOL_APPROVAL_END,
+                    "execution_start": StreamEventType.TOOL_EXECUTION_START,
+                }.get(kind)
+                if event_type is not None:
+                    event_sink(
+                        StreamEvent(
+                            event_type,
+                            tool_call=tool_call,
+                            data={} if data is None else data,
+                        )
+                    )
+            result = await batch.start(0, execute_owned_tool(
+                self, tool_call, _validated_tool_result,
+                abort_signal=abort_signal,
+                _scope_signal=abort_signal,
+                _host_environment=host_environment,
+                _stream_sink=event_sink,
+                _lifecycle_sink=lifecycle,
+                _lifecycle_payload_sink=lifecycle,
+                _retain_approval_origin=True,
+                _pending_execution_claimed=True,
+            ))
+        except asyncio.CancelledError:
+            try:
+                await batch.stop()
+            finally:
+                emit_end(batch.results[0])
             raise
         except Exception as exc:  # noqa: BLE001 - report execution failures
             result = ToolResult(tool_call.id, str(exc), is_error=True)
-        if result.is_canceled:
-            result = self.finalize_canceled(tool_call)
-        else:
-            result = self._finalize_tool_results([tool_call], [result])[0]
-        if event_sink is not None and result is not None:
-            event_sink(
-                StreamEvent(
-                    StreamEventType.TOOL_EXECUTION_END,
-                    tool_call=tool_call,
-                    tool_result=result,
-                )
-            )
+        result = batch.record(0, result)
+        emit_end(result)
         return result
     def finalize_canceled(self, tool_call: ToolCall) -> ToolResult | None:
         """Persist one canceled result for a durable approval request.
@@ -1426,10 +1424,9 @@ class AgentLoop(
                 if done:
                     return
                 continue
+            batch = ToolBatchOutcome(self, calls, _validated_tool_result)
             dispatch = dispatch_tool_calls(
-                self,
-                calls,
-                _validated_tool_result,
+                batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
             )
@@ -1438,13 +1435,14 @@ class AgentLoop(
                     recovery_state.record_event(event)
                     yield event
             except (asyncio.CancelledError, GeneratorExit):
-                # The assistant message is already durable, so finalization prevents
-                # an unpaired tool call whether cancellation precedes or follows dispatch.
-                for call in calls:
-                    await self.tool_registry.abort_approval(call)
-                # dispatch finalizes first so a tool that already finished keeps its result
-                await dispatch.aclose()
-                self._finalize_tool_results(calls, [None] * len(calls))
+                # The assistant message is already durable, so the batch records every
+                # call whether cancellation precedes or follows dispatch.
+                try:
+                    for call in calls:
+                        await self.tool_registry.abort_approval(call)
+                    await dispatch.aclose()
+                finally:
+                    await batch.stop()
                 raise
             finally:
                 await dispatch.aclose()

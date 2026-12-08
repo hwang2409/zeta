@@ -3073,7 +3073,9 @@ async def test_resume_pending_tool_executes_and_persists_result(
         assert policy.deny(call.id)
 
     events = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
+    result = await loop.resume_pending_tool(
+        loop.prepare_resume_pending_tool(call), event_sink=events.append
+    )
 
     assert result is not None
     assert branch_messages(opened.store)[-1].tool_result == result
@@ -3162,7 +3164,9 @@ async def test_resumed_tool_direct_cancel_persists_canceled_result(
     policy.approve(call.id)
     events: list[StreamEvent] = []
     task = asyncio.create_task(
-        loop.resume_pending_tool(call.id, event_sink=events.append)
+        loop.resume_pending_tool(
+            loop.prepare_resume_pending_tool(call), event_sink=events.append
+        )
     )
     await asyncio.wait_for(started.wait(), timeout=10)
     task.cancel()
@@ -3205,9 +3209,10 @@ async def test_resumed_tool_immediate_abort_persists_canceled_result(
     )
     policy.approve(call.id)
 
-    assert loop.prepare_resume_pending_tool(call)
+    batch = loop.prepare_resume_pending_tool(call)
+    assert batch is not None
     loop.abort()
-    result = await loop.resume_pending_tool(call.id, prepared=True)
+    result = await loop.resume_pending_tool(batch)
 
     assert result is not None
     assert result.content == "tool execution canceled"
@@ -3292,6 +3297,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
         [(call.id, call)],
     )
     assert policy.approve(call.id)
+    batch = loop.prepare_resume_pending_tool(call)
     writer = store._new_persistent_durable_writer()
     ready = threading.Event()
     process = threading.Thread(
@@ -3301,7 +3307,7 @@ async def test_resume_does_not_act_on_stale_state_while_writer_holds_lock(
     process.start()
     assert ready.wait(timeout=2)
 
-    result = await loop.resume_pending_tool(call.id)
+    result = await loop.resume_pending_tool(batch)
 
     process.join(timeout=2)
     writer.close()
@@ -3345,12 +3351,8 @@ async def test_resume_pending_tool_rejects_existing_result(tmp_path: Path) -> No
         )
     )
 
-    events: list[StreamEvent] = []
-    result = await loop.resume_pending_tool(call.id, event_sink=events.append)
-
-    assert result == success
+    assert loop.prepare_resume_pending_tool(call) is None
     assert executed == []
-    assert events == []
 
 
 @pytest.mark.asyncio
