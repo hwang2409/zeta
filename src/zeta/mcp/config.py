@@ -605,26 +605,6 @@ def server_to_json(config: MCPServerConfig) -> dict[str, object]:
     return payload
 
 
-def resolve_server_config(config: MCPServerConfig) -> MCPServerConfig:
-    """Resolve environment values for a live server config."""
-
-    try:
-        resolved, missing = _interpolate(server_to_json(config), set(), config.project_env_passthrough)
-    except ValueError as exc:
-        return replace(config, malformed_reason=str(exc))
-    if missing:
-        return replace(
-            _server_config_for_missing_env(config.name, resolved),
-            missing_env=tuple(sorted(missing)),
-        )
-    try:
-        return replace(
-            _parse_server(config.name, resolved), project_env_passthrough=config.project_env_passthrough
-        )
-    except ValueError as exc:
-        return replace(config, malformed_reason=str(exc))
-
-
 __all__ = [
     "MCPConfig",
     "MCPConfigError",
@@ -639,6 +619,5 @@ __all__ = [
     "project_config_path",
     "project_overlay_path",
     "read_mcp_config_file",
-    "resolve_server_config",
     "server_to_json",
 ]
