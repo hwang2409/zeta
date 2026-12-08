@@ -177,7 +177,9 @@ def process_cwds() -> list[Path]:
     """The cwd of every process this user can see."""
     try:
         # lsof exits 1 when it cannot read some processes; the readable ones are still printed
-        out = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=GIT_TIMEOUT).stdout
+        out = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False,
+        ).stdout
     except FileNotFoundError:
         raise Refused("lsof is not on PATH; cannot check which worktrees are in use", USAGE) from None
     if not out:
