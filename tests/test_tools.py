@@ -2846,6 +2846,21 @@ def test_tmux_tmpdir_falls_back_when_home_dir_cannot_be_made(
     assert os.path.isdir(env["TMUX_TMPDIR"])
 
 
+def test_tmux_tmpdir_refuses_a_symlinked_home_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "elsewhere"; target.mkdir()
+    home = tmp_path / "home"; (home / "run").mkdir(parents=True)
+    (home / "run" / "tmux").symlink_to(target)
+    monkeypatch.delenv("TMUX_TMPDIR")
+    monkeypatch.setenv("ZETA_HOME", str(home))
+
+    env = subprocess_env()
+
+    assert env["TMUX_TMPDIR"] != str(home / "run" / "tmux"), "a planted symlink must not pick the tmux socket dir"
+    assert os.path.isdir(env["TMUX_TMPDIR"])
+
+
 @pytest.mark.asyncio
 async def test_user_shell_macro_keeps_tmux_but_model_tool_isolates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3125,3 +3140,18 @@ def test_subprocess_env_passthrough_matches_exact_names(
     assert "gh_token" not in names, "pass-through must match the exact case"
     assert env["GH_TOKEN"] == "approved-fake-token"
     assert "ANTHROPIC_API_KEY" not in names
+
+
+def test_subprocess_env_scrubs_password_names_unless_passed_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    for name in ("DB_PASSWORD", "LDAP_PASSWD", "FOO_APIKEY", "MYSQL_PWD", "PGPASSWORD"):
+        monkeypatch.setenv(name, "fake-secret")
+    (tmp_path / "settings.toml").write_text('env_passthrough = ["PGPASSWORD"]\n', encoding="utf-8")
+
+    env = subprocess_env()
+
+    leaked = {"DB_PASSWORD", "LDAP_PASSWD", "FOO_APIKEY", "MYSQL_PWD"} & set(env)
+    assert not leaked, f"password-style names reached the tool env: {sorted(leaked)}"
+    assert env["PGPASSWORD"] == "fake-secret", "env_passthrough still lets a named password through"
