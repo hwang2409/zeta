@@ -11,10 +11,11 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -50,6 +51,12 @@ INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_META_BYTES = 1024 * 1024
 _MAX_APPEND_PREPARE_ATTEMPTS = 3
 MAX_DIRTY_SOURCES = 1024
+REBUILDING = "index rebuilding"
+NEWER_INDEX = "index was built by a newer zeta; restart this zeta to search it"
+_VERSIONS = (SCHEMA_VERSION, SANITIZER_VERSION)
+# One rebuild slice holds the index lock for at most this many sessions or seconds.
+REBUILD_SLICE_SESSIONS = 32
+REBUILD_SLICE_SECONDS = 0.5
 _REQUIRED_SAFE_OPEN_NAMES = ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
 _TOKEN = re.compile(r"[\w.-]+", re.UNICODE)
 # FTS5 unicode61 keeps only letters and digits; a term without one matches nothing.
@@ -186,7 +193,7 @@ class TranscriptIndex:
         self.project_id = project_id
         self.path = self.project_dir / INDEX_FILENAME
         self.lock_path = self.path.with_name(f".{self.path.name}.lock")
-        self.building_path = self.path.with_name(f".{self.path.name}.building")
+        self.staging_path = self.path.with_name(f".{self.path.name}.rebuild")
         self.dirty_path = self.path.with_name(f".{self.path.name}.dirty")
         try:
             self.project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -219,41 +226,138 @@ class TranscriptIndex:
         index.project_id = project_id
         index.path = index.project_dir / INDEX_FILENAME
         index.lock_path = index.path.with_name(f".{index.path.name}.lock")
-        index.building_path = index.path.with_name(f".{index.path.name}.building")
+        index.staging_path = index.path.with_name(f".{index.path.name}.rebuild")
         index.dirty_path = index.path.with_name(f".{index.path.name}.dirty")
         return index
-
-    def _backfill_if_empty(self, sources: Sequence[TranscriptSource]) -> None:
-        with self._write_guard():
-            if self.path.exists():
-                status = self._status()
-                # generation 0 is the legacy #1123 empty file; any completed
-                # _rebuild_locked bumps it >= 1, so a project whose only linked
-                # sources are all unbound (they publish 0 cursors) backfills once
-                # instead of rebuilding on every open_project_index.
-                if not (
-                    status.ready
-                    and status.session_count == 0
-                    and status.generation == 0
-                    and sources
-                ):
-                    return
-            elif not sources:
-                with self._replacement_database(generation=0):
-                    pass
-                return
-            self.building_path.touch(mode=0o600)
-            try:
-                for message in self._rebuild_locked(sources).skipped:
-                    logger.warning("transcript index backfill %s", message)
-            finally:
-                self._clear_building_path()
 
     def rebuild(self, sources: Iterable[TranscriptSource]) -> IndexStatus:
         """Build a fresh generation and atomically publish it."""
 
         with self._write_guard():
+            self._discard_staging()
             return self._rebuild_locked(tuple(sources))
+
+    def rebuilding(self) -> bool:
+        return self.staging_path.exists()
+
+    def rebuild_slice(self, sources: Sequence[TranscriptSource]) -> bool:
+        """Advance a needed rebuild by one bounded slice; return whether to call again.
+
+        Progress lives in the staging file, so any process resumes it. A held
+        index lock means another owner is writing or rebuilding, so we skip.
+        """
+
+        try:
+            with self._write_guard(blocking=False):
+                try:
+                    return self._rebuild_slice_locked(sources)
+                except sqlite3.Error:
+                    # An unusable staging file would wedge search; start over.
+                    self._discard_staging()
+                    raise
+        except BlockingIOError:
+            return self.rebuilding()
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            raise TranscriptIndexError(
+                f"could not rebuild transcript index: {exc}"
+            ) from exc
+
+    def _clear_legacy_build_marker(self) -> None:
+        """Remove a pre-staging zeta's marker; it existed only while that zeta held the lock."""
+
+        marker = self.path.with_name(f".{self.path.name}.building")
+        if marker.exists():
+            with suppress(BlockingIOError), self._write_guard(blocking=False):
+                marker.unlink(missing_ok=True)
+
+    def _needs_rebuild(self, sources: Sequence[TranscriptSource] | None) -> bool:
+        """Whether this process should rebuild the published index.
+
+        Missing, unreadable, older, and legacy-empty indexes rebuild; an index
+        from a newer zeta never does, so two releases do not rebuild against
+        each other. ``None`` sources means not read yet.
+        """
+
+        if not self.path.exists():
+            return True
+        status = self._status()
+        if status.ready:
+            # generation 0 is the legacy #1123 empty file; any completed
+            # rebuild bumps it >= 1, so a project whose only linked sources
+            # are all unbound (they publish 0 cursors) backfills once.
+            return (
+                status.session_count == 0
+                and status.generation == 0
+                and (sources is None or bool(sources))
+            )
+        return status.detail != NEWER_INDEX
+
+    def _rebuild_slice_locked(self, sources: Sequence[TranscriptSource]) -> bool:
+        if self.staging_path.exists():
+            staged = _versions(self.staging_path)
+            if staged > _VERSIONS:
+                # A newer zeta owns this rebuild; our rows would be stale in it.
+                return False
+            if staged < _VERSIONS:
+                self._discard_staging()
+        if not self.staging_path.exists():
+            if not self._needs_rebuild(sources):
+                return False
+            self._start_staging()
+        if self._stage_slice(sources):
+            return True
+        # Marks stay: a session staged early may have grown since, and the next
+        # index_dirty appends only what the published cursor lacks.
+        _remove_sqlite_sidecars(self.path)
+        os.replace(self.staging_path, self.path)
+        _remove_sqlite_sidecars(self.staging_path)
+        return False
+
+    def _start_staging(self) -> None:
+        with self._replacement_database(
+            self._generation_best_effort() + 1, self.staging_path
+        ) as connection:
+            connection.execute(
+                "CREATE TABLE rebuild_done (session_id TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+
+    def _stage_slice(self, sources: Sequence[TranscriptSource]) -> bool:
+        """Stage one bounded slice; return whether sessions remain."""
+
+        deadline = time.monotonic() + REBUILD_SLICE_SECONDS
+        with closing(self._connect(self.staging_path)) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'rebuild_done'"
+            ).fetchone():
+                # A crash after the last slice's commit left it complete.
+                return False
+            done = {row[0] for row in connection.execute("SELECT session_id FROM rebuild_done")}
+            remaining = [source for source in sources if source.session_id not in done]
+            empty_snapshot = _CursorSnapshot(expected=None, read_from=None)
+            for count, source in enumerate(remaining, 1):
+                try:
+                    self._rebuild_source(connection, source, empty_snapshot)
+                except TranscriptLoadError as corrupt:
+                    logger.warning(
+                        "transcript index rebuild %s",
+                        _skip_message(source.session_id, corrupt),
+                    )
+                connection.execute(
+                    "INSERT OR IGNORE INTO rebuild_done(session_id) VALUES (?)",
+                    (source.session_id,),
+                )
+                connection.commit()
+                if count < len(remaining) and (
+                    count >= REBUILD_SLICE_SESSIONS or time.monotonic() >= deadline
+                ):
+                    return True
+            connection.execute("DROP TABLE rebuild_done")
+            connection.commit()
+        return False
+
+    def _discard_staging(self) -> None:
+        self.staging_path.unlink(missing_ok=True)
+        _remove_sqlite_sidecars(self.staging_path)
 
     def _rebuild_locked(self, sources: Sequence[TranscriptSource]) -> IndexStatus:
         generation = self._generation_best_effort() + 1
@@ -310,17 +414,21 @@ class TranscriptIndex:
                 dirty = self._read_dirty()
                 if dirty.pop(session_id, None) is not None:
                     self._write_dirty(dirty)
-                self._require_ready()
-                with closing(self._connect()) as connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    connection.execute(
-                        "DELETE FROM units WHERE session_id = ?", (session_id,)
-                    )
-                    connection.execute(
-                        "DELETE FROM session_cursors WHERE session_id = ?",
-                        (session_id,),
-                    )
-                    connection.commit()
+                # Staged rows would publish the session again. A published file
+                # sqlite cannot read fails here, so cleanup never skips it.
+                for path in (self.staging_path, self.path):
+                    if not path.exists():
+                        continue
+                    with closing(self._connect(path)) as connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        connection.execute(
+                            "DELETE FROM units WHERE session_id = ?", (session_id,)
+                        )
+                        connection.execute(
+                            "DELETE FROM session_cursors WHERE session_id = ?",
+                            (session_id,),
+                        )
+                        connection.commit()
             except (OSError, ValueError, sqlite3.Error) as exc:
                 raise TranscriptIndexError(
                     f"could not remove indexed session: {exc}"
@@ -359,6 +467,9 @@ class TranscriptIndex:
         ``sources`` lend their append receipts to the matching marks.
         """
 
+        if self.rebuilding():
+            # Marks stay queued; the rebuild's last slice leaves them for us.
+            return
         try:
             dirty = self._read_dirty()
         except (OSError, ValueError) as exc:
@@ -392,6 +503,9 @@ class TranscriptIndex:
             failure: Exception | None = None
             try:
                 self.append(source)
+            except TranscriptIndexUnavailable:
+                # A rebuild started: keep the mark for after it publishes.
+                return None
             except TranscriptLoadError as corrupt:
                 # Retrying cannot fix a corrupt transcript; the first
                 # refresh after repair marks it again.
@@ -457,8 +571,8 @@ class TranscriptIndex:
     def search(self, query: str, *, limit: int = 10) -> tuple[SearchHit, ...]:
         """Index pending marked changes, then rank all-term matches first."""
 
-        if self._is_building():
-            raise TranscriptIndexUnavailable("index building")
+        if self.rebuilding():
+            raise TranscriptIndexUnavailable(REBUILDING)
         try:
             self.index_dirty()
         except TranscriptIndexError as exc:
@@ -517,44 +631,12 @@ class TranscriptIndex:
             ) from exc
 
     def status(self) -> IndexStatus:
-        if self._is_building():
-            return self._building_status()
+        if self.rebuilding():
+            return self._rebuilding_status()
         with self._read_guard():
             return self._status()
 
-    def _is_building(self) -> bool:
-        """Report whether a backfill is in progress for this version.
-
-        A backfill touches the marker only while it holds the write lock and
-        removes it before releasing, so a marker whose lock is free is a crashed
-        build: we clear it and let the next open rebuild the empty index instead
-        of wedging search forever.
-        """
-
-        if not self.building_path.exists():
-            return False
-        try:
-            fd = os.open(
-                self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
-            )
-        except OSError:
-            return True
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            return True
-        try:
-            self._clear_building_path()
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
-        return False
-
-    def _clear_building_path(self) -> None:
-        self.building_path.unlink(missing_ok=True)
-
-    def _building_status(self) -> IndexStatus:
+    def _rebuilding_status(self) -> IndexStatus:
         return IndexStatus(
             project_id=self.project_id,
             schema_version=SCHEMA_VERSION,
@@ -566,7 +648,7 @@ class TranscriptIndex:
             path=self.path,
             size_bytes=self.path.stat().st_size if self.path.exists() else 0,
             ready=False,
-            detail="index building",
+            detail=REBUILDING,
         )
 
     def _status(self) -> IndexStatus:
@@ -955,8 +1037,8 @@ class TranscriptIndex:
         )
         return SearchHit(unit, float(row["rank"]), match)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=30)
+    def _connect(self, path: Path | None = None) -> sqlite3.Connection:
+        connection = sqlite3.connect(path or self.path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=30000")
@@ -964,7 +1046,10 @@ class TranscriptIndex:
         return connection
 
     @contextmanager
-    def _replacement_database(self, generation: int) -> Iterator[sqlite3.Connection]:
+    def _replacement_database(
+        self, generation: int, target: Path | None = None
+    ) -> Iterator[sqlite3.Connection]:
+        target = target or self.path
         fd, temporary = tempfile.mkstemp(
             dir=self.project_dir, prefix=".transcript-index.", suffix=".sqlite3"
         )
@@ -985,8 +1070,8 @@ class TranscriptIndex:
                 connection.commit()
                 # Enable WAL only after the build so publication moves one file.
                 connection.execute("PRAGMA journal_mode=WAL").fetchone()
-            _remove_sqlite_sidecars(self.path)
-            os.replace(path, self.path)
+            _remove_sqlite_sidecars(target)
+            os.replace(path, target)
         finally:
             path.unlink(missing_ok=True)
             Path(f"{path}-journal").unlink(missing_ok=True)
@@ -994,25 +1079,23 @@ class TranscriptIndex:
 
     def _version_state(self) -> tuple[int, int, int, str | None]:
         try:
-            with closing(
-                sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True)
-            ) as connection:
-                metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+            metadata = _metadata(self.path)
             version = int(metadata.get("schema_version", -1))
             sanitizer = int(metadata.get("sanitizer_version", -1))
             generation = int(metadata.get("generation", 0))
         except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
             return -1, -1, 0, f"index is unreadable and requires rebuild: {exc}"
-        if version != SCHEMA_VERSION or sanitizer != SANITIZER_VERSION:
-            return (
-                version,
-                sanitizer,
-                generation,
-                "index versions changed and require rebuild",
-            )
+        if (version, sanitizer) > _VERSIONS:
+            # Rows sanitized by our older rules must not enter it; marks wait.
+            return version, sanitizer, generation, NEWER_INDEX
+        if (version, sanitizer) < _VERSIONS:
+            # Search and appends wait while the next open rebuilds it.
+            return version, sanitizer, generation, REBUILDING
         return version, sanitizer, generation, None
 
     def _require_ready(self) -> None:
+        if self.rebuilding():
+            raise TranscriptIndexUnavailable(REBUILDING)
         status = self._status()
         if not status.ready:
             raise TranscriptIndexUnavailable(
@@ -1027,9 +1110,12 @@ class TranscriptIndex:
             self.project_dir, self.project_id, self.lock_path, fcntl.LOCK_SH
         )
 
-    def _write_guard(self):
+    def _write_guard(self, *, blocking: bool = True):
         return _ProjectFileGuard(
-            self.project_dir, self.project_id, self.lock_path, fcntl.LOCK_EX
+            self.project_dir,
+            self.project_id,
+            self.lock_path,
+            fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB,
         )
 
 
@@ -1045,7 +1131,8 @@ class _ProjectFileGuard:
         self.fd = -1
 
     def __enter__(self) -> Self:
-        self.thread_lock.acquire()
+        if not self.thread_lock.acquire(blocking=not self.mode & fcntl.LOCK_NB):
+            raise BlockingIOError("transcript index lock is held")
         try:
             self.fd = os.open(
                 self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
@@ -1092,15 +1179,12 @@ def linked_transcript_sources(
     return tuple(sources)
 
 
-def open_project_index(
-    registry: ProjectRegistry, project_id: str
-) -> TranscriptIndex:
-    """Open the current index, backfilling a missing or empty version once.
+def advance_rebuild(registry: ProjectRegistry, project_id: str) -> bool:
+    """Advance a needed rebuild by one bounded slice; return whether to call again.
 
-    The backfill source list is read from the registry only when the version
-    file is missing or is ready but empty, so the common ready path stays off
-    the registry. A project with no registry entry has nothing to backfill, so
-    we return a plain index whose empty file exists for the caller to append to.
+    The source list is read from the registry only when a rebuild is needed,
+    so the common ready path stays off the registry. A project the registry
+    cannot list has nothing to backfill, so we stop instead of retrying.
     """
 
     from zeta.project_errors import ProjectRegistryError
@@ -1108,18 +1192,34 @@ def open_project_index(
     project_dir = registry.root / project_id
     project_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     index = TranscriptIndex._reference(project_dir, project_id)
-    if index._is_building():
-        return index
-    if index.path.exists():
-        status = index.status()
-        if not (status.ready and status.session_count == 0 and status.generation == 0):
-            return index
+    index._clear_legacy_build_marker()
+    if not index.rebuilding():
+        with index._read_guard():
+            if not index._needs_rebuild(None):
+                return False
     try:
         sources = linked_transcript_sources(registry, project_id)
     except ProjectRegistryError:
-        return TranscriptIndex(project_dir, project_id)
-    index._backfill_if_empty(sources)
-    return index
+        return False
+    return index.rebuild_slice(sources)
+
+
+def open_project_index(
+    registry: ProjectRegistry, project_id: str
+) -> TranscriptIndex:
+    """Open the current index, advancing one rebuild slice when it needs one.
+
+    A missing, stale, unreadable, or legacy-empty index rebuilds itself in
+    bounded slices; it reports ``index rebuilding`` until the last slice
+    publishes. Without a rebuild, the empty file exists for the caller to
+    append to.
+    """
+
+    advance_rebuild(registry, project_id)
+    index = TranscriptIndex._reference(registry.root / project_id, project_id)
+    if index.rebuilding() or index.path.exists():
+        return index
+    return TranscriptIndex(registry.root / project_id, project_id)
 
 
 def remove_indexed_sessions(
@@ -1133,7 +1233,7 @@ def remove_indexed_sessions(
     for project_id in project_ids:
         charge()
         index = TranscriptIndex._reference(projects_root / project_id, project_id)
-        if not index.path.exists():
+        if not index.path.exists() and not index.rebuilding():
             continue
         for session_id in session_ids:
             charge()
@@ -1167,6 +1267,23 @@ def _extends_linearly(
             return False
         last_entry_id = row.get("id")
     return True
+
+
+def _metadata(path: Path) -> dict[str, str]:
+    with closing(
+        sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+    ) as connection:
+        return dict(connection.execute("SELECT key, value FROM metadata"))
+
+
+def _versions(path: Path) -> tuple[int, int]:
+    """Read one index file's (schema, sanitizer) versions; sqlite errors propagate."""
+
+    metadata = _metadata(path)
+    return (
+        int(metadata.get("schema_version", -1)),
+        int(metadata.get("sanitizer_version", -1)),
+    )
 
 
 def _remove_sqlite_sidecars(path: Path) -> None:
