@@ -26,7 +26,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
 from zeta.core.store import ConversationStore
@@ -301,7 +301,7 @@ async def test_multiple_steers_deliver_in_order_at_one_boundary(
 
 
 async def _await(event: asyncio.Event) -> None:
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(hang_guard()):
         await event.wait()
 
 
