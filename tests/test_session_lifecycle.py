@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import os
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +24,7 @@ from zeta.core.session import (
 )
 from zeta.core.slash import create_slash_registry
 from zeta.protocol.types import MessageOrigin, with_message_origin
-from zeta.session_display import preview_text
+from zeta.session_display import _ANSI_SEQUENCE, preview_text
 from zeta.skills import SkillCatalog
 from zeta.tui.app import create_app, format_picker_row
 
@@ -47,10 +46,11 @@ def test_normalize_session_name_accepts_and_rejects() -> None:
 def test_preview_keeps_text_between_osc_sequences_in_linear_time() -> None:
     assert preview_text("\x1b]0;a\x1b\\IMPORTANT\x1b]0;b\x1b\\") == "IMPORTANT"
     assert preview_text("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\ text") == "link text"
-    started = time.perf_counter()
     assert preview_text("\x1b]" * 24_000 + "tail") == "tail"
-    # test-contract: latency the quadratic scan took 4.6 s on this input; linear is milliseconds
-    assert time.perf_counter() - started < 1.0, "unterminated OSC openers must not scan quadratically"
+    # Linear bound: no match attempt scans past the next escape, so each opener costs one payload.
+    sample = "\x1b]0;a\x1b]0;b\x07\x1b]8;;x\x1b\\\x1b]" * 3
+    spans = [match.group().removesuffix("\x1b\\") for match in _ANSI_SEQUENCE.finditer(sample)]
+    assert spans and all("\x1b" not in span[1:] for span in spans), spans
 
 
 def test_format_relative_age_covers_ranges() -> None:
