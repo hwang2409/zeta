@@ -977,13 +977,14 @@ class AutoMemoryReconciler:
             else:
                 raise _ConcurrentMemoryUpdate
 
+            # outcomes start at `cursor`: rows before `selected_start` were filtered out.
             end_offset, end_tokens = positions[selected_end]
             if failure is not None:
                 summary = _failure_summary(failure)
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
-                            seq_start=selected_start,
+                            seq_start=cursor,
                             seq_end=selected_end,
                             end_offset=end_offset,
                             end_tokens=end_tokens,
@@ -995,7 +996,7 @@ class AutoMemoryReconciler:
                 else:
                     recorded = await asyncio.to_thread(
                         self.state.record_failure,
-                        seq_start=selected_start,
+                        seq_start=cursor,
                         seq_end=selected_end,
                         validation_summary=summary,
                         reason=reason,
@@ -1013,7 +1014,7 @@ class AutoMemoryReconciler:
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
-                            seq_start=selected_start,
+                            seq_start=cursor,
                             seq_end=selected_end,
                             end_offset=end_offset,
                             end_tokens=end_tokens,
@@ -1024,7 +1025,7 @@ class AutoMemoryReconciler:
                 else:
                     await asyncio.to_thread(
                         self.state.record_success,
-                        seq_start=selected_start,
+                        seq_start=cursor,
                         seq_end=selected_end,
                         reason=reason,
                         end_offset=end_offset,
