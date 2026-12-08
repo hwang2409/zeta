@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 
@@ -146,6 +147,69 @@ def test_undo_leaves_excluded_files_and_nested_repos_alone(
         store.restore(before.id)
         assert (git_repo / "local.env").read_text() == "TOKEN=v2\n"
         assert (nested / "work.txt").read_text() == "uncommitted\n"
+    finally:
+        store.close()
+
+
+def _excluded_file_where_folder_was(repo: Path) -> Iterator[Path | None]:
+    (repo / "x").mkdir()
+    (repo / "x" / "y").write_text("snapshot\n")
+    yield
+    (repo / "x" / "y").unlink()
+    (repo / "x").rmdir()
+    (repo / ".git" / "info" / "exclude").write_text("x\n")
+    (repo / "x").write_text("excluded work\n")
+    yield repo / "x"
+
+
+def _ignored_files_in_folder_at_file_path(repo: Path) -> Iterator[Path | None]:
+    yield
+    (repo / "tracked.txt").unlink()
+    (repo / "tracked.txt").mkdir()
+    (repo / ".git" / "info" / "exclude").write_text("*.log\n")
+    (repo / "tracked.txt" / "run.log").write_text("ignored work\n")
+    yield repo / "tracked.txt" / "run.log"
+
+
+def _nested_repo_at_target_path(repo: Path) -> Iterator[Path | None]:
+    (repo / "n").mkdir()
+    (repo / "n" / "f.txt").write_text("snapshot\n")
+    yield
+    _init_repo(repo / "n")
+    _commit_all(repo / "n", "nested")
+    (repo / "n" / "f.txt").write_text("nested work\n")
+    yield repo / "n" / "f.txt"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param(_excluded_file_where_folder_was, id="excluded-file-at-folder"),
+        pytest.param(_ignored_files_in_folder_at_file_path, id="ignored-in-folder-at-file"),
+        pytest.param(_nested_repo_at_target_path, id="nested-repo-at-target"),
+    ],
+)
+def test_undo_refuses_to_destroy_unsnapshotted_content(
+    git_repo: Path, tmp_path: Path, scenario
+) -> None:
+    steps = scenario(git_repo)
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        next(steps)
+        before = store.take(git_repo, label="before")
+        kept = next(steps)
+        content = kept.read_text()
+        after = store.take(git_repo, label="after")
+        refusal = ""
+        try:
+            store.restore(before.id)
+        except workspace_module.WorkspaceSnapshotError as exc:
+            refusal = str(exc)
+        assert kept.is_file() and kept.read_text() == content, "unsnapshotted work lost"
+        assert "restore refused" in refusal
+        assert str(kept.relative_to(git_repo)) in refusal
+        assert store.current_id == after.id
+        assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []
     finally:
         store.close()
 
