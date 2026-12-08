@@ -937,8 +937,14 @@ def format_status(
     transcript_position: str | None = None,
     approval_mode: str | None = None,
     cwd: str | Path | None = None,
+    parent_state: str | None = None,
 ) -> Text:
-    """Format the compact status bar shown below the composer."""
+    """Format the compact status bar shown below the composer.
+
+    ``parent_state`` marks a child view: ``loop_state`` is the child's own
+    lifecycle state, context is omitted (the child has no cheap estimate), and
+    a busy parent shows as ``parent: <state>``.
+    """
 
     show_spinner = streaming if spinner_active is None else spinner_active
     usage = usage or {}
@@ -970,7 +976,8 @@ def format_status(
 
     state = (
         loop_state
-        if loop_state
+        if parent_state is not None
+        or loop_state
         in {
             "streaming",
             "tool-running",
@@ -986,11 +993,15 @@ def format_status(
     else:
         state_text = state
     state_segment = f"{state_text}  {context_text}"
+    if parent_state is not None:
+        state_segment = state_text
+        if parent_state != "idle":
+            state_segment += f"  parent: {parent_state}"
     model_segment: str | None = None
     approval_segment = approval_mode
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
-        model_segment = f"{provider}/{model}"
+        model_segment = f"{provider}/{model}" if provider else model
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -1045,7 +1056,7 @@ def format_status(
     if undo_available:
         right_segments.append("ctrl+u undo")
     if session_id:
-        right_segments.append(session_id[:8])
+        right_segments.append(session_id)
     if width is None:
         value = f"{left}  {' · '.join(right_segments)}"
     else:
