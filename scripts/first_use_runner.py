@@ -1549,7 +1549,6 @@ _AGY_PRESET = "agy-first-use"
 _AGY_STEP = "turn 1: thinking"
 # A vendor operation replaces the thinking step, the same shape as a native tool step.
 _AGY_TOOL_STEP = "turn 1: tool: external_operation "
-_AGY_PROGRESS = "last progress <age> ago"  # ZETA-95 progress age line; the age itself varies
 _AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
 _AGY_CANCEL_RESULT = "background child canceled"  # the receipt reason a canceled serve row carries in final_result
 
@@ -1688,8 +1687,8 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     title = re.escape(f"{_AGY_PRESET} · {child.description}")
     seconds = r"([0-9]{1,12}\.[0-9])s"
     if running:
-        header = rf"{title} \(agy\) · {seconds} · [0-9]+ turns? · depth 1 · {_AGY_MODEL} · running"
-        body = [_AGY_STEP, _AGY_PROGRESS, *user]
+        header = rf"{title} \(agy\) · {seconds}(?: · [1-9][0-9]* turns?)? · {_AGY_MODEL} · running"
+        body = [_AGY_STEP, *user]
     else:
         _, separator, leaf = run_id.partition(":")
         if not separator or not re.fullmatch(r"[1-9][0-9]*", leaf):
@@ -1700,7 +1699,8 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
         body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() if line.strip())]
                 if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
     for title_line, *tail in _cards(obs.value):
-        tail = [_AGY_PROGRESS if re.fullmatch(r"last progress .+ ago", line) else line for line in tail]
+        # The ZETA-95 progress age shows only once progress is stale, so it may or may not be present.
+        tail = [line for line in tail if not re.fullmatch(r"last progress .+ ago", line)]
         if (match := re.fullmatch(header, title_line)) and (not running or float(match[1]) > 0) and tail == body:
             return True
     return False

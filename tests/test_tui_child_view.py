@@ -390,6 +390,66 @@ async def test_running_child_streams_text_in_real_tui(
             await await_or_fail(task, what="live child TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child_streaming, parent_streaming, release = (asyncio.Event() for _ in range(3))
+    run_turn = AgentLoop.run_turn
+
+    async def gated_turn(loop, *args, **kwargs):
+        async with aclosing(run_turn(loop, *args, **kwargs)) as events:
+            async for event in events:
+                yield event
+                if event.content == TextContent("child-working"):
+                    child_streaming.set()
+                    await await_or_fail(release.wait(), what="release child")
+                elif event.content == TextContent("parent-working"):
+                    parent_streaming.set()
+                    await await_or_fail(release.wait(), what="release parent")
+
+    monkeypatch.setattr(AgentLoop, "run_turn", gated_turn)
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[ToolCall("spawn", "agent", {
+            "prompt": "child task", "description": "bar child", "background": True,
+        })]), ScriptedTurn(content=[TextContent("delegated")]),
+         ScriptedTurn(content=[TextContent("parent-working")])],
+        {"child task": [ScriptedTurn(content=[TextContent("child-working")])]},
+        parent_prompt=("start child", "keep going"),
+        parent_waits_for_children=False, gated_child_prompts=(),
+    )
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="claude", model="claude-haiku-4-5", zeta_home=tmp_path,
+    )
+    root_id = store.session_id[:8]
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await await_or_fail(child_streaming.wait(), what="child streaming")
+            assert app._submit_input("keep going")
+            await await_or_fail(parent_streaming.wait(), what="parent streaming")
+            await _enter_child(app, pipe, child_id="1")
+            bar = (await _terminal_text(app)).splitlines()[-1]
+            # The child records the fake backend's model; the root shows its own.
+            assert f"{root_id}:1" in bar, bar
+            assert " offline " in bar, bar
+            assert "claude-haiku-4-5" not in bar, bar
+            assert "running  parent: streaming" in bar, bar
+        finally:
+            release.set()
+            app.request_exit()
+            await await_or_fail(task, what="child bar TUI shutdown")
+
+
 @pytest.mark.parametrize(
     ("instance_id", "recorded_tail", "registered"),
     [
@@ -643,7 +703,7 @@ async def _run_root_paint_case(
                             if entry.id in ids:
                                 marker_started.set()
                                 await await_or_fail(release_marker.wait(), what="release receipt marker")
-                            await marker(ids)
+                            return await marker(ids)
 
                         monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", delayed_marker)
                         loop._publish_background_event(event)
@@ -709,7 +769,7 @@ async def _run_root_paint_case(
                         async def held_marker(ids):
                             marks.append(ids)
                             await await_or_fail(release_marker.wait(), what="release receipt marker")
-                            await marker(ids)
+                            return await marker(ids)
 
                         monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", held_marker)
                         # Two foreground deliveries of one receipt overlap before its marker lands.
@@ -740,9 +800,18 @@ async def _run_root_paint_case(
                     "cancel-partial": ["root-B5R-partial", "[aborted]"],
                     "failure": ["root-B5R-partial", rows[1]],
                     "nested": [rows[1], "root-B5R-inner"],
-                    # Like main, foreground suppression reads only the durable marker.
-                    "overlap": [rows[1], rows[1]],
+                    "overlap": [rows[1]],
                 }.get(producer, [rows[1]])
+                if producer == "notification":
+                    # The card prints after its held marker write; the notice after it waits behind it.
+                    assert drawn == [rows[0]], f"the held card must hold back later rows: {drawn!r}"
+                    await _repaint_notification(app, monkeypatch, marker_started, release_marker)
+                    await _wait_for_screen(app, rows[-1], "the notice queued behind the card")
+                    drawn = re.findall(pattern, await _terminal_text(app))
+                    # The repaint ran before any stored row: the first notice has no anchor
+                    # and does not come back, as on main. The card shows once.
+                    assert drawn == [rows[1], rows[-1]], f"the card must show once in order: {drawn!r}"
+                    return drawn
                 assert drawn == [rows[0], *expected_middle, rows[-1]], f"{producer} row must return once in order: {drawn!r}"
                 if producer == "sustained":
                     segments = len(app._root_pager.descriptors)
@@ -751,7 +820,6 @@ async def _run_root_paint_case(
                     await _check_sustained_scrollback(app, pipe)
                     return counts
                 if producer == "notification":
-                    await _repaint_notification(app, monkeypatch, marker_started, release_marker)
                     return drawn
                 if producer != "fork":
                     await _enter_child(app, pipe, child_id="1")
@@ -831,7 +899,6 @@ async def _repaint_notification(app, monkeypatch, marker_started, release_marker
         release_marker.set()
         for task in tuple(app._history_marker_tasks):
             await await_or_fail(task, what="receipt marker committed")
-        # ZETA-246: a repaint while the marker is in flight shows the receipt twice on main too; parity is checked by the caller.
     finally:
         theme.set_active_palette(previous)
 
@@ -964,9 +1031,13 @@ async def test_root_background_rows_arrive_in_order_after_child_view(
                     await _leave_via_picker(app, pipe)
                 else:
                     await _return_to_root(app, pipe, key="\x1b" if exit_via == "escape" else "h")
+                # The receipt prints after its marker write; the rows behind it wait for it.
+                for task in tuple(app._history_marker_tasks):
+                    await await_or_fail(task, what="receipt marker committed")
+                await _wait_for_screen(app, rows[3], "the row queued behind the receipt")
                 drawn_rows = re.findall(r"root-B5-[a-z]+", await _terminal_text(app))
-                # Background redelivery repeats the receipt, just as on a visible root.
-                assert drawn_rows == [*rows[:3], rows[2], rows[3]], "root background rows must retain delivery order"
+                # A redelivered receipt prints once.
+                assert drawn_rows == rows, "root background rows must retain delivery order"
             finally:
                 with set_app(session.app):
                     app.request_exit()

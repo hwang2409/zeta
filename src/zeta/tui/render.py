@@ -605,9 +605,9 @@ def _retry_row(event: StreamEvent, stored: bool) -> EventRow:
 
 
 def _notification_row(event: StreamEvent, stored: bool) -> EventRow:
-    # A relay notice is a stored visible harness row; history skips a presented
-    # notification card, so the pager keeps the live card.
-    return EventRow.ECHO if event.data.get("kind") == "harness_notice" else EventRow.NOTICE
+    # A relay notice is a stored visible harness row. ``stored``: the card's
+    # presentation marker is the row just written, and history shows the card there.
+    return EventRow.ECHO if stored or event.data.get("kind") == "harness_notice" else EventRow.NOTICE
 
 
 # The one owner of echo versus notice for every event row render_event or the
@@ -740,6 +740,12 @@ def project_agent_notification(
         overflow="ellipsis",
         no_wrap=True,
     )
+
+
+def approval_row_text(decision: str, tool_name: str) -> str | None:
+    """The settled approval row, live and from its stored resolution; None for an abort."""
+    verb = {"allow": "approved", "deny": "denied"}.get(decision)
+    return None if verb is None else f"approval · {verb} {tool_name}"
 
 
 def system_row(output: str) -> Text:
@@ -937,8 +943,14 @@ def format_status(
     transcript_position: str | None = None,
     approval_mode: str | None = None,
     cwd: str | Path | None = None,
+    parent_state: str | None = None,
 ) -> Text:
-    """Format the compact status bar shown below the composer."""
+    """Format the compact status bar shown below the composer.
+
+    ``parent_state`` marks a child view: ``loop_state`` is the child's own
+    lifecycle state, context is omitted (the child has no cheap estimate), and
+    a busy parent shows as ``parent: <state>``.
+    """
 
     show_spinner = streaming if spinner_active is None else spinner_active
     usage = usage or {}
@@ -970,7 +982,8 @@ def format_status(
 
     state = (
         loop_state
-        if loop_state
+        if parent_state is not None
+        or loop_state
         in {
             "streaming",
             "tool-running",
@@ -986,11 +999,15 @@ def format_status(
     else:
         state_text = state
     state_segment = f"{state_text}  {context_text}"
+    if parent_state is not None:
+        state_segment = state_text
+        if parent_state != "idle":
+            state_segment += f"  parent: {parent_state}"
     model_segment: str | None = None
     approval_segment = approval_mode
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
-        model_segment = f"{provider}/{model}"
+        model_segment = f"{provider}/{model}" if provider else model
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -1045,7 +1062,7 @@ def format_status(
     if undo_available:
         right_segments.append("ctrl+u undo")
     if session_id:
-        right_segments.append(session_id[:8])
+        right_segments.append(session_id)
     if width is None:
         value = f"{left}  {' · '.join(right_segments)}"
     else:

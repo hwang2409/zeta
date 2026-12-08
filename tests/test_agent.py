@@ -17477,7 +17477,9 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
 
             handle = notification.data["child_instance_id"]
             marker = f"[truncated] Ask this agent for the full report: agent_output handle={handle}"
-            assert marker in rendered, "completion card cut the report without a visible marker"
+            assert "[truncated]" in rendered, "completion card cut the report without a visible marker"
+            # The agent_output pointer is model text; the TUI card does not show it.
+            assert "agent_output handle=" not in rendered
             assert "cut here" not in rendered
             summary += f"\n\n{marker}"
             wire = tool_end(terminal, fidelity=True)["tool_result"]
@@ -17491,7 +17493,8 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
                 StreamEventType.AGENT_NOTIFICATION,
                 data={"kind": "agent_completion", **notification.data},
             )))
-            assert marker in console_output.getvalue()
+            assert "[truncated]" in console_output.getvalue()
+            assert "agent_output handle=" not in console_output.getvalue()
 
             transcript = ""
             offset = 0

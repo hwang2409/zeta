@@ -142,7 +142,7 @@ class ForkRuntimeMixin:
             if handle in self._approval_units:
                 continue
             unit = self._presenter.print_unit(
-                _approval_card(item, shortcut, request.label)
+                _approval_card(item, shortcut, request.label, self.loop.store.cwd)
             )
             if unit is not None:
                 self._approval_units[handle] = (unit, shortcut)
@@ -164,7 +164,8 @@ class ForkRuntimeMixin:
         handle = item.handle or str(item.request.key)
         if label is None or self._approval_units.get(handle, (None,))[0] is not unit:
             return
-        self._transcript.replace(unit, _approval_card(item, shortcut, label))
+        card = _approval_card(item, shortcut, label, self.loop.store.cwd)
+        self._transcript.replace(unit, card)
         self._invalidate_prompt()
 
     async def _close_approval_labels(self) -> None:
@@ -174,7 +175,9 @@ class ForkRuntimeMixin:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Panel:
+def _approval_card(
+    item: OwnedApproval, shortcut: bool, label: str | None, session_cwd: str
+) -> Panel:
     request = item.request
     if request.child_instance_id and request.harness:
         identity = approval_child_identity(request.child_instance_id, request.harness)
@@ -187,10 +190,8 @@ def _approval_card(item: OwnedApproval, shortcut: bool, label: str | None) -> Pa
         shortcut=shortcut,
         trusted_display=trusted_macro_display(request.tool_call.id),
         can_remember=request.capability_resolved,
-        execution_display=(request.effective_cwd, request.resolved_path)
-        if request.effective_cwd is not None
-        or request.resolved_path is not None
-        else None,
+        execution_display=(request.effective_cwd, request.resolved_path),
+        session_cwd=session_cwd,
     )
 
 

@@ -387,12 +387,16 @@ class NotificationStateMixin:
 
     def mark_agent_notifications_presented_to_tui(
         self: ConversationStore, notification_ids: list[str]
-    ) -> None:
-        """Persist presentation markers in one append batch without acknowledging."""
+    ) -> list[str]:
+        """Persist presentation markers in one append batch without acknowledging.
+
+        Returns the marker row ids this call wrote; an id another caller marked
+        first gets no row.
+        """
 
         ordered_ids = list(dict.fromkeys(notification_ids))
         if not ordered_ids:
-            return
+            return []
         with self._append_lock():
             fold = self._delivery_fold
             unknown = next(
@@ -401,20 +405,25 @@ class NotificationStateMixin:
             )
             if unknown is not None:
                 raise ValueError(f"unknown agent notification: {unknown}")
-            rows = [
-                ("notification_tui_presented", {"notification_id": notification_id})
-                for notification_id in ordered_ids
-                if notification_id not in fold.presented
+            marked = [item for item in ordered_ids if item not in fold.presented]
+            if not marked:
+                return []
+            return [
+                entry.id
+                for entry in self._append_many_unlocked(
+                    [
+                        ("notification_tui_presented", {"notification_id": notification_id})
+                        for notification_id in marked
+                    ]
+                )
             ]
-            if rows:
-                self._append_many_unlocked(rows)
 
     async def mark_agent_notifications_presented_to_tui_async(
         self: ConversationStore, notification_ids: list[str]
-    ) -> None:
+    ) -> list[str]:
         """Persist a presentation batch off the event loop."""
 
-        await self._commit_storage_command(
+        return await self._commit_storage_command(
             _PresentNotificationsCommand(notification_ids=notification_ids)
         )
 

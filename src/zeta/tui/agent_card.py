@@ -125,6 +125,16 @@ async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[
     # Rows after the anchor let the viewport start exactly at it.
     return (page, await source.page(page.newer, direction="newer"))
 
+
+def child_model_label(metadata: dict[str, Any]) -> str:
+    """The model a child's lifecycle record names, as the TUI shows it."""
+
+    try:
+        return resolve_recorded_child_model(metadata).model or "default"
+    except ValueError:
+        return "unavailable"
+
+
 class AgentTranscriptControl(UIControl):
     """Select the retained root pager or the reusable child pager."""
     def __init__(self, history_pager: Any = None) -> None:
@@ -891,6 +901,13 @@ class AgentNavigation:
     def child_view_active(self) -> bool:
         return self.current_path != self.root_path
 
+    def child_metadata(self) -> dict[str, Any] | None:
+        """The viewed child's stat-cached lifecycle record; None at the root."""
+
+        if not self.child_view_active:
+            return None
+        return self._cached_agent_metadata(self.current_path)
+
     def child_instance_id(self) -> str | None:
         if not self.child_view_active:
             return None
@@ -1392,10 +1409,7 @@ class AgentNavigation:
             entries.clear()
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
         terminal_error = read_terminal_error(metadata.get("terminal_error"))
-        try:
-            model = (resolve_recorded_child_model(metadata).model or "default") if metadata else None
-        except ValueError:
-            model = "unavailable"
+        model = child_model_label(metadata) if metadata else None
         return _PreparedNavigation(tuple(entries), terminal_error["message"] if terminal_error else None, model)
 
     def _commit_view_path(

@@ -1,6 +1,8 @@
 """stream event handling for the full-screen terminal UI."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 
 from prompt_toolkit.application import get_app
@@ -17,6 +19,8 @@ from .. import render, theme
 from ..bootstrap import background_notice
 from ..render import render_markdown, render_thought, render_thought_live_delta
 from ..transcript import stream_key
+
+logger = logging.getLogger(__name__)
 
 
 class StreamEventMixin:
@@ -98,11 +102,49 @@ class StreamEventMixin:
             self._handle_background_event_now(event)
 
     def _handle_background_event_now(self, event: StreamEvent) -> None:
-        """Render child progress while keeping completion notices at turn boundaries."""
+        """Render child progress while keeping completion notices at turn boundaries.
+
+        A stored card prints after its marker write; rows that come meanwhile
+        queue behind it, so background rows keep their arrival order.
+        """
+        stored_card = (
+            event.type is StreamEventType.AGENT_NOTIFICATION
+            and self._stored_notification_id(event) is not None
+        )
+        # Rows left by a cancelled or failed drain still go first.
+        if not stored_card and not self._background_queue and self._background_drain is None:
+            self._render_background_event(event)
+            return
+        self._background_queue.append(event)
+        if self._background_drain is None:
+            self._background_drain = drain = asyncio.create_task(self._drain_background_events())
+            # History loads and close wait for queued cards.
+            self._history_marker_tasks.add(drain)
+            drain.add_done_callback(self._history_marker_tasks.discard)
+
+    async def _drain_background_events(self) -> None:
+        try:
+            while self._background_queue:
+                event = self._background_queue.popleft()
+                if event.type is not StreamEventType.AGENT_NOTIFICATION:
+                    self._render_background_event(event)
+                    continue
+                self._refresh_decisions_for_event(event)
+                try:
+                    shown = await self._present_agent_notification(event, blank_before=False)
+                except Exception:
+                    # The card printed as a notice; the queue behind it still drains.
+                    logger.exception("background card presentation marker write failed")
+                    shown = True
+                if shown:
+                    self._invalidate_background_prompt()
+        finally:
+            self._background_drain = None
+
+    def _render_background_event(self, event: StreamEvent) -> None:
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.AGENT_NOTIFICATION:
-            visible, _ = self._present_agent_notification(event, blank_before=False)
-            if visible:
+            if self._present_unstored_notification(event, blank_before=False):
                 self._invalidate_background_prompt()
             return
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
