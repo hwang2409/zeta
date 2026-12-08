@@ -267,3 +267,34 @@ def test_cancelled_prepare_leaves_orphan_and_deletes_nothing(repo: Path) -> None
     again = prepare(repo)
     assert again.returncode == 1 and "already exists without a receipt" in again.stderr
     assert (repo / ".worktrees/w1").is_dir()
+
+
+def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: Path) -> None:
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait(GUARD)
+    for name in ("dead", "dirty", "unpushed", "busy", "live"):
+        assert prepare(repo, name).returncode == 0
+        data = json.loads(receipt(repo, name).read_text())
+        assert data["owner_pid"] == os.getpid(), "prepare records the calling process as owner"
+        data["owner_pid"] = os.getpid() if name == "live" else ended.pid
+        receipt(repo, name).write_text(json.dumps(data))
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    (repo / ".worktrees/dirty/new.txt").write_text("work")
+    git(repo / ".worktrees/unpushed", "commit", "-q", "--allow-empty", "-m", "local only")
+    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=repo / ".worktrees/busy")
+    try:
+        dry = run(repo, "stale")
+        assert dry.returncode == 0 and "dry run: would remove" in dry.stdout, dry.stderr
+        assert (repo / ".worktrees/dead").is_dir()
+        applied = run(repo, "stale", "--apply")
+    finally:
+        busy.kill()
+        busy.wait(GUARD)
+    assert not (repo / ".worktrees/dead").exists() and not receipt(repo, "dead").exists(), applied.stdout
+    assert applied.returncode == 0, applied.stderr
+    for name in ("dirty", "unpushed", "busy", "live"):
+        assert (repo / ".worktrees" / name).is_dir() and receipt(repo, name).exists(), applied.stdout
+    assert "kept dirty: refusing: " in applied.stdout and "untracked" in applied.stdout
+    assert "kept unpushed: refusing: HEAD" in applied.stdout
+    assert "kept busy: refusing: " in applied.stdout and "cwd of a running process" in applied.stdout
+    assert "kept live: refusing: live owner 'lead-a' is alive" in applied.stdout
