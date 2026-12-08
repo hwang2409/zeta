@@ -492,7 +492,7 @@ def test_visible_approval_card_is_removed_when_request_ends() -> None:
     unit = object()
 
     class Visible(ForkRuntimeMixin):
-        pass
+        loop = SimpleNamespace(store=SimpleNamespace(cwd="/work"))
 
     app = Visible()
     app._init_fork_runtime()
@@ -517,6 +517,8 @@ def test_shortcut_card_tracks_first_pending_approval(
     import asyncio
 
     class Visible(ForkRuntimeMixin):
+        loop = SimpleNamespace(store=SimpleNamespace(cwd="/work"))
+
         def __init__(self, approvals: list[ApprovalRequest]) -> None:
             self._init_fork_runtime()
             self.approvals = approvals
@@ -602,7 +604,7 @@ def test_replaced_approval_handle_renders_new_card(
     units: list[object] = []
 
     class Visible(ForkRuntimeMixin):
-        pass
+        loop = SimpleNamespace(store=SimpleNamespace(cwd="/work"))
 
     def render_card(
         tool_name: str, arguments: dict[str, object], **kwargs: object

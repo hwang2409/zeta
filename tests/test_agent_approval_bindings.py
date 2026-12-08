@@ -168,11 +168,50 @@ def test_path_approval_display_is_canonical_binding_target(
             tool_name,
             call.arguments,
             execution_display=(request.effective_cwd, request.resolved_path),
+            session_cwd=str(tmp_path),
         )
     )
     assert f"resolved_path={canonical}" in output.getvalue()
     assert threads["decision"] != loop_thread
     assert threads["capture"] != loop_thread
+
+
+@pytest.mark.parametrize(
+    ("requested", "execution", "shown"),
+    [
+        ("notes.txt", (None, "/work/notes.txt"), []),
+        ("/work/src/a.py", (None, "/work/src/a.py"), []),
+        ("notes.txt", (None, "/private/work/notes.txt"), ["resolved_path=/private/work/notes.txt"]),
+        ("link/a.py", (None, "/work/real/a.py"), ["resolved_path=/work/real/a.py"]),
+        ("src/../a.py", (None, "/work/a.py"), ["resolved_path=/work/a.py"]),
+        ("../other/a.py", (None, "/other/a.py"), ["resolved_path=/other/a.py"]),
+        ("/etc/hosts", (None, "/etc/hosts"), ["resolved_path=/etc/hosts"]),
+        ("/workshop/a.py", (None, "/workshop/a.py"), ["resolved_path=/workshop/a.py"]),
+        (None, ("/work", None), []),
+        (None, ("/work/nested", None), ["cwd=/work/nested"]),
+    ],
+)
+def test_approval_card_hides_execution_lines_only_when_they_repeat_the_request(
+    requested: str | None,
+    execution: tuple[str | None, str | None],
+    shown: list[str],
+) -> None:
+    arguments = {"command": "pwd"} if requested is None else {"path": requested}
+    output = StringIO()
+    Console(file=output, force_terminal=False, width=200).print(
+        render_approval_card(
+            "bash" if requested is None else "read",
+            arguments,
+            key="approval-1",
+            execution_display=execution,
+            session_cwd="/work",
+        )
+    )
+    lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
+    assert [
+        line for line in lines if line.startswith(("cwd=", "resolved_path="))
+    ] == shown, "a resolved path or cwd that differs from what the user reads must stay"
+    assert "y approve · n deny · /always (any arguments, this session) · /permissions" in lines
 
 
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
@@ -1329,3 +1368,15 @@ async def test_approved_file_execution(
             assert outside_target.read_text(encoding="utf-8") == "outside"
         finally:
             await registry.close()
+
+
+def test_named_approval_card_keeps_any_arguments_warning_on_one_line() -> None:
+    output = StringIO()
+    Console(file=output, force_terminal=False, width=200).print(
+        render_approval_card("read", {"path": "a"}, key="approval-2", shortcut=False)
+    )
+    lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
+    assert (
+        "/approve approval-2 · /always approval-2 (any arguments, this session)"
+        " · /deny approval-2 · /permissions"
+    ) in lines
