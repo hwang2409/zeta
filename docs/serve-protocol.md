@@ -101,6 +101,8 @@ credentials. New clients should supply the credential in
 `Sec-WebSocket-Protocol` as `zeta.bearer.<token>`, alongside `zeta.v1`. The
 server echoes only `zeta.v1`. The observer credential is permanently read-only:
 it cannot claim a controller role, including after the controller disconnects.
+A controller `hello` with it fails with `-32602` before controller admission,
+so it never waits on or displaces a connected or lost controller.
 The legacy `token` URL query parameter remains supported for existing Fulcrum
 clients and authenticates only the controller credential. Zeta never prints a
 credential or a `token=` URL to stdout, stderr, or logs. It atomically writes
