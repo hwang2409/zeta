@@ -2768,14 +2768,15 @@ async def test_cancel_before_tool_dispatch_persists_canceled_receipt(
         skill_catalog=SkillCatalog.empty(),
     )
     assistant_persisted = asyncio.Event()
-    original_append = store.append_message_with_approval_requests
+    original_append = store.append_message_with_approval_requests_async
 
-    def append_and_signal(message, approval_requests):
-        original_append(message, approval_requests)
+    async def append_and_signal(message, approval_requests):
+        entry = await original_append(message, approval_requests)
         assistant_persisted.set()
+        return entry
 
     monkeypatch.setattr(
-        store, "append_message_with_approval_requests", append_and_signal
+        store, "append_message_with_approval_requests_async", append_and_signal
     )
 
     async def stalled_dispatch(*args, **kwargs):
@@ -7398,35 +7399,40 @@ async def test_delegated_approvals_use_child_instance_keys(tmp_path: Path) -> No
     child_b = ConversationStore(tmp_path / "children", session_id="b")
     policy_a = ChildApprovalPolicy(policy, child_a, "a", "child-a")
     policy_b = ChildApprovalPolicy(policy, child_b, "b", "child-b")
+    try:
 
-    child_a_signal = AbortGenerationRegistry().new_generation()
-    child_b_signal = AbortGenerationRegistry().new_generation()
-    task_a = asyncio.create_task(
-        policy_a.authorize(
-            call_a,
-            child_a_signal,
-            capability=_approval_capability(call_a.name, call_a.arguments),
+        child_a_signal = AbortGenerationRegistry().new_generation()
+        child_b_signal = AbortGenerationRegistry().new_generation()
+        task_a = asyncio.create_task(
+            policy_a.authorize(
+                call_a,
+                child_a_signal,
+                capability=_approval_capability(call_a.name, call_a.arguments),
+            )
         )
-    )
-    task_b = asyncio.create_task(
-        policy_b.authorize(
-            call_b,
-            child_b_signal,
-            capability=_approval_capability(call_b.name, call_b.arguments),
+        task_b = asyncio.create_task(
+            policy_b.authorize(
+                call_b,
+                child_b_signal,
+                capability=_approval_capability(call_b.name, call_b.arguments),
+            )
         )
-    )
-    async with asyncio.timeout(10):
-        while len(await asyncio.wait_for(policy.pending_requests(), 10)) < 2:
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            while len(await asyncio.wait_for(policy.pending_requests(), 10)) < 2:
+                await asyncio.sleep(0)
 
-    pending = {request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))}
-    assert pending == {("child-a", "same-request"), ("child-b", "same-request")}
-    assert policy.approve(("child-a", "same-request"))
-    assert policy.deny(("child-b", "same-request"))
-    assert await asyncio.wait_for(task_a, 10) == ApprovalDecision.ALLOW
-    assert await asyncio.wait_for(task_b, 10) == ApprovalDecision.DENY
-    child_a_signal.abort()
-    child_b_signal.abort()
+        pending = {request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))}
+        assert pending == {("child-a", "same-request"), ("child-b", "same-request")}
+        assert policy.approve(("child-a", "same-request"))
+        assert policy.deny(("child-b", "same-request"))
+        assert await asyncio.wait_for(task_a, 10) == ApprovalDecision.ALLOW
+        assert await asyncio.wait_for(task_b, 10) == ApprovalDecision.DENY
+        child_a_signal.abort()
+        child_b_signal.abort()
+    finally:
+        child_a.close()
+        child_b.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -7741,23 +7747,27 @@ async def test_child_approval_cleanup_removes_pending_requests(tmp_path: Path) -
     policy = ApprovalPolicy(store=parent_store)
     child_store = ConversationStore(tmp_path / "children", session_id="child")
     child_policy = ChildApprovalPolicy(policy, child_store, "child", "child-1")
-    signal = AbortGenerationRegistry().new_generation()
-    call = ToolCall("pending", "bash", {"cmd": "wait"})
-    task = asyncio.create_task(
-        child_policy.authorize(
-            call,
-            signal,
-            capability=_approval_capability(call.name, call.arguments),
+    try:
+        signal = AbortGenerationRegistry().new_generation()
+        call = ToolCall("pending", "bash", {"cmd": "wait"})
+        task = asyncio.create_task(
+            child_policy.authorize(
+                call,
+                signal,
+                capability=_approval_capability(call.name, call.arguments),
+            )
         )
-    )
-    async with asyncio.timeout(10):
-        while not (await asyncio.wait_for(policy.pending_requests(), 10)):
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            while not (await asyncio.wait_for(policy.pending_requests(), 10)):
+                await asyncio.sleep(0)
 
-    await child_policy.cleanup()
-    assert await asyncio.wait_for(task, 10) == ApprovalDecision.DENY
-    assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
-    signal.abort()
+        await child_policy.cleanup()
+        assert await asyncio.wait_for(task, 10) == ApprovalDecision.DENY
+        assert (await asyncio.wait_for(policy.pending_requests(), 10)) == []
+        signal.abort()
+    finally:
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
@@ -7774,44 +7784,48 @@ async def test_child_policy_inherits_scoped_rules_and_delegates_prompts(
     )
     child_store = ConversationStore(tmp_path / "children", session_id="child")
     child_policy = ChildApprovalPolicy(policy, child_store, "child", "child-1")
+    try:
 
-    assert (
-        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
-        is ApprovalDecision.ALLOW
-    )
-    assert (
-        await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "rm -rf /"}))
-        is ApprovalDecision.DENY
-    )
-    prepared_call = ToolCall("ok", "bash", {"command": "git status"})
-    assert (
-        await child_policy.prepare(
-            prepared_call,
-            capability=_approval_capability(
-                prepared_call.name, prepared_call.arguments
-            ),
+        assert (
+            await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "git status"}))
+            is ApprovalDecision.ALLOW
         )
-        is None
-    )
-    assert child_policy.notices == ()
-
-    signal = AbortGenerationRegistry().new_generation()
-    call = ToolCall("pending", "bash", {"command": "git push"})
-    task = asyncio.create_task(
-        child_policy.authorize(
-            call, signal, capability=_approval_capability(call.name, call.arguments)
+        assert (
+            await _child_approval_decision(child_policy, _approval_capability("bash", {"command": "rm -rf /"}))
+            is ApprovalDecision.DENY
         )
-    )
-    async with asyncio.timeout(10):
-        while not (await asyncio.wait_for(policy.pending_requests(), 10)):
-            await asyncio.sleep(0)
+        prepared_call = ToolCall("ok", "bash", {"command": "git status"})
+        assert (
+            await child_policy.prepare(
+                prepared_call,
+                capability=_approval_capability(
+                    prepared_call.name, prepared_call.arguments
+                ),
+            )
+            is None
+        )
+        assert child_policy.notices == ()
 
-    assert [request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))] == [
-        ("child-1", "pending")
-    ]
-    assert policy.approve(("child-1", "pending"))
-    assert await asyncio.wait_for(task, 10) is ApprovalDecision.ALLOW
-    signal.abort()
+        signal = AbortGenerationRegistry().new_generation()
+        call = ToolCall("pending", "bash", {"command": "git push"})
+        task = asyncio.create_task(
+            child_policy.authorize(
+                call, signal, capability=_approval_capability(call.name, call.arguments)
+            )
+        )
+        async with asyncio.timeout(10):
+            while not (await asyncio.wait_for(policy.pending_requests(), 10)):
+                await asyncio.sleep(0)
+
+        assert [request.key for request in (await asyncio.wait_for(policy.pending_requests(), 10))] == [
+            ("child-1", "pending")
+        ]
+        assert policy.approve(("child-1", "pending"))
+        assert await asyncio.wait_for(task, 10) is ApprovalDecision.ALLOW
+        signal.abort()
+    finally:
+        child_store.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio

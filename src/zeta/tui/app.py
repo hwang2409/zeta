@@ -43,7 +43,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
-from ..protocol.types import Message, MessageRole, StreamEvent
+from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.persistence import DraftPersistence
@@ -103,6 +103,7 @@ from .transcript import (
 from .transcript.finder_runtime import FinderRuntimeMixin
 from .transcript.history_finder import HistoryFinder
 from .transcript.paged_history import PagedTranscriptHistory
+from .transcript.pending_answer import UNSTORED_ANSWER, PendingAnswer
 from .transcript.root_history_source import RootTUIHistorySource, owning_entry_id
 from .user import displayed_user_text
 
@@ -310,10 +311,7 @@ class TUIApp(
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
         self._printing_notice = False
-        # Branch length at the first delta of an answer that is on screen but not
-        # stored yet, and the ids of the notices printed under that answer.
-        self._answer_position: int | None = None
-        self._notices_under_answer: list[str] = []
+        self._pending_answer = PendingAnswer(self._root_pager)
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -1266,17 +1264,25 @@ class TUIApp(
             self._transcript.append(renderable)
             return
         pager = self._root_pager
-        self._anchor_notices_under_answer()
+        pending = self._pending_answer
+        self._settle_pending_answer()
         entry_id = self.loop.store.active_branch_head_id()
         # The head is the newest branch row; a notice follows it.
         position = self.loop.store.active_branch_length()
         unit_ordinal = 0
         if self._printing_notice:
-            entry_id = pager.append_notice(renderable, after=entry_id, position=position)
-            if self._answer_position is not None:
-                # The answer above is not stored yet: its row is the anchor.
-                self._notices_under_answer.append(entry_id)
-        elif entry_id is None or entry_id == pager.endpoint_id:
+            # Under an answer not stored yet, the answer's row becomes the anchor.
+            after = UNSTORED_ANSWER if pending.active else entry_id
+            entry_id = pager.append_notice(renderable, after=after, position=position)
+            if pending.active:
+                pending.noticed(entry_id, renderable)
+        elif (
+            entry_id is None
+            or entry_id == pager.endpoint_id
+            # A print under an answer not stored yet is no copy of the head row; behind
+            # the tail, the newer edge reads the stored answer instead.
+            or (pending.printing and not pager.can_load_newer)
+        ):
             self._live_sequence += 1
             entry_id = f"live:{self._live_sequence}"
             pager.append_live(entry_id, renderable, position=position)
@@ -1284,51 +1290,28 @@ class TUIApp(
             position -= 1
             if entry_id != self._live_entry_id:
                 self._live_entry_id = entry_id
-                self._live_unit_ordinal = 0
+                # A collapsed answer already holds the row's first ordinal.
+                self._live_unit_ordinal = pager.next_ordinal(entry_id)
             unit_ordinal = self._live_unit_ordinal
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
+        if not self._printing_notice:
+            pending.printed(entry_id, unit_ordinal, renderable)
         # The row names its place now, as a repaint would, so a reload restores the view to it.
         if not entry_id.startswith("live:"):
             self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
 
-    def _anchor_notices_under_answer(self) -> None:
-        """Anchor notices printed under a streamed answer to its row once stored.
+    def _settle_pending_answer(self, *, end: bool = False) -> None:
+        """Settle the printed answer; repaint when that changed the pager's printed rows."""
 
-        Delivery turns store acknowledgement rows before the answer, so the answer
-        is the first assistant message at or after the recorded position.
-        """
-
-        position = self._answer_position
         store = self.loop.store
-        if position is None or store.active_branch_length() <= position:
-            return
-        answer = next(
-            (
-                ref
-                for ref in store.branch_refs()[position:]
-                if ref.type == "message"
-                and store.entry(ref).data["message"]["role"] == MessageRole.ASSISTANT
-            ),
-            None,
-        )
-        if answer is None:
-            return
-        # The notices are root rows: a child view may be on screen.
-        pager = self._root_pager
-        for notice_id in self._notices_under_answer:
-            pager.anchor_notice(notice_id, after=answer.id)
-        self._notices_under_answer.clear()
-        self._answer_position = None
-
-    def _end_answer_anchoring(self) -> None:
-        """At a new answer or turn end: an answer row not stored by now never will be."""
-
-        self._anchor_notices_under_answer()
-        self._notices_under_answer.clear()
-        self._answer_position = None
+        if self._pending_answer.end(store) if end else self._pending_answer.settle(store):
+            self._paint_loaded_history(self._transcript, active=False)
+        if end and not self._agent_navigation.child_view_active:
+            # A stored answer no page shows yet comes in at the newer edge.
+            self._request_history_edge("newer")
 
     def _print_notice(
         self, renderable: RenderableType | None, *, blank_before: bool | None = False

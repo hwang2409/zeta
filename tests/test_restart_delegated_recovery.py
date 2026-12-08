@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
@@ -116,7 +117,7 @@ def _open_root_child(
         _storage_lease=root._storage_lease,
     )
     child.activate_runtime_lease()
-    child.append_approval_request("call-c", ToolCall("call-c", "bash", {"command": "true"}))
+    seed_approval_request(child, "call-c", ToolCall("call-c", "bash", {"command": "true"}))
     return root, child, call
 
 
@@ -197,7 +198,7 @@ def _seed_grandchild(home: Path, cwd: Path) -> str:
     )
     worker.activate_runtime_lease()
     req = ToolCall("req-g", "bash", {"command": "true"})
-    worker.append_approval_request("req-g", req)
+    seed_approval_request(worker, "req-g", req)
     # Serve routes the grandchild's delegated request to the ROOT store, keyed by
     # the worker's own agent_instance_id.
     root.append_approval_history(

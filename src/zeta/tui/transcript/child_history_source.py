@@ -34,7 +34,7 @@ from .paged_history import (
     TUIHistoryUnit,
     TUIPaintSegment,
 )
-from .root_history_source import _project_entry, dependency_unit_id, owning_entry_id
+from .root_history_source import dependency_unit_id, owning_entry_id, project_entry
 from .transcript_finder import finder_row_contains
 
 
@@ -194,7 +194,7 @@ class ChildLogHistorySource:
         units: list[TUIHistoryUnit] = []
         decoded_bytes = 0
         for entry_id, item in projected:
-            value = _project_entry(item)
+            value = project_entry(item)
             units.append(TUIHistoryUnit(entry_id, value))
             decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
         return units, decoded_bytes

@@ -37,6 +37,7 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.core.slash as core_slash
 import zeta.server.handlers.history as history_module
 import zeta.server.protocol as protocol_module
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
@@ -2221,7 +2222,7 @@ async def test_session_history_loads_legacy_approval_abort_without_reason(
     try:
         call = ToolCall("legacy-call", "read", {"path": "legacy.txt"})
         store = server.controllers.attached().runtime.opened.store
-        store.append_approval_request(call.id, call)
+        seed_approval_request(store, call.id, call)
         store.append_approval_resolution(call.id, "abort")
         reopened = (await asyncio.wait_for(_open_session(tmp_path, session_id), 10)).store
         assert "reason" not in resident_entries(reopened)[-1].data

@@ -2930,6 +2930,9 @@ async def test_slash_approve_and_deny_answer_pending_by_key(
         signal_a.abort()
         signal_b.abort()
         await asyncio.wait_for(asyncio.gather(task_a, task_b, return_exceptions=True), timeout=10)
+        child_a.close()
+        child_b.close()
+        parent_store.close()
 
 
 @pytest.mark.asyncio
