@@ -278,11 +278,10 @@ class TurnConsumerMixin:
                             )
                         )
                     if event.type is StreamEventType.MESSAGE_START:
-                        self._end_answer_anchoring()
+                        self._settle_pending_answer(end=True)
                     if event.type is StreamEventType.MESSAGE_UPDATE:
-                        if self._answer_position is None:
-                            # Streamed output belongs to the next assistant row stored.
-                            self._answer_position = self.loop.store.active_branch_length()
+                        # Streamed output belongs to the next assistant row stored.
+                        self._pending_answer.begin(self.loop.store.active_branch_length())
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue
@@ -358,7 +357,7 @@ class TurnConsumerMixin:
             self._loop_state = "idle"
             self._print_ui_error(exc, suppress=suppress_errors)
         finally:
-            self._end_answer_anchoring()
+            self._settle_pending_answer(end=True)
             self._usage_tracker.record_compaction(self.model)
             self._presenter.clear_active_tool_calls()
             self._discard_tool_region()

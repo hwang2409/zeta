@@ -670,7 +670,8 @@ class CheckpointTranscriptMixin:
         transcript = self._transcript if root else self._viewed_transcript()
         if reset:
             endpoint = self.loop.store.active_branch_head_id() if pager is self._root_pager else None
-            pager.reset(endpoint_id=endpoint)
+            keep = self._pending_answer.units if pager is self._root_pager else frozenset()
+            pager.reset(endpoint_id=endpoint, keep=keep)
             if root and not self._agent_navigation.child_view_active:
                 control.prompt_history.bind(path, self._history_source, endpoint)
         if root:
@@ -731,8 +732,8 @@ class CheckpointTranscriptMixin:
             transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
-        # A notice printed under an answer that landed since follows it in this paint.
-        self._anchor_notices_under_answer()
+        # An answer printed before its row was stored shows once: printed or stored.
+        self._pending_answer.settle(self.loop.store)
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
@@ -752,7 +753,9 @@ class CheckpointTranscriptMixin:
                 self._transcript.end_history_entry()
                 if not unit.entry_id.startswith("live:"):
                     self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
-                self._transcript.adopt_units((unit.value,))
+                (adopted,) = self._transcript.adopt_units((unit.value,))
+                # An answer still streaming writes on into its repainted row.
+                self._presenter.adopt_repainted_unit(adopted)
                 self._transcript.end_history_entry()
             for _ in rendered:
                 pass

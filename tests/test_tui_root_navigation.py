@@ -2344,47 +2344,6 @@ async def test_notices_of_a_long_turn_come_back_in_place_after_an_older_reload(
         )
 
 
-@pytest.mark.asyncio
-async def test_a_reload_shows_the_prompt_and_answer_once_and_keeps_the_notice(
-    root_home: RootHome, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Hold the turn's last write (after the answer row) so the reload lands
-    # after the answer is stored and before the turn ends.
-    tail_write_entered, release_tail_write = threading.Event(), threading.Event()
-    write_bytes = ConversationStore._write_bytes
-
-    def held_write_bytes(store: ConversationStore, data: bytes) -> None:
-        # Never hold the event loop's thread: only an off-loop write waits.
-        off_loop = threading.current_thread() is not threading.main_thread()
-        if b"pending_queue_closed" in data and off_loop:
-            tail_write_entered.set()
-            release_tail_write.wait(10)
-        write_bytes(store, data)
-
-    # test-contract: seam holds the durable write that follows the answer row
-    monkeypatch.setattr(ConversationStore, "_write_bytes", held_write_bytes)
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-once")])])
-    async with running_tui(root_home, backend) as driver:
-        app = driver.app
-        try:
-            await driver.send("prompt zz-once" + ENTER)
-            await driver.until(lambda: "answer zz-once" in driver.screen(), what="the answer")
-            # The answer write runs off the loop: the notice can print before it lands.
-            app._print_system("notice zz-once")
-            await driver.until(tail_write_entered.is_set, what="the answer row stored")
-            # The theme change path: a reset reload from the stored rows.
-            app._rebuild_transcript()
-            await driver.settle("idle after the reload")
-            screen, lines = driver.screen(), _lines(driver)
-        finally:
-            release_tail_write.set()
-        # The prompt and answer printed during the turn are echoes of stored rows.
-        assert screen.count("prompt zz-once") == 1, f"prompt shown twice or lost:\n{screen}"
-        assert screen.count("answer zz-once") == 1, f"answer shown twice or lost:\n{screen}"
-        assert screen.count("notice zz-once") == 1, f"the notice was lost:\n{screen}"
-        assert lines.index("system · notice zz-once") > lines.index("answer zz-once"), screen
-
-
 class _AnswerHeldMidStream(FakeBackend):
     """Streams the first half of an answer, then waits for ``release``."""
 
@@ -2694,23 +2653,120 @@ class _EarlyCloseOnceBackend(CompletionBackend):
         yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
 
 
+class _AnswerWriteHold:
+    """Holds the answer row's write before it takes the store lock, or while it holds it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+        if where == "before the lock":
+            append = ConversationStore.append_message_with_approval_requests_async
+
+            async def held_append(store: ConversationStore, message: Message, *args: object) -> object:
+                if message.role is MessageRole.ASSISTANT:
+                    self.entered.set()
+                    while not self.release.is_set():
+                        # test-contract: latency poll a thread event without blocking the loop
+                        await asyncio.sleep(0.01)
+                return await append(store, message, *args)
+
+            # test-contract: seam holds the answer write before it reaches the store
+            monkeypatch.setattr(
+                ConversationStore, "append_message_with_approval_requests_async", held_append
+            )
+        elif where == "in the lock":
+            write_bytes = ConversationStore._write_bytes
+
+            def held_write_bytes(store: ConversationStore, data: bytes) -> None:
+                # Never hold the event loop's thread: only the off-loop answer write waits.
+                if b"answer zz-" in data and threading.current_thread() is not threading.main_thread():
+                    self.entered.set()
+                    self.release.wait(10)
+                write_bytes(store, data)
+
+            # test-contract: seam holds the answer write while it holds the store lock
+            monkeypatch.setattr(ConversationStore, "_write_bytes", held_write_bytes)
+        else:
+            # The backend holds the stream: the answer is half printed and not written.
+            self.entered.set()
+
+
 @pytest.mark.asyncio
-async def test_a_retry_row_of_a_turn_comes_back_in_place_after_a_reload(
-    root_home: RootHome,
+@pytest.mark.parametrize(
+    ("case", "hold"),
+    [
+        ("answer streaming", "stream"),
+        ("answer printed", "before the lock"),
+        ("answer printed", "in the lock"),
+        ("retry row", "before the lock"),
+        ("notice under the answer", "before the lock"),
+        ("queued page load", "before the lock"),
+    ],
+)
+async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
+    root_home: RootHome, monkeypatch: pytest.MonkeyPatch, case: str, hold: str
 ) -> None:
-    async with running_tui(root_home, _EarlyCloseOnceBackend()) as driver:  # type: ignore[arg-type]
-        app = driver.app
-        await driver.send("prompt zz-retry" + ENTER)
-        await driver.until(lambda: "answer zz-retry" in driver.screen(), what="the answer")
-        await driver.settle("idle after the turn")
-        assert "retry scheduled" in driver.screen(), driver.screen()
-        app._rebuild_transcript()
-        await driver.settle("idle after the reload")
+    # A reset reload (theme, branch, repair) can land after the answer is printed
+    # and before its row is stored: the printed answer must neither go nor double.
+    write = _AnswerWriteHold(monkeypatch, hold)
+    if hold == "stream":
+        backend: CompletionBackend = _AnswerHeldMidStream()
+        answer = "answer zz-mid"
+    elif case == "retry row":
+        backend, answer = _EarlyCloseOnceBackend(), "answer zz-retry"
+    else:
+        backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-held")])])
+        answer = "answer zz-held"
+    marks = ["prompt zz-", *(["retry scheduled"] if case == "retry row" else []), answer]
+    if case == "notice under the answer":
+        marks.append("notice zz-held")
+
+    def assert_once_in_order(when: str) -> None:
         lines = _lines(driver)
-        shown = [index for index, line in enumerate(lines) if "retry scheduled" in line]
-        assert len(shown) == 1, f"the retry row shown {len(shown)} times:\n{driver.screen()}"
-        prompt = next(index for index, line in enumerate(lines) if "prompt zz-retry" in line)
-        assert prompt < shown[0] < lines.index("answer zz-retry"), driver.screen()
+        shown = [[index for index, line in enumerate(lines) if mark in line] for mark in marks]
+        assert all(len(at) == 1 for at in shown), f"{when}: {marks} shown {shown}:\n{driver.screen()}"
+        assert [at[0] for at in shown] == sorted(at[0] for at in shown), (
+            f"{when}: rows out of order:\n{driver.screen()}"
+        )
+
+    async with running_tui(root_home, backend) as driver:  # type: ignore[arg-type]
+        app = driver.app
+        try:
+            await driver.send("prompt zz-table" + ENTER)
+            await driver.until(lambda: answer in driver.screen(), what="the printed answer")
+            await driver.until(write.entered.is_set, what="the answer write held")
+            if case == "notice under the answer":
+                app._print_system("notice zz-held")
+            app._rebuild_transcript()
+            if hold != "in the lock":
+                # A held write in the lock holds the reload's read too.
+                await driver.settle("idle after the reload")
+                assert_once_in_order("reloaded before the answer row is stored")
+            if case == "queued page load":
+                # Quick presses queue loads while the answer row is not stored (ZETA-282).
+                for key in (PAGE_UP, PAGE_UP, PAGE_DOWN, PAGE_DOWN, PAGE_DOWN, PAGE_DOWN):
+                    await driver.send(key)
+        finally:
+            write.release.set()
+            if isinstance(backend, _AnswerHeldMidStream):
+                backend.release.set()
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+        pager = app._agent_navigation.transcript_control.history_pager
+
+        async def to_the_tail() -> None:
+            for _press in range(20):
+                if not pager.can_load_newer and answer in driver.screen():
+                    return
+                await driver.send(PAGE_DOWN)
+                await driver.settle("idle after PageDown")
+
+        await to_the_tail()
+        assert _prompt(0) not in driver.screen(), f"a load wrapped to the first page:\n{driver.screen()}"
+        assert_once_in_order("after the turn")
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload of the stored turn")
+        await to_the_tail()
+        assert_once_in_order("reloaded after the turn")
 
 
 @pytest.mark.asyncio
