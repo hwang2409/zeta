@@ -35,19 +35,19 @@ async def test_remove_and_readd_server_updates_activation_catalog(
         config = MCPServerConfig("server", "stdio", "unused")
         await mount.add_server(config, source=tmp_path / "mcp.json")
         old_actor = mount._actors["server"]
-        activated, rejected = mount.activate_tools(registry, ["server__echo"])
+        activated, rejected = mount.discovery(registry).activate_tools(["server__echo"])
         assert activated == ["server__echo"]
         assert rejected == []
 
         await mount.remove_server("server")
-        activated, rejected = mount.activate_tools(registry, ["server__echo"])
+        activated, rejected = mount.discovery(registry).activate_tools(["server__echo"])
         assert activated == []
         assert rejected == ["server__echo: unavailable"]
 
         await mount.add_server(config, source=tmp_path / "mcp.json")
         new_actor = mount._actors["server"]
         assert new_actor is not old_actor
-        activated, rejected = mount.activate_tools(registry, ["server__echo"])
+        activated, rejected = mount.discovery(registry).activate_tools(["server__echo"])
         assert activated == ["server__echo"]
         assert rejected == []
         assert registry.is_mcp_owned("server__echo", new_actor, new_actor.generation)

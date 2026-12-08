@@ -1021,3 +1021,114 @@ async def test_crash_after_index_reservation_leaves_an_empty_slot_nothing_lists(
             assert store.allocate_agent_index() == 3
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
+
+
+_TREE_KINDS = ("foreground", "background", "finished background")
+
+
+def _crashed_child(parent, session_id, run_id, kind, depth, tmp_path):
+    """Write the marker and lifecycle a crash leaves for one running child."""
+    from zeta.agent.presets import GENERAL_PRESET
+    from zeta.agent.resume_descriptor import preset_snapshot
+
+    child = ConversationStore(parent.session_dir / "agents", session_id=session_id)
+    child.start_agent_lifecycle(
+        model="gpt-5.6-sol", handle=run_id, started_at="2026-12-08T00:00:00+00:00",
+        depth=depth, agent_type="general", description=run_id,
+    )
+    if kind == "finished background":
+        child.finish_agent_lifecycle("completed", final_result="finished before the crash")
+    background = kind != "foreground"
+    parent.register_agent_child(
+        ToolCall(f"call-{run_id}", "agent", {"prompt": run_id}),
+        child_session_path=str(child.session_dir), child_instance_id=run_id, description=run_id,
+        background=background, agent_type="general",
+        resume={
+            "preset": preset_snapshot(GENERAL_PRESET), "requested_model": "gpt-5.6-sol",
+            "model": "gpt-5.6-sol", "provider": "codex", "requested_max_turns": None,
+            "effective_max_turns": None, "depth": depth, "cwd": str(tmp_path),
+            "description": run_id, "background": True, "follow_up": False,
+            "explicit_finish": False, "account_pins": "selected", "selected_accounts": {},
+        } if background else None,
+    )
+    return child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_kind", _TREE_KINDS)
+@pytest.mark.parametrize("parent_kind", ("root", *_TREE_KINDS))
+async def test_restart_decides_every_child_of_a_crashed_tree(tmp_path, monkeypatch, parent_kind, child_kind):
+    """After a crash, every child in the tree resumes or ends, its parent is told, and no marker is lost."""
+    resumed: dict[str, str] = {}
+    expected: set[str] = set()
+    entered = asyncio.Event()
+
+    async def consume(child, prompt, **kwargs):
+        resumed[child.agent_instance_id] = prompt
+        if set(resumed) == expected:
+            entered.set()
+        await await_or_fail(asyncio.Event().wait(), timeout=60, what="resumed child runs until shutdown")
+
+    monkeypatch.setattr(runner, "consume_child", consume)
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kw: (loop.backend, None))
+    root = tmp_path / "sessions"
+    with ConversationStore(root, cwd=tmp_path) as store:
+        session_id = store.session_id
+        parent_id = f"{session_id}:1"
+        parent = store
+        if parent_kind != "root":
+            parent = _crashed_child(store, "1", parent_id, parent_kind, 1, tmp_path)
+        child_id = f"{parent_id}:1" if parent_kind != "root" else parent_id
+        child = _crashed_child(parent, "1", child_id, child_kind, 2 if parent_kind != "root" else 1, tmp_path)
+        child_path = child.session_dir
+        child.close()
+        if parent is not store:
+            parent.close()
+
+    with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+        loop = _loop(store)
+        nodes = {child_id: child_kind} if parent_kind == "root" else {parent_id: parent_kind, child_id: child_kind}
+        expected.update(run_id for run_id, kind in nodes.items() if kind == "background")
+        try:
+            await await_or_fail(activate_agent_children(loop), what="restart recovery")
+            # Every resumable node resumes with the crash prompt: under its parent
+            # when the parent resumes too, else re-homed to the root.
+            assert set(loop._background_owner.active_instance_ids) == expected
+            if expected:
+                await await_or_fail(entered.wait(), what="resumed children execute")
+            assert set(resumed) == expected
+            assert all("parent crashed" in prompt for prompt in resumed.values())
+            parent_resumes = parent_kind == "background"
+            child_rehomed = child_kind == "background" and parent_kind != "root" and not parent_resumes
+            root_markers = {run_id for run_id in expected if run_id == parent_id or child_rehomed}
+            # The resident root store shows only the live markers (no ghost after recovery).
+            assert set(store.agent_children()) == root_markers
+            lifecycle, _ = read_child_lifecycle(store, child_path)
+            assert isinstance(lifecycle, LoadedAgentLifecycle)
+            if child_kind == "background":
+                assert lifecycle.value["finished_at"] is None
+                if parent_resumes:
+                    with ConversationStore(root.parent / root.name / session_id / "agents", session_id="1", _must_exist=True) as reread:
+                        assert set(reread.agent_children()) == {child_id}
+            else:
+                # A child that cannot resume ends, and its parent gets the notice.
+                assert lifecycle.value["finished_at"] is not None, lifecycle.value
+                owner = store if parent_kind == "root" else ConversationStore(
+                    root / session_id / "agents", session_id="1", _must_exist=True,
+                )
+                try:
+                    assert child_id not in owner.agent_children()
+                    if child_kind == "foreground":
+                        assert owner.tool_result(f"call-{child_id}") is not None
+                    else:
+                        assert child_id in store.agent_completion_notifications_by_child() or (
+                            child_id in owner.agent_completion_notifications_by_child()
+                        )
+                finally:
+                    if owner is not store:
+                        owner.close()
+            running = loop._background_owner.active_instance_ids
+            for row in _read_agent_status(store, running_handles=running):
+                assert row["state"] != "lost", row
+        finally:
+            await await_or_fail(loop.close(), what="close recovered runtime")

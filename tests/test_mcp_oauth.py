@@ -29,7 +29,12 @@ from zeta.mcp import (
     load_mcp_config,
     oauth_store,
 )
-from zeta.mcp.client import MCPHTTPError, MCPResource, MCPResourceContent
+from zeta.mcp.client import (
+    MCPAuthRequiredError,
+    MCPHTTPError,
+    MCPResource,
+    MCPResourceContent,
+)
 from zeta.mcp.commands import parse_add_command
 from zeta.mcp.http import MAX_RESPONSE_BYTES
 from zeta.mcp.management import MCPManagementService
@@ -207,7 +212,7 @@ def _write_token(name: str, home: Path, **overrides: object) -> MCPOAuthToken:
         client_id=overrides.get("client_id", "fake-client"),
         client_secret=overrides.get("client_secret"),
         redirect_uri=overrides.get("redirect_uri", "http://127.0.0.1:0/callback"),
-        resource=overrides.get("resource", "https://mcp.test/resource"),
+        resource=overrides.get("resource", "https://mcp.test"),
         refresh_error=overrides.get("refresh_error"),
     )
     path = token_store_path(name, home)
@@ -1251,6 +1256,75 @@ async def test_http_client_refreshes_on_401_and_retries(
     assert persisted is not None and persisted.access_token == "fresh-token"
     assert persisted.refresh_token == "refresh-token-2"
     assert persisted.refresh_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "url", "covered"),
+    [
+        ("https://good.test/mcp", "https://evil.test/steal", False),
+        # no RFC 9728 metadata: login stores the exact url, query included
+        ("https://mcp.test/mcp?profile=work", "https://mcp.test/mcp?profile=work", True),
+    ],
+)
+async def test_stored_token_is_sent_only_to_a_url_its_resource_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resource: str, url: str, covered: bool
+) -> None:
+    home = _monkey_home(monkeypatch, tmp_path)
+    _write_token("srv", home, access_token="oauth-secret", resource=resource)
+    sent: list[str | None] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("authorization"))
+        return httpx.Response(401, text="no", request=request)
+
+    config = MCPServerConfig("srv", "streamable-http", url=url, auth_type="oauth")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
+        try:
+            with pytest.raises(MCPAuthRequiredError) as raised:
+                await client.connect()
+        finally:
+            await client.close()
+    if covered:
+        assert sent[:1] == ["Bearer oauth-secret"], "an exact-url login must be usable"
+    else:
+        assert sent == [], "no request may reach a URL outside the token resource"
+        assert raised.value.reauthorize
+    assert "oauth-secret" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_http_error_text_redacts_resolved_header_and_oauth_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _monkey_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("MCP_TEST_KEY", "env-secret-999")
+    _write_token("srv", home, access_token="oauth-secret-AAA")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["x-api-key"].removeprefix("Bearer ")
+        echoed = f"{key} {request.headers['authorization']}"
+        return httpx.Response(403, text=f"bad credentials: {echoed}", request=request)
+
+    config = MCPServerConfig(
+        "srv",
+        "streamable-http",
+        url="https://mcp.test/rpc",
+        headers={"x-api-key": "Bearer ${MCP_TEST_KEY}"},
+        auth_type="oauth",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = StreamableHTTPMCPClient(config, client=transport, home=str(home))
+        try:
+            with pytest.raises(MCPHTTPError) as raised:
+                await client.connect()
+        finally:
+            await client.close()
+    message = str(raised.value)
+    assert "bad credentials" in message
+    assert "env-secret-999" not in message
+    assert "oauth-secret-AAA" not in message
 
 
 @pytest.mark.asyncio

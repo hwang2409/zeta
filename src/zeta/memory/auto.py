@@ -35,7 +35,11 @@ from ..protocol.types import (
 )
 from ..providers.completion import CompletionRetryBudget
 from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
-from .entry_reconciler import EntryReconciliationFailure, reconcile_entry_range
+from .entry_reconciler import (
+    EntryReconciliationConflict,
+    EntryReconciliationFailure,
+    reconcile_entry_range,
+)
 from .profiles import early_update_debounce_seconds, early_update_max_wait_seconds
 from .provider import report_provider_holds
 from .reconciler import (
@@ -731,8 +735,14 @@ class AutoMemoryReconciler:
                     else:
                         self._pending.append(item)
                         self._pending.sort(key=lambda pending: pending.start)
+                    # Each conflict costs paid model calls, so persistent contention
+                    # backs off to the failure-retry pace; the capped exponent keeps
+                    # the delay finite however long the contention lasts.
                     await asyncio.sleep(
-                        min(0.05 * (2 ** (self._conflict_retries - 1)), 1.0)
+                        min(
+                            0.05 * 2 ** min(self._conflict_retries - 1, 16),
+                            self.config.retry_backoff_seconds,
+                        )
                     )
             except _TranscriptScanError:
                 await self._scan_state()
@@ -865,6 +875,8 @@ class AutoMemoryReconciler:
                                 .isoformat(timespec="microseconds")
                                 .replace("+00:00", "Z"),
                             )
+                        except EntryReconciliationConflict as exc:
+                            raise _ConcurrentMemoryUpdate from exc
                         except EntryReconciliationFailure as exc:
                             usage = dict(exc.usage)
                             raise
@@ -971,13 +983,14 @@ class AutoMemoryReconciler:
             else:
                 raise _ConcurrentMemoryUpdate
 
+            # outcomes start at `cursor`: rows before `selected_start` were filtered out.
             end_offset, end_tokens = positions[selected_end]
             if failure is not None:
                 summary = _failure_summary(failure)
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
-                            seq_start=selected_start,
+                            seq_start=cursor,
                             seq_end=selected_end,
                             end_offset=end_offset,
                             end_tokens=end_tokens,
@@ -989,7 +1002,7 @@ class AutoMemoryReconciler:
                 else:
                     recorded = await asyncio.to_thread(
                         self.state.record_failure,
-                        seq_start=selected_start,
+                        seq_start=cursor,
                         seq_end=selected_end,
                         validation_summary=summary,
                         reason=reason,
@@ -1007,7 +1020,7 @@ class AutoMemoryReconciler:
                 if item.key is not None:
                     retry_outcomes.append(
                         ReconciliationOutcome(
-                            seq_start=selected_start,
+                            seq_start=cursor,
                             seq_end=selected_end,
                             end_offset=end_offset,
                             end_tokens=end_tokens,
@@ -1018,7 +1031,7 @@ class AutoMemoryReconciler:
                 else:
                     await asyncio.to_thread(
                         self.state.record_success,
-                        seq_start=selected_start,
+                        seq_start=cursor,
                         seq_end=selected_end,
                         reason=reason,
                         end_offset=end_offset,

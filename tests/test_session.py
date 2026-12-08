@@ -1569,8 +1569,9 @@ async def test_completed_turn_refreshes_recency_off_loop_and_flushes_on_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancels", [1, 2])
 async def test_persist_metadata_change_converges_when_cancelled(
-    tmp_path: Path,
+    tmp_path: Path, cancels: int
 ) -> None:
     manager = SessionManager(tmp_path / "zeta-home")
     opened = await asyncio.to_thread(
@@ -1588,10 +1589,13 @@ async def test_persist_metadata_change_converges_when_cancelled(
         persist_metadata_change(manager, opened.metadata, change)
     )
     assert await asyncio.to_thread(started.wait, 1)
-    task.cancel()
+    for _ in range(cancels):
+        # a second cancel while the change still runs must not skip its result
+        task.cancel()
+        await await_or_fail(asyncio.sleep(0), what="cancel delivery")
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await await_or_fail(task, what="cancelled metadata change")
 
     assert opened.metadata.name == "persisted"
     persisted = await asyncio.to_thread(
@@ -4087,3 +4091,56 @@ def test_legacy_summary_session_setting_resumes_with_eviction(
 
     assert "recall_history" in resumed.loop.tool_registry.registered_names
     assert "session requested removed summary compaction; using eviction" in caplog.text
+
+
+def test_metadata_listing_skips_one_session_with_unknown_prompt_component_key(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session import list_session_metadata_read_only
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    broken = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    broken.store.close()
+    healthy = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    healthy.store.close()
+    meta = manager.sessions_dir / broken.metadata.session_id / "meta.json"
+    data = json.loads(meta.read_text())
+    data.update(system_prompt="x", context_files=[], prompt_recipe="default")
+    data["prompt_components"] = {
+        "identity": {
+            "offset": 0,
+            "length": 1,
+            "digest": hashlib.sha256(b"x").hexdigest(),
+            "unknown_future_key": 1,
+        }
+    }
+    meta.write_text(json.dumps(data))
+
+    listed = list_session_metadata_read_only(manager.sessions_dir)
+
+    assert [item.session_id for item in listed] == [healthy.metadata.session_id]
+
+
+def test_create_refused_by_reference_gate_leaves_no_claimed_directory(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.session_files import SessionReferenceUnavailable
+
+    manager = SessionManager(tmp_path / "zeta-home")
+    parent = manager.create(provider="codex", model="offline", cwd=tmp_path)
+    parent.store.close()
+    reservation = (
+        manager.home / "session-trash" / "reservations"
+        / f"{parent.metadata.session_id}.json"
+    )
+    reservation.parent.mkdir(parents=True)
+    reservation.write_text("{}\n", encoding="utf-8")
+    child_id = uuid.uuid4().hex
+
+    with pytest.raises(SessionReferenceUnavailable):
+        manager.create(
+            provider="codex", model="offline", cwd=tmp_path,
+            parent_session_id=parent.metadata.session_id, _session_id=child_id,
+        )
+
+    assert not (manager.sessions_dir / child_id).exists()

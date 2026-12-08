@@ -65,6 +65,8 @@ class SessionReferenceUnavailable(SessionError):
 _READ_RETRIES = 3
 SESSION_REFERENCE_GENERATION = "session-reference-generation"
 REFERENCES_DOMAIN = "references"
+# sorts after REFERENCES_DOMAIN: it nests inside the references authority.
+GENERATION_DOMAIN = "references-generation"
 
 
 def reservation_path(home: Path, session_id: str) -> Path:
@@ -143,22 +145,11 @@ class SessionReferenceGate:
                         observed_epoch=self.lease.observed_epoch,
                     )
             except BlockingIOError as exc:
-                if timeout is not None and not on_loop:
-                    deadline = time.monotonic() + timeout
-                    while time.monotonic() < deadline:
-                        try:
-                            with domain_authority(
-                                self.home, RETENTION_HOME_ID, REFERENCES_DOMAIN,
-                                exclusive=exclusive, nonblocking=True,
-                            ):
-                                yield self
-                                return
-                        except BlockingIOError:
-                            time.sleep(min(0.01, deadline - time.monotonic()))
-                session_id = unavailable_id or "unknown"
-                raise SessionReferenceUnavailable(
-                    f"session reference unavailable: {session_id} is being deleted"
-                ) from exc
+                if timeout is None or on_loop or not _retry_until(enter, timeout):
+                    session_id = unavailable_id or "unknown"
+                    raise SessionReferenceUnavailable(
+                        f"session reference unavailable: {session_id} is being deleted"
+                    ) from exc
             except OSError as exc:
                 raise SessionError(
                     "session reference authority is unsafe or unavailable"
@@ -197,32 +188,47 @@ class SessionReferenceGate:
     def bump_generation(self) -> int:
         if not self._enabled():
             return 0
-        path = self.home / SESSION_REFERENCE_GENERATION
-        try:
-            raw = path.read_text(encoding="ascii")
-        except FileNotFoundError:
-            value = 0
-        else:
-            if not raw.endswith("\n") or not raw[:-1].isdigit():
-                raise SessionError("session reference generation is malformed")
-            value = int(raw[:-1])
+        # writers hold the references gate only shared: serialize the
+        # read-modify-write so two bumps never write back the same value.
+        with domain_authority(
+            self.home, RETENTION_HOME_ID, GENERATION_DOMAIN, exclusive=True
+        ):
+            value = read_reference_generation(self.home)
             if value > 2**63 - 2:
                 raise SessionError("session reference generation is out of range")
-        value += 1
-        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, f"{value}\n".encode("ascii"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temporary, path)
-        directory_fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            value += 1
+            path = self.home / SESSION_REFERENCE_GENERATION
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.write(fd, f"{value}\n".encode("ascii"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            directory_fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         return value
+
+
+def _retry_until(enter: Callable[[], object], timeout: float) -> bool:
+    """Poll a nonblocking ``enter`` until it succeeds or ``timeout`` passes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            enter()
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
 
 
 def read_reference_generation(home: Path) -> int:
@@ -354,9 +360,10 @@ def session_metadata_lock(
                 if directory_fd is not None:
                     yield directory_fd
                     return
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise SessionError("session metadata lock acquisition timed out")
-            time.sleep(min(0.05, deadline - time.monotonic()))
+            time.sleep(min(0.05, remaining))
     with (
         authority or nullcontext(),
         session_root(sessions_dir) as root_fd,

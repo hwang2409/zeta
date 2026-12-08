@@ -878,6 +878,19 @@ async def test_slow_participant_does_not_interrupt_owner_or_healthy_participant(
 
 
 @pytest.mark.asyncio
+async def test_slash_model_publishes_session_settings_changed(tmp_path):
+    async with shared(tmp_path) as (_, owner, _, client, _, sid, _):
+        target = {"session_id": sid}
+        assert "result" in await client.request(3, JOIN, target)
+        initial = (await owner.request(3, "session_settings", target))["result"]
+        changed = await owner.request(4, "slash_run", {**target, "text": "/model claude-opus-4-8"})
+        assert changed["result"] == {"kind": "output", "text": "model: claude-opus-4-8"}, changed
+        expected = {"model": "claude-opus-4-8", "approval_mode": initial["approval_mode"]}
+        for receiver in (owner, client):
+            assert (await receiver.event("session_settings_changed", target))["data"] == expected
+
+
+@pytest.mark.asyncio
 async def test_multi_resident_close_ends_observer_stream_with_session_replaced(tmp_path):
     async with shared(tmp_path) as (server, _, owner_peer, _, _, sid, connect):
         record = server.controllers.session_of(owner_peer)

@@ -138,10 +138,10 @@ def _has_ambiguous_url_parts(value: str) -> bool:
 
 
 def _resource_covers_server(resource: str, server_url: str) -> bool:
-    if "?" in resource or "#" in resource or urlparse(resource).username is not None:
-        return False
     if resource == server_url:
         return True
+    if "?" in resource or "#" in resource or urlparse(resource).username is not None:
+        return False
     if _has_ambiguous_url_parts(resource) or _has_ambiguous_url_parts(server_url):
         return False
     try:

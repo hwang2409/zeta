@@ -42,8 +42,9 @@ or an action-specific subject: `task`, `task(output)`, and
 as `bash(git status*)` is unchanged. The default interactive behavior asks before
 tools that need approval. `--yolo` sets the default approval decision to allow;
 explicit approval rules still apply. `--no-yolo` sets the default to ask; it does
-not force every call to prompt. In headless mode, calls that need approval are
-denied unless `--yolo` is set.
+not force every call to prompt. In headless mode, every call that would prompt
+in the terminal UI is denied, including calls that match an ask rule under
+`--yolo`.
 
 In the terminal UI, `/permissions` shows the active default, deny/ask/allow
 rules, and grants from `/always`. Rules take precedence in that order:
@@ -74,6 +75,13 @@ allow = ["bash(git status*)"]
 ask = ["bash(git push*)"]
 deny = ["bash(rm *)"]
 ```
+
+Bash deny and ask rules match the command text, so they are best-effort. When a
+bash deny or ask rule exists, a command that Zeta cannot read reliably (it
+contains `$`, a backtick, `\`, `#`, `bash -c`, `sh -c`, or `eval`) asks instead
+of being allowed, also under `--yolo`, and an `/always bash` grant does not cover
+it. When the default is deny, an allow or deny rule whose path cannot be resolved
+denies the call.
 
 Project settings cannot set approval rules. Start a new Zeta process to load
 changes to the global settings file.
