@@ -122,11 +122,11 @@ class Serve:
 
     @property
     def loop_owner(self) -> Any:
-        return self.server.controllers.attached().runtime.loop
+        return self.server.controllers.resident(self.session_id).runtime.loop
 
     @property
     def store(self) -> Any:
-        return self.server.controllers.attached().runtime.opened.store
+        return self.server.controllers.resident(self.session_id).runtime.opened.store
 
     async def observer(self) -> ReplayClient:
         client = await connect_replay(self.server, self.transport)
@@ -162,12 +162,15 @@ class Serve:
         await self.server.close()
 
 
-async def _serve(tmp_path: Path, transport: Transport, backend: Any, gates: Gates) -> Serve:
+async def _serve(
+    tmp_path: Path, transport: Transport, backend: Any, gates: Gates, *, multi: bool = False
+) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
     # a non-replay controller: its frames keep today's timing
-    await negotiate(controller, replay=False, extra=FEATURES, protocol_version="1.2")
+    extra = (*FEATURES, "multi_controller") if multi else FEATURES
+    await negotiate(controller, replay=False, extra=extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
     return Serve(server, transport, controller, created["result"]["session"]["session_id"], gates)
 
@@ -658,13 +661,14 @@ async def test_second_assistant_message_before_the_first_row_supersedes_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("multi", (False, True), ids=("legacy", "multi"))
 async def test_assistant_row_that_never_installs_is_sent_live_at_turn_end(
-    tmp_path: Path, transport: Transport
+    tmp_path: Path, transport: Transport, multi: bool
 ) -> None:
     """C5: an aborted reply whose partial row fails to persist has no row."""
     gates = Gates()
     backend = StreamBackend(gates, [_end("orphan-marker", truncated=True), "after_end"])
-    serve = await _serve(tmp_path, transport, backend, gates)
+    serve = await _serve(tmp_path, transport, backend, gates, multi=multi)
     try:
         joins = {"before": await serve.joined()}
         persisted = threading.Event()

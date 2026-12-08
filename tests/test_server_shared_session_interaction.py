@@ -875,3 +875,25 @@ async def test_slow_participant_does_not_interrupt_owner_or_healthy_participant(
             assert len(backend.calls) == 2
         finally:
             release.set()
+
+
+@pytest.mark.asyncio
+async def test_multi_resident_close_ends_observer_stream_with_session_replaced(tmp_path):
+    async with shared(tmp_path) as (server, _, owner_peer, _, _, sid, connect):
+        record = server.controllers.session_of(owner_peer)
+        observer, _, _ = await connect(observer=True, extra=FEATURES)
+        joined = await observer.request(2, "session_history_and_subscribe", {"session_id": sid})
+        stream = joined["result"]["replay"]["stream_id"]
+        # test-contract: seam no reconnect grace, so the ownerless idle resident closes at once.
+        server.approval_reconnect_grace = 0
+        await owner_peer.close()
+        assert record.close_task is not None, "an idle ownerless multi resident closes"
+        await await_or_fail(asyncio.shield(record.close_task), what="resident record closes")
+        await observer.request(3, "ping", {})
+        ended = [frame["params"] for frame in observer.wire_received
+                 if frame.get("params", {}).get("event") == "replay_stream_ended"]
+        assert ended == [{
+            "event": "replay_stream_ended", "session_id": sid, "stream_id": stream, "reason": "session_replaced",
+        }], (
+            "a closed multi resident must end its observer's replay stream once"
+        )
