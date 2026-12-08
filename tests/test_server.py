@@ -2752,7 +2752,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         owner = server.controllers.attached().runtime.loop._background_owner
         child_watcher = owner._watchers[child_id]
         grandchild_watcher = owner._watchers[grandchild_id]
-        grandchild_store = owner._active_stores[grandchild_id][0]
+        grandchild_store = owner._child_stores[grandchild_id]
         resolution_rejected = False
 
         async def reject_resolution(*args: object, **kwargs: object) -> None:

@@ -295,8 +295,14 @@ class ConversationChannel:
     def register_loop(self, instance_id: str) -> None:
         self._wakes[instance_id] = (asyncio.get_running_loop(), asyncio.Event())
 
-    def unregister_loop(self, instance_id: str) -> None:
+    def release(self, instance_id: str) -> None:
+        """Drop a child's wake and delivery target together.
+
+        Every child flow is on the tree's loop, so no cross-loop produce can be
+        pending on it; a ``close_questions`` reservation is resolved by its owner.
+        """
         self._wakes.pop(instance_id, None)
+        self._delivery_targets.pop(instance_id, None)
 
     def register_delivery_flow(
         self,

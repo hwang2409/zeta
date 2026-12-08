@@ -25,7 +25,11 @@ from ..runtime.approval_recovery import delegated_approval_ends, recover_store_a
 from ..runtime.offload import await_joined_offload
 from ..tools._shared import tool_process_record
 from ..tools._shared.tool_process_record import OrphanedToolProcessError
-from .background_lifecycle import _recoverable_marker, finish_background_child
+from .background_lifecycle import (
+    _complete_despite_cancellation,
+    _recoverable_marker,
+    finish_background_child,
+)
 from .child_context import resolve_child_backend
 from .child_run_owner import ChildControlError
 from .presets import AgentPreset
@@ -125,12 +129,13 @@ async def _resume_child(
     )
     activation = asyncio.Event()
     installed = False
+    child: AgentLoop | None = None
     try:
         state = await owner.persist_suspension("owner_lost")
         if state is None:
             return
 
-        await owner.repair_activation_notice(parent, description, state)
+        await owner.repair_activation_notice(state)
         await reconcile_after_restart(store, saved)
 
         def load_backend() -> tuple[Any, Any, dict[str, str] | None]:
@@ -177,12 +182,6 @@ async def _resume_child(
             await owner.block_recovery("saved child runtime could not be reconstructed")
             return
         child.agent_background = True
-        tree.project_context_loops[store.session_id] = child
-        tree.track_store(store)
-        retained.add(store)
-        parent._agent_child_stores[tool_call.id] = store
-        parent._agent_child_turns[tool_call.id] = turns
-        parent._agent_child_types[tool_call.id] = preset.name
         owner.restore_provider_window(state)
         was = {
             "normal_exit": "suspended",
@@ -190,6 +189,13 @@ async def _resume_child(
             "provider_unavailable": "suspended because the provider was unavailable",
         }[state["suspension_reason"]]
         held = control is not None and control.exhausted and (await owner.hold_at_limit() or owner.settlement_due())
+        # No await until `installed`: a cancel cannot retain the store without its runtime.
+        tree.attach_loop(run_id, child)
+        tree.track_store(store)
+        retained.add(store)
+        parent._agent_child_stores[tool_call.id] = store
+        parent._agent_child_turns[tool_call.id] = turns
+        parent._agent_child_types[tool_call.id] = preset.name
         await _run_installed_child(
             parent, child, store, owner, tool_call,
             prompt=f"Execution was {was}. Review the durable context and verify any interrupted work before continuing.",
@@ -207,17 +213,20 @@ async def _resume_child(
             suspension = {"code": "provider_unavailable", "text": state["current_step"]}
             if "next_retry_at" in state:
                 suspension["next_retry_at"] = state["next_retry_at"]
-            await owner.publish_suspension_notice(parent, description, episode, suspension)
+            await owner.publish_suspension_notice(episode, suspension)
         for descendant in store.agent_children().values():
             if nested := stores.get(Path(descendant["child_session_path"])):
                 await _resume_child(child, descendant, nested, stores, retained)
         await owner.reconcile_questions()
-        await owner.activate_recovered(parent, description, episode)
+        await owner.activate_recovered(episode)
         activation.set()
     finally:
         if not installed:
-            tree.conversation_channel.unregister_loop(run_id)
             tree.unregister(run_id)
+            if child is not None and await _complete_despite_cancellation(asyncio.create_task(
+                child.close(background_task_cause="child recovery was not installed")
+            )):
+                raise asyncio.CancelledError
         elif not activation.is_set():
             await owner.suspend()
             await tree.wait_for_descendant_watchers(run_id)
@@ -332,7 +341,7 @@ async def _resume_external_child(
             await fail("external_session_nonrecoverable")
             return
         child.agent_background = True
-        tree.project_context_loops[store.session_id] = child
+        tree.attach_loop(run_id, child)
         tree.track_store(store)
         retained.add(store)
         parent._agent_child_stores[call.id] = store
@@ -351,13 +360,11 @@ async def _resume_external_child(
         if watcher in done:
             watcher.result()
             return
-        await owner.activate_recovered(parent, description, state["suspension_episode"])
+        await owner.activate_recovered(state["suspension_episode"])
         await store._commit_storage_command(_ChildActivityCommand(state="idle"))
         activation.set()
     finally:
         if not installed:
-            await tree.conversation_channel.unregister_delivery_flow(run_id)
-            tree.conversation_channel.unregister_loop(run_id)
             tree.unregister(run_id)
         elif not activation.is_set() and tree.owns_running(run_id):
             await owner.suspend()
