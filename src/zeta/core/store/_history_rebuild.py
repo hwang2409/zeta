@@ -420,6 +420,7 @@ class HistoryPageStoreMixin:
         read: Callable[[HistoryIndex, Mapping[str, object]], ConversationEntry | None],
         resident: Callable[[ConversationEntry], ConversationEntry | None],
         before_seq: int,
+        ref_type: str = "message",
     ) -> ConversationEntry | None:
         index = self._history_index
         if self._closed or index is None or (self._read_only and not index.available):
@@ -437,16 +438,19 @@ class HistoryPageStoreMixin:
                 continue
             if self._history_index_facts() == facts:
                 return dependency
-        return None if self._read_only else self._resident_dependency(resident, before_seq)
+        if self._read_only:
+            return None
+        return self._resident_dependency(resident, before_seq, ref_type)
 
     def _resident_dependency(
         self: ConversationStore,
         resident: Callable[[ConversationEntry], ConversationEntry | None],
         before_seq: int,
+        ref_type: str = "message",
     ) -> ConversationEntry | None:
         # shortcut: scans back to the nearest match, O(branch) only when none exists.
         for ref in reversed(self.branch_refs()):
-            if ref.seq < before_seq and ref.type == "message":
+            if ref.seq < before_seq and ref.type == ref_type:
                 dependency = resident(self.entry(ref))
                 if dependency is not None:
                     return dependency
@@ -472,6 +476,38 @@ class HistoryPageStoreMixin:
 
         return self._tui_dependency(
             lambda index, facts: index.tool_call_dependency(call_id, before_seq, facts),
+            resident,
+            before_seq,
+        )
+
+    def tui_notification_dependency(
+        self: ConversationStore, notification_id: str, before_seq: int
+    ) -> ConversationEntry | None:
+        """The notification a delivery marker row settles, for its card."""
+        return self._tui_dependency(
+            lambda index, facts: index.notification_dependency(notification_id, before_seq, facts),
+            lambda entry: entry if entry.id == notification_id else None,
+            before_seq,
+            "notification",
+        )
+
+    def tui_approval_call(
+        self: ConversationStore, request_id: str, before_seq: int
+    ) -> Mapping[str, object] | None:
+        """The tool call an approval resolution row settles, for its row text."""
+
+        def resident(entry: ConversationEntry) -> Mapping[str, object] | None:
+            return next(
+                (
+                    request["tool_call"]
+                    for request in entry.data.get("approval_requests", ())
+                    if request["request_id"] == request_id
+                ),
+                None,
+            )
+
+        return self._tui_dependency(
+            lambda index, facts: index.approval_call(request_id, facts),
             resident,
             before_seq,
         )

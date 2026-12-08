@@ -759,9 +759,9 @@ async def test_live_notification_presentation_survives_tui_resume(
     rendered = render_event(event)
     assert rendered is not None
 
-    visible, marker = app._present_agent_notification(event, blank_before=True)
-    assert visible and marker is not None
-    await await_or_fail(app._await_notification_presentation(marker), what="present notification")
+    assert await await_or_fail(
+        app._present_agent_notification(event, blank_before=True), what="present notification"
+    )
 
     assert store.agent_notifications()
     assert store.is_agent_notification_presented_to_tui(notification.id)
@@ -783,8 +783,9 @@ async def test_live_notification_presentation_survives_tui_resume(
     )
     try:
         await resumed_app._rebuild_transcript_async()
-        visible = output.getvalue() + resumed_output.getvalue()
-        assert visible.count("child child-presentation · completed") == 1
+        # Shown once live, and once by the resume from its presentation marker.
+        assert output.getvalue().count("child child-presentation · completed") == 1
+        assert resumed_output.getvalue().count("child child-presentation · completed") == 1
     finally:
         await resumed_app.loop.close()
         reopened.close()
@@ -793,8 +794,67 @@ async def test_live_notification_presentation_survives_tui_resume(
 
 
 @pytest.mark.asyncio
-async def test_canceled_live_notification_marks_presentation_before_resume(
+async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path) -> None:
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session")
+    seed_completion(store, "child-race", child_session_path="/tmp/child-race",
+                    description="child", status="completed", text="child race done")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+    async with owned_app(app):
+        flow = await loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = loop._delivery_publication_events(flow.active_publications)[0]
+        # The turn and the background handler both see the card before its marker exists.
+        shown = await await_or_fail(
+            asyncio.gather(
+                app._present_agent_notification(event, blank_before=True),
+                app._present_agent_notification(event, blank_before=False),
+            ),
+            what="both presentations",
+        )
+        assert sorted(shown) == [False, True]
+        assert output.getvalue().count("child child-race · completed") == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_marker_write_fails_still_prints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = StringIO()
+    store = ConversationStore(tmp_path / "session")
+    seed_completion(store, "child-failed-marker", child_session_path="/tmp/child-failed-marker",
+                    description="child", status="completed", text="child marker done")
+    loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline",
+                 console=Console(file=output, force_terminal=False, width=160))
+
+    async def failed_write(notification_ids: list[str]) -> list[str]:
+        raise OSError("disk full")
+
+    # test-contract: seam fails the presentation marker write
+    monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", failed_write)
+    async with owned_app(app):
+        flow = await loop._ensure_step_delivery()
+        await flow.prepare_request("terminal_fallback", [])
+        event = loop._delivery_publication_events(flow.active_publications)[0]
+        printed = []
+        # test-contract: seam records whether the card printed as an echo or a notice
+        monkeypatch.setattr(app, "_print_event_row", lambda *args, **kwargs: printed.append(kwargs))
+        with pytest.raises(OSError, match="disk full"):
+            await await_or_fail(
+                app._present_agent_notification(event, blank_before=True), what="presentation"
+            )
+        # The card still prints, as a notice: no stored row echoes it.
+        assert [kwargs["stored"] for kwargs in printed] == [False]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_canceled_live_notification_marks_presentation_before_resume(
+    tmp_path: Path
 ) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
@@ -819,27 +879,14 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
     event = loop._delivery_publication_events(flow.active_publications)[0]
     rendered = render_event(event)
     assert rendered is not None
-    rendered_output = asyncio.Event()
-    original_print_unit = app._print_unit
-
-    def record_print(*args: object, **kwargs: object) -> None:
-        original_print_unit(*args, **kwargs)
-        rendered_output.set()
-
-    monkeypatch.setattr(app, "_print_unit", record_print)
     await store._async_write_lock.acquire()
-    visible, marker = app._present_agent_notification(event, blank_before=True)
-    assert visible and marker is not None
-    presentation = asyncio.create_task(app._await_notification_presentation(marker))
+    presentation = asyncio.create_task(
+        app._present_agent_notification(event, blank_before=True)
+    )
     try:
-        await await_or_fail(
-            rendered_output.wait(), what="notification render output"
-        )
-        assert (
-            output.getvalue().count("child child-canceled-presentation · completed")
-            == 1
-        )
-        assert not store.is_agent_notification_presented_to_tui(notification.id)
+        await asyncio.sleep(0)
+        # The card prints after its marker write, so it waits on the held write.
+        assert "child child-canceled-presentation" not in output.getvalue()
         presentation.cancel()
         await asyncio.sleep(0)
         store._async_write_lock.release()
@@ -847,6 +894,11 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
             await await_or_fail(
                 presentation, what="canceled notification presentation"
             )
+        # The cancel still let the write finish and the card print.
+        assert (
+            output.getvalue().count("child child-canceled-presentation · completed")
+            == 1
+        )
 
         reopened = ConversationStore(store.root_dir, session_id=store.session_id)
         resumed_output = StringIO()
@@ -864,8 +916,10 @@ async def test_canceled_live_notification_marks_presentation_before_resume(
         try:
             assert reopened.is_agent_notification_presented_to_tui(notification.id)
             await resumed_app._rebuild_transcript_async()
-            visible = output.getvalue() + resumed_output.getvalue()
-            assert visible.count("child child-canceled-presentation · completed") == 1
+            assert (
+                resumed_output.getvalue().count("child child-canceled-presentation · completed")
+                == 1
+            )
         finally:
             await resumed_app.loop.close()
             reopened.close()
