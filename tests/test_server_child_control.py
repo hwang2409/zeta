@@ -741,19 +741,25 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
     # an operation a deny rule rejected without a prompt still shows, marked denied
     ("controls-reordered", _DENY_RULE, "turn 1: tool: external_operation Inspect workspace (denied)"),
     ("controls-absent", _DENY_RULE, "turn 1: tool: external_operation Inspect workspace (denied)"),
+    # a denied operation the vendor already announced stays one step with its vendor title
+    ("controls-announced", _DENY_RULE, "turn 1: tool: external_operation Inspect workspace"),
 ])
 async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monkeypatch, scenario, settings, step):
     (tmp_path / "hold-step").touch()
     async with _watched_agy_child(tmp_path, monkeypatch, scenario, settings) as (_server, client, _scope, run_id, wait_card):
-        progress = await await_or_fail(
-            client.event("child_progress", {"run_id": run_id, "child.current_step": step}),
-            what=lambda: f"child step {step!r}; buffered events {[f['params'].get('event') for f in client.buffered]}",
-        )
+        try:
+            progress = await asyncio.wait_for(
+                client.event("child_progress", {"run_id": run_id, "child.current_step": step}), 10,
+            )
+        except TimeoutError:
+            steps = [frame["params"].get("child", {}).get("current_step") for frame in client.buffered]
+            raise AssertionError(f"no child step {step!r} within 10 s (asked, not decided?); steps {steps}") from None
         assert progress["child"]["tool_count"] == 1
         await wait_card(step)
         (tmp_path / "release-step").touch()
         ended = await client.event("child_ended", {"run_id": run_id})
         assert ended["child"]["status"] == "completed"
+        assert ended["child"]["tool_count"] == 1
 
 
 @pytest.mark.asyncio
