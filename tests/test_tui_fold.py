@@ -178,3 +178,59 @@ def test_search_match_in_a_folded_card_stays_open_after_search() -> None:
     assert "needle" in _plain(widget)
     widget.end_search()
     assert "needle" in _plain(widget)
+
+
+def test_two_clicks_on_one_row_at_the_tail_toggle_the_same_card() -> None:
+    presenter = _presenter()
+    widget = presenter.transcript
+    _live(presenter)
+    assert widget.toggle_all_folds()
+    height = 5
+
+    def screen_click() -> object:
+        # The mouse stays on one screen row; the window maps it to a content row.
+        widget.create_content(WIDTH, height)
+        return _click(widget, screen_row + widget.vertical_scroll(None))
+
+    screen_row = _row(widget, "echo 2", height) - widget.vertical_scroll(None)
+    assert widget.follow_tail and screen_click() is None
+    assert _shown(widget) == [False, False, True]
+    assert screen_click() is None
+    assert _shown(widget) == [False, False, False], "the second click missed the opened card"
+    widget.create_content(WIDTH, height)
+    assert widget.follow_tail
+
+
+def test_key_on_a_replayed_nested_call_toggles_its_code_cell() -> None:
+    presenter = _presenter()
+    widget = presenter.transcript
+    script = "const needle = 1;"
+    cell = ToolCall("cell", "code", {"script": script})
+    calls = [{"id": "cell:code:1", "name": "read", "summary": "nested-out", "state": "completed"}]
+    result = ToolResult(cell.id, "done", structured_content={"code_mode": {
+        "version": 1, "state": "completed", "calls": calls,
+    }})
+    entries = (
+        SimpleNamespace(type="message", id="a", message=Message(MessageRole.ASSISTANT, [ToolUseContent(cell)])),
+        SimpleNamespace(type="message", id="r", message=Message(MessageRole.TOOL_RESULT, [], tool_result=result)),
+    )
+    _root_repaint(presenter, entries)
+    lines = _plain(widget).splitlines()
+    nested = next(index for index, line in enumerate(lines) if "nested-out" in line)
+    assert script not in _plain(widget), "code cells start folded"
+    widget.scroll_to_top()
+    widget.create_content(WIDTH, nested + 1)
+    assert widget.toggle_fold_in_view()
+    assert script in _plain(widget), "the nested row must toggle its code cell"
+
+
+def test_clicks_do_not_fold_while_search_shows_every_card_open() -> None:
+    presenter = _presenter()
+    widget = presenter.transcript
+    _live(presenter)
+    header = _row(widget, "echo 1")
+    widget.begin_search()
+    widget.update_search("echo")
+    assert _click(widget, header) is NotImplemented
+    widget.end_search()
+    assert _shown(widget) == [True, True, True]

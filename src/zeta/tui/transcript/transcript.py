@@ -36,6 +36,7 @@ from ..theme import RICH_THEME
 from ..user import mark_band, mark_bands
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
+from .transcript_fold import TranscriptFoldMixin
 from .transcript_virtual import TranscriptVirtualMixin
 from .transcript_search import (
     HighlightCache,
@@ -101,8 +102,6 @@ class _ToolUnit:
         start_event: StreamEvent | None = None,
     ) -> None:
         self.call = call
-        parent = start_event.data.get("code_parent_id") if start_event is not None else None
-        self.code_parent_id = parent if isinstance(parent, str) else None
         self.output = ""
         self.finished = False
         self.revision = 0
@@ -139,10 +138,6 @@ class _ToolUnit:
     def finish(
         self, rendered: RenderableType, event: StreamEvent | None = None
     ) -> None:
-        # Replayed approval cards can learn their code parent only at completion.
-        parent = event.data.get("code_parent_id") if event is not None else None
-        if isinstance(parent, str):
-            self.code_parent_id = parent
         self.finished = True
         self.search_renderable = rendered.full if isinstance(rendered, Fold) else rendered
         self.renderable = self.card.finish(event) or rendered
@@ -173,7 +168,9 @@ class _TranscriptUnit:
         self.history_identity = history_identity
 
 
-class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl):
+class TranscriptWidget(
+    TranscriptVirtualMixin, TranscriptFinderMixin, TranscriptFoldMixin, UIControl
+):
     """Render logical transcript units at the current width and stay at the bottom."""
 
     def __init__(
@@ -734,58 +731,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             value.toggle()
             self._request_visible_child_tail(value)
         self._render_cache.pop(unit.key, None)
-        self._prime_search_unit(unit)
-
-    def toggle_fold(self, unit: _TranscriptUnit) -> bool:
-        state = self._fold_state(unit)
-        if state is None:
-            return False
-        self._set_fold(unit, state[0], not state[1])
-        self._bump_revision()
-        return True
-
-    def _visible_locations(self) -> list[tuple[_TranscriptUnit | None, int]]:
-        if self._uses_virtual_history():
-            return self._virtual_locations[: self._viewport_height]
-        self._materialize_for_interaction()
-        start = self._scroll_offset
-        return self._line_locations[start : start + self._viewport_height]
-
-    def toggle_fold_in_view(self) -> bool:
-        """Toggle the lowest foldable unit on screen; a code call means its code cell."""
-
-        for unit, _offset in reversed(self._visible_locations()):
-            value = unit.value if unit is not None else None
-            if isinstance(value, _ToolUnit) and value.code_parent_id is not None:
-                unit = next(
-                    (
-                        candidate
-                        for candidate in self._units
-                        if candidate is not None
-                        and isinstance(candidate.value, _ToolUnit)
-                        and candidate.value.call.id == value.code_parent_id
-                    ),
-                    unit,
-                )
-            if self.toggle_fold(unit):
-                return True
-        return False
-
-    def toggle_all_folds(self) -> bool:
-        """Open every loaded foldable unit, or fold them all when all are open."""
-
-        states = [
-            (unit, state)
-            for unit in self._units
-            if (state := self._fold_state(unit)) is not None
-        ]
-        if not states:
-            return False
-        is_open = not all(state[1] for _unit, state in states)
-        for unit, (key, _current) in states:
-            self._set_fold(unit, key, is_open)
-        self._bump_revision()
-        return True
 
     @property
     def follow_tail(self) -> bool:
@@ -1505,31 +1450,6 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         del window
         return 0 if self._uses_virtual_history() else self._scroll_offset
 
-    def _clicked_fold(self, position: Point) -> _TranscriptUnit | None:
-        """Return the unit a click toggles: any row of a folded unit, or a header row."""
-
-        if self._uses_virtual_history():
-            locations, index = self._virtual_locations, position.y
-        else:
-            was_lazy = self._materialize_for_interaction()
-            # A lazy frame drew only the tail, so its rows start at the scroll offset.
-            index = position.y - self._prefix_lines + (self._scroll_offset if was_lazy else 0)
-            locations = self._line_locations
-        if not 0 <= index < len(locations):
-            return None
-        unit, offset = locations[index]
-        state = self._fold_state(unit)
-        if unit is None or state is None:
-            return None
-        if not state[1]:
-            return unit
-        lines, offsets = self._unit_locations(unit, self._content_width)
-        row = offsets.index(offset) if offset in offsets else len(lines)
-        header = next(
-            (number for number, line in enumerate(lines) if re.search(r"\w", line)), 0
-        )
-        return unit if row <= header else None
-
     def mouse_handler(self, mouse_event: MouseEvent):
         """Scroll on the wheel, toggle a fold on click, and leave the rest to the terminal."""
 
@@ -1537,10 +1457,8 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             # No button check: X10/urxvt encodings report a release as an
             # unknown button. (0, 0) is also prompt-toolkit's fallback for a
             # click on an empty row, so it cannot name a unit.
-            if mouse_event.position != Point(0, 0):
-                unit = self._clicked_fold(mouse_event.position)
-                if unit is not None and self.toggle_fold(unit):
-                    return None
+            if mouse_event.position != Point(0, 0) and self._click_fold(mouse_event.position):
+                return None
             return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
             MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN
