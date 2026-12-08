@@ -801,7 +801,7 @@ async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path)
     loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     app = TUIApp(loop, provider="codex", model="offline",
                  console=Console(file=output, force_terminal=False, width=160))
-    try:
+    async with owned_app(app):
         flow = await loop._ensure_step_delivery()
         await flow.prepare_request("terminal_fallback", [])
         event = loop._delivery_publication_events(flow.active_publications)[0]
@@ -815,9 +815,7 @@ async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path)
         )
         assert sorted(shown) == [False, True]
         assert output.getvalue().count("child child-race · completed") == 1
-    finally:
-        await loop.close()
-        store.close()
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -837,7 +835,7 @@ async def test_a_card_whose_marker_write_fails_still_prints(
 
     # test-contract: seam fails the presentation marker write
     monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", failed_write)
-    try:
+    async with owned_app(app):
         flow = await loop._ensure_step_delivery()
         await flow.prepare_request("terminal_fallback", [])
         event = loop._delivery_publication_events(flow.active_publications)[0]
@@ -850,9 +848,7 @@ async def test_a_card_whose_marker_write_fails_still_prints(
             )
         # The card still prints, as a notice: no stored row echoes it.
         assert [kwargs["stored"] for kwargs in printed] == [False]
-    finally:
-        await loop.close()
-        store.close()
+    store.close()
 
 
 @pytest.mark.asyncio
