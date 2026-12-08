@@ -84,6 +84,11 @@ def test_agent_card_shows_progress_age_only_when_stale(tmp_path, age: timedelta,
             )
             card.set_child_session_path(str(child.session_dir))
             plain = _plain(card.current())
+            source = card.transcript_source
+            assert source is not None
+            # Without a changing age line, a live card must still repaint so its elapsed time ticks.
+            assert card.apply_transcript_snapshot(source.refresh(recursive=True))
+            assert card.apply_transcript_snapshot(source.refresh(recursive=True))
         finally:
             card.release_transcript_source()
             remove_live_agent_lifecycle(child.agent_lifecycle_path)

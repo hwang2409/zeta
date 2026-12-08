@@ -805,7 +805,8 @@ class AgentCard:
             status_lines.append(
                 _TailLine(f"idle · waiting for follow-up · {idle_seconds:.1f}s")
             )
-        if root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES:
+        live = root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES
+        if live:
             seconds = progress_age(root_lifecycle)["seconds_since_progress"]
             # Fresh progress is visible in the tail; the age matters only once the child stalls.
             if not isinstance(seconds, float):
@@ -816,7 +817,8 @@ class AgentCard:
             status_lines.append(_TailLine(format_idle_resource_usage(usage)))
         if status_lines:
             tail = (*status_lines, *tail)
-        changed = not self._tail_loaded or tail != self._tail
+        # A live card repaints on every refresh so its elapsed time keeps ticking.
+        changed = live or not self._tail_loaded or tail != self._tail
         self._tail = tail
         self._tail_loaded = True
         return changed
