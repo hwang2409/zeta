@@ -500,6 +500,41 @@ async def test_automatic_approval_origin_is_live_and_replayed_over_socket(
 
 
 @pytest.mark.asyncio
+async def test_approval_origin_survives_replay_join(tmp_path: Path) -> None:
+    target = tmp_path / "automatic.txt"
+    target.write_text("ok")
+    backend = FakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("automatic-read", "read", {"path": str(target)})]),
+            ScriptedTurn([TextContent("done")]),
+        ]
+    )
+    server, reader, writer, session_id = await _open(
+        tmp_path,
+        backend,
+        features=["session_history_fidelity", "tool_approval_origin", "session_replay_seq"],
+    )
+    try:
+        policy = server.controllers.attached().runtime.loop.tool_registry.approval_policy
+        assert policy is not None
+        policy.default = ApprovalDecision.ALLOW
+        await request(reader, writer, 3, "send", {"text": "hello"})
+        await event(reader, "agent_end")
+        joined = (await request(
+            reader, writer, 4, "session_history_and_subscribe", {"session_id": session_id}
+        ))[-1]["result"]
+        [call] = [
+            block["tool_call"]
+            for row in joined["messages"]
+            for block in row.get("content", [])
+            if block.get("type") == "tool_use"
+        ]
+        assert call.get("approval_origin") == "automatic", "replay join dropped approval_origin"
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_always_grant_is_user_then_automatic_over_socket(tmp_path: Path) -> None:
     target = tmp_path / "grant.txt"
     target.write_text("ok")
