@@ -183,6 +183,7 @@ _RAW_DELETION = {
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
     ("transcript_search/index.py", "_replacement_database", "unlink"),
     ("transcript_search/index.py", "_discard_staging", "unlink"),
+    ("transcript_search/index.py", "_clear_legacy_build_marker", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),
