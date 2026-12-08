@@ -3347,14 +3347,17 @@ def test_save_keeps_email_when_replacement_has_no_email(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("label", ["work", "default"])
 @pytest.mark.parametrize("identity", [{}, {"email": "new@example.com", "workspace": "Work"}], ids=("merge", "complete"))
-def test_save_replaces_a_corrupt_credential(tmp_path: Path, identity: dict[str, str]) -> None:
-    credential = named_account_credentials(tmp_path, "codex", "work")
+def test_save_replaces_a_corrupt_credential(tmp_path: Path, identity: dict[str, str], label: str) -> None:
+    credential = named_account_credentials(tmp_path, "codex", label)
     credential.save(OAuthTokens("old-access", "old-refresh", 9_999_999_999.0, email="old@example.com"))
-    path = AccountStore(tmp_path).credential_path(AccountId("codex", "work"))
+    store = AccountStore(tmp_path)
+    path = store.credential_path(AccountId("codex", label))
     path.write_text("{not json")
     replacement = OAuthTokens("new-access", "new-refresh", 9_999_999_999.0, **identity)
 
+    store.migrate()  # login and TUI startup migrate first
     credential.save(replacement)
 
     assert credential.read() == replacement

@@ -698,13 +698,12 @@ class AccountStore(_AccountRegistry):
         ):
             if self._registering_would_orphan(home_fd, account):
                 return
-            if not _exists_regular(home_fd, legacy_name):
-                self._recover_account(home_fd, account)
-                return
             try:
                 self._recover_account(home_fd, account)
             except AccountError:
-                pass  # an unreadable account file: choose_login keeps it
+                pass  # an unreadable account file: choose_login keeps it, a new login replaces it
+            if not _exists_regular(home_fd, legacy_name):
+                return
             try:
                 with _open_account_directory(home_fd, account) as account_fd:
                     account_tokens = _tokens_or_unreadable(account_fd, "oauth.json")
@@ -1372,7 +1371,7 @@ def _effective_tokens(directory_fd: int, account: AccountId, tokens: OAuthTokens
 def _discard_unparseable_credential(directory_fd: int) -> None:
     """A new login replaces a credential that does not parse: no field of it can be kept.
 
-    Only login publication calls this; a refresh over a bad file still fails closed.
+    Only a new login or import publication calls this; a refresh over a bad file still fails closed.
     """
     credential = _read_optional_bytes(directory_fd, "oauth.json")
     if credential is None:
