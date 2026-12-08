@@ -6533,12 +6533,13 @@ def test_nested_agent_card_shows_depth_and_reaches_grandchild_tail(
         call,
         elapsed_seconds=1.0,
         turns_used=1,
+        depth=2,
         child_session_path=str(child.session_dir),
     )
 
     assert rendered is not None
     plain = Text.from_ansi(renderable_plain(rendered)).plain
-    assert "depth 1" in plain
+    assert "depth 2" in plain
     assert "grandchild receipt" in plain
 
 
@@ -6889,7 +6890,8 @@ def test_running_agent_card_can_expand_and_read_live_tail(tmp_path: Path) -> Non
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "live tail" in rendered
-    assert "0 turns" in rendered
+    assert "task research" in rendered
+    assert "0 turns" not in rendered
 
 
 def test_background_agent_card_stores_path_at_start_and_expands(

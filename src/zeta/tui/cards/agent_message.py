@@ -19,7 +19,7 @@ from ...agent.receipt import (
     terminal_state,
 )
 from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
-from ...core.child_questions import answer_question_id, reply_prefix
+from ...core.child_questions import answer_question_id
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
@@ -172,7 +172,7 @@ def render_agent_tool_message(
     event: StreamEvent,
     running: bool,
     identity_index: AgentIdentityIndex | None,
-) -> Panel | None:
+) -> Panel | Text | None:
     call = event.tool_call
     if call is None:
         return None
@@ -440,7 +440,7 @@ def _render_agent_cancel(
     event: StreamEvent,
     running: bool,
     identities: AgentIdentityIndex,
-) -> Panel | None:
+) -> Panel | Text | None:
     handle = _control_handle(event)
     if handle is None:
         return None
@@ -457,11 +457,10 @@ def _render_agent_cancel(
             "cancellation_confirmed": "canceled",
             "already_finished": "already_finished",
         }.get(status, status if isinstance(status, str) else "canceled")
-    return render_agent_message(
-        agent_header("cancel", "→", identity, state=outcome),
-        result=result.content if result is not None and result.is_error else None,
-        state="error" if result is not None and result.is_error else outcome,
-    )
+    header = agent_header("cancel", "→", identity, state=outcome)
+    if result is not None and result.is_error:
+        return render_agent_message(header, result=result.content, state="error")
+    return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
 
 
 def render_agent_notification_message(
@@ -549,7 +548,6 @@ def _render_child_question(
         _notice_header(event, "ask", identity, "pending"),
         body=question,
         options=options,
-        result=f'Start the agent_send message with "{reply_prefix(question_id)}".',
         state="pending",
     )
 
@@ -701,8 +699,9 @@ def _render_child_completion(
     if body and isinstance(handle, str) and event.data.get("report_status"):
         truncation = finish_report_truncation_note(handle)
         if body.endswith(truncation):
+            # The agent_output pointer is for the model; the user sees the child view.
             body = body.removesuffix(truncation).rstrip()
-            note = truncation
+            note = "[truncated]"
     return render_agent_message(header, body=body, result=note, state=state)
 
 

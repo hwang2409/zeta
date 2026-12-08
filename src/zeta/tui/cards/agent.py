@@ -56,6 +56,7 @@ MAX_RESULT = 180
 MAX_TAIL_LINES = 20
 MAX_RECEIPT_LINES = 8
 MAX_RECEIPT_DESCRIPTION = 60
+STALE_PROGRESS_SECONDS = 15.0
 
 
 class _Receipt:
@@ -84,8 +85,9 @@ class _Receipt:
             yield from line
             yield Segment.line()
         if self._note:
+            # The note's agent_output pointer is for the model; the user sees the child view.
             yield Text()
-            yield Text(self._note, style=theme.NOTICE)
+            yield Text("[truncated]", style=theme.NOTICE)
         if self._footer:
             yield Text(self._footer, style=theme.RECEIPT)
 
@@ -333,9 +335,11 @@ class AgentCard:
         fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
-        fields.extend(
-            (f"{elapsed_seconds:.1f}s", _count(turns_used, "turn"), f"depth {depth}")
-        )
+        fields.append(f"{elapsed_seconds:.1f}s")
+        if turns_used > 0:
+            fields.append(_count(turns_used, "turn"))
+        if depth > 1:
+            fields.append(f"depth {depth}")
         model = cls._model(call)
         if model:
             fields.append(model)
@@ -803,8 +807,11 @@ class AgentCard:
             )
         if root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES:
             seconds = progress_age(root_lifecycle)["seconds_since_progress"]
-            age = f"{format_runtime(seconds)} ago" if isinstance(seconds, float) else "unknown"
-            status_lines.append(_TailLine(f"last progress {age}"))
+            # Fresh progress is visible in the tail; the age matters only once the child stalls.
+            if not isinstance(seconds, float):
+                status_lines.append(_TailLine("last progress unknown"))
+            elif seconds >= STALE_PROGRESS_SECONDS:
+                status_lines.append(_TailLine(f"last progress {format_runtime(seconds)} ago"))
         if usage["idle_child_count"]:
             status_lines.append(_TailLine(format_idle_resource_usage(usage)))
         if status_lines:
