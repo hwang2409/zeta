@@ -4249,13 +4249,9 @@ async def test_child_finish_gate_handoff_requires_reason_and_outputs(
         _collect(loop.run_turn("start", origin=MessageOrigin.USER)), timeout=10
     )
 
-    # test-contract: seam inspect the child through its resident owner
-    child_store = next(
-        child_store
-        for child_store in loop._background_owner._stores
-        if child_store.tool_result("handoff-grandchild") is not None
-    )
-    invalid = child_store.tool_result("handoff-grandchild")
+    # The adopted grandchild no longer pins the finished child's store, so read it from disk.
+    with ConversationStore(store.session_dir / "agents", session_id="1") as child_store:
+        invalid = child_store.tool_result("handoff-grandchild")
     assert invalid is not None
     assert invalid.is_error
     assert "outputs" in invalid.content

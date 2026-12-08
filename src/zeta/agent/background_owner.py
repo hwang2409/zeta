@@ -415,9 +415,9 @@ class BackgroundAgentOwner:
         ):
             self._request_cancellation(instance_id)
 
-    def attach_loop(self, instance_id: str, loop: Any) -> None:
-        """Record the built loop of a registered child for project-context reads."""
-        self.project_context_loops[self._child_stores[instance_id].session_id] = loop
+    def attach_loop(self, loop: Any) -> None:
+        """Record a built child loop for project-context reads; ``unregister`` drops it."""
+        self.project_context_loops[loop.store.session_id] = loop
 
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""

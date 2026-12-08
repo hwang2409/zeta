@@ -978,7 +978,7 @@ async def _run_child(
             child_turn_control=child_turn_control,
             run_owner=run_owner,
         )
-        loop._background_owner.attach_loop(child_instance_id, child_loop)
+        loop._background_owner.attach_loop(child_loop)
         child_loop.agent_background = background
     except asyncio.CancelledError:
         await _complete_despite_cancellation(asyncio.create_task(end_setup()))

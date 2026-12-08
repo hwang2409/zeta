@@ -190,7 +190,7 @@ async def _resume_child(
         }[state["suspension_reason"]]
         held = control is not None and control.exhausted and (await owner.hold_at_limit() or owner.settlement_due())
         # No await until `installed`: a cancel cannot retain the store without its runtime.
-        tree.attach_loop(run_id, child)
+        tree.attach_loop(child)
         tree.track_store(store)
         retained.add(store)
         parent._agent_child_stores[tool_call.id] = store
@@ -341,7 +341,7 @@ async def _resume_external_child(
             await fail("external_session_nonrecoverable")
             return
         child.agent_background = True
-        tree.attach_loop(run_id, child)
+        tree.attach_loop(child)
         tree.track_store(store)
         retained.add(store)
         parent._agent_child_stores[call.id] = store
