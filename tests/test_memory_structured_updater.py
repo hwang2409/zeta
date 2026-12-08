@@ -2604,3 +2604,35 @@ async def test_offset_validity_timestamps_are_stored_in_utc(tmp_path: Path) -> N
     assert result.rejected_groups == ()
     (entry,) = await asyncio.to_thread(_entries, registry, project_id)
     assert entry.valid_from == "2026-10-09T10:00:00.000000Z"
+
+
+@pytest.mark.asyncio
+async def test_exhausted_format_two_cas_retries_without_failure_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def invoke(_prompt: str, budget) -> str:
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    original = registry._compare_and_swap_entries
+    conflicts = 0
+
+    def compare_and_swap(*args, **kwargs):
+        nonlocal conflicts
+        if conflicts < runner.config.cas_retries:
+            conflicts += 1
+            raise ProjectRegistryError("project memory digest mismatch")
+        return original(*args, **kwargs)
+
+    # test-contract: seam forced CAS contention at the registry write
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
+    runner.before_eviction(1, 1)
+    await runner.drain()
+    await runner.close()
+
+    assert conflicts == runner.config.cas_retries
+    assert not runner.failure_log_path.exists()
+    assert runner.last_reconciled_seq == 1
+    assert [
+        entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
+    ] == ["The project uses SQLite."]

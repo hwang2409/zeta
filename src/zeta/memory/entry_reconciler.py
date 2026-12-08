@@ -127,6 +127,10 @@ class EntryReconciliationFailure(ReconciliationError):
         super().__init__(message)
 
 
+class EntryReconciliationConflict(Exception):
+    """Concurrent writers changed format-2 memory on every CAS attempt."""
+
+
 class _ProposalError(ReconciliationError):
     def __init__(self, errors: Sequence[str]) -> None:
         self.errors = tuple(errors)
@@ -765,7 +769,7 @@ async def reconcile_entry_range(
     """Reconcile one durable transcript fragment into format-2 state."""
     usage: dict[str, int] = {}
     budget = CompletionRetryBudget()
-    for attempt in range(cas_retries):
+    for _attempt in range(cas_retries):
         projection = await asyncio.to_thread(
             registry.memory_transactions.read, project_id
         )
@@ -839,7 +843,7 @@ async def reconcile_entry_range(
                 now=now,
             )
         except ProjectRegistryError as exc:
-            if "digest mismatch" in str(exc) and attempt + 1 < cas_retries:
+            if "digest mismatch" in str(exc):
                 continue
             raise EntryReconciliationFailure(str(exc), usage) from exc
         changed = (
@@ -856,4 +860,4 @@ async def reconcile_entry_range(
         return EntryReconciliationResult(
             changed, rejected, usage, selected_start, selected_end, key
         )
-    raise ReconciliationError("format-2 memory changed during reconciliation")
+    raise EntryReconciliationConflict

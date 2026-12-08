@@ -35,7 +35,11 @@ from ..protocol.types import (
 )
 from ..providers.completion import CompletionRetryBudget
 from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
-from .entry_reconciler import EntryReconciliationFailure, reconcile_entry_range
+from .entry_reconciler import (
+    EntryReconciliationConflict,
+    EntryReconciliationFailure,
+    reconcile_entry_range,
+)
 from .profiles import early_update_debounce_seconds, early_update_max_wait_seconds
 from .provider import report_provider_holds
 from .reconciler import (
@@ -865,6 +869,8 @@ class AutoMemoryReconciler:
                                 .isoformat(timespec="microseconds")
                                 .replace("+00:00", "Z"),
                             )
+                        except EntryReconciliationConflict as exc:
+                            raise _ConcurrentMemoryUpdate from exc
                         except EntryReconciliationFailure as exc:
                             usage = dict(exc.usage)
                             raise
