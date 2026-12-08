@@ -367,12 +367,10 @@ class TranscriptIndex:
                 dirty = self._read_dirty()
                 if dirty.pop(session_id, None) is not None:
                     self._write_dirty(dirty)
-                # A stale published file is replaced whole; staged rows would
-                # publish the session again.
+                # Staged rows would publish the session again. A published file
+                # sqlite cannot read fails here, so cleanup never skips it.
                 targets = [self.staging_path] if self.rebuilding() else []
-                if self._status().ready:
-                    targets.append(self.path)
-                for path in targets:
+                for path in (*targets, self.path):
                     with closing(self._connect(path)) as connection:
                         connection.execute("BEGIN IMMEDIATE")
                         connection.execute(
