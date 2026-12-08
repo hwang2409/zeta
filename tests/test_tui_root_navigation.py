@@ -2456,6 +2456,9 @@ async def test_an_older_load_keeps_an_evicted_notice_on_the_top_row(root_home: R
         # Any page load repaints the view from the pager; then the notice is its top row.
         app._render_active_resident_history()
         await driver.settle("idle after the repaint")
+        # Off the tail, the widget keeps the rows the pager evicts next.
+        await driver.send(PAGE_UP)
+        await driver.settle("idle after PageUp")
         # One more segment evicts the notice's segment; the view still shows it.
         _store_and_print(app, range(4 * segment, 5 * segment))
         await driver.settle("idle after more rows")
