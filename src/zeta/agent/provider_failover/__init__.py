@@ -97,14 +97,13 @@ class ChildFailover:
 
     def __init__(
         self, parent: AgentLoop, child: AgentLoop, preset_name: str, run_id: str,
-        child_store: ConversationStore, description: str,
+        child_store: ConversationStore,
     ) -> None:
         self._parent = parent
         self._child = child
         self._preset_name = preset_name
         self._run_id = run_id
         self._store = child_store
-        self._description = description
         # S5's in-memory state: a failed S4 write never allows a second provider switch
         self._switched = False
 
@@ -227,7 +226,9 @@ class ChildFailover:
         self, backend: Any, target: str, pins: dict[str, str], from_model: str,
     ) -> _Refusal | None:
         """S3: the marker names the target (compare-and-set); a restart resumes there."""
-        marker = self._parent.store.agent_children().get(self._run_id)
+        # The marker follows adoption; ``_parent`` stays only the source of inherited settings.
+        marker_store = self._parent._background_owner.parent_store(self._run_id, self._parent.store)
+        marker = marker_store.agent_children().get(self._run_id)
         if marker is None or "resume" not in marker:
             return None
         command = _SwitchChildModelCommand(
@@ -235,7 +236,7 @@ class ChildFailover:
             provider=backend.provider, model=target, pins=pins,
         )
         try:
-            await self._parent.store._commit_storage_command(command)
+            await marker_store._commit_storage_command(command)
         except asyncio.CancelledError:
             await self._close_built(backend)
             raise
@@ -276,7 +277,7 @@ class ChildFailover:
         self._child.tool_registry.image_policy = image_policy_for_provider(backend.provider)
         owner = getattr(self._child, "_child_run_owner", None)
         if owner is not None and owner.provider_recovery_enabled:
-            owner.bind_provider_recovery(self._parent, backend, self._description)
+            owner.bind_provider_recovery(backend)
         return retired
 
 
