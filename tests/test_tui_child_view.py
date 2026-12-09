@@ -1003,7 +1003,8 @@ async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
             await _return_to_root(app, pipe)
         finally:
             release.set()
-            await await_or_fail(task, what="stale read completion")
+            page = await await_or_fail(task, what="stale read completion")
+    assert page.units == (), "old child recovery returned a page after the child view closed"
     assert not pager.descriptors, "old child recovery repopulated the inactive child pager"
 
 

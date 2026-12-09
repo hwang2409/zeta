@@ -381,6 +381,7 @@ class EventDescriptor(StrEnum):
     CHILD_RECOVERED = "child_recovered", _EventRoute(("child_recovery",))
     CHILD_SUSPENDED = "child_suspended", _EventRoute(("child_recovery",))
     CHILD_HOLD = "child_hold"
+    CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"
