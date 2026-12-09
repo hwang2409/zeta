@@ -8172,7 +8172,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\nenforce_approvals (ask locked by policy): off\n"
+        "checkpoint_count: 2\napproval_mode: ask\napproval_policy_lock: off\n"
         "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
