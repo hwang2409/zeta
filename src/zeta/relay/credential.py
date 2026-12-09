@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 from .address import SLUG
@@ -80,7 +81,9 @@ def _require_owner_mode(info: os.stat_result, name: str, mode: int) -> None:
         raise CredentialError(f"{name} must have mode {mode:04o}")
 
 
-def _read(directory: int) -> Credential:
+@contextmanager
+def _open_safe(directory: int) -> Iterator[BinaryIO]:
+    """Open the credential file only when it is safe to read or replace; never parse it."""
     try:
         fd = os.open(_FILENAME, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=directory)
     except OSError as exc:
@@ -92,11 +95,16 @@ def _read(directory: int) -> Credential:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise CredentialError("relay credential must be a single-link regular file")
         _require_owner_mode(info, "relay credential", 0o600)
+        yield file
+
+
+def _read(directory: int) -> Credential:
+    with _open_safe(directory) as file:
         try:
             return Credential(**json.load(file))
-        except (ValueError, TypeError, RecursionError):
+        except (CredentialError, ValueError, TypeError, RecursionError):
             pass
-    raise CredentialError("invalid relay credential")
+    raise CredentialError("invalid relay credential; run `zeta relay enroll --replace` to replace it")
 
 
 def load_credential(home: Path) -> Credential | None:
@@ -133,7 +141,9 @@ def save_credential(home: Path, credential: Credential, *, replace: bool = False
             # Serialize the existence check and rename between concurrent enroll commands.
             fcntl.flock(directory, fcntl.LOCK_EX)
             try:
-                _read(directory)
+                # Refuse an unsafe file even with replace; a corrupt one may be replaced.
+                with _open_safe(directory):
+                    pass
             except FileNotFoundError:
                 pass
             else:

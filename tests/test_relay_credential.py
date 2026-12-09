@@ -15,6 +15,7 @@ from zeta.relay import client, credential
 from zeta.relay.credential import (
     Credential,
     CredentialError,
+    credential_path,
     load_credential,
     save_credential,
 )
@@ -119,6 +120,20 @@ def test_failure_before_rename_keeps_original_and_removes_temporary(tmp_path, mo
     assert list(path.parent.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("content", [b"{corrupt", b'{"server": "https://relay.invalid"}'])
+def test_replace_overwrites_corrupt_credential(tmp_path, content):
+    path = save_credential(tmp_path, _credential())
+    path.write_bytes(content)
+    with pytest.raises(CredentialError, match="zeta relay enroll --replace"):
+        load_credential(tmp_path)
+    with pytest.raises(CredentialError, match="use --replace"):
+        save_credential(tmp_path, _credential())
+    updated = _credential()
+    assert save_credential(tmp_path, updated, replace=True) == path
+    assert load_credential(tmp_path) == updated
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_enroll_stdin_and_replace(tmp_path, monkeypatch, capsys):
     fake = FakeRelay()
     exchange = client.exchange_enrollment
@@ -163,6 +178,13 @@ def test_enroll_stdin_and_replace(tmp_path, monkeypatch, capsys):
     updated = load_credential(tmp_path)
     assert status == 0 and updated is not None and updated.machine_id != original.machine_id
     assert original.bearer not in output and updated.bearer not in output
+    credential_path(tmp_path).write_bytes(b"{corrupt")
+    status, output = run(fake.issue_token())
+    assert status == 1 and "zeta relay enroll --replace" in output
+    fake.revoke(updated.machine_id)
+    status, output = run(fake.issue_token(), "--replace")
+    assert status == 0, output
+    assert load_credential(tmp_path) is not None
 
     with pytest.raises(SystemExit) as rejected:
         main([*command, "--token", "-"])

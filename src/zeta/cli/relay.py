@@ -38,7 +38,7 @@ def _enroll(args: argparse.Namespace) -> int:
     home = env_home()
     try:
         validate_origin(args.server)
-        if load_credential(home) is not None and not args.replace:
+        if not args.replace and load_credential(home) is not None:
             raise CredentialError("relay credential already exists; use --replace to replace it")
         if sys.stdin.isatty():
             with warnings.catch_warnings():
