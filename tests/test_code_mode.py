@@ -151,7 +151,7 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     presenter = TranscriptPresenter(widget, console, lambda: True, console.print)
     for event in events:
         presenter.handle_tool_event(event, aborted=False)
-    assert widget.toggle_fold_in_view()
+    assert not widget.toggle_fold_in_view(), "a failed code cell and its failed call stay open"
     rendered = widget.render(100)
     assert "Nested call 1: read (error)." in rendered and "wasm backtrace" not in rendered, rendered
 
@@ -993,12 +993,17 @@ const selected = await tools.read({path: 'selected'});'''
             return re.sub(r'\x1b\[[0-9;]*m', '', widget.render(100))
 
         collapsed = render()
-        assert 'const selected' not in collapsed and '2 calls' in collapsed
-        widget.create_content(100, 40)  # the code cell must be on screen
-        assert widget.toggle_fold_in_view() and 'const selected' in render()
+        assert '2 calls' in collapsed
         if invariant == 'usage-error':
-            assert 'catch ToolDenied or ToolError' in render()
-        assert 'UNSELECTED_REPLAY_FIXTURE_' in collapsed  # durable approved read, not the outer projection
+            # A failed code cell stays open and cannot fold.
+            assert 'const selected' in collapsed and 'catch ToolDenied or ToolError' in collapsed
+        else:
+            assert 'const selected' not in collapsed
+            widget.create_content(100, 40)  # the code cell must be on screen
+            assert widget.toggle_fold_in_view() and 'const selected' in render()
+        assert 'UNSELECTED_REPLAY_FIXTURE_' not in collapsed, 'the nested read folds to its line'
+        assert widget.toggle_all_folds()
+        assert 'UNSELECTED_REPLAY_FIXTURE_' in render()  # durable approved read, not the outer projection
         page = (await _request(reader, writer, 3, 'session_history', {'session_id': session['session_id'], 'before': None}))[-1]['result']
         results = {r['tool_result']['tool_call_id']: r for r in page['messages'] if r.get('tool_result')}
         outer_wire = results['outer']['tool_result']

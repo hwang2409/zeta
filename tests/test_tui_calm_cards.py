@@ -12,6 +12,7 @@ from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.tui.cards.agent import AgentCard
+from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 HINT = "hint: this blocked your turn for 91s; start it with run_background and end your turn; its exit wakes you"
@@ -22,6 +23,11 @@ def _plain(renderable: object) -> str:
     output = StringIO()
     Console(file=output, width=100, force_terminal=False).print(renderable)
     return output.getvalue()
+
+
+def _opened(renderable: object) -> object:
+    """The full card a click on a folded line shows."""
+    return renderable.full if isinstance(renderable, Fold) else renderable
 
 
 def _bash(command: str, stdout: str, stderr: str, exit_code: int, *, hint: str = "") -> StreamEvent:
@@ -42,7 +48,8 @@ def _bash(command: str, stdout: str, stderr: str, exit_code: int, *, hint: str =
 
 def test_bash_card_keeps_exit_on_header_and_hides_the_model_hint() -> None:
     event = _bash("sleep 90", "done\n", "", 0, hint=HINT)
-    plain = _plain(render_event(event))
+    assert _plain(render_event(event)).strip() == "⏺ bash sleep 90 · exit 0"
+    plain = _plain(_opened(render_event(event)))
     assert "bash sleep 90 · exit 0" in plain
     assert "done" in plain
     assert "hint:" not in plain
@@ -59,7 +66,7 @@ def test_bash_card_keeps_failures_and_real_stderr_hints_visible() -> None:
     assert "hint: use git switch" in plain
     assert "run_background" not in plain
     # A stderr that ends in a hint line without a newline is real output, not the model hint.
-    plain = _plain(render_event(_bash("git init", "", "hint: use git switch", 0)))
+    plain = _plain(_opened(render_event(_bash("git init", "", "hint: use git switch", 0))))
     assert "stderr:" in plain and "hint: use git switch" in plain
 
 

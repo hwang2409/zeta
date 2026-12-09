@@ -493,8 +493,10 @@ async def test_parallel_group_replays_in_the_order_it_rendered_live(
         await await_or_fail(replay._rebuild_transcript_async(), what="replay")
 
         def order(text: str) -> list[str]:
+            # Each finished card folds to its one line, which names its tool.
             return sorted(
-                ("alpha result", "beta result"), key=lambda result: text.index(result)
+                ("alpha result", "beta result"),
+                key=lambda result: text.index(f"⏺ {result.split()[0]}_tool"),
             )
 
         live_text = Text.from_ansi(live_output.getvalue()).plain
