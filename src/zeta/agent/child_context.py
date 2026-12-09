@@ -129,7 +129,7 @@ def snapshot_child_accounts(
         try:
             provider = provider_for_model(model)
         except ValueError:
-            provider = None  # resolve_child_backend names the bad model
+            return None, None  # resolve_child_backend names the bad model
     try:
         return accounts.child_snapshot(provider, spread=spread), None
     except AccountCredentialLockTimeoutError:

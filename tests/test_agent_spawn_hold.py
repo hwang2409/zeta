@@ -200,11 +200,16 @@ async def test_spawn_without_a_long_hold_on_the_child_account_starts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("arguments", "expected"),
-    [({}, "codex:second"), ({"pin_provider": True}, "codex:first")],
+    ("arguments", "parent_used", "parent_resets_in", "expected"),
+    [
+        ({}, 90.0, timedelta(hours=1), "codex:second"),
+        ({"pin_provider": True}, 90.0, timedelta(hours=1), "codex:first"),
+        # a parent held for days must not refuse a child that moved to a free account
+        ({}, 100.0, timedelta(days=4), "codex:second"),
+    ],
 )
 async def test_new_child_runs_on_the_same_provider_account_with_most_headroom(
-    tmp_path: Path, monkeypatch, arguments, expected
+    tmp_path: Path, monkeypatch, arguments, parent_used, parent_resets_in, expected
 ) -> None:
     from zeta.agent import child_context
 
@@ -219,8 +224,8 @@ async def test_new_child_runs_on_the_same_provider_account_with_most_headroom(
     monkeypatch.setattr(child_context, "build_backend", build_backend)
 
     def seed(context, first, second) -> None:
-        # the parent is pinned to codex:first at 90%; codex:second is at 10%
-        _seed(context, first, used=90.0, resets_in=timedelta(hours=1))
+        # the parent is pinned to codex:first; codex:second is at 10%
+        _seed(context, first, used=parent_used, resets_in=parent_resets_in)
         _seed(context, second, used=10.0, resets_in=timedelta(hours=1))
 
     result, loop, opened = await _spawn(
