@@ -38,8 +38,8 @@ class PendingAnswer:
     def __init__(self, pager: PagedTranscriptHistory, transcript: TranscriptWidget) -> None:
         self._pager = pager
         self._transcript = transcript
-        # The printed prompt not stored yet: its message, its row, and the branch
-        # length at the print, where ``_stored_prompt`` looks.
+        # The printed prompt not stored yet: its message, its row, and the first
+        # branch row ``_stored_prompt`` has not read yet.
         self._prompt: tuple[dict[str, Any], TUIHistoryUnit, int] | None = None
         # Branch length at the first delta, where ``_stored_answer`` looks.
         self._position: int | None = None
@@ -135,8 +135,11 @@ class PendingAnswer:
         if self._prompt is None:
             return
         message, row, position = self._prompt
-        stored = _stored_prompt(store, message, position)
+        refs = store.branch_refs()
+        stored = _stored_prompt(store, message, refs[position:])
         if stored is None:
+            # Each row is read once: the next look starts after the rows read now.
+            self._prompt = (message, row, len(refs))
             return
         self._prompt = None
         self._collapse(
@@ -178,12 +181,15 @@ class PendingAnswer:
     def end(self, store: ConversationStore) -> bool:
         """At a new answer or turn end: a row not stored by now never will be.
 
-        Its printed rows stay printed, and its notices follow the head. True as
-        ``settle``.
+        Its printed rows stay printed under their printed ids, and its notices
+        follow the head. True as ``settle``.
         """
 
         self._ended = True  # shortcut: a message cut before MESSAGE_END keeps all its rows as its copy
         changed = self.settle(store)
+        # The turn stores its prompt before it streams: a steer, a retry or a
+        # cancelled prompt not stored by now is never stored as printed.
+        self._prompt = None
         if self._position is not None:
             head = store.active_branch_head_id()
             if head is not None:
@@ -195,13 +201,13 @@ class PendingAnswer:
         return changed
 
 
-def _stored_prompt(store: ConversationStore, message: dict[str, Any], position: int) -> Any:
-    """The prompt's stored row: the row at or after ``position`` holding ``message``."""
+def _stored_prompt(store: ConversationStore, message: dict[str, Any], refs: tuple[Any, ...]) -> Any:
+    """The prompt's stored row: the row in ``refs`` holding ``message``."""
 
     return next(
         (
             ref
-            for ref in store.branch_refs()[position:]
+            for ref in refs
             if ref.type == "message" and store.entry(ref).data["message"] == message
         ),
         None,

@@ -1277,6 +1277,8 @@ class TUIApp(
         if self._rendering_history:
             self._transcript.append(renderable)
             return
+        # Taken before the settle: a repaint in it prints stored prompts of its own.
+        prompt, self._printing_prompt = self._printing_prompt, None
         pager = self._root_pager
         pending = self._pending_answer
         self._settle_pending_answer()
@@ -1295,7 +1297,7 @@ class TUIApp(
             entry_id is None
             or entry_id == pager.endpoint_id
             # A prompt is no copy of the head row: its own row is not stored yet.
-            or self._printing_prompt is not None
+            or prompt is not None
             # Nor is a print under an answer not stored yet; behind the tail, the
             # newer edge reads the stored answer instead.
             or (pending.printing and not pager.can_load_newer)
@@ -1312,9 +1314,9 @@ class TUIApp(
             unit_ordinal = self._live_unit_ordinal
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
-        if self._printing_prompt is not None:
+        if prompt is not None:
             pending.prompted(
-                self._printing_prompt,
+                prompt,
                 TUIHistoryUnit(entry_id, renderable, unit_ordinal),
                 self.loop.store.active_branch_length(),
             )

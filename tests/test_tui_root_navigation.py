@@ -3095,7 +3095,7 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
     # down then reads their stored rows in while those printed copies are resident.
     prompts, turns, extra = _LONG_TURN_CASES[case]
     answers = sorted({block.text for turn in turns for block in turn.content if isinstance(block, TextContent)})
-    marks = [*prompts, *answers, *extra]
+    marks = [*prompts, *answers, *extra, "prompt zz-unstored"]
     backend = FakeBackend(turns)
     async with running_tui(root_home, backend) as driver:
         app = driver.app
@@ -3107,6 +3107,10 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
                 lambda calls=calls: len(backend.calls) == calls and app._loop_state == "idle", what="the turn"
             )
         await driver.settle("idle after the turns")
+        # A prompt the store never holds (a retry, a cancelled send) prints after
+        # a stored row no page shows yet: it stays its own row, not that row's copy.
+        app.loop.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("zz-head")]))
+        app._print_user(Message(MessageRole.USER, [TextContent("prompt zz-unstored")]))
         _store_and_print(app, range(pager.max_segment_rows + 2))
         await driver.settle("idle at the live tail")
 
