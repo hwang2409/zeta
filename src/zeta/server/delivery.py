@@ -118,7 +118,7 @@ class DeliveryRequests:
         if delivery_id is None:
             await control.user_message(
                 value.display_text, "send", features, origin=value.origin,
-                host_context=context,
+                host_context=None if context is None else host_context.wire(context),
             )
             control.start_turn(
                 value.text,
@@ -154,7 +154,7 @@ class DeliveryRequests:
         await _deliver_after_commit(
             lambda: control.user_message(
                 value.display_text, "send", features, delivery_id=delivery_id,
-                host_context=context,
+                host_context=None if context is None else host_context.wire(context),
             ),
             lambda: control.start_turn(
                 value.text,
