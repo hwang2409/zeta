@@ -22,6 +22,7 @@ from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
     HARD_MAX_AGENT_DEPTH,
     agent_tool_available,
 )
@@ -41,7 +42,6 @@ from ...agent.plan_mode import (
 )
 from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
-from ...agent.stall_wake import DEFAULT_STALL_NOTICE_MINUTES
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
 from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal

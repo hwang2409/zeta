@@ -80,7 +80,7 @@ from .child_context import (
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
-from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
+from .conversation_channel import NO_HOLD_WAKE, HoldWake, StallWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
 from .finish_gate import FinishGateControl, FinishGateState, run_finish_gate
@@ -101,7 +101,6 @@ from .receipt import (
 )
 from .result_payload import _foreground_terminal_stats
 from .resume_descriptor import preset_snapshot
-from .stall_wake import StallWake
 from .tool_results import validated_tool_result
 from .turn_limit import (
     ChildTurnControl,

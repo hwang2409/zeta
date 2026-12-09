@@ -15,7 +15,7 @@ from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
 from tests.test_child_hold_wake import _plain, _serve_frames
 from tests.test_rate_limit_hold import _collect
-from zeta.agent.stall_wake import StallWake
+from zeta.agent.conversation_channel import StallWake
 from zeta.core.agent_progress import (
     publish_live_agent_lifecycle,
     remove_live_agent_lifecycle,

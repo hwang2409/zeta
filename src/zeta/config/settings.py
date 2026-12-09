@@ -51,8 +51,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
-from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
-from ..agent.stall_wake import DEFAULT_STALL_NOTICE_MINUTES
+from ..agent.budget import (
+    DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
+    HARD_MAX_AGENT_DEPTH,
+)
 from ..core.approval import parse_approval_rule
 from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
