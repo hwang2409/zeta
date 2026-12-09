@@ -156,6 +156,8 @@ class RemoteViewState:
                     user_message(Text(displayed_user_text(message), style=theme.BODY))
                 ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
                 replay_tool_starts=True, replay_tool_results=True,
+                # history rows carry no entry id; the viewer does not replay thoughts.
+                entry_id=None,
             )
 
 

@@ -58,6 +58,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         tool_calls={},
         include_thoughts=True,
         provider=provider,
+        entry_id="a1",
     )
 
     assert len(rendered) == 1
@@ -107,6 +108,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
             tool_calls={},
             include_thoughts=True,
             provider=session_replay_provider(opened.store.session_dir),
+            entry_id="a1",
         )
 
     output = StringIO()
@@ -141,6 +143,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         tool_calls={},
         include_thoughts=True,
         provider=session_replay_provider(opened.store.session_dir),
+        entry_id="a1",
     )
 
     output = StringIO()
