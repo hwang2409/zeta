@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -40,6 +40,9 @@ RECENT_ROW_WINDOW = 1024
 
 
 WAKE_START = "wake_start"
+NOTIFICATION_MARKERS = frozenset({"notification_ack", "notification_tui_presented"})
+# Read-time keys a history page adds to an entry's data; never stored.
+_DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
@@ -56,8 +59,66 @@ def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
 
 def belongs_in_history(entry_type: str, data: Mapping[str, object]) -> bool:
     return starts_next_group(entry_type, data) or entry_type in {
-        "client_delivery", "approval_resolution", "approval_history", "turn_end"
+        "client_delivery", "approval_resolution", "approval_history", "turn_end",
+        *NOTIFICATION_MARKERS,
     }
+
+
+def settling_marker_ids(markers: Iterable[tuple[str, str, str]]) -> dict[str, str]:
+    """Map each settled notification id to the marker row id its card shows at.
+
+    ``markers`` is ``(type, notification_id, marker_id)`` in branch order. The
+    rule matches the TUI rebuild: the first presentation marker, else the first ack.
+    """
+    acked: dict[str, str] = {}
+    presented: dict[str, str] = {}
+    for entry_type, notification_id, marker_id in markers:
+        target = presented if entry_type == "notification_tui_presented" else acked
+        target.setdefault(notification_id, marker_id)
+    return {**acked, **presented}
+
+
+def settle_notifications(
+    connection: sqlite3.Connection, groups: tuple[tuple[ConversationEntry, ...], ...]
+) -> tuple[tuple[ConversationEntry, ...], ...]:
+    """Mark settled notification rows and attach each card to its settling marker."""
+    wanted = {
+        entry.id if entry.type == "notification" else entry.data["notification_id"]
+        for group in groups
+        for entry in group
+        if entry.type == "notification" or entry.type in NOTIFICATION_MARKERS
+    }
+    if not wanted:
+        return groups
+    ids = tuple(wanted)
+    placeholders = ",".join("?" for _ in ids)
+    settling = settling_marker_ids(connection.execute(
+        "SELECT type,json_extract(data,'$.notification_id'),id FROM entries "
+        "WHERE type IN ('notification_ack','notification_tui_presented') "
+        f"AND history_group IS NOT NULL AND json_extract(data,'$.notification_id') IN ({placeholders}) "
+        "ORDER BY seq",
+        ids,
+    ).fetchall())
+    shown_at = {marker_id: notification_id for notification_id, marker_id in settling.items()}
+    cards = tuple({
+        shown_at[entry.id] for group in groups for entry in group if entry.id in shown_at
+    })
+    stored = dict(connection.execute(
+        "SELECT id,data FROM entries WHERE type='notification' AND history_group IS NOT NULL "
+        f"AND id IN ({','.join('?' for _ in cards)})",
+        cards,
+    ).fetchall()) if cards else {}
+
+    def settled(entry: ConversationEntry) -> ConversationEntry:
+        if entry.type == "notification" and entry.id in settling:
+            return replace(entry, data={**entry.data, "_settled": True})
+        if (notification_id := shown_at.get(entry.id)) in stored:
+            return replace(
+                entry, data={**entry.data, "_notification": json.loads(stored[notification_id])}
+            )
+        return entry
+
+    return tuple(tuple(settled(entry) for entry in group) for group in groups)
 
 
 def is_user_dependency(entry: ConversationEntry) -> bool:
@@ -88,13 +149,8 @@ def overlay_resident_entries(
         resident = store.entry(store._resident_rows.rows[entry.seq - 1])
         if resident.id != entry.id:
             return entry
-        accepted = entry.data.get("_accepted_message")
-        if accepted is None:
-            return resident
-        return replace(
-            resident,
-            data={**resident.data, "_accepted_message": accepted},
-        )
+        derived = {key: entry.data[key] for key in _DERIVED_KEYS if key in entry.data}
+        return replace(resident, data={**resident.data, **derived}) if derived else resident
 
     groups = tuple(
         tuple(resident_entry(entry) for entry in group)
