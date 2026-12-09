@@ -76,6 +76,7 @@ from zeta.tui.transcript.paged_history import (
     TUIHistoryUnit,
     TUIPaintSegment,
 )
+from zeta.tui.transcript.root_history_source import RootTUIHistorySource
 
 TURNS = 100
 TOOLS_PER_TURN = 15
@@ -3276,6 +3277,68 @@ async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
             assert transcript.follow_tail and f"zzanswer-{newest} line 24" in driver.screen(), (
                 f"the rebuild left the tail: indicator={transcript.position_indicator()}\n{driver.screen()}"
             )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_stored_while_a_rebuild_reads_comes_in_at_the_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The answer ends printed but unstored, the rebuild reads before it is stored,
+    # and the turn ends while that read is in flight: the newer edge must load it.
+    home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("zzanswer-1 line 24")])])
+    write_released = asyncio.Event()
+    append = ConversationStore.append_message_with_approval_requests_async
+
+    async def held_append(store: ConversationStore, message: Message, *args: object) -> object:
+        if message.role is MessageRole.ASSISTANT:
+            await await_or_fail(write_released.wait(), what="the answer write released")
+        return await append(store, message, *args)
+
+    # test-contract: seam holds the answer write before it reaches the store
+    monkeypatch.setattr(ConversationStore, "append_message_with_approval_requests_async", held_append)
+    read_done, read_released = asyncio.Event(), asyncio.Event()
+    page = RootTUIHistorySource.page
+    gate_reads = False
+
+    async def gated_page(source: RootTUIHistorySource, *args: object, **kwargs: object) -> TUIHistoryPage:
+        result = await page(source, *args, **kwargs)
+        if gate_reads:
+            read_done.set()
+            await await_or_fail(read_released.wait(), what="the gated rebuild read")
+        return result
+
+    # test-contract: seam holds the rebuild read after its snapshot, before its page lands
+    monkeypatch.setattr(RootTUIHistorySource, "page", gated_page)
+    try:
+        async with running_tui(home, backend, painted=False) as driver:
+            app = driver.app
+            await driver.settle("idle before the prompt")
+            await driver.send("zzprompt-1" + ENTER)
+            await driver.until(
+                lambda: "zzanswer-1 line 24" in driver.screen()
+                and app._pending_answer.active
+                and not app._pending_answer.printing,
+                what="the answer printed and ended, not stored",
+            )
+            gate_reads = True
+            app._rebuild_transcript()
+            await await_or_fail(read_done.wait(), what="the rebuild read before the store write")
+            write_released.set()
+            await driver.until(lambda: not app._pending_answer.active, what="the turn end")
+            gate_reads = False
+            read_released.set()
+            await driver.settle("idle after the rebuild")
+            assert "ui_error" not in driver.screen(), (
+                f"the newer edge failed with no stored page resident:\n{driver.screen()}"
+            )
+            assert not app._root_pager.can_load_newer, "the unread count outlived the read of its row"
+            assert app._transcript.follow_tail and "zzanswer-1 line 24" in driver.screen(), (
+                f"the stored answer never came in at the tail:\n{driver.screen()}"
+            )
+    finally:
+        write_released.set()
+        read_released.set()
 
 
 @pytest.mark.asyncio
