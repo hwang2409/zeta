@@ -12658,18 +12658,24 @@ async def test_mid_turn_delivery_publishes_before_the_next_answer(
         max_turns=2,
         skill_catalog=SkillCatalog.empty(),
     )
+    # One delivery staged for the first request, so each request announces its own.
+    seeded = await loop.step_delivery.produce(_task_exit_input("task-before-turn"))
 
     events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
 
     types = [event.type for event in events]
-    notification = types.index(StreamEventType.AGENT_NOTIFICATION)
+    notifications = [
+        index for index, kind in enumerate(types) if kind is StreamEventType.AGENT_NOTIFICATION
+    ]
     tool_result = types.index(StreamEventType.TOOL_EXECUTION_END)
-    second_message = [
+    first_message, second_message = [
         index for index, kind in enumerate(types) if kind is StreamEventType.MESSAGE_START
-    ][1]
-    assert events[notification].data["notification_id"] == produced[0]
-    assert types.count(StreamEventType.AGENT_NOTIFICATION) == 1
-    assert tool_result < notification < second_message
+    ]
+    assert [events[index].data["notification_id"] for index in notifications] == [
+        seeded.entries[0].id,
+        produced[0],
+    ], "each request announces the delivery it carries"
+    assert notifications[0] < first_message < tool_result < notifications[1] < second_message
     assert store.agent_notifications() == []
     await loop.close()
     store.close()
