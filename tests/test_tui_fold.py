@@ -416,16 +416,20 @@ def test_failed_card_renders_in_full_and_does_not_fold(call: ToolCall, result: T
     assert _plain(widget) == full
 
 
-def test_long_edit_keeps_a_short_diff_and_a_click_shows_the_whole_card() -> None:
-    diff = "\n".join(f"+line {n}" for n in range(20))
+@pytest.mark.parametrize("header", [[], ["--- a.py", "+++ a.py", "@@ -0,0 +1,20 @@"]], ids=["bare", "headers"])
+def test_long_edit_keeps_a_short_diff_and_a_click_shows_the_whole_card(header: list[str]) -> None:
+    diff = "\n".join([*header, *(f"+line {n}" for n in range(20))])
     widget = _finished(ToolCall("e", "edit", {"path": "a.py"}), ToolResult("e", "edited", structured_content={"diff": diff}))
     rows = [row.strip("│ ") for row in _plain(widget).splitlines()]
-    assert rows[1:12] == ["edit a.py · diff", *(f"+line {n}" for n in range(8)), "… +12 lines", "structured diff"]
+    # The folded diff shows 8 change rows; header rows do not use that budget.
+    end = 12 + len(header)
+    assert rows[1:end] == ["edit a.py · diff", *header, *(f"+line {n}" for n in range(8)), "… +12 lines", "structured diff"]
 
     _click(widget, _row(widget, "edit a.py"))
     full = _plain(widget)
     # The open card is main's card: the diff up to the shared card line budget.
-    assert all(f"+line {n}" in full for n in range(15)) and "… +5 diff lines" in full
+    shown = 15 - len(header)
+    assert all(f"+line {n}" in full for n in range(shown)) and f"… +{20 - shown} diff lines" in full
     assert "… +12 lines" not in full
 
 
