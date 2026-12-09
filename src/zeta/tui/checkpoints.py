@@ -25,7 +25,6 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -697,6 +696,9 @@ class CheckpointTranscriptMixin:
             # Here, not at the press: a frame during the read follows the tail again.
             transcript.stop_following_tail()
         self._paint_loaded_history(transcript, active=same_view)
+        if root and same_view:
+            # A row stored while this read was in flight counts as unread: read it now.
+            self._request_history_edge("newer")
         if then is not None:
             then()
         if self._history_marker_tasks:
@@ -869,13 +871,8 @@ class HistoryEntryRenderer:
         return None
 
     def _render_event_entry(self, entry: Any) -> str | None:
-        if (data := wake_turn_start_data(entry)) is not None:
-            rendered = self._presenter.render_event(
-                StreamEvent(StreamEventType.TURN_START, data=data)
-            )
-            if rendered is not None:
-                self._print_unit(rendered, blank_before=True)
-        elif entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
+        # A wake_start warning row keeps its cause for serve and the model; the TUI hides it.
+        if entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
             self._print_system(
                 "transcript recovered; preserved corrupt bytes in quarantine "
                 f"{entry.data['quarantine_id']}"
@@ -935,6 +932,7 @@ class HistoryEntryRenderer:
             replay_tool_results=self._replay_tool_results,
             replay_tool_starts=self._replay_tool_starts,
             provider=self._provider,
+            entry_id=entry.id,
         )
         if message.role is not MessageRole.ASSISTANT:
             return
@@ -969,8 +967,12 @@ def render_replayed_message(
     replay_tool_results: bool = False,
     replay_tool_starts: bool = False,
     provider: str | None = None,
+    entry_id: str | None = None,
 ) -> None:
-    """Render one persisted message through the live transcript pipeline."""
+    """Render one persisted message through the live transcript pipeline.
+
+    ``entry_id`` keys the fold state of the message's thoughts.
+    """
 
     message = _sanitize_replayed_message(message)
     provider = replay_provider(message, provider=provider)
@@ -981,12 +983,13 @@ def render_replayed_message(
         return
     if message.role is MessageRole.ASSISTANT:
         if include_thoughts:
-            for block in message.content:
+            for index, block in enumerate(message.content):
+                key = ("thought", entry_id, index)
                 if isinstance(block, ThinkingContent):
                     if block.text:
-                        print_unit(render_thought(block.text, provider=provider))
+                        print_unit(render_thought(block.text, provider=provider, key=key))
                 elif isinstance(block, RedactedThinkingContent):
-                    print_unit(render_thought("redacted", provider=provider))
+                    print_unit(render_thought("redacted", provider=provider, key=key))
         text = assistant_text(message)
         if text:
             print_unit(render_markdown(text))
@@ -1041,8 +1044,7 @@ def render_replayed_message(
             parent, _, _ = result.tool_call_id.rpartition(":code:")
             if parent in tool_calls and tool_calls[parent].name == "code":
                 event = replace(event, data=nested_call_data(result.tool_call_id, parent))
-        # Code cells need disclosure controls even in normal history replay.
-        if callable(replay) and (replay_tool_results or is_code or event.data.get("code_parent_id")):
+        if callable(replay) and replay_tool_results:
             replay(event)
         else:
             print_unit(presenter.render_event(event))

@@ -38,7 +38,7 @@ from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
 from zeta.accounts.session import AccountListSnapshot
@@ -76,6 +76,7 @@ from zeta.tui.transcript.paged_history import (
     TUIHistoryUnit,
     TUIPaintSegment,
 )
+from zeta.tui.transcript.root_history_source import RootTUIHistorySource
 
 TURNS = 100
 TOOLS_PER_TURN = 15
@@ -94,7 +95,8 @@ ENTER = "\r"
 ESCAPE = "\x1b"
 BACKSPACE = "\x7f"
 SCREEN = Size(rows=40, columns=120)
-ROW_ORDER = re.compile(r"(prompt|answer|line one)[- ](\d+)(?:-(\d+))?")
+# A read card folds to its one line, which names its numbered file.
+ROW_ORDER = re.compile(r"(prompt|answer|line one|file)[- ](\d+)(?:-(\d+))?")
 
 
 def _prompt(turn: int) -> str:
@@ -183,7 +185,7 @@ def _write_root_home(home: Path) -> RootHome:
                 compaction()
             # The last turn is short, so its prompt cannot reach the top row.
             for tool in range(TOOLS_PER_TURN if turn < TURNS - 1 else 0):
-                call = ToolCall(f"call-{turn}-{tool}", "read", {"path": f"f{tool}.txt"})
+                call = ToolCall(f"call-{turn}-{tool}", "read", {"path": f"file-{turn}-{tool}.txt"})
                 message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
                 message(
                     Message(
@@ -488,7 +490,7 @@ class Driver:
         self, check: Callable[[], bool], *, what: str, seconds: float = 20
     ) -> None:
         try:
-            async with asyncio.timeout(seconds):
+            async with asyncio.timeout(hang_guard(seconds)):
                 while not check():
                     # test-contract: latency real prompt-toolkit input and paint
                     await asyncio.sleep(0.01)
@@ -2249,8 +2251,13 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
                 )
                 continue
             if before and after and after != before:
-                # Older rows, touching or overlapping the rows seen before.
-                assert min(after) < min(before) and (
+                # Older rows, touching or overlapping the rows seen before. Folded
+                # one-line cards fit a turn on screen, so a press that reaches the
+                # resident top shows only an unnumbered marker above the same rows.
+                moved_up = min(after) < min(before) or (
+                    min(after) == min(before) and max(after) < max(before)
+                )
+                assert moved_up and (
                     min(before)[0] - 1 <= max(after)[0] and max(after) <= max(before)
                 ), (
                     f"PageUp from {min(before)} did not show the rows just above it: "
@@ -2461,11 +2468,12 @@ async def test_a_wake_turn_completion_card_precedes_its_answer_live_and_after_a_
         await driver.settle("idle after the turn")
 
         def order() -> list[str]:
-            marks = ("turn started by agent completion", "zzchild", "answer zz-wake")
+            marks = ("turn started by", "zzchild", "answer zz-wake")
             return [mark for line in _lines(driver) for mark in marks if mark in line]
 
         live = order()
-        assert live == ["turn started by agent completion", "zzchild", "answer zz-wake"], driver.screen()
+        # The wake-cause row stays out of the transcript; the causing card shows.
+        assert live == ["zzchild", "answer zz-wake"], driver.screen()
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order() == live, f"the reload moved the card:\n{driver.screen()}"
@@ -2483,8 +2491,10 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
     ])
     marks = (
         "approval · approved bash", "bash echo zz-out", "answer zz-tool",
-        "turn started by agent completion", "zzchild", "answer zz-wake",
+        "turn started by", "zzchild", "answer zz-wake",
     )
+    # The wake-cause row stays out of the transcript live, after a reload and a resume.
+    expected = [mark for mark in marks if mark != "turn started by"]
 
     def order(driver: Driver) -> list[str]:
         found = [mark for line in _lines(driver) for mark in marks if mark in line]
@@ -2510,7 +2520,7 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
         await driver.until(lambda: app._loop_state == "idle", what="the end of the wake turn")
         await driver.settle("idle after the turns")
         live = order(driver)
-        assert live == list(marks), driver.screen()
+        assert live == expected, driver.screen()
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order(driver) == live, f"the reload moved or lost a row:\n{driver.screen()}"
@@ -2971,7 +2981,7 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             await driver.send("prompt zz-table" + ENTER)
             if isinstance(backend, _PartialThenRetryBackend):
                 # The reset attempt's partial is gone from the screen; the retry waits.
-                await await_or_fail(backend.waiting.wait(), what="the retry wait")
+                await driver.until(backend.waiting.is_set, what="the retry wait")
             else:
                 await driver.until(lambda: answer in driver.screen(), what="the printed answer")
             await driver.until(write.entered.is_set, what="the answer write held")
@@ -3042,10 +3052,11 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
 def _painted(app: TUIApp) -> str:
     """The plain text of every row the transcript holds, on screen or not."""
 
-    transcript = app._transcript
-    return "\n".join(
-        re.sub(r"\x1b\[[0-9;]*m", "", transcript._render_unit(unit, 120)) for unit in transcript._units
-    )
+    return "\n".join(_painted_unit(app, unit) for unit in app._transcript._units)
+
+
+def _painted_unit(app: TUIApp, unit: object) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", app._transcript._render_unit(unit, 120))
 
 
 _LONG_TURN_CASES = {
@@ -3070,8 +3081,8 @@ _LONG_TURN_CASES = {
     "thinking answer": (
         ["prompt zz-a"],
         [ScriptedTurn(content=[ThinkingContent("thought zz-t"), TextContent("answer zz-a")])],
-        # The stored answer paints no thought: the printed thought stays.
-        ["thought zz-t"],
+        # The stored answer paints no thought: the printed thought stays, folded.
+        ["✱ thought ·"],
     ),
 }
 
@@ -3138,6 +3149,29 @@ async def test_a_repaint_after_the_turn_shows_the_stored_answer_once(root_home: 
         await driver.settle("idle after the repaint")
         painted = _painted(app)
         assert painted.count("answer zz-a") == 1, f"the repaint shows the answer {painted.count('answer zz-a')}x:\n{painted}"
+
+
+@pytest.mark.asyncio
+async def test_a_repaint_keeps_the_finished_thought_header_and_its_fold(root_home: RootHome) -> None:
+    turn = ScriptedTurn(content=[ThinkingContent("plan zz-t"), TextContent("answer zz-t")])
+    backend = FakeBackend([turn])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-t" + ENTER)
+        await driver.until(lambda: backend.calls and app._loop_state == "idle", what="the turn")
+        await driver.settle("idle after the turn")
+        app._paint_loaded_history(app._transcript, active=False)
+        await driver.settle("idle after the repaint")
+        painted = _painted(app)
+        assert painted.count("✱ thought ·") == 1, f"the repaint lost the thought header:\n{painted}"
+        assert "plan zz-t" not in painted, f"a finished thought shows folded:\n{painted}"
+        # Opened, it stays open with its header through the next repaint.
+        (thought,) = (unit for unit in app._transcript._units if "✱ thought" in _painted_unit(app, unit))
+        assert app._transcript.toggle_fold(thought)
+        app._paint_loaded_history(app._transcript, active=False)
+        await driver.settle("idle after the second repaint")
+        painted = _painted(app)
+        assert painted.count("✱ thought ·") == 1 and painted.count("plan zz-t") == 1, painted
 
 
 def test_a_print_under_a_collapsed_answer_keeps_the_answer() -> None:
@@ -3276,6 +3310,68 @@ async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
             assert transcript.follow_tail and f"zzanswer-{newest} line 24" in driver.screen(), (
                 f"the rebuild left the tail: indicator={transcript.position_indicator()}\n{driver.screen()}"
             )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_stored_while_a_rebuild_reads_comes_in_at_the_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The answer ends printed but unstored, the rebuild reads before it is stored,
+    # and the turn ends while that read is in flight: the newer edge must load it.
+    home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("zzanswer-1 line 24")])])
+    write_released = asyncio.Event()
+    append = ConversationStore.append_message_with_approval_requests_async
+
+    async def held_append(store: ConversationStore, message: Message, *args: object) -> object:
+        if message.role is MessageRole.ASSISTANT:
+            await await_or_fail(write_released.wait(), what="the answer write released")
+        return await append(store, message, *args)
+
+    # test-contract: seam holds the answer write before it reaches the store
+    monkeypatch.setattr(ConversationStore, "append_message_with_approval_requests_async", held_append)
+    read_done, read_released = asyncio.Event(), asyncio.Event()
+    page = RootTUIHistorySource.page
+    gate_reads = False
+
+    async def gated_page(source: RootTUIHistorySource, *args: object, **kwargs: object) -> TUIHistoryPage:
+        result = await page(source, *args, **kwargs)
+        if gate_reads:
+            read_done.set()
+            await await_or_fail(read_released.wait(), what="the gated rebuild read")
+        return result
+
+    # test-contract: seam holds the rebuild read after its snapshot, before its page lands
+    monkeypatch.setattr(RootTUIHistorySource, "page", gated_page)
+    try:
+        async with running_tui(home, backend, painted=False) as driver:
+            app = driver.app
+            await driver.settle("idle before the prompt")
+            await driver.send("zzprompt-1" + ENTER)
+            await driver.until(
+                lambda: "zzanswer-1 line 24" in driver.screen()
+                and app._pending_answer.active
+                and not app._pending_answer.printing,
+                what="the answer printed and ended, not stored",
+            )
+            gate_reads = True
+            app._rebuild_transcript()
+            await await_or_fail(read_done.wait(), what="the rebuild read before the store write")
+            write_released.set()
+            await driver.until(lambda: not app._pending_answer.active, what="the turn end")
+            gate_reads = False
+            read_released.set()
+            await driver.settle("idle after the rebuild")
+            assert "ui_error" not in driver.screen(), (
+                f"the newer edge failed with no stored page resident:\n{driver.screen()}"
+            )
+            assert not app._root_pager.can_load_newer, "the unread count outlived the read of its row"
+            assert app._transcript.follow_tail and "zzanswer-1 line 24" in driver.screen(), (
+                f"the stored answer never came in at the tail:\n{driver.screen()}"
+            )
+    finally:
+        write_released.set()
+        read_released.set()
 
 
 @pytest.mark.asyncio

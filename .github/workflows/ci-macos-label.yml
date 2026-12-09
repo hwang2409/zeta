@@ -2,10 +2,11 @@ name: CI macOS PR
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, closed]
 
 concurrency:
-  # An unrelated label event must not cancel an active macOS run.
+  # An unrelated label event must not cancel an active macOS run. A closed event joins the PR's group
+  # with no jobs, so it cancels the running run on the head that will never merge again.
   group: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-skip-{0}', github.run_id) }}
   cancel-in-progress: true
 
@@ -14,8 +15,44 @@ permissions:
   pull-requests: read
 
 jobs:
+  # A head that is a macOS-green head plus main merges touching no PR file and no macOS test-environment
+  # file skips the shards (ZETA-389). The merge gate applies the same rule (scripts/merge_gate.py
+  # macos_cover) and never trusts this skip. Any error or doubt runs macOS: only exit 0 skips.
+  plan:
+    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
+    name: macOS cover
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: read
+    outputs:
+      covered: ${{ steps.cover.outputs.covered }}
+      why: ${{ steps.cover.outputs.why }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: cover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if out=$(python3 scripts/merge_gate.py macos-cover "$PR" "$HEAD_SHA"); then
+            printf '%s\n' "$out"
+            echo "covered=true" >> "$GITHUB_OUTPUT"
+            echo "why=$(printf '%s\n' "$out" | tail -n 1)" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$out"
+            echo "covered=false" >> "$GITHUB_OUTPUT"
+          fi
+
   macos-shards:
-    if: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') }}
+    needs: plan
+    if: ${{ github.event.action != 'closed' && !cancelled() && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && needs.plan.outputs.covered != 'true' }}
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -55,10 +92,17 @@ jobs:
 
   macos:
     name: pytest (macos-latest)
-    needs: macos-shards
-    if: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && always() && !cancelled() }}
+    needs: [plan, macos-shards]
+    if: ${{ github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - env:
+      - if: ${{ needs.plan.outputs.covered == 'true' }}
+        env:
+          WHY: ${{ needs.plan.outputs.why }}
+        run: |
+          echo "::notice title=macOS covered::$WHY"
+          echo "$WHY" >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ needs.plan.outputs.covered != 'true' }}
+        env:
           SHARD_RESULT: ${{ needs.macos-shards.result }}
         run: test "$SHARD_RESULT" = success

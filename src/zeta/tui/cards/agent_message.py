@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+import copy
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.text import Text
 
@@ -26,6 +27,9 @@ from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
 from .shared import MAX_CARD_LINES, MAX_RESULT, MAX_TOOL_SCAN_BYTES, scan_tool_output
+
+if TYPE_CHECKING:
+    from ..transcript.transcript import _ToolUnit
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,8 +470,13 @@ def _render_agent_cancel(
 def render_agent_notification_message(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
-) -> Panel | Text | None:
-    """Render child notification kinds owned by the shared agent card."""
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
+) -> RenderableType | None:
+    """Render child notification kinds owned by the shared agent card.
+
+    ``cards_for``: a child session path's agent cards in this transcript; see ``AgentCompletion``.
+    """
 
     kind = event.data.get("kind", "agent_completion")
     identities = identity_index or AgentIdentityIndex()
@@ -478,7 +487,7 @@ def render_agent_notification_message(
     if kind == "child_hold":
         return _render_child_hold(event, identities)
     if kind == "agent_completion":
-        return _render_child_completion(event, identities)
+        return _render_child_completion(event, identities, cards_for)
     return None
 
 
@@ -655,10 +664,40 @@ def _completion_state(data: Mapping[str, Any]) -> tuple[str, bool]:
     return ("failed" if conflict else state), conflict
 
 
+class AgentCompletion:
+    """A completed child's notice whose result shows once in the transcript.
+
+    While one of the child's resident agent cards shows the result in full at the
+    render width, this is a one-line receipt; otherwise it is the full box. The
+    cards are looked up at each render, and ``revision`` follows them, so a tail
+    update, a fold, a resize, or a dropped card repaints it.
+    """
+
+    def __init__(self, line: Text, box: Panel, result: str, cards: Callable[[], Sequence[_ToolUnit]]) -> None:
+        self._line = line
+        self._box = box
+        self._result = result
+        self._cards = cards
+
+    @property
+    def revision(self) -> int:
+        return hash(tuple((id(unit), unit.revision) for unit in self._cards()))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AgentCompletion:
+        # The search worker renders a copy off the event loop: look the cards up now.
+        units = copy.deepcopy(tuple(self._cards()), memo)
+        return AgentCompletion(copy.deepcopy(self._line, memo), copy.deepcopy(self._box, memo), self._result, lambda: units)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        shown = any(unit.card.shows_in_full(self._result, options.max_width) for unit in self._cards())
+        yield self._line if shown else self._box
+
+
 def _render_child_completion(
     event: StreamEvent,
     identities: AgentIdentityIndex,
-) -> Panel | Text:
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
+) -> RenderableType:
     try:
         identity = _notification_identity(event, identities)
         if identity is None:
@@ -669,10 +708,13 @@ def _render_child_completion(
     header = _notice_header(event, "complete", identity, state)
     for stat in _notification_stats(event.data):
         header.append(f" · {stat}", style=theme.NOTICE)
-    header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
+    line = Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")
+    verdict = event.data.get("verdict")
+    summary = event.data.get("summary")
     text = event.data.get("text")
     if isinstance(text, str) and has_agent_receipt_suffix(text):
         text = text.rsplit(" · ", 5)[0]
+    header.append(f"\nmodel: {identity.model}", style=theme.NOTICE)
     if state in {"failed", "canceled"}:
         error = read_terminal_error(event.data.get("terminal_error"))
         reason = "conflicting completion state" if state_conflict else error["message"] if error else text
@@ -682,8 +724,6 @@ def _render_child_completion(
         body = f"reason: {reason}" if isinstance(reason, str) and reason else None
     else:
         lines: list[str] = []
-        verdict = event.data.get("verdict")
-        summary = event.data.get("summary")
         if isinstance(verdict, str) and verdict:
             lines.append(f"verdict: {verdict}")
         if isinstance(summary, str) and summary:
@@ -702,7 +742,15 @@ def _render_child_completion(
             # The agent_output pointer is for the model; the user sees the child view.
             body = body.removesuffix(truncation).rstrip()
             note = "[truncated]"
-    return render_agent_message(header, body=body, result=note, state=state)
+    box = render_agent_message(header, body=body, result=note, state=state)
+    result = summary if isinstance(summary, str) and summary else text
+    path = event.data.get("child_session_path")
+    if (
+        cards_for and isinstance(path, str) and path
+        and state == "completed" and not verdict and isinstance(result, str) and result
+    ):
+        return AgentCompletion(line, box, result, lambda: cards_for(path))
+    return box
 
 
 def render_agent_message(

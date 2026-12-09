@@ -22,7 +22,7 @@ from rich.text import Text
 
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.tui_child_view_home import (
     CHILD_ID,
     CHILD_PROMPT,
@@ -59,11 +59,12 @@ from zeta.tui import agent_card, theme
 from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import RuntimeResult
+from zeta.tui.render import format_status
 
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
     try:
-        async with asyncio.timeout(90):
+        async with asyncio.timeout(hang_guard(90)):
             while not check():
                 # test-contract: latency real prompt-toolkit input processing
                 await asyncio.sleep(0.01)
@@ -391,7 +392,7 @@ async def test_running_child_streams_text_in_real_tui(
 
 
 @pytest.mark.asyncio
-async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
+async def test_child_view_status_bar_and_undo_leave_the_streaming_parent_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     child_streaming, parent_streaming, release = (asyncio.Event() for _ in range(3))
@@ -444,10 +445,28 @@ async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
             assert " offline " in bar, bar
             assert "claude-haiku-4-5" not in bar, bar
             assert "running  parent: streaming" in bar, bar
+            # ctrl+u from the agent list acts on the root's turn: it must refuse with a hint.
+            navigation = app._agent_navigation
+            await _send(pipe, "\x1b[B")
+            await _wait_until(navigation.list_focused, what="agent list focus in child view")
+            await _send(pipe, "\x15")
+            await _wait_for_screen(
+                app, "undo applies to the main session", "ctrl+u hint in child view"
+            )
+            assert navigation.child_view_active
+            assert app._loop_state == "streaming", app._loop_state
+            assert app._active_task is not None and not app._active_task.done()
         finally:
             release.set()
             app.request_exit()
             await await_or_fail(task, what="child bar TUI shutdown")
+
+
+def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
+    # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
+    assert "streaming" in format_status("codex", "offline", "loading").plain
+    child_bar = format_status("codex", "offline", "running", parent_state="loading").plain
+    assert "parent: streaming" in child_bar, child_bar
 
 
 @pytest.mark.parametrize(
@@ -575,7 +594,8 @@ async def _run_root_paint_case(
     home: Path, monkeypatch: pytest.MonkeyPatch, producer: str, *, hidden: bool,
 ) -> list[str] | tuple[int, int]:
     rows = ["root-B5R-first", f"root-B5R-{producer}", "root-B5R-last"]
-    call = ToolCall("call", "bash", {"command": "true"})
+    # Finished cards fold to one line, so the command names the row the test looks for.
+    call = ToolCall("call", "bash", {"command": f"echo {rows[1]}"})
     with ConversationStore(home / "sessions", session_id="root") as store:
         with ConversationStore(store.session_dir / "agents", session_id="1") as child:
             child.start_agent_lifecycle(
@@ -708,7 +728,7 @@ async def _run_root_paint_case(
                         monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", delayed_marker)
                         loop._publish_background_event(event)
                     elif producer == "passthrough":
-                        await app._run_shell_passthrough("printf fixture")
+                        await app._run_shell_passthrough(f"printf {rows[1]}")
                     elif producer == "macro":
                         command = CustomCommand(rows[1], "", "true", home / "fixture.md", "test", kind="exec")
                         await app.slash_exec_macro(command, "")
@@ -719,7 +739,7 @@ async def _run_root_paint_case(
                             store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=running))
                             tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=running)
                         if producer == "nested":
-                            nested = ToolCall("nested", "bash", {"command": "true"})
+                            nested = ToolCall("nested", "bash", {"command": "echo root-B5R-inner"})
                             data = {"code_parent_id": call.id}
                             tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
                             seed_approval_request(store, nested.id, nested)
@@ -786,7 +806,8 @@ async def _run_root_paint_case(
                     notice(rows[-1])
                     app._invalidate_prompt()
 
-                pattern = r"root-B5R-[a-z]+|\[aborted\]"
+                # A finished thought shows folded: its header line marks its place.
+                pattern = r"root-B5R-[a-z]+|\[aborted\]|✱ thought"
                 if hidden and producer != "approval":
                     assert not re.findall(pattern, await _terminal_text(app))
                     # A fork resumes a new prompt app; the exited set_app above restored the first one.
@@ -795,11 +816,13 @@ async def _run_root_paint_case(
                     assert not app._agent_navigation.transcript_control._child_pager.descriptors
                 drawn = re.findall(pattern, await _terminal_text(app))
                 expected_middle = {
-                    "thought": [rows[1], "root-B5R-answer"],
+                    "thought": ["✱ thought", "root-B5R-answer"],
                     "cancel": ["[aborted]"],
                     "cancel-partial": ["root-B5R-partial", "[aborted]"],
                     "failure": ["root-B5R-partial", rows[1]],
                     "nested": [rows[1], "root-B5R-inner"],
+                    # The open running start card and the folded result line each name the command.
+                    "background": [rows[1], rows[1]],
                     "overlap": [rows[1]],
                 }.get(producer, [rows[1]])
                 if producer == "notification":
@@ -940,35 +963,47 @@ async def _rebuild_during_child_view(app, pipe, monkeypatch) -> None:
 
 async def _exercise_stale_page(app, pipe, monkeypatch) -> None:
     pager = app._agent_navigation.transcript_control.history_pager
-    source = pager.source
-    original_page = source.page
     started, release = asyncio.Event(), asyncio.Event()
-    reads = 0
 
-    async def stale_then_delayed(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        if reads == 1:
-            raise StaleHistorySnapshot("fixture moved")
-        page = await original_page(*args, **kwargs)
-        started.set()
+    class HeldSource:
+        """The pager's own handle: child-view refresh reads use the real source and are never held."""
+
+        def __init__(self, source) -> None:
+            self.source = source
+            self.reads = 0
+
+        def __getattr__(self, name):
+            return getattr(self.source, name)
+
+        async def page(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads == 1:
+                raise StaleHistorySnapshot("fixture moved")
+            page = await self.source.page(*args, **kwargs)
+            started.set()
+            try:
+                await await_or_fail(release.wait(), what="release stale recovery")
+            except asyncio.CancelledError:
+                # Model a read that finished just as cancellation arrived.
+                pass
+            return page
+
+    pager.source = HeldSource(pager.source)
+    navigation = app._agent_navigation
+    with monkeypatch.context() as held_clock:
+        # Hold the child refresh timer, so no refresh publishes over the stale recovery.
+        held_at = navigation._last_refresh_at
+        # test-contract: seam the 1 s refresh clock is the only way to keep a timer refresh out of the recovery window
+        held_clock.setattr("zeta.tui.agent_card._monotonic", lambda: held_at)
+        # A reload's first read: the resident page holds the whole child, so no edge is open.
+        pager.reset()
+        task = asyncio.create_task(pager.load())
         try:
-            await await_or_fail(release.wait(), what="release stale recovery")
-        except asyncio.CancelledError:
-            # Model a read that finished just as cancellation arrived.
-            pass
-        return page
-
-    monkeypatch.setattr(source, "page", stale_then_delayed)
-    # A reload's first read: the resident page holds the whole child, so no edge is open.
-    pager.reset()
-    task = asyncio.create_task(pager.load())
-    try:
-        await await_or_fail(started.wait(), what="stale recovery read in flight")
-        await _return_to_root(app, pipe)
-    finally:
-        release.set()
-        await await_or_fail(task, what="stale read completion")
+            await await_or_fail(started.wait(), what="stale recovery read in flight")
+            await _return_to_root(app, pipe)
+        finally:
+            release.set()
+            await await_or_fail(task, what="stale read completion")
     assert not pager.descriptors, "old child recovery repopulated the inactive child pager"
 
 

@@ -59,7 +59,9 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.agent import ChildApprovalPolicy
 from zeta.tui.app import TUIApp, create_app
+from zeta.tui.cards.base import Fold
 from zeta.tui.layout import CONTENT_MARGIN, content_width
+from zeta.tui.render import render_event
 
 
 def _args(*values: str):
@@ -862,6 +864,29 @@ def test_status_lists_private_instructions_file(
     assert f"context_files: {private.resolve()}" in output
 
 
+def _opened_cards(store: ConversationStore) -> str:
+    """The stored tool results as their opened cards: a finished card folds to one line."""
+
+    messages = branch_messages(store)
+    calls = {
+        block.tool_call.id: block.tool_call
+        for message in messages
+        for block in message.content
+        if isinstance(block, ToolUseContent)
+    }
+    output = StringIO()
+    console = Console(file=output, width=80, force_terminal=False)
+    for message in messages:
+        if message.tool_result is not None:
+            card = render_event(StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=calls.get(message.tool_result.tool_call_id),
+                tool_result=message.tool_result,
+            ))
+            console.print(card.full if isinstance(card, Fold) else card)
+    return output.getvalue()
+
+
 def test_resume_renders_removed_automation_session_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -887,7 +912,7 @@ def test_resume_renders_removed_automation_session_fixture(
 
     assert "automation" in rendered
     assert "action=list" in rendered
-    assert "No automations found." in rendered
+    assert "No automations found." in _opened_cards(resumed.loop.store)
     assert "Automation interrupted; not automatically replayed." in rendered
     assert "saved automation prompt" in rendered
     messages = branch_messages(resumed.loop.store)
@@ -1844,7 +1869,7 @@ async def test_removed_browser_tool_session_loads_renders_and_resumes(
         assert await resumed._rebuild_transcript_async()
         rendered = capsys.readouterr().out
         assert "browser" in rendered
-        assert "Example Domain" in rendered
+        assert "Example Domain" in _opened_cards(resumed.loop.store)
         assert "The page loaded." in rendered
     finally:
         await resumed.close()

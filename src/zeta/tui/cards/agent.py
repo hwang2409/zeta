@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.segment import Segment
@@ -38,11 +39,12 @@ from ...protocol.types import (
 )
 from ...tools.agent import send_to_run
 from .. import theme
+from ..hyperlinks import linked_lines
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
+from .base import strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 from .tasks_panel import format_runtime
@@ -113,11 +115,11 @@ class _BoundedTail:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         del console
-        projected: list[str] = []
+        projected: list[Text] = []
         for line in self._lines:
-            projected.extend(
-                hard_wrap_by_cells(str(line), options.max_width) if line.wrap else (str(line),)
-            )
+            value = str(line)
+            folded = hard_wrap_by_cells(value, options.max_width) if line.wrap else (value,)
+            projected.extend(linked_lines(value, folded, theme.BODY))
         omitted = (
             len(projected) - MAX_TAIL_LINES + 1
             if len(projected) > MAX_TAIL_LINES
@@ -125,11 +127,10 @@ class _BoundedTail:
         )
         if omitted:
             projected = [
-                f"… +{omitted} lines",
+                Text(f"… +{omitted} lines", style=theme.BODY, overflow="ellipsis", no_wrap=True),
                 *projected[-(MAX_TAIL_LINES - 1) :],
             ]
-        for line in projected:
-            yield Text(line, style=theme.BODY, overflow="ellipsis", no_wrap=True)
+        yield from projected
 
 
 def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
@@ -254,14 +255,14 @@ class AgentCard:
     def __init__(self, call: ToolCall) -> None:
         self.call = call
         self._supported = call.name.casefold() == "agent"
-        self._disclosure_supported = not self._supported
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = call.name.casefold() != "code"
-        self._receipt: Text | _Receipt | Panel | None = None
+        self._expanded = True
+        self._failed = False
+        self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -272,6 +273,15 @@ class AgentCard:
     @property
     def supported(self) -> bool:
         return self._supported
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def foldable(self) -> bool:
+        """A failed or canceled agent stays open: its reason is the result."""
+        return self._supported and not self._failed
 
     @property
     def active(self) -> bool:
@@ -739,6 +749,22 @@ class AgentCard:
         return self._transcript_source
 
     @property
+    def child_session_path(self) -> str:
+        return self._child_session_path
+
+    def shows_in_full(self, text: str, width: int) -> bool:
+        """Whether this card is unfolded and its tail ends with every line of
+        ``text``, none clipped in a ``width``-cell panel."""
+        lines = [f"assistant: {line}" for line in text.splitlines() if line.strip()]
+        return (
+            bool(lines)
+            and self._expanded
+            and list(self._tail[-len(lines):]) == lines
+            # border and padding take four cells; a longer tail line ends in an ellipsis
+            and all(cell_len(line) <= width - 4 for line in lines)
+        )
+
+    @property
     def final_tail_pending(self) -> bool:
         return self._final_tail_pending
 
@@ -887,22 +913,9 @@ class AgentCard:
             return None
         return self._active_render()
 
-    def finish(
-        self,
-        event: StreamEvent | None,
-        rendered: RenderableType | None = None,
-    ) -> RenderableType | None:
-        if event is None:
+    def finish(self, event: StreamEvent | None) -> RenderableType | None:
+        if event is None or not self._supported:
             return None
-        if not self._supported and not self._disclosure_supported:
-            return None
-        if not self._supported:
-            if rendered is None or not isinstance(rendered, Panel):
-                return None
-            self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
         self._finished = True
         elapsed = self._elapsed()
         result = event.tool_result
@@ -922,6 +935,9 @@ class AgentCard:
             can_refresh_final_tail = False
         else:
             can_refresh_final_tail = True
+        self._failed = result is not None and (result.is_error or result.is_canceled)
+        # A failed or canceled agent shows open and cannot fold.
+        self._expanded = self._expanded or self._failed
         self._final_tail_pending = bool(
             can_refresh_final_tail
             and self._expanded
@@ -929,6 +945,10 @@ class AgentCard:
         )
         if not self._final_tail_pending:
             self.release_transcript_source()
+        if not self._failed and isinstance(event.data.get("notification_id"), str):
+            # A finished background agent folds to one line: its completion box
+            # carries the reply. A foreground agent's card is its only answer.
+            self._expanded = False
         self._lifecycle_projection = (
             result.lifecycle_projection if result is not None else None
         ) or _read_lifecycle(path if isinstance(path, str) else "")
@@ -946,6 +966,8 @@ class AgentCard:
         if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
             header = receipt.header if isinstance(receipt, _Receipt) else receipt
             return self._expanded_panel(header, self._tail)
+        if not self._expanded and isinstance(receipt, _Receipt):
+            return receipt.header
         return receipt
 
     def _active_render(self) -> Panel | None:
@@ -973,13 +995,8 @@ class AgentCard:
         )
 
     def toggle(self) -> RenderableType | None:
-        if not self._supported and not self._disclosure_supported:
-            return None
         if not self._supported:
-            if self._receipt is None:
-                return None
-            self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            return None
         self._expanded = not self._expanded
         if self._finished:
             return self.terminal_render()

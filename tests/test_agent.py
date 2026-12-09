@@ -50,7 +50,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_for_path_command
 from zeta.accounts import AccountCredentialLockTimeoutError, AccountId
 from zeta.agent._delivery_notifications import _notification_message
@@ -192,9 +192,11 @@ def _finish_gate_hang_guard(test: Callable) -> Callable:
     @wraps(test)
     async def guarded(*args: object, **kwargs: object) -> None:
         try:
-            await asyncio.wait_for(test(*args, **kwargs), timeout=20)
+            await asyncio.wait_for(test(*args, **kwargs), timeout=hang_guard(20))
         except TimeoutError:
-            pytest.fail("finish-gate scenario did not complete within 20 seconds")
+            pytest.fail(
+                f"finish-gate scenario did not complete within {hang_guard(20):g} seconds"
+            )
 
     return guarded
 
@@ -14537,7 +14539,7 @@ async def _completion_after_publication(
     store: ConversationStore, published: asyncio.Event
 ) -> object:
     while True:
-        await asyncio.wait_for(published.wait(), timeout=10)
+        await asyncio.wait_for(published.wait(), timeout=hang_guard())
         published.clear()
         completed = [
             entry

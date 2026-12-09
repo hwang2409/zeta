@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -153,7 +154,10 @@ def runs_reply(*runs: tuple[str, str, str | None]) -> dict:
     ]}}
 
 
-GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, MAC, PY312]])
+# PR macOS is green only with its shards: a passed aggregate check alone may be a covered skip
+MAC_GREEN = [(f"pytest (macos-latest, shard {n}/2)", "completed", "success") for n in (1, 2)] + [
+    (MAC, "completed", "success")]
+GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED, PY312]], *MAC_GREEN)
 PENDING = runs_reply(*[(name, "in_progress", None) for name in REQUIRED])
 
 
@@ -575,7 +579,7 @@ def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
     gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"} if overlap else {"c.txt": "c"})
     final = gate.repo.merge_main_into(12, mac_head)
     gate.set("GET pulls/12", pr_reply(final, ("macos",)))
-    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply((MAC, "completed", "success")))
+    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply(*MAC_GREEN))
     gate.set(f"GET commits/{final}/check-runs", runs_reply(
         *[(name, "completed", "success") for name in REQUIRED], (MAC, "queued", None)
     ))
@@ -594,12 +598,12 @@ def test_skipped_and_cancelled_macos_duplicates_are_waited_past_on_the_final_hea
     gate.repo.advance_main({"a.txt": "1\n2\n3\n4\nmain\n"})
     final = gate.repo.merge_main_into(12, mac_head)
     gate.set("GET pulls/12", pr_reply(final, ("macos",)))
-    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply((MAC, "completed", "success")))
+    gate.set(f"GET commits/{mac_head}/check-runs", runs_reply(*MAC_GREEN))
     green = [(name, "completed", "success") for name in REQUIRED]
     # real shape: ci.yml's skipped job, a superseded cancelled duplicate, a newer skipped one, then the real run
     early = [*green, (MAC, "completed", "skipped"), (MAC, "completed", "cancelled"), (MAC, "completed", "skipped")]
     gate.set(f"GET commits/{final}/check-runs", runs_reply(*early), runs_reply(*early),
-             runs_reply(*early, (MAC, "queued", None)), runs_reply(*early, (MAC, "completed", "success")))
+             runs_reply(*early, (MAC, "queued", None)), runs_reply(*early, *MAC_GREEN))
     code, output = gate.run("run", "12", "--lane", "a", "--macos-head", mac_head, macos_wait_seconds=10)
     assert code == 0, output
     assert [argv[5] for argv in gate.merges()] == [final]
@@ -609,12 +613,104 @@ def test_green_macos_head_stays_green_after_a_newer_skipped_run(gate: Harness) -
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12, ("macos",)))
     gate.set(f"GET commits/{h12}/check-runs", runs_reply(
-        *[(name, "completed", "success") for name in REQUIRED],
-        (MAC, "completed", "success"), (MAC, "completed", "skipped"),
+        *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN, (MAC, "completed", "skipped"),
     ))
     code, output = gate.run("run", "12", "--lane", "a")
     assert code == 0 and f"macOS green on {h12[:12]}" in output, output
     assert [argv[5] for argv in gate.merges()] == [h12]
+
+
+COVERED_SKIP = runs_reply(("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"),
+                          (MAC, "completed", "success"))
+
+
+@pytest.mark.parametrize(("case", "covered"), [
+    ("covered", True),
+    ("covered past a covered skip", True),
+    ("main merge touches a PR file", False),
+    ("main merge touches an environment file", False),
+    ("main merge touches tests/support", False),
+    ("no green ancestor", False),
+    ("green ancestor red later", False),
+    ("api failure", False),
+    ("non-merge new commit", False),
+])
+def test_macos_cover_skips_only_a_green_head_plus_main_merges_that_touch_nothing_it_tested(
+    gate: Harness, case: str, covered: bool
+) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply((MAC, "queued", None)) if case == "no green ancestor"
+             else runs_reply(*MAC_GREEN))
+    tip = mac
+    if case in ("covered past a covered skip", "green ancestor red later"):
+        gate.repo.advance_main({"c.txt": "c"})
+        tip = gate.repo.merge_main_into(12, mac)
+        gate.set(f"GET commits/{tip}/check-runs", COVERED_SKIP if case == "covered past a covered skip"
+                 else runs_reply((MAC, "completed", "failure")))
+    if case == "non-merge new commit":
+        tip = gate.repo.pull(12, {"d.txt": "d"}, base=mac)
+        gate.set(f"GET commits/{tip}/check-runs", runs_reply((MAC, "completed", "cancelled")))
+    (gate.repo.work / "tests/support").mkdir(parents=True, exist_ok=True)
+    gate.repo.advance_main({
+        "main merge touches a PR file": {"a.txt": "1\n2\n3\n4\nmain\n"},
+        "main merge touches an environment file": {"pyproject.toml": "x"},
+        "main merge touches tests/support": {"tests/support/owned.py": "x"},
+    }.get(case, {"e.txt": "e"}))
+    final = gate.repo.merge_main_into(12, tip)
+    # the PR workflow decides while its own macOS check on final is queued
+    gate.set(f"GET commits/{final}/check-runs", {"status": 502, "body": {}} if case == "api failure"
+             else runs_reply((MAC, "queued", None)))
+    code, output = gate.run("macos-cover", "12", final)
+    if covered:
+        assert code == 0 and f"macOS covered by {mac} + main merge {final}" in output, output
+    else:
+        assert code != 0 and "macOS covered" not in output, output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_gate_settles_a_covered_skip_head_from_its_green_ancestor_and_never_from_the_skip(
+    gate: Harness, valid: bool
+) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"c.txt": "c"})
+    final = gate.repo.merge_main_into(12, mac)
+    gate.set("GET pulls/12", pr_reply(final, ("macos",)))
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN) if valid else runs_reply(*[
+        (name, "completed", "success") for name in REQUIRED]))
+    gate.set(f"GET commits/{final}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED],
+        ("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"), (MAC, "completed", "success"),
+    ))
+    code, output = gate.run("run", "12", "--lane", "a")
+    if valid:
+        assert code == 0 and f"macOS green on {mac[:12]} covers {final[:12]}" in output, output
+        assert [argv[5] for argv in gate.merges()] == [final]
+    else:
+        assert code == 3 and "macOS not green" in output, output
+        assert gate.merges() == []
+
+
+def test_covered_skip_head_behind_an_environment_change_on_main_updates_and_waits_for_real_macos(
+    gate: Harness,
+) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"c.txt": "c"})
+    skipped = gate.repo.merge_main_into(12, mac)
+    gate.repo.advance_main({"pyproject.toml": "x"})
+    new = gate.repo.merge_main_into(12, skipped)
+    gate.set("GET pulls/12", *[pr_reply(skipped, ("macos",))] * 3, pr_reply(new, ("macos",)))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN))
+    gate.set(f"GET commits/{skipped}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED],
+        ("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"), (MAC, "completed", "success"),
+    ))
+    gate.set(f"GET commits/{new}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 0, output
+    assert f"waiting for macOS on {new[:12]}" in output, output
+    assert [argv[5] for argv in gate.merges()] == [new]
 
 
 def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
@@ -1278,13 +1374,16 @@ def test_own_result_applies_its_rules_in_order(case: str, runs: list, landed_age
 
 
 def listed(workflow: str, run: int, status: str, conclusion: str | None, age: float = 0, event: str = "push",
-           created_age: float | None = None) -> dict:
-    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago)."""
+           created_age: float | None = None) -> Callable[[], dict]:
+    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago).
+
+    Lazy: parametrize builds it at collection, and a slow shard can run the test 20 min later.
+    """
     def stamp(seconds: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds))
 
-    return {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
-            "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
+    return lambda: {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
+                    "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
 
 
 STARTUP = [listed("CI", 601, "completed", "startup_failure"), listed("CI py3.12", 602, "completed", "startup_failure")]
@@ -1322,7 +1421,7 @@ def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate.set(f"GET commits/{commits[0]}/check-runs", own_checks)
     for sha, reply in zip(commits[1:], later):
         gate.set(f"GET commits/{sha}/check-runs", reply)
-    gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": own_runs}})
+    gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": [run() for run in own_runs]}})
     gate.set("GET actions/runs/601/jobs", {"body": {"total_count": 2 if code == 6 else 0}})
     gate.set("GET actions/runs/602/jobs", {"body": {"total_count": 0}})
     gate.set("GET actions/runs/603/jobs", {"body": {"total_count": 0}})

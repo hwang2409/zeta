@@ -67,7 +67,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         f"✱ thought\n{expected}"
     )
@@ -117,7 +117,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
         theme=RICH_THEME,
     )
     for unit in rendered:
-        console.print(unit)
+        console.print(unit.full)
     plain = Text.from_ansi(output.getvalue()).plain
     assert "**claude thought**" in plain
     assert "**codex thought**" not in plain
@@ -149,7 +149,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         "✱ thought\nstored thought"
     )
@@ -493,8 +493,10 @@ async def test_parallel_group_replays_in_the_order_it_rendered_live(
         await await_or_fail(replay._rebuild_transcript_async(), what="replay")
 
         def order(text: str) -> list[str]:
+            # Each finished card folds to its one line, which names its tool.
             return sorted(
-                ("alpha result", "beta result"), key=lambda result: text.index(result)
+                ("alpha result", "beta result"),
+                key=lambda result: text.index(f"⏺ {result.split()[0]}_tool"),
             )
 
         live_text = Text.from_ansi(live_output.getvalue()).plain

@@ -804,8 +804,6 @@ class AgentTranscriptControl(UIControl):
         if self.on_history_edge:
             self.on_history_edge("newer")
 
-    def toggle_latest_agent(self) -> bool:
-        return self.transcript.toggle_latest_agent()
     def create_content(self, width: int, height: int | None) -> UIContent:
         return self.transcript.create_content(width, height)
     def vertical_scroll(self, window: Window) -> int:
@@ -1470,11 +1468,6 @@ class AgentNavigation:
         else:
             self.focus_composer()
         return True
-
-    def toggle_latest_agent(self) -> bool:
-        if self.child_view_active:
-            return self.transcript_control.toggle_latest_agent()
-        return False
 
     def child_scroll(self, amount: int) -> None:
         self.transcript_control.scroll(amount)

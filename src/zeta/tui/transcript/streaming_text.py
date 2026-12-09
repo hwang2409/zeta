@@ -9,6 +9,8 @@ from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.text import Text
 
+from ..hyperlinks import linkify
+
 
 class StreamingText:
     """Append-only styled text with an incremental Rich wrapping cache."""
@@ -59,11 +61,11 @@ class StreamingText:
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        yield self._text
+        yield linkify(self._text.copy())
 
     @staticmethod
     def _wrapped(console: Console, value: str, width: int, style: str) -> list[Text]:
-        return list(Text(value, style=style).wrap(console, width))
+        return list(linkify(Text(value, style=style)).wrap(console, width))
 
     def tail_with_offset(
         self, console: Console, width: int, height: int

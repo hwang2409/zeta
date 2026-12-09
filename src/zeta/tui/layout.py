@@ -40,6 +40,7 @@ from .cards.picker_card import PickerCardControl
 from .composer import status_formatted_text, vim_state_label
 from .render import format_status
 from .todo import TODO_PAD_BOTTOM, VISIBLE_ROWS, TodoWidget
+from .hyperlinks import without_link
 from .user import USER_BAND_CLASS
 
 
@@ -233,7 +234,9 @@ class TranscriptMargins(VSplit):
         for y in range(write_position.ypos, write_position.ypos + write_position.height):
             row = screen.data_buffer[y]
             if USER_BAND_CLASS in row[left].style and USER_BAND_CLASS in row[right].style:
-                left_margin, right_margin = Char(" ", row[left].style), Char(" ", row[right].style)
+                # A margin copies the edge colour, never its link.
+                left_margin = Char(" ", without_link(row[left].style))
+                right_margin = Char(" ", without_link(row[right].style))
                 for x in range(start, left):
                     row[x] = left_margin
                 for x in range(right + 1, end):

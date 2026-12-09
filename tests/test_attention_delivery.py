@@ -30,6 +30,7 @@ from zeta.server.event_contract import tool_end
 from zeta.skills import SkillCatalog
 from zeta.tools.registry import ToolRegistry
 from zeta.tools.resolve_attention import register_fork
+from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 
@@ -40,7 +41,9 @@ def _render_receipt(call: ToolCall, result: StructuredToolResult):
         tool_result=receipt_tool_result(call.id, result),
     )
     console = Console(record=True, width=120, file=StringIO())
-    console.print(render_event(event))
+    rendered = render_event(event)
+    # The open card: a finished card folds to one line until the user opens it.
+    console.print(rendered.full if isinstance(rendered, Fold) else rendered)
     return console.export_text(), tool_end(event, fidelity=True)["tool_result"]
 
 

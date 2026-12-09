@@ -98,23 +98,121 @@ def test_time_rule_rejects_bare_latency_marker(tmp_path: Path) -> None:
     assert [finding.code for finding in _lint(tmp_path, source)] == ["TQ001"]
 
 
-@pytest.mark.parametrize(
-    ("timeout", "expected"),
-    [(1, ["TQ001"]), (3, ["TQ001"]), (9, ["TQ001"]), (10, [])],
+SHORT_HANG_GUARD = (
+    "use a generous hang guard, hang_guard(N) with N >= 10 from "
+    "tests/support/owned.py, and wait on the event; use an injected clock "
+    "for timeout behavior"
 )
-def test_time_rule_rejects_short_wait_for_hang_guards(
-    tmp_path: Path, timeout: int, expected: list[str]
+LITERAL_HANG_GUARD = (
+    "literal hang guard does not scale on slow runners: use "
+    "await_or_fail(x, what=...) or hang_guard(N) from tests/support/owned.py"
+)
+WAIT_CALLS = [
+    "await asyncio.wait_for(ready.wait(), {timeout})",
+    "await asyncio.wait_for(ready.wait(), timeout={timeout})",
+    "async with asyncio.timeout({timeout}):\n        await ready.wait()",
+    "await asyncio.wait([task], timeout={timeout})",
+    "ready.wait({timeout})",
+    "process.wait(timeout={timeout})",
+    "worker.join({timeout})",
+    "worker.join(timeout={timeout})",
+    "future.result({timeout})",
+    "future.result(timeout={timeout})",
+    "inbox.get(timeout={timeout})",
+    "inbox.get(True, {timeout})",
+    "subprocess.run(command, timeout={timeout})",
+    "subprocess.check_output(command, timeout={timeout})",
+    "process.communicate(timeout={timeout})",
+    "process.communicate(data, {timeout})",
+]
+
+
+@pytest.mark.parametrize("call", WAIT_CALLS)
+@pytest.mark.parametrize(
+    ("timeout", "message"),
+    [(2, SHORT_HANG_GUARD), (9.5, SHORT_HANG_GUARD), (10, LITERAL_HANG_GUARD), (30, LITERAL_HANG_GUARD)],
+)
+def test_time_rule_rejects_literal_hang_guards_in_wait_calls(
+    tmp_path: Path, call: str, timeout: float, message: str
 ) -> None:
-    source = f"async def test_wait():\n    await asyncio.wait_for(ready.wait(), timeout={timeout})\n"
+    source = f"async def test_wait():\n    {call.format(timeout=timeout)}\n"
 
     findings = _lint(tmp_path, source)
 
-    assert [finding.code for finding in findings] == expected
-    if findings:
-        assert findings[0].message == (
-            "use a generous hang guard (>= 10 s) and wait on the event; use an "
-            "injected clock for timeout behavior"
-        )
+    assert [(finding.code, finding.line, finding.message) for finding in findings] == [
+        ("TQ001", 2, message)
+    ]
+
+
+@pytest.mark.parametrize("call", WAIT_CALLS)
+@pytest.mark.parametrize("timeout", ["hang_guard()", "hang_guard(30)"])
+def test_time_rule_accepts_scaled_hang_guards_in_wait_calls(
+    tmp_path: Path, call: str, timeout: str
+) -> None:
+    source = f"async def test_wait():\n    {call.format(timeout=timeout)}\n"
+
+    assert _lint(tmp_path, source) == []
+
+
+@pytest.mark.parametrize("timeout", [2, 30])
+def test_time_rule_accepts_latency_marker_on_literal_wait(
+    tmp_path: Path, timeout: int
+) -> None:
+    source = f"""async def test_wait():
+    # test-contract: latency verifies the real product deadline
+    await asyncio.wait_for(ready.wait(), {timeout})
+    process.communicate(timeout={timeout})  # test-contract: latency real exit budget
+"""
+
+    assert _lint(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "await await_or_fail(task, timeout=30, what='worker')",
+        "response = client.get('/health', timeout=30)",
+        "value = settings.get('limit', 30)",
+        "store.load(timeout=30)",
+        "await agent.run(prompt, timeout=30)",
+        "condition.wait_for(ready, 30)",
+        "ready.wait(timeout=None)",
+        "sleep_budget = 30",
+    ],
+)
+def test_time_rule_ignores_timeouts_outside_wait_calls(
+    tmp_path: Path, call: str
+) -> None:
+    source = f"async def test_wait():\n    {call}\n"
+
+    assert _lint(tmp_path, source) == []
+
+
+def test_time_rule_rejects_old_communicate_form_from_accounts_status(
+    tmp_path: Path,
+) -> None:
+    before = "def test_status():\n    stdout, stderr = status_process.communicate(timeout=hang_guard())\n"
+    after = "def test_status():\n    stdout, stderr = status_process.communicate(timeout=2)\n"
+    path = "tests/test_accounts_status.py"
+
+    findings = _lint(
+        tmp_path, after, diff=_replacement_diff(path, before, after), path=path
+    )
+
+    assert [(finding.code, finding.line, finding.message) for finding in findings] == [
+        ("TQ001", 2, SHORT_HANG_GUARD)
+    ]
+
+
+def test_time_rule_ignores_literal_hang_guard_on_untouched_line(
+    tmp_path: Path,
+) -> None:
+    source = """async def test_wait():
+    await asyncio.wait_for(ready.wait(), timeout=10)
+    assert state == "new"
+"""
+
+    assert _lint(tmp_path, source, added_lines={3}) == []
 
 
 def test_time_rule_ignores_sleep_inside_child_process_script(tmp_path: Path) -> None:
@@ -144,7 +242,7 @@ def test_await_deadline_rule_rejects_unbounded_waits(
     assert [(finding.code, finding.line) for finding in findings] == [("TQ004", line)]
     assert findings[0].message == (
         "await without a deadline: use `await await_or_fail(x, what=...)` "
-        "(tests/support/owned.py), or asyncio.wait_for(x, 10)"
+        "(tests/support/owned.py), or asyncio.wait_for(x, hang_guard())"
     )
 
 
@@ -362,7 +460,7 @@ def test_polling_spin_rule_acceptance_table(
         assert finding.message == (
             "polling loop without a deadline: wrap the wait in await_or_fail "
             "(tests/support/owned.py) or give it an explicit deadline "
-            "(asyncio.timeout(N)), or wait on an event set by the producer"
+            "(asyncio.timeout(hang_guard(N))), or wait on an event set by the producer"
         )
 
 
@@ -413,7 +511,7 @@ def test_support_deadline_exemption_applies_only_to_bounded_await(
 ) -> None:
     source = """async def helper():
     await dangerous.wait()
-    await asyncio.wait_for(other.wait(), 10)
+    await asyncio.wait_for(other.wait(), hang_guard())
 """
 
     findings = _lint(tmp_path, source, path="tests/support/example.py")
@@ -425,7 +523,7 @@ def test_support_deadline_exemption_applies_only_to_bounded_await(
     ("wait_and_gather", "expected_lines"),
     [
         (
-            """done, pending = await asyncio.wait([task], timeout=10)
+            """done, pending = await asyncio.wait([task], timeout=hang_guard())
     await asyncio.gather(*done, dangerous.wait())""",
             [3],
         ),
@@ -468,12 +566,15 @@ def test_await_deadline_rule_rejects_unbounded_thread_join(
     findings = _lint(tmp_path, source)
 
     assert [(finding.code, finding.line) for finding in findings] == [("TQ004", 2)]
-    assert findings[0].message == "blocking wait without a deadline: pass timeout=10"
+    assert findings[0].message == (
+        "blocking wait without a deadline: pass timeout=hang_guard() "
+        "(tests/support/owned.py)"
+    )
 
 
 @pytest.mark.parametrize(
     "call",
-    ["worker.join(10)", "worker.join(timeout=10)", '", ".join(parts)'],
+    ["worker.join(hang_guard())", "worker.join(timeout=hang_guard())", '", ".join(parts)'],
 )
 def test_await_deadline_rule_accepts_bounded_or_string_join(
     tmp_path: Path, call: str
@@ -502,10 +603,15 @@ def test_await_deadline_rule_rejects_sync_wait_used_as_value(
     findings = _lint(tmp_path, source)
 
     assert [(finding.code, finding.line) for finding in findings] == [("TQ004", 2)]
-    assert findings[0].message == "blocking wait without a deadline: pass timeout=10"
+    assert findings[0].message == (
+        "blocking wait without a deadline: pass timeout=hang_guard() "
+        "(tests/support/owned.py)"
+    )
 
 
-@pytest.mark.parametrize("call", ["ready.wait(10)", "ready.wait(timeout=10)"])
+@pytest.mark.parametrize(
+    "call", ["ready.wait(hang_guard())", "ready.wait(timeout=hang_guard())"]
+)
 def test_await_deadline_rule_accepts_bounded_sync_event_wait(
     tmp_path: Path, call: str
 ) -> None:
@@ -572,9 +678,9 @@ def test_await_deadline_rule_rejects_wrapped_blocking_to_thread(
 @pytest.mark.parametrize(
     "statement",
     [
-        "await asyncio.wait_for(asyncio.to_thread(pipe.recv), 10)",
+        "await asyncio.wait_for(asyncio.to_thread(pipe.recv), hang_guard())",
         "await await_or_fail(asyncio.to_thread(stream.read), what='stream read')",
-        "async with asyncio.timeout(10):\n        await asyncio.to_thread(listener.accept)",
+        "async with asyncio.timeout(hang_guard()):\n        await asyncio.to_thread(listener.accept)",
     ],
 )
 def test_await_deadline_rule_accepts_bounded_blocking_to_thread(
@@ -587,8 +693,8 @@ def test_await_deadline_rule_accepts_bounded_blocking_to_thread(
 
 def test_await_deadline_rule_accepts_supported_deadlines(tmp_path: Path) -> None:
     source = """async def test_waits():
-    await asyncio.wait_for(ready.wait(), timeout=10)
-    async with asyncio.timeout(10):
+    await asyncio.wait_for(ready.wait(), timeout=hang_guard())
+    async with asyncio.timeout(hang_guard()):
         await task
     await await_or_fail(task, what="worker")
 """
@@ -1407,7 +1513,7 @@ def test_write_ratchet_command_records_each_function_once(
 def test_support_helper_can_mark_its_bounded_drain(tmp_path: Path) -> None:
     path = "tests/support/waits.py"
     source = """async def drain(task):
-    done, pending = await asyncio.wait([task], timeout=10)
+    done, pending = await asyncio.wait([task], timeout=hang_guard())
     # test-contract: seam no public task-drain seam exposes only completed tasks
     await asyncio.gather(*done)
 """
@@ -1575,8 +1681,11 @@ def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> No
 
     pr = workflows["ci-macos-label.yml"]
     assert "push" not in pr[True]
-    for job in ("macos-shards", "macos"):
+    # closing the PR cancels its running macOS run through the group and starts no job (ZETA-388)
+    assert "closed" in pr[True]["pull_request"]["types"]
+    for job in ("plan", "macos-shards", "macos"):
         assert "concurrency" not in pr["jobs"][job]
+        assert pr["jobs"][job]["if"].startswith("${{ github.event.action != 'closed' && ")
     concurrency = pr["concurrency"]
     assert "format('ci-macos-pr-{0}', github.event.pull_request.number)" in concurrency["group"]
     assert concurrency["cancel-in-progress"] is True

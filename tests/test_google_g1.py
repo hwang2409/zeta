@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from tests.support.completion import control_completion_deadline
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_google_wire import (
     _ACCESS,
     _ACCOUNT,
@@ -354,7 +354,7 @@ async def test_stream_grammar_failure_after_commit_closes_without_retry(fake, ca
     _, transport, _, _ = fake
     transport.ready()
     transport.stream(delta({"text": "partial"}) + tail)
-    async with launched(fake) as desc, connection(desc, timeout=timeout) as (reader, writer):
+    async with launched(fake) as desc, connection(desc, timeout=hang_guard(timeout)) as (reader, writer):
         writer.write(chat_wire(desc, {**_BASIC, "stream": True}))
         frames = await read_stream(reader)
     assert frames and all(isinstance(frame, dict) and frame["choices"][0]["finish_reason"] is None for frame in frames)

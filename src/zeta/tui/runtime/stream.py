@@ -197,7 +197,7 @@ class StreamEventMixin:
             if value:
                 self._presenter.finish_thinking(
                     render_thought(
-                        value, self._thinking_duration, provider=self.provider
+                        value, self._thinking_duration, provider=self.provider, key=object()
                     )
                 )
                 self._turn_had_visible_output = True
