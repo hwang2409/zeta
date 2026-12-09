@@ -1044,8 +1044,7 @@ def render_replayed_message(
             parent, _, _ = result.tool_call_id.rpartition(":code:")
             if parent in tool_calls and tool_calls[parent].name == "code":
                 event = replace(event, data=nested_call_data(result.tool_call_id, parent))
-        # Code cells need disclosure controls even in normal history replay.
-        if callable(replay) and (replay_tool_results or is_code or event.data.get("code_parent_id")):
+        if callable(replay) and replay_tool_results:
             replay(event)
         else:
             print_unit(presenter.render_event(event))

@@ -2,7 +2,6 @@
 
 from .finder_overlay import FinderControl, FinderState
 from .transcript import (
-    ANSI,
     MAX_TOOL_TAIL_CHARS,
     RICH_THEME,
     AgentCard,
@@ -32,10 +31,8 @@ from .transcript import (
     _TranscriptUnit,
     re,
     render_tool_progress,
-    split_lines,
     stream_key,
     theme,
-    to_formatted_text,
 )
 from .transcript_presenter import TranscriptPresenter
 from .transcript_search import (
@@ -47,7 +44,6 @@ from .transcript_search import (
 )
 
 __all__ = [
-    "ANSI",
     "MAX_TOOL_TAIL_CHARS",
     "RICH_THEME",
     "AgentCard",
@@ -85,8 +81,6 @@ __all__ = [
     "highlight_fragments",
     "re",
     "render_tool_progress",
-    "split_lines",
     "stream_key",
     "theme",
-    "to_formatted_text",
 ]

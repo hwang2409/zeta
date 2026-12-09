@@ -343,14 +343,14 @@ async def test_idle_parent_renders_committed_tail_after_reopening_child(
             _attach_background_card(presenter, _start_background_card(presenter, "1"), child)
             await asyncio.wait_for(drained.wait(), 10)
             assert "child transcript unavailable" in Text.from_ansi(transcript.render(100)).plain
-            assert transcript.toggle_latest_agent()
+            assert transcript.toggle_fold_in_view()
             assert "child transcript unavailable" not in Text.from_ansi(transcript.render(100)).plain
 
             drained.clear()
             _commit_child_turn(child, stream, tail)
             # The queued commit is handled while the card is still collapsed.
             await asyncio.wait_for(drained.wait(), 10)
-            assert transcript.toggle_latest_agent()
+            assert transcript.toggle_fold_in_view()
             try:
                 await asyncio.wait_for(ready.wait(), 10)
             except TimeoutError:
@@ -1280,7 +1280,7 @@ def test_virtual_card_collapse_reclamps_near_tail() -> None:
     transcript.page_up()
     transcript.create_content(80, 10)
 
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     content = transcript.create_content(80, 10)
 
     assert transcript._virtual_start == transcript._virtual_tail_start(80, 10)
