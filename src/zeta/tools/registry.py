@@ -101,6 +101,7 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+from .code import inner_text_limit
 from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
@@ -1182,6 +1183,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _host_environment: Mapping[str, str] | None = None,
         _expected_definition: ToolDefinition | None = None,
         _nested_tool_executor: NestedToolExecutor | None = None,
+        _code_frame: bool = False,
         _pending_execution_claimed: bool = False,
         _pending_execution_owner: asyncio.Task[object] | None = None,
         _span: SpanHandle | None = None,
@@ -1196,7 +1198,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         check_expected()
 
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
-            return await self._finalize_result(tool_call, result, nested=_nested_tool_executor is not None)
+            return await self._finalize_result(
+                tool_call, result, nested=_nested_tool_executor is not None, code_frame=_code_frame,
+            )
 
         if self._execution_guard is not None:
             rejection = self._execution_guard(tool_call.name)
@@ -1334,6 +1338,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
 
     async def _finalize_result(
         self, tool_call: ToolCall, result: StructuredToolResult, *, nested: bool = False,
+        code_frame: bool = False,
     ) -> StructuredToolResult:
         structured = result.get("structuredContent")
         terminal_agent = (
@@ -1347,6 +1352,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
             if terminal_agent
             else max(self.max_output_chars, 65536) if nested
+            else inner_text_limit(result["content"]) if code_frame
             else self.max_output_chars
         )
         normalized = await _normalize_result_async(

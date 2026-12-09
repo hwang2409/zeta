@@ -8,6 +8,7 @@ import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import httpx
@@ -1229,8 +1230,8 @@ async def test_nested_result_over_frame_degrades_with_spill_path(tmp_path):
                 structured: r.structuredContent});
     ''')
     assert seen["spill"] is not None, seen
-    with open(seen["spill"]) as spilled:
-        assert spilled.read().startswith("stdout:\n" + '"' * 100000)
+    spilled = await asyncio.to_thread(Path(seen["spill"]).read_text)
+    assert spilled.startswith("stdout:\n" + '"' * 100000)
     assert seen["structured"]["exit_code"] == 0
     assert "stdout" not in seen["structured"]
     assert "stdout" in seen["structured"]["omitted_keys"]
