@@ -1277,6 +1277,8 @@ def test_virtual_card_collapse_reclamps_near_tail() -> None:
     transcript.start_tool(call.id, call, render_module.render_event(start))
     transcript.finish_tool(call.id, render_module.render_event(end), end)
     transcript.create_content(80, 10)
+    assert transcript.toggle_fold_in_view(), "open the folded card at the tail"
+    transcript.create_content(80, 10)
     transcript.page_up()
     transcript.create_content(80, 10)
 
@@ -1774,9 +1776,13 @@ async def test_widget_owns_final_tail_until_source_close(
         await asyncio.wait_for(draining, 10)
         assert not transcript._final_tail_tasks
         assert len(closed) == 1
-        text = Text.from_ansi(transcript.render(100)).plain
-        assert text.count("final child answer") == (1 if outcome == "publish" else 0)
         assert transcript._revision == revision + (outcome == "publish")
+        text = Text.from_ansi(transcript.render(100)).plain
+        assert "final child answer" not in text
+        if outcome == "publish":
+            # A finished successful agent folds; its published tail shows once opened.
+            assert transcript.toggle_all_folds()
+            assert Text.from_ansi(transcript.render(100)).plain.count("final child answer") == 1
         assert [context["exception"] for context in errors] == (
             [close_error] if outcome == "close-error" else []
         )
@@ -1801,6 +1807,8 @@ async def test_agent_completion_before_first_refresh_publishes_final_tail(
 ) -> None:
     transcript = _finish_agent_with_final_tail(tmp_path)
     await asyncio.wait_for(transcript.drain_final_tails(), 10)
+    assert "final child answer" not in Text.from_ansi(transcript.render(100)).plain
+    assert transcript.toggle_all_folds(), "a finished agent opens to its final tail"
     assert "final child answer" in Text.from_ansi(transcript.render(100)).plain
     assert "child transcript unavailable" not in Text.from_ansi(
         transcript.render(100)
