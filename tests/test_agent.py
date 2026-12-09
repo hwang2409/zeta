@@ -6071,6 +6071,7 @@ async def test_background_child_end_moves_unwatched_grandchild_marker_to_root(
     finally:
         backend.release_child.set()
         await await_or_fail(loop.close(), what="agent loop close")
+        store.close()
 
 
 @pytest.mark.asyncio
