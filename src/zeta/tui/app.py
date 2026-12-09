@@ -292,7 +292,6 @@ class TUIApp(
         self._last_passthrough: str = ""
         self._input_loop_active = False
         self._active_turn_submission_id: int | None = None
-        self._resuming_tool = False
         self._session = session
         session_dir = self.loop.store.session_dir
         self._history_source = RootTUIHistorySource(

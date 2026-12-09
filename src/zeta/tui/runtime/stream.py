@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 class StreamEventMixin:
     """Render model, tool, and background stream events."""
 
+    def _turn_loop_state(self) -> str:
+        # A resumed tool or a background approval can end while no root turn runs.
+        task = self._active_task
+        return "streaming" if task is not None and not task.done() else "idle"
+
     def _handle_tool_event(self, event: StreamEvent) -> bool:
         self._refresh_decisions_for_event(event)
         if event.type is StreamEventType.TOOL_APPROVAL_START:
@@ -48,7 +53,7 @@ class StreamEventMixin:
                 self._print_system(
                     f"approval for {event.tool_call.id} closed: its turn ended before an answer"
                 )
-            self._loop_state = "streaming"
+            self._loop_state = self._turn_loop_state()
             self._repaint_accounts_picker()
             self._present_pending_approvals()
             return False
@@ -77,11 +82,7 @@ class StreamEventMixin:
             return False
 
         aborted = self._abort_requested or self._loop_state == "interrupted"
-        self._loop_state = (
-            "interrupted"
-            if aborted
-            else ("idle" if self._resuming_tool else "streaming")
-        )
+        self._loop_state = "interrupted" if aborted else self._turn_loop_state()
         presentation = self._presenter.handle_tool_event(
             event,
             aborted=aborted,

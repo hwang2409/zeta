@@ -217,6 +217,7 @@ from zeta.tui.render import (
     EventRow,
     _render_tool_output,
     _scan_tool_output,
+    display_state,
     event_row,
     format_status,
     format_thought,
@@ -6315,6 +6316,41 @@ def test_background_start_event_reaches_presenter_with_depth(tmp_path: Path) -> 
     )
 
     assert "depth 2" in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_approval_and_resumed_tool_end_leave_an_idle_root_idle(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("child-approval", "bash", {"command": "ls"})
+    resumed = ToolCall("resumed", "bash", {"command": "ls"})
+    with ConversationStore(tmp_path) as store:
+        app = _test_tui_app(store, StringIO())
+        async with owned_app(app):
+            for event_type in (
+                StreamEventType.TOOL_APPROVAL_START,
+                StreamEventType.TOOL_APPROVAL_END,
+            ):
+                app._handle_background_event(
+                    StreamEvent(
+                        event_type,
+                        tool_call=call,
+                        data={"child_instance_id": "root:1"},
+                    )
+                )
+            assert display_state(app._loop_state) == "idle", "child approval end left the root streaming"
+
+            app._handle_tool_event(
+                StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=resumed)
+            )
+            app._handle_tool_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_END,
+                    tool_call=resumed,
+                    tool_result=ToolResult(resumed.id, "ok"),
+                )
+            )
+            assert display_state(app._loop_state) == "idle", "resumed tool end left the root streaming"
 
 
 def test_child_message_delivered_background_event_renders_parent_receipt(

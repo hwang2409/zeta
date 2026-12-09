@@ -11,6 +11,7 @@ import asyncio
 
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.context_parts.code_audit import nested_call_data
+from ..tui.cards.agent_message import short_agent_handle
 from ..tui.render import approval_row_text, system_row
 from .messages import _ApprovalAction, _ApprovalLifecycle, _DurableToolDone
 from .model import SubmissionState, _Entry
@@ -118,7 +119,7 @@ class ApprovalPipelineMixin:
         row = approval_row_text(decision, request.tool_call.name)
         # The stored row names only the tool; the child or target is display-only.
         if request.child_instance_id is not None:
-            row += f" · {self._host._agent_label(request.child_instance_id)}"
+            row += f" · {self._child_row_label(request, request.child_instance_id)}"
         elif request.label:
             row += f" · {request.label}"
         if stored:
@@ -130,6 +131,21 @@ class ApprovalPipelineMixin:
         self._host._present_pending_approvals()
         self._host._invalidate_prompt()
         self._ack_action(message)
+
+    def _child_row_label(self, request: ApprovalRequest, child_instance_id: str) -> str:
+        """Name the child as the agent list does, unless the request label says more.
+
+        A child request label is "<description>: <tool>"; the row names the tool
+        already. An external operation's label carries its title instead, and a
+        child the root store does not know resolves only to "child :N".
+        """
+        agent = self._host._agent_label(child_instance_id)
+        detail = request.label
+        if not detail:
+            return agent
+        detail = detail.removesuffix(f": {request.tool_call.name}")
+        handle = short_agent_handle(child_instance_id)
+        return agent if agent == f"{detail} {handle}" else f"{detail} {handle}"
 
     def _find_request(self, requested_key: str | None) -> ApprovalRequest | None:
         requests = self.pending_approvals
