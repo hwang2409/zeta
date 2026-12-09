@@ -38,11 +38,12 @@ from ...protocol.types import (
 )
 from ...tools.agent import send_to_run
 from .. import theme
+from ..hyperlinks import linked_lines
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
+from .base import strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 from .tasks_panel import format_runtime
@@ -113,11 +114,11 @@ class _BoundedTail:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         del console
-        projected: list[str] = []
+        projected: list[Text] = []
         for line in self._lines:
-            projected.extend(
-                hard_wrap_by_cells(str(line), options.max_width) if line.wrap else (str(line),)
-            )
+            value = str(line)
+            folded = hard_wrap_by_cells(value, options.max_width) if line.wrap else (value,)
+            projected.extend(linked_lines(value, folded, theme.BODY))
         omitted = (
             len(projected) - MAX_TAIL_LINES + 1
             if len(projected) > MAX_TAIL_LINES
@@ -125,11 +126,10 @@ class _BoundedTail:
         )
         if omitted:
             projected = [
-                f"… +{omitted} lines",
+                Text(f"… +{omitted} lines", style=theme.BODY, overflow="ellipsis", no_wrap=True),
                 *projected[-(MAX_TAIL_LINES - 1) :],
             ]
-        for line in projected:
-            yield Text(line, style=theme.BODY, overflow="ellipsis", no_wrap=True)
+        yield from projected
 
 
 def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
@@ -254,14 +254,13 @@ class AgentCard:
     def __init__(self, call: ToolCall) -> None:
         self.call = call
         self._supported = call.name.casefold() == "agent"
-        self._disclosure_supported = not self._supported
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = call.name.casefold() != "code"
-        self._receipt: Text | _Receipt | Panel | None = None
+        self._expanded = True
+        self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -272,6 +271,10 @@ class AgentCard:
     @property
     def supported(self) -> bool:
         return self._supported
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
 
     @property
     def active(self) -> bool:
@@ -887,22 +890,9 @@ class AgentCard:
             return None
         return self._active_render()
 
-    def finish(
-        self,
-        event: StreamEvent | None,
-        rendered: RenderableType | None = None,
-    ) -> RenderableType | None:
-        if event is None:
+    def finish(self, event: StreamEvent | None) -> RenderableType | None:
+        if event is None or not self._supported:
             return None
-        if not self._supported and not self._disclosure_supported:
-            return None
-        if not self._supported:
-            if rendered is None or not isinstance(rendered, Panel):
-                return None
-            self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
         self._finished = True
         elapsed = self._elapsed()
         result = event.tool_result
@@ -973,13 +963,8 @@ class AgentCard:
         )
 
     def toggle(self) -> RenderableType | None:
-        if not self._supported and not self._disclosure_supported:
-            return None
         if not self._supported:
-            if self._receipt is None:
-                return None
-            self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            return None
         self._expanded = not self._expanded
         if self._finished:
             return self.terminal_render()
