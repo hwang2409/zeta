@@ -87,6 +87,7 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY
+from .hyperlinks import linkify
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -407,9 +408,8 @@ def render_thought(
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    trace = Text(trace_value, style=theme.THOUGHT)
-    rendered = Text.assemble(format_thought(duration), "\n", trace)
-    return rendered
+    trace = linkify(Text(trace_value, style=theme.THOUGHT))
+    return Text.assemble(format_thought(duration), "\n", trace)
 
 
 def render_thought_live(value: str, *, provider: str | None = None) -> Text:
@@ -420,7 +420,7 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    return Text(trace_value, style=theme.THOUGHT)
+    return linkify(Text(trace_value, style=theme.THOUGHT))
 
 
 def _incomplete_control_start(value: str) -> int | None:
@@ -649,6 +649,14 @@ def project_agent_notification(
     identity_index: AgentIdentityIndex | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
+    projected = _project_notification(event, identity_index)
+    return linkify(projected) if isinstance(projected, Text) else projected
+
+
+def _project_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None,
+) -> RenderableType | NotificationDisposition | None:
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
@@ -750,9 +758,11 @@ def approval_row_text(decision: str, tool_name: str) -> str | None:
 
 
 def system_row(output: str) -> Text:
-    return Text(
-        f"system · {output}",
-        style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+    return linkify(
+        Text(
+            f"system · {output}",
+            style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+        )
     )
 
 

@@ -70,6 +70,7 @@ from .composer import (
     build_key_bindings,
 )
 from .fork_session import ForkRuntimeMixin
+from .hyperlinks import link_wrapped
 from .layout import (
     CONTENT_MARGIN,
     content_width,
@@ -109,21 +110,20 @@ from .user import displayed_user_text
 
 
 def _wrap_status_line(line: str, width: int) -> list[overlay.FragmentLine]:
+    body = overlay.value("")[0]
     if cell_len(line) <= width:
-        return [[overlay.value(line)]]
+        return link_wrapped(line, [line], body)
     label, separator, value = line.partition(": ")
     prefix = f"{label}{separator}" if separator else line[: -len(line.lstrip())]
     if cell_len(prefix) >= width:
-        return [[overlay.value(text)] for text in wrap_by_cells(line, width)]
-    wrapped = wrap_by_cells(
-        value if separator else line.lstrip(), width - cell_len(prefix)
+        return link_wrapped(line, wrap_by_cells(line, width), body)
+    source = value if separator else line.lstrip()
+    wrapped = link_wrapped(
+        source, wrap_by_cells(source, width - cell_len(prefix)), body
     )
     return [
-        [
-            overlay.value(prefix if index == 0 else " " * len(prefix)),
-            overlay.value(text),
-        ]
-        for index, text in enumerate(wrapped)
+        [overlay.value(prefix if index == 0 else " " * len(prefix)), *fragments]
+        for index, fragments in enumerate(wrapped)
     ]
 
 

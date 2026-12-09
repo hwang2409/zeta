@@ -32,6 +32,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
+from . import hyperlinks
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
 
@@ -264,6 +265,7 @@ class FullScreenPromptSession(PromptSession[str]):
             application.renderer.full_screen,
             application.erase_when_done,
         ) = True, True, False
+        hyperlinks.install(application.output, application.layout.container)
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )

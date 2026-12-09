@@ -18,6 +18,7 @@ from prompt_toolkit.utils import get_cwidth
 from ...attention_decisions import DecisionItem
 from ...attention_records import Broken
 from .. import overlay, theme
+from ..hyperlinks import link_wrapped
 from ..overlay_text_field import OverlayTextField
 from .shared import wrap_by_cells
 
@@ -49,25 +50,30 @@ def _truncate_text(text: str, width: int) -> str:
 
 
 def _labelled_text(label: str, text: str, width: int, style: str) -> list[FragmentLine]:
-    lines = wrap_by_cells(text, width - len(label) - 2)
+    lines = link_wrapped(
+        text, wrap_by_cells(text, width - len(label) - 2), overlay.value("")[0]
+    )
     return [
-        [overlay.value(f"{label}: ", style), overlay.value(line)]
+        [overlay.value(f"{label}: ", style), *line]
         if index == 0
-        else [overlay.value(" " * (len(label) + 2)), overlay.value(line)]
+        else [overlay.value(" " * (len(label) + 2)), *line]
         for index, line in enumerate(lines)
     ]
 
 
 def _option_lines(index: int, text: str, width: int) -> list[FragmentLine]:
     prefix = f"{index}. "
+    lines = link_wrapped(
+        text, wrap_by_cells(text, width - len(prefix)), overlay.value("")[0]
+    )
     return [
         [
             overlay.value(
                 prefix if line_index == 0 else " " * len(prefix), theme.ACCENT
             ),
-            overlay.value(line),
+            *line,
         ]
-        for line_index, line in enumerate(wrap_by_cells(text, width - len(prefix)))
+        for line_index, line in enumerate(lines)
     ]
 
 
