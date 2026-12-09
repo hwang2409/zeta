@@ -868,7 +868,7 @@ class AgentNavigation:
         self._last_refresh_at = float("-inf")
         self._refresh_handle: asyncio.TimerHandle | None = None
         self._invalidate: Callable[[], None] | None = None
-        self._root_active: Callable[[], bool] | None = None
+        self._root_state: Callable[[], str] | None = None
         self._unregister_child_runs: Callable[[], None] | None = None
         self._navigation_generation: int | None = None
         self._navigation_snapshot: _NavigationSnapshot | None = None
@@ -971,13 +971,13 @@ class AgentNavigation:
         layout: Any,
         composer_buffer: Any,
         invalidate: Callable[[], None] | None = None,
-        root_active: Callable[[], bool] | None = None,
+        root_state: Callable[[], str] | None = None,
     ) -> None:
         self._layout = layout
         self._composer_buffer = composer_buffer
         self.transcript_control._composer_buffer = composer_buffer
         self._invalidate = invalidate
-        self._root_active = root_active
+        self._root_state = root_state
         self._start_child_run_refresh()
         if self.child_view_active and self._external_view_container is None:
             # A rebuilt layout resumes the child view with the focus an entry gives it.
@@ -990,7 +990,7 @@ class AgentNavigation:
             self._refresh_handle = None
         self._stop_child_run_refresh()
         self._invalidate = None
-        self._root_active = None
+        self._root_state = None
         self._layout = None
         self._composer_buffer = None
         self.transcript_control._composer_buffer = None
@@ -1027,10 +1027,10 @@ class AgentNavigation:
             self._invalidate()
 
     def entry_state(self, entry: AgentEntry) -> str:
-        """The root's state comes from its live turn; a child's from its lifecycle."""
+        """The root's state is the word its status bar shows; a child's is its lifecycle."""
 
-        if entry.path == self.root_path and self._root_active is not None:
-            return "running" if self._root_active() else "idle"
+        if entry.path == self.root_path and self._root_state is not None:
+            return self._root_state()
         return entry.state
 
     def bind_transcript_layout(self, layout: Any, main_transcript: Any) -> None:

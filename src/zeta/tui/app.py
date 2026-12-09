@@ -292,7 +292,6 @@ class TUIApp(
         self._last_passthrough: str = ""
         self._input_loop_active = False
         self._active_turn_submission_id: int | None = None
-        self._resuming_tool = False
         self._session = session
         session_dir = self.loop.store.session_dir
         self._history_source = RootTUIHistorySource(
@@ -1382,6 +1381,10 @@ class TUIApp(
             self._presenter.print_unit(renderable, blank_before=True)
         else:
             self._presenter.print_unit(renderable)
+
+    def _agent_label(self, handle: str) -> str:
+        return self._presenter.agent_label(handle)
+
     def open_project_instructions_editor(self, path: Path) -> str | Awaitable[str]:
         if not self._full_screen_active(): return f"project instructions: {path}"
         command = shlex.join(project_instructions_editor_command(path))

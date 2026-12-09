@@ -60,6 +60,10 @@ class UsageState:
     error: str | None = None
     last_attempt_at: datetime | None = None
 
+    @property
+    def auth_failed(self) -> bool:
+        return self.error == _AUTH_ERROR
+
     def known_exhausted(self, now: datetime | None = None) -> bool:
         return self.exhausted_until(now) is not None
 

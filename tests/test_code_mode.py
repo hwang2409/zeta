@@ -397,7 +397,7 @@ async def test_dependent_approvals(tmp_path, delegated):
                 continue
             message = Message.from_dict(entry.data["message"])
             render_replayed_message(message, presenter=replay, print_unit=console.print,
-                                    tool_calls=tools, replay_tool_results=True)
+                                    tool_calls=tools, replay_tool_results=True, entry_id=None)
         replay_text = console.file.getvalue()
         assert '2 calls' in replay_text and 'const first' not in replay_text, replay_text
         assert 'pointer' in live_text and 'pointer' in replay_text
@@ -590,7 +590,8 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
         messages = []
         host = SimpleNamespace(loop=loop, _approval_policy=policy, _print_system=messages.append,
                                _print_unit=lambda row: messages.append(row.plain),
-                               _present_pending_approvals=lambda: None, _invalidate_prompt=lambda: None)
+                               _present_pending_approvals=lambda: None, _invalidate_prompt=lambda: None,
+                               _agent_label=lambda handle: f"child {handle}")
         pipeline = SubmissionPipeline(host)
         registry = loop.tool_registry
 
@@ -988,7 +989,7 @@ const selected = await tools.read({path: 'selected'});'''
             entry = store.entry(ref)
             if entry.type == 'message':
                 render_replayed_message(Message.from_dict(entry.data['message']), presenter=replay,
-                                        print_unit=replay.print_unit, tool_calls=tool_calls)
+                                        print_unit=replay.print_unit, tool_calls=tool_calls, entry_id=None)
         def render():
             return re.sub(r'\x1b\[[0-9;]*m', '', widget.render(100))
 

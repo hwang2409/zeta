@@ -349,7 +349,7 @@ def test_headless_waits_for_cross_model_agent(
         ),
     ])
 
-    def resolve_child_backend(_loop, model):
+    def resolve_child_backend(_loop, model, *, pinned_context=None):
         assert model == child_backend.model
         return child_backend, None
 

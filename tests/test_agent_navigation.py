@@ -1883,6 +1883,7 @@ def test_child_replay_sanitizes_markdown_and_thought_controls() -> None:
         print_unit=presenter.print_unit,
         tool_calls={},
         include_thoughts=True,
+        entry_id="a1",
     )
     rendered = transcript.render(80)
 
@@ -2009,12 +2010,14 @@ def test_replay_defaults_keep_main_transcript_presentation() -> None:
         presenter=object(),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
     render_replayed_message(
         result,
         presenter=SimpleNamespace(render_event=render_event),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
 
     plain = "\n".join(getattr(unit, "plain", "") for unit in units)
