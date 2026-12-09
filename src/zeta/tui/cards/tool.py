@@ -400,6 +400,21 @@ def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
     return rendered
 
 
+def short_diff(lines: list[str]) -> list[str]:
+    """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted."""
+
+    leading = 0
+    while leading < len(lines) and lines[leading].startswith(("--- ", "+++ ")):
+        leading += 1
+    shown = 0
+    for end in range(leading, len(lines)):
+        if not lines[end].startswith("@@"):
+            shown += 1
+            if shown == SHORT_DIFF_LINES:
+                return lines[: end + 1]
+    return lines
+
+
 @register_tool_card("write", "edit")
 def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -420,11 +435,12 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (" · diff", theme.DIM),
     )
     card = tool_panel(call, render_diff(lines, note, omitted), header=header)
-    hidden = len(lines) + omitted - SHORT_DIFF_LINES
+    preview = short_diff(lines)
+    hidden = len(lines) + omitted - len(preview)
     if hidden <= 0:
         return card
     # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
-    short = render_diff(lines[:SHORT_DIFF_LINES], "")
+    short = render_diff(preview, "")
     short.append(f"\n… +{hidden} lines", style=theme.AFFORDANCE)
     if note:
         short.append(f"\n{note}", style=theme.DIM)

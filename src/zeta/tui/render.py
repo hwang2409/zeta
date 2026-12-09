@@ -18,13 +18,9 @@ from rich.text import Text
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
-    RedactedThinkingContent,
     StreamEvent,
     StreamEventType,
-    TextContent,
-    ThinkingContent,
     ToolCall,
-    ToolUseContent,
 )
 from . import theme
 from .cards.agent import AgentCard
@@ -492,18 +488,6 @@ def render_thought_live_delta(
     return render_thought_live(stable, provider=provider), pending
 
 
-def _duration(data: dict[str, Any]) -> float | None:
-    for key in ("duration", "elapsed_seconds", "thinking_duration"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value)
-    for key in ("duration_ms", "elapsed_ms", "thinking_duration_ms"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value) / 1000
-    return None
-
-
 def _compact_notification_text(value: str, limit: int) -> str:
     """Return one bounded, terminal-safe notification fragment."""
 
@@ -945,15 +929,6 @@ def render_event(
         StreamEventType.COMPACTION_END,
     }:
         return None
-    if event.type is StreamEventType.MESSAGE_UPDATE:
-        if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data), key=object())
-        if isinstance(event.content, RedactedThinkingContent):
-            return _redacted_thought(_duration(event.data))
-        if isinstance(event.content, ToolUseContent):
-            return None
-        if isinstance(event.content, TextContent) or event.delta is not None:
-            return None
     return None
 
 

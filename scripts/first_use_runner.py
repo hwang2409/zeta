@@ -1549,8 +1549,7 @@ _AGY_PRESET = "agy-first-use"
 _AGY_STEP = "turn 1: thinking"
 # A vendor operation replaces the thinking step, the same shape as a native tool step.
 _AGY_TOOL_STEP = "turn 1: tool: external_operation "
-_AGY_CANCELED = "background child canceled"  # the parent's receipt reason, shown on the TUI card
-_AGY_CANCEL_RESULT = "background child canceled"  # the receipt reason a canceled serve row carries in final_result
+_AGY_CANCELED = "background child canceled"  # the receipt reason: shown on the TUI card and in a canceled serve row's final_result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1606,7 +1605,7 @@ def _agy_result(value: object, child: _AgyChild, terminal: Terminal) -> bool:
         flag = "true" if terminal is Terminal.CANCELED else "false"
         if (error, canceled) != ("error=false", f"canceled={flag}"):
             return False
-    return child.config.accept_result(value) if terminal is Terminal.COMPLETED else value == _AGY_CANCEL_RESULT
+    return child.config.accept_result(value) if terminal is Terminal.COMPLETED else value == _AGY_CANCELED
 
 
 def _require_agy_row(obs: Observation, run_id: str, state: str, child: _AgyChild, *,
