@@ -2975,7 +2975,7 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             await driver.send("prompt zz-table" + ENTER)
             if isinstance(backend, _PartialThenRetryBackend):
                 # The reset attempt's partial is gone from the screen; the retry waits.
-                await await_or_fail(backend.waiting.wait(), what="the retry wait")
+                await driver.until(backend.waiting.is_set, what="the retry wait")
             else:
                 await driver.until(lambda: answer in driver.screen(), what="the printed answer")
             await driver.until(write.entered.is_set, what="the answer write held")

@@ -14,14 +14,25 @@ from ..protocol.types import Message, MessageRole
 IMAGE_TOKEN_ESTIMATE = 1024
 _JSON_STRING_CHUNK = 65_536
 _TOKEN_YIELD_INTERVAL = 8
+_PAUSE_WORK_CAP = 0.001
 _token_count_state = threading.local()
 
 
 def cooperative_pause() -> None:
-    """Yield the GIL only while work runs in cooperative mode."""
+    """Yield the GIL only while work runs in cooperative mode.
 
-    if getattr(_token_count_state, "cooperative", False):
-        time.sleep(0.0001)
+    After a pause that cost X, skip pauses until min(X, 1 ms) of work has run,
+    so slow sleeps (loaded macOS CI) cannot take more than about half the time.
+    """
+
+    if not getattr(_token_count_state, "cooperative", False):
+        return
+    start = time.perf_counter()
+    if start < _token_count_state.pause_due:
+        return
+    time.sleep(0.0001)
+    end = time.perf_counter()
+    _token_count_state.pause_due = end + min(end - start, _PAUSE_WORK_CAP)
 
 
 def cooperative_call(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -29,6 +40,7 @@ def cooperative_call(function: Callable[..., Any], /, *args: Any, **kwargs: Any)
 
     previous = getattr(_token_count_state, "cooperative", False)
     _token_count_state.cooperative = True
+    _token_count_state.pause_due = 0.0
     try:
         return function(*args, **kwargs)
     finally:
