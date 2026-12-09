@@ -60,7 +60,7 @@ from pathlib import Path
 
 # The generic core (receipts, flock, create, remove) is zeta's own worktree module, loaded by path
 # so this script runs without the zeta install.
-_CORE = Path(__file__).resolve().parents[1] / "src" / "zeta" / "worktrees.py"
+_CORE = Path(__file__).resolve().parents[1] / "src" / "zeta" / "worktrees" / "__init__.py"
 _spec = importlib.util.spec_from_file_location("zeta_worktrees_core", _CORE)
 assert _spec is not None and _spec.loader is not None
 core = importlib.util.module_from_spec(_spec)

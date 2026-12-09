@@ -19,7 +19,6 @@ from ...accounts.status import (
     account_status_text,
     project_account_status,
 )
-from ...agent.child_worktree import read_record as read_worktree_record
 from ...agent.explicit_finish import (
     format_idle_resource_usage,
     idle_resource_usage,
@@ -75,6 +74,7 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...skills.agent_catalog import AgentCatalog
+from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
     register_send,

@@ -14,7 +14,7 @@ import zeta.runtime.loop as agent_loop_module
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
-from zeta.agent import child_worktree
+from zeta.worktrees import child as child_worktree
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -86,7 +86,7 @@ CASES = {
 @pytest.mark.parametrize("case", CASES)
 def test_release_removes_only_worktrees_with_nothing_to_lose(repo: Path, case: str) -> None:
     change, expected = CASES[case]
-    record = child_worktree.create(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
     path = Path(record["path"])
     change(repo, path)
 
@@ -99,7 +99,7 @@ def test_release_removes_only_worktrees_with_nothing_to_lose(repo: Path, case: s
 
 
 def test_release_keeps_a_worktree_of_another_owner_or_in_use(repo: Path) -> None:
-    record = child_worktree.create(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
 
     state, _ = child_worktree.release(record, "parent:2", ())
     assert state == "kept: owned by 'parent:1', not 'parent:2'"

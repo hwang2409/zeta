@@ -7,7 +7,7 @@ every safety check passes and never forces. The branch always stays. A per-name
 flock makes a concurrent create or remove of the same name fail at once.
 
 Standard library only: `scripts/worktree.py` loads this file by path, so it runs
-without the zeta install.
+without the zeta install. `child` holds the agent tool's side (create for a child, release at its end).
 """
 
 from __future__ import annotations

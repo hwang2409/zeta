@@ -27,6 +27,7 @@ from ..protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from ..worktrees.child import release_finished_worktree
 from . import conversation_channel
 from .background_owner import BackgroundAgentOwner
 from .child_run_owner import ChildRunTransitionOwner
@@ -452,7 +453,6 @@ async def finish_background_child(
     run_owner: ChildRunTransitionOwner,
     child_loop: Any | None = None,
     finish_gate_state: FinishGateState | None = None,
-    release_worktree: Callable[[], Awaitable[str | None]] | None = None,
 ) -> None:
     """Persist a background child result and publish its terminal card event."""
     status = "completed"
@@ -551,9 +551,9 @@ async def finish_background_child(
             else None
         )
         # The child's tools are closed; an unproven external tree may still write in its worktree.
-        worktree_line = None
-        if release_worktree is not None and not cleanup_unproven:
-            worktree_line = await release_worktree()
+        worktree_line = None if cleanup_unproven else await release_finished_worktree(
+            background_owner, child_store, child_instance_id,
+        )
         if worktree_line is not None:
             if explicit_finish_report is not None:
                 explicit_finish_report = {

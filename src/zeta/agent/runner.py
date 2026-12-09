@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
@@ -57,12 +56,11 @@ from ..providers.rate_limit_hold import (
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
 from ..tools import ToolRegistry, ToolStreamPublisher
-from ..tools._shared.cwd_state import require_bash_cwd
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
-from ..worktrees import Refused
+from ..worktrees import child as child_worktree
 from . import budget
 from . import child_context as _child_context
 from .background_lifecycle import (
@@ -82,8 +80,6 @@ from .child_context import (
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
-from .child_worktree import SetupWorktree, release_finished_worktree
-from .child_worktree import parse_request as parse_worktree_request
 from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
@@ -637,6 +633,7 @@ async def spawn_child(
     return result
 
 
+@child_worktree.owns_child_directory
 async def _run_child(
     loop: AgentLoop,
     tool_call: ToolCall | None,
@@ -646,28 +643,7 @@ async def _run_child(
     validate_result: Callable[[object, str], ToolResult],
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
-) -> dict[str, object] | str:
-    # A worktree created for a child that never got installed (refused, failed, or canceled setup) is removed.
-    setup_worktree = SetupWorktree()
-    try:
-        return await _start_child(
-            loop, tool_call, arguments, abort_signal, publisher, validate_result,
-            error_message, execution_context, setup_worktree,
-        )
-    finally:
-        await setup_worktree.discard()
-
-
-async def _start_child(
-    loop: AgentLoop,
-    tool_call: ToolCall | None,
-    arguments: dict[str, Any],
-    abort_signal: ToolAbortSignal,
-    publisher: ToolStreamPublisher | None,
-    validate_result: Callable[[object, str], ToolResult],
-    error_message: Callable[[BaseException], str],
-    execution_context: ToolExecutionContext | None,
-    setup_worktree: SetupWorktree,
+    *, directory: child_worktree.ChildDirectory,
 ) -> dict[str, object] | str:
     external = tool_call is None
     if tool_call is None:
@@ -711,42 +687,8 @@ async def _start_child(
         return failure(
             "agent error: max_turns must be a positive integer",
         )
-    raw_cwd = arguments.get("cwd")
-    worktree_request = None
-    if (raw_worktree := arguments.get("worktree")) is not None:
-        if raw_cwd is not None:
-            return failure("agent error: pass cwd or worktree, not both")
-        if loop.plan_mode:
-            return failure("agent error: worktree is unavailable in plan mode; it creates a git worktree")
-        worktree_request = parse_worktree_request(raw_worktree)
-        if isinstance(worktree_request, str):
-            return failure(f"agent error: {worktree_request}")
-    if raw_cwd is None and worktree_request is None and preset.requires_cwd:
-        return failure(
-            f"agent error: preset {preset.name!r} requires cwd; pass the intended worktree path",
-            public_detail=True,
-        )
-    child_cwd = str(loop.store.cwd)
-    cwd_override: str | None = None
-    if raw_cwd is not None:
-        if type(raw_cwd) is not str or not raw_cwd.strip():
-            return failure("agent error: cwd must be a nonempty string")
-
-        def resolve_cwd() -> str:
-            if external and not Path(raw_cwd).is_absolute():
-                raise ValueError("cwd must be absolute")
-            candidate = Path(raw_cwd).expanduser()
-            if not candidate.is_absolute():
-                candidate = require_bash_cwd(loop.tool_registry.bash_cwd) / candidate
-            resolved = Path(os.path.abspath(candidate))
-            if not resolved.is_dir():
-                raise ValueError(f"cwd is not an existing directory: {resolved}")
-            return str(resolved)
-
-        try:
-            child_cwd = cwd_override = await asyncio.to_thread(resolve_cwd)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return failure(f"agent error: {exc}")
+    if (refusal := await directory.prepare(arguments, loop, preset, external=external)) is not None:
+        return failure(refusal[0], public_detail=refusal[1])
     # The long kinds default to background -- a run on someone else's model, or
     # one sized for a big task. Waiting on either blocks the orchestrator for
     # the whole thing. An explicit background argument still wins.
@@ -821,16 +763,9 @@ async def _start_child(
     child_number = await loop.store._commit_storage_command(_AllocateAgentIndexCommand())
     parent_identity = loop.agent_instance_id or loop.store.session_id
     child_instance_id = f"{parent_identity}:{child_number}"
-    worktree_record = None
-    if worktree_request is not None:
-        bash_cwd = loop.tool_registry.bash_cwd
-        try:
-            worktree_record = await setup_worktree.create(
-                worktree_request, lambda: require_bash_cwd(bash_cwd), child_instance_id,
-            )
-        except (Refused, OSError, ValueError) as exc:
-            return failure(f"agent error: worktree: {exc}")
-        child_cwd = cwd_override = worktree_record["path"]
+    if (worktree_error := await directory.create(loop.tool_registry, child_instance_id)) is not None:
+        return failure(f"agent error: worktree: {worktree_error}")
+    child_cwd = directory.cwd_override or str(loop.store.cwd)
     agents_root = loop.store.session_dir / "agents"
     opened: list[ConversationStore] = []
 
@@ -881,7 +816,7 @@ async def _start_child(
             child_cwd=child_cwd,
             model=effective_model,
             provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
-            worktree=worktree_record,
+            worktree=directory.record,
         )()
 
     async def release_setup_store() -> None:
@@ -957,6 +892,7 @@ async def _start_child(
         await release_setup_store()
         raise
     run_owner = registration.result()
+    directory.keep_if_suspended(run_owner)
     child_policy: ChildApprovalPolicy | None = None
     try:
         if setup_interrupted or run_owner.quiescing:
@@ -1018,7 +954,7 @@ async def _start_child(
             child_depth=child_depth,
             preset=preset,
             model=effective_model,
-            cwd_override=cwd_override,
+            cwd_override=directory.cwd_override,
             follow_up_loop=follow_up_loop,
             description=description,
             child_account_context=child_account_pins,
@@ -1031,8 +967,6 @@ async def _start_child(
         child_loop.agent_background = background
     except asyncio.CancelledError:
         await _complete_despite_cancellation(asyncio.create_task(end_setup()))
-        if run_owner.suspending:
-            setup_worktree.installed()  # the resumed child owns it
         raise
     except Exception as exc:
         if not store_bound:
@@ -1041,8 +975,6 @@ async def _start_child(
             except Exception:
                 interrupted = False
                 logger.exception("could not record failed child setup %s", child_instance_id)
-            if run_owner.suspending:
-                setup_worktree.installed()  # the resumed child owns it
             if interrupted:
                 raise asyncio.CancelledError
             raise
@@ -1073,7 +1005,7 @@ async def _start_child(
                 raise asyncio.CancelledError
             raise ChildControlError("state_unavailable") from None
         return failure_payload
-    setup_worktree.installed()
+    directory.installed()
     return await _run_installed_child(
         loop, child_loop, child_store, run_owner, tool_call,
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
@@ -1475,7 +1407,6 @@ async def _run_installed_child(
                     run_owner=run_owner,
                     child_loop=child_loop,
                     finish_gate_state=finish_gate_state,
-                    release_worktree=lambda: release_finished_worktree(loop, child_store, child_instance_id),
                 )
             )
             try:
@@ -1553,8 +1484,7 @@ async def _run_installed_child(
                 )
                 if await _complete_despite_cancellation(close_task):
                     raise asyncio.CancelledError()
-                if not run_owner.suspending:
-                    # Foreground: the receipt is already committed, so agent_status carries the result.
-                    release = asyncio.create_task(release_finished_worktree(loop, child_store, child_instance_id))
-                    if await _complete_despite_cancellation(release):
-                        raise asyncio.CancelledError()
+                # Foreground: the receipt is already committed, so agent_status carries the worktree result.
+                release = child_worktree.release_finished_worktree(loop._background_owner, child_store, child_instance_id)
+                if not run_owner.suspending and await _complete_despite_cancellation(asyncio.create_task(release)):
+                    raise asyncio.CancelledError()
