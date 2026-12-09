@@ -15571,6 +15571,36 @@ async def test_unknown_slash_command_is_rendered_without_model_request(
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_unknown_slash_command_clears_the_composer_so_the_next_command_is_not_merged(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend([])
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    session = app._make_session()
+    app._active_session = session
+    rendered: list[str] = []
+    app._print_system = rendered.append
+    try:
+        for text in ("/exit", "/quit"):
+            await app._handle_prompt_value(text)
+
+            assert session.default_buffer.text == "", "rejected command stayed in the composer"
+            assert rendered[-1] == (
+                f"unknown command {text}. ctrl+d exits. type // to send it as text."
+            )
+        assert backend.calls == []
+    finally:
+        await app.loop.close()
+        store.close()
+
+
 @pytest.mark.parametrize(
     ("text", "model_text"),
     [
