@@ -8,6 +8,7 @@ import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import httpx
@@ -1198,3 +1199,39 @@ const selected = await tools.read({path: 'selected'});'''
             assert [r.get('code_parent_id') for r in indexed] == ['outer', 'outer']
     finally:
         await close_serve(server, writer)
+
+
+async def _run_bash_script(tmp_path, script):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, _ = await run_script(tmp_path, script, policy=policy, on_event=approve)
+    assert not result.is_error, result.content
+    return json.loads(result.content)
+
+
+async def test_nested_result_under_frame_reaches_script_in_full(tmp_path):
+    seen = await _run_bash_script(tmp_path, r'''
+        const r = await tools.bash({command: "head -c 40000 /dev/zero | tr '\\0' a", max_output: 50000});
+        output({full: r.content.includes("a".repeat(40000)), truncated: r.content.includes("output truncated"),
+                exit: r.structuredContent.exit_code});
+    ''')
+    assert seen == {"full": True, "truncated": False, "exit": 0}, seen
+
+
+async def test_nested_result_over_frame_degrades_with_spill_path(tmp_path):
+    # JSON escaping doubles each quote, so the framed reply is far over one frame.
+    seen = await _run_bash_script(tmp_path, r'''
+        const r = await tools.bash({command: "head -c 100000 /dev/zero | tr '\\0' '\"'", max_output: 200000});
+        output({spill: /full output saved to (\S+)\. /.exec(r.content)?.[1] ?? null,
+                structured: r.structuredContent});
+    ''')
+    assert seen["spill"] is not None, seen
+    spilled = await asyncio.to_thread(Path(seen["spill"]).read_text)
+    assert spilled.startswith("stdout:\n" + '"' * 100000)
+    assert seen["structured"]["exit_code"] == 0
+    assert "stdout" not in seen["structured"]
+    assert "stdout" in seen["structured"]["omitted_keys"]

@@ -136,7 +136,7 @@ class LoopNestedToolExecutor:
                 loop, call, validated_tool_result, abort_signal=self.abort, _scope_signal=self.abort,
                 _host_environment=self.environment, _expected_definition=self.authority[call.name],
                 _stream_sink=publish, _lifecycle_sink=lifecycle, _lifecycle_payload_sink=lifecycle,
-                _retain_approval_origin=True, _pending_execution_owner=asyncio.current_task(),
+                _retain_approval_origin=True, _pending_execution_owner=asyncio.current_task(), _code_frame=True,
             )
         except asyncio.CancelledError:
             canceled = True
