@@ -5,6 +5,7 @@ usage:
   merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
   merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
+  merge_gate.py macos-cover <pr> <head>
   merge_gate.py leave <pr>
   merge_gate.py take <pr> <lane> | renew <pr> | release <pr>
 
@@ -68,6 +69,9 @@ refreshes it for --queue-grace-seconds while queued, or no `take`/`renew` for
 `run <pr>` takes over the hold of the same PR inside one state.lock section:
 the queue place, or the head of the queue when the hold owns the lock, so no
 other waiter can take the lock in between. `release` never stops a `run`.
+PR macOS is green only when the shards of its run passed: the PR workflow skips
+the shards on a head that `macos-cover` (exit 0) accepts, and the gate settles
+that head by the same rule (`macos_cover`), never from the skipped run.
 Standard library only, so it runs without the zeta install.
 """
 
@@ -77,6 +81,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import fnmatch
 import itertools
 import json
 import math
@@ -103,6 +108,9 @@ MAIN_PY312_WORKFLOW = "CI py3.12"  # runs MAIN_PY312_CHECK; every other required
 MAIN_WORKFLOW = "CI"
 NO_RUN_SECONDS = 20 * 60  # a main commit's workflow with no run, or no jobs, this long never gives a result
 MAIN_WALK = 20  # first-parent main commits one covering or suspect walk reads at most
+# Files that shape the macOS test run itself: a main change to one needs a fresh macOS run (fnmatch: * spans /).
+MACOS_ENV_FILES = (".github/*", "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "*/conftest.py",
+                   "tests/support/*", "scripts/smoke_old_home.py", "scripts/storage_format_compatibility.py")
 REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
 MAX_CANCELLED_RERUNS = 2
@@ -367,12 +375,15 @@ class Gate:
             raise GateExit(REFUSED, "unexpected pull request shape")
         return pr
 
-    def check_runs(self, sha: str) -> dict[str, dict]:
+    def check_run_list(self, sha: str) -> list[dict]:
         runs = self.get(f"commits/{sha}/check-runs?per_page=100").get("check_runs")
-        if not isinstance(runs, list):
+        if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
             raise GateExit(REFUSED, "unexpected check-runs shape")
+        return runs
+
+    def check_runs(self, sha: str) -> dict[str, dict]:
         latest: dict[str, dict] = {}
-        for run in runs:
+        for run in self.check_run_list(sha):
             name = run.get("name")
             # duplicate label events add skipped macOS runs; a skipped run is never a macOS result
             if name == MACOS_CHECK and run.get("conclusion") == "skipped":
@@ -436,11 +447,13 @@ def macos_precondition(gate: Gate, pr: dict) -> str | None:
     labels = {label.get("name") for label in pr.get("labels", []) if isinstance(label, dict)}
     if MACOS_LABEL not in labels:
         return None
+    gate.fetch()
     for head in dict.fromkeys(h for h in (pr["head"]["sha"], gate.args.macos_head) if h):
+        cover = macos_cover(gate, head)
+        if cover:
+            say(f"macOS green on {cover[:12]}" + (f" covers {head[:12]}" if cover != head else ""))
+            return cover
         check = gate.check_runs(head).get(MACOS_CHECK)
-        if outcome(check) == "success":
-            say(f"macOS green on {head[:12]}")
-            return head
         if head == pr["head"]["sha"] and macos_verdict(gate, head, check) == "rerun":
             rerun_not_acquired(gate, head, check)
     raise GateExit(REQUEUE, "macOS not green on a head with all PR changes")
@@ -778,8 +791,40 @@ def bring_up_to_date(gate: Gate, head: str) -> str:
     raise GateExit(REFUSED, "head did not move after update-branch")
 
 
+def macos_state(runs: list[dict]) -> str | None:
+    """The PR macOS result in one commit's check runs: "green" when its newest macOS check passed and every shard
+    of that run (same check suite) passed, "red" when it failed; None while missing or pending, when cancelled,
+    and for a skipped run: a covered skip passes its check with skipped shards and is never green itself."""
+    checks = [run for run in runs if run.get("name") == MACOS_CHECK and run.get("conclusion") != "skipped"]
+    if not checks:
+        return None
+    check = max(checks, key=lambda run: run.get("id", 0))
+    state = outcome(check)
+    if state != "success":
+        return "red" if state == "failure" else None
+    suite = (check.get("check_suite") or {}).get("id")
+    shards: dict[str, dict] = {}
+    for run in sorted(runs, key=lambda run: run.get("id", 0)):
+        if str(run.get("name", "")).startswith(MACOS_SHARD_PREFIX) and (run.get("check_suite") or {}).get("id") == suite:
+            shards[run["name"]] = run
+    return "green" if shards and all(outcome(run) == "success" for run in shards.values()) else None
+
+
+def macos_cover(gate: Gate, head: str) -> str | None:
+    """The macOS-green commit that covers head (head itself when green), else None. It is the nearest first-parent
+    PR commit with a macOS result, when that result is green and macos_covers accepts it: a nearer red never lets
+    an older green cover. One rule for the gate and the PR workflow's skip; the caller fetched origin/main."""
+    code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", head, "^origin/main")
+    for sha in out.split() if not code else []:
+        state = macos_state(gate.check_run_list(sha))
+        if state is not None:
+            return sha if state == "green" and macos_covers(gate, sha, head) else None
+    return None
+
+
 def macos_covers(gate: Gate, mac_head: str, head: str) -> bool:
-    """True when head is mac_head plus main merges only, and main since then touches no PR file."""
+    """True when head is mac_head plus main merges only, and nothing merged since (main, or a merge's own edit)
+    touches a PR file or a macOS test-environment file (MACOS_ENV_FILES)."""
     if mac_head == head:
         return True
     code, _ = gate.git("merge-base", "--is-ancestor", mac_head, head)
@@ -789,10 +834,14 @@ def macos_covers(gate: Gate, mac_head: str, head: str) -> bool:
     if code or extra_code or extra or base_code or pr_base_code:
         return False
     main_code, main_files = gate.git("diff", "--name-only", mac_base, "origin/main")
+    merged_code, merged_files = gate.git("diff", "--name-only", mac_head, head)
     pr_code, pr_files = gate.git("diff", "--name-only", pr_base, head)
-    if main_code or pr_code:
+    if main_code or merged_code or pr_code:
         return False
-    return not set(main_files.split()) & set(pr_files.split())
+    touched = set(main_files.split()) | set(merged_files.split())
+    if any(fnmatch.fnmatchcase(name, env) for name in touched for env in MACOS_ENV_FILES):
+        return False
+    return not touched & set(pr_files.split())
 
 
 def wait_macos(gate: Gate, mac_head: str | None, head: str, taken: float) -> None:
@@ -803,11 +852,11 @@ def wait_macos(gate: Gate, mac_head: str | None, head: str, taken: float) -> Non
         return
     say(f"main since {mac_head[:12]} overlaps the PR; waiting for macOS on {head[:12]}")
     while True:
-        state = outcome(gate.check_runs(head).get(MACOS_CHECK))
-        if state == "success":
+        state = macos_state(gate.check_run_list(head))
+        if state == "green":
             return
-        if state == "failure":  # cancelled is a superseded duplicate: keep waiting
-            raise GateExit(REFUSED, f"{MACOS_CHECK} {state} on {head[:12]}")
+        if state == "red":  # cancelled is a superseded duplicate: keep waiting
+            raise GateExit(REFUSED, f"{MACOS_CHECK} failure on {head[:12]}")
         if time.monotonic() - taken >= gate.args.macos_wait_seconds:
             raise GateExit(REQUEUE, "macOS still queued; released the lock to requeue")
         gate.sleep(gate.args.github_poll_seconds)
@@ -900,6 +949,18 @@ def hold(gate: Gate, mac_head: str | None) -> None:
     wait_required(gate, head, required_checks(gate))
     macos_hold(gate, head, mac_head)
     verify_and_merge(gate, head)
+
+
+def cover_command(gate: Gate) -> int:
+    """Exit 0 and print why when the PR workflow may skip macOS on head; any other exit runs macOS."""
+    gate.fetch()
+    head = gate.args.head
+    cover = macos_cover(gate, head)
+    if cover is None or cover == head:
+        say(f"no macOS cover for {head[:12]}; run macOS")
+        return REFUSED
+    print(f"macOS covered by {cover} + main merge {head}")
+    return 0
 
 
 def merged_sha(pr: dict) -> str | None:
@@ -1427,6 +1488,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         for flag, default in flags:
             sub.add_argument(flag, type=float, default=default, help=argparse.SUPPRESS)
     commands.add_parser("status", help="show the lock holder, the queue, and pending receipts")
+    cover_parser = commands.add_parser("macos-cover", help="exit 0 when green macOS on an earlier head covers head")
+    cover_parser.add_argument("pr", type=int)
+    cover_parser.add_argument("head")
+    # a rate-limit wait outlasts the deadline: it exits 3, and the workflow runs macOS
+    cover_parser.set_defaults(deadline_min=5.0, rate_limit_seconds=300.0)
     for name, text in (
         ("leave", "drop a PR from the queue"),
         ("renew", "keep a held take alive"),
@@ -1467,7 +1533,7 @@ def main(argv: list[str]) -> int:
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
         commands = {"run": run, "verify": verify_command, "hold": keep_hold, "take": take, "renew": renew,
-                    "release": release, "leave": leave, "status": status}
+                    "release": release, "leave": leave, "status": status, "macos-cover": cover_command}
         return commands[args.command](gate)
     except GateExit as error:
         if gate is not None and gate.merged:
