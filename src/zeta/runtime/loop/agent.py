@@ -637,6 +637,9 @@ class AgentLoop(
         await self._recover_nested_approvals()
         await recovery_lease.activate_agent_children(self)
         self.session_start()
+        account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
+        if account_runtime is not None:
+            account_runtime.start_usage_refresh()
         if self.memory_reconciler is not None:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
