@@ -95,6 +95,10 @@ class ContextPreparation:
         self._estimator_budget = estimator_budget
         self._prompt_state = prompt_state
         self._prepared: tuple[PreparationKey, Prepared] | None = None
+        # Context rows decoded by the last load, by row-ref identity. Reusing them
+        # keeps entry objects stable across turns, so identity-keyed token counts
+        # hit for rows the store does not keep resident (old markers after resume).
+        self._loaded: dict[int, tuple[object, ConversationEntry]] = {}
 
     @staticmethod
     def key(
@@ -155,11 +159,13 @@ class ContextPreparation:
                     if force
                     else self._store.context_refs()
                 )
-                branch = await _run_preparation_job(
+                branch, loaded = await _run_preparation_job(
                     self._store.session_id,
                     "load rows",
-                    lambda refs=refs: tuple(self._store.stream_rows(refs)),
+                    partial(self._load_rows, refs, self._loaded),
                 )
+                if not force:  # a forced load reads the whole branch; keep context rows only
+                    self._loaded = loaded
                 active_source_seqs = self._store.context_source_seqs()
                 branch_id = self._store.active_branch_head_id()
                 prompt_generation, system_prompt = self._prompt_state()
@@ -196,6 +202,22 @@ class ContextPreparation:
         except asyncio.CancelledError:
             self.discard()
             raise
+
+    def _load_rows(
+        self, refs: Sequence[object], loaded: dict[int, tuple[object, ConversationEntry]]
+    ) -> tuple[tuple[ConversationEntry, ...], dict[int, tuple[object, ConversationEntry]]]:
+        """Decode only refs the last load did not decode; refs are immutable rows."""
+        missing = [
+            ref for ref in refs
+            if (hit := loaded.get(id(ref))) is None or hit[0] is not ref
+        ]
+        # list() runs the stream to its end, where it checks the row generation.
+        decoded = dict(zip(map(id, missing), list(self._store.stream_rows(missing))))
+        branch = tuple(
+            decoded[id(ref)] if id(ref) in decoded else loaded[id(ref)][1]
+            for ref in refs
+        )
+        return branch, {id(ref): (ref, entry) for ref, entry in zip(refs, branch)}
 
     def take(self, key: PreparationKey) -> Prepared | None:
         prepared = self._prepared
