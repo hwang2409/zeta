@@ -89,7 +89,7 @@ _MARKER_KEY = "json_extract(data,'$.notification_id')"
 def _settling_for(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, str]:
     """``settling_marker_ids`` over the active branch for ``ids``; one index probe each."""
     return settling_marker_ids(connection.execute(
-        f"SELECT type,{_MARKER_KEY},id FROM entries "
+        f"SELECT type,{_MARKER_KEY},id FROM entries INDEXED BY entries_notification_marker "
         f"WHERE {_MARKER_ROWS} AND {_MARKER_KEY} IN ({','.join('?' for _ in ids)}) "
         "ORDER BY seq",
         tuple(ids),
@@ -101,7 +101,8 @@ def _card_data(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, 
     if not ids:
         return {}
     return dict(connection.execute(
-        "SELECT id,data FROM entries WHERE type='notification' AND history_group IS NOT NULL "
+        # Unary plus keeps the planner on the unique id index, not a type scan.
+        "SELECT id,data FROM entries WHERE +type='notification' AND +history_group IS NOT NULL "
         f"AND id IN ({','.join('?' for _ in ids)})",
         tuple(ids),
     ).fetchall())
