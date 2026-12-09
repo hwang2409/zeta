@@ -35,9 +35,22 @@ class GuestError(ValueError):
     pass
 
 
+def _config(wasm: Any) -> Any:
+    config = wasm.Config()
+    config.epoch_interruption = True
+    config.consume_fuel = True
+    return config
+
+
 @lru_cache(maxsize=1)
 def load_guest() -> tuple[Any, bytes, str]:
-    """Read static assets once without compiling on the owning event loop."""
+    """Compile the Javy artifact once per process, off the owning event loop.
+
+    A Cranelift compile costs about 200 ms and a burst of native memory, so each
+    call deserializes this in-memory compiled code into its own Engine instead.
+    The compiled code holds no instance state; every call still gets a fresh
+    Engine (epoch interrupts stay per call), Store, memory and instance.
+    """
     try:
         wasm = import_module("wasmtime")
         version = metadata.version("wasmtime")
@@ -49,7 +62,10 @@ def load_guest() -> tuple[Any, bytes, str]:
     artifact = files.joinpath("javy-plugin-v9.1.0.wasm").read_bytes()
     if hashlib.sha256(artifact).hexdigest() != SHA256:
         raise GuestError("Javy artifact hash mismatch")
-    return wasm, artifact, files.joinpath("bridge.js").read_text(encoding="utf-8")
+    with wasm.Engine(_config(wasm)) as engine, wasm.Module(engine, artifact) as module:
+        _check_imports(module)
+        compiled = module.serialize()
+    return wasm, compiled, files.joinpath("bridge.js").read_text(encoding="utf-8")
 
 
 def _check_imports(module: Any) -> None:
@@ -353,12 +369,8 @@ async def run_guest(
     def worker() -> None:
         nonlocal engine
         try:
-            wasm, artifact, bootstrap = load_guest()
-            config = wasm.Config()
-            config.epoch_interruption = True
-            config.consume_fuel = True
-            with wasm.Engine(config) as owned_engine, wasm.Module(owned_engine, artifact) as module:
-                _check_imports(module)
+            wasm, compiled, bootstrap = load_guest()
+            with wasm.Engine(_config(wasm)) as owned_engine, wasm.Module.deserialize(owned_engine, compiled) as module:
                 with engine_lock:
                     engine = owned_engine
                 try:

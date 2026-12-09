@@ -448,7 +448,7 @@ class AgentLoop(
         """Set the sink for progress from children that outlive their turn."""
         self._background_event_sink = sink
         if self.agent_depth == 0:
-            self._background_owner.storage_failure_sink = sink
+            self._background_owner.event_sink = sink
 
     @property
     def background_children_running(self) -> bool:

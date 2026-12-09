@@ -15,7 +15,7 @@ _zeta() {
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
     commands=(login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay completion)
-    session_verbs=(list rename delete export push pull)
+    session_verbs=(list rename delete export stats push pull)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
     mcp_verbs=(add list show remove enable disable test login logout trust untrust)
@@ -116,6 +116,7 @@ _zeta() {
                         rename) _arguments '1:session id:' '2:display name:' ;;
                         delete) _arguments '--force[skip confirmation]' '1:session id:' ;;
                         export) _arguments '--out=[output file]:file:_files' '1:session id:' ;;
+                        stats) _arguments '--json[print JSON]' '1:session id:' ;;
                         push) _arguments '--force[replace divergent remote state]' '--remote-home=[remote ZETA_HOME]:directory:' '1:host:' '2:session id:' ;;
                         pull) _arguments '--force[replace divergent local state]' '--remote-home=[remote ZETA_HOME]:directory:' '--cwd=[mapped working directory]:directory:_directories' '1:host:' '2:session id:' ;;
                         *) _describe 'verb' session_verbs ;;
@@ -265,6 +266,7 @@ def bash_script() -> str:
                     list) COMPREPLY=( $(compgen -W "--retention-dry-run" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--force" -- "$cur") ) ;;
                     export) COMPREPLY=( $(compgen -W "--out" -- "$cur") ) ;;
+                    stats) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;
                     push) COMPREPLY=( $(compgen -W "--force --remote-home" -- "$cur") ) ;;
                     pull) COMPREPLY=( $(compgen -W "--force --remote-home --cwd" -- "$cur") ) ;;
                 esac

@@ -54,6 +54,13 @@ runs:
         if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
         uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
 
+    # An xdist "worker crashed" with no Python stack (SIGKILL, native fault)
+    # leaves its cause only in the kernel log.
+    - name: Kernel log on failure
+      if: failure() && runner.os == 'Linux'
+      shell: bash
+      run: sudo dmesg -T | grep -iE 'out of memory|oom|killed process|segfault|traps:|invalid opcode' || true
+
     # Observed unclosed-owner counts; feed to scripts/refresh_owner_leak_baseline.py.
     - name: Archive owner counts
       if: always()
