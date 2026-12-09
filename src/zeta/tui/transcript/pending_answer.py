@@ -187,9 +187,6 @@ class PendingAnswer:
 
         self._ended = True  # shortcut: a message cut before MESSAGE_END keeps all its rows as its copy
         changed = self.settle(store)
-        # The turn stores its prompt before it streams: a steer, a retry or a
-        # cancelled prompt not stored by now is never stored as printed.
-        self._prompt = None
         if self._position is not None:
             head = store.active_branch_head_id()
             if head is not None:

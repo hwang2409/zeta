@@ -3084,6 +3084,13 @@ _LONG_TURN_CASES = {
         # The stored answer paints no thought: the printed thought stays, folded.
         ["✱ thought ·"],
     ),
+    # The second prompt is typed while the first answer streams, after its last
+    # tool boundary: it prints then, and is stored a whole turn later.
+    "late steer": (
+        ["prompt zz-a", "prompt zz-late"],
+        [ScriptedTurn(content=[TextContent("answer zz-a")], delay=1.5), ScriptedTurn(content=[TextContent("answer zz-b")])],
+        [],
+    ),
 }
 
 
@@ -3102,6 +3109,9 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
         pager = app._agent_navigation.transcript_control.history_pager
         for sent, prompt in enumerate(prompts, 1):
             await driver.send(prompt + ENTER)
+            if case == "late steer" and sent < len(prompts):
+                await driver.until(lambda: len(backend.calls) == 1, what="the first turn streams")
+                continue
             calls = len(turns) if sent == len(prompts) else sent
             await driver.until(
                 lambda calls=calls: len(backend.calls) == calls and app._loop_state == "idle", what="the turn"
