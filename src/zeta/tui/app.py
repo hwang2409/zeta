@@ -1294,8 +1294,10 @@ class TUIApp(
         elif (
             entry_id is None
             or entry_id == pager.endpoint_id
-            # A print under an answer not stored yet is no copy of the head row; behind
-            # the tail, the newer edge reads the stored answer instead.
+            # A prompt is no copy of the head row: its own row is not stored yet.
+            or self._printing_prompt is not None
+            # Nor is a print under an answer not stored yet; behind the tail, the
+            # newer edge reads the stored answer instead.
             or (pending.printing and not pager.can_load_newer)
         ):
             self._live_sequence += 1
