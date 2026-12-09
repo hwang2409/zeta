@@ -392,6 +392,9 @@ class AgentLoop(
                 schema["description"] = self.child_model_policy().provider_description
                 break
         return canonical_tool_schemas(schemas)
+    async def _append_resource_notice(self) -> None:
+        if (notice := await self._resource_notice.due(self)) is not None:
+            await self._append_turn_message(notice)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
         provider = account_context.active_provider if account_context is not None else None
@@ -803,6 +806,8 @@ class AgentLoop(
                 )
         if self.hooks is not None and system_message is None and not notification_turn:
             self.hooks.user_prompt_submit(user_text)
+        # before the prompt, so the prompt stays the newest message of a new turn
+        await self._append_resource_notice()
         if system_message is not None and not notification_turn:
             await self._append_turn_message(system_message, on_persisted=on_persisted)
         elif system_message is None and not notification_turn and persist_user_message:
@@ -903,8 +908,7 @@ class AgentLoop(
                 if reload_child_profile:
                     await self.refresh_live_config()
                     await self._flush_live_config_notices()
-                if (resources := await self._resource_notice.due(self)) is not None:
-                    await self._append_turn_message(resources)
+                await self._append_resource_notice()
                 self.tool_registry.start_batch()
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")
