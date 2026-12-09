@@ -23,6 +23,7 @@ from tests.test_anthropic_exhaustion import EXTRA_USAGE_400
 from tests.test_child_hold_wake import _plain, _serve_frames, _usage_limit_reached
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import SessionAccountContext
+from zeta.accounts.exhaustion import classify_subscription_limit
 from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent import provider_failover, runner
@@ -495,7 +496,6 @@ async def _held_notice(tree: Tree, child: ChildBackend) -> dict[str, object]:
         ("pinned", "pinned", "this child is pinned to its model"),
         ("builtin", "no_fallback_model", "the general profile names no model"),
         ("no_fallback_model", "no_fallback_model", "the worker profile names no model"),
-        ("same_provider_headroom", "same_provider_headroom", "another codex account has headroom"),
         ("both_providers_out", "target_account_held", "the claude account anthropic:first is also at its limit"),
         ("api_key_target", "no_target_account", "the parent has no claude account"),
         ("nested_lead_without_claude_pin", "no_target_account", "the parent has no claude account"),
@@ -519,8 +519,6 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
     tree = await asyncio.to_thread(
         Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call=call, catalog=catalog, lead=lead,
     )
-    if case == "same_provider_headroom":
-        await asyncio.to_thread(_seed_usage, tree.home, AccountId("codex", "second"), 10.0)
     if case == "both_providers_out":
         await asyncio.to_thread(_seed_usage, tree.home, CLAUDE_FIRST, 100.0)
     checks: list[str] = []
@@ -544,6 +542,73 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         assert len(checks) == (1 if reaches_s1 else 0), "S1 runs only after every memory-only refusal"
         assert tree.wakes == 1, "one wake for the hold, no loop"
         assert "provider_switch" not in tree.lifecycle() or case == "pinned"
+    finally:
+        await tree.close()
+
+
+CODEX_SECOND = AccountId("codex", "second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_held_child_moves_account_then_switches_provider_on_the_next_hold(
+    tmp_path: Path, monkeypatch, pinned,
+) -> None:
+    tree_ref: list[Tree] = []
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
+    # the moved child holds again on its new account; a pinned child then waits there
+    again = _codex_limit()
+    again.subscription_limit = classify_subscription_limit("codex", CODEX_SECOND, again)
+    moved = TargetBackend("codex", "gpt-6.2-sol", tree_ref, failures=[again], block_wait=1 if pinned else 0)
+    target = TargetBackend("claude", OPUS, tree_ref)
+    builds: list[tuple[str, str]] = []
+
+    def resolve(parent, model, *, pinned_context):
+        builds.append((model, str(pinned_context.snapshot()["codex" if model == "gpt-6.2-sol" else "anthropic"])))
+        return (moved, None) if model == "gpt-6.2-sol" else (target, None)
+
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={"pin_provider": True} if pinned else {},
+    )
+    tree_ref.append(tree)
+    # the child spawns on codex:first (most headroom); codex:second has headroom left after the first hold
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_FIRST, 10.0)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_SECOND, 40.0)
+    monkeypatch.setattr(provider_failover, "resolve_child_backend", resolve)
+    _spawn_on(monkeypatch, child)
+    try:
+        await tree.start()
+        if pinned:
+            await await_or_fail(moved.held.wait(), what="second hold on the moved account")
+        else:
+            await tree.ended()
+        first, second = tree.holds()
+        assert first["provider_switch"] == {
+            "state": "moved", "reason": "subscription_limit", "from_model": "gpt-6.2-sol",
+            "from_account": "codex:first", "to_model": "gpt-6.2-sol", "to_account": "codex:second", "detail": None,
+        }
+        assert "moved to codex:second on the same model gpt-6.2-sol" in str(first["text"])
+        assert child.closed, "the retired backend is closed"
+        assert moved.marker["model"] == "gpt-6.2-sol", "the move keeps the model"
+        assert moved.marker["selected_accounts"]["codex"] == "codex:second", "a resume uses the new account"
+        assert second["account"] == "codex:second", "a hold on the new account is a new hold"
+        if pinned:
+            assert builds == [("gpt-6.2-sol", "codex:second")]
+            assert second["provider_switch"]["reason"] == "pinned", "a move keeps the pinned record"
+            assert tree.lifecycle()["provider_switch"]["state"] == "pinned"
+            assert tree.child_loop().backend is moved
+            assert tree.lifecycle()["selected_accounts"]["codex"] == "codex:second"
+        else:
+            assert builds == [("gpt-6.2-sol", "codex:second"), (OPUS, "anthropic:first")]
+            assert second["provider_switch"]["state"] == "switched", "a move never blocks the provider switch"
+            assert second["provider_switch"]["from_account"] == "codex:second"
+            lifecycle = tree.lifecycle()
+            assert lifecycle["model"] == OPUS and lifecycle["provider_switch"]["state"] == "switched"
+            assert moved.closed and target.calls
+        # TUI and serve render the move from the delivered notice
+        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=first)
+        frames = await _serve_frames(event)
+        assert frames[0][0] == "child_hold" and frames[0][1]["data"]["provider_switch"]["state"] == "moved"
     finally:
         await tree.close()
 
@@ -814,7 +879,7 @@ async def test_failed_lifecycle_write_still_switches_once(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("crash", ["after_marker_commit", "before_marker_commit"])
+@pytest.mark.parametrize("crash", ["after_marker_commit", "before_marker_commit", "after_account_move"])
 async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path, monkeypatch, crash) -> None:
     resolved: list[str] = []
     entered = asyncio.Event()
@@ -829,11 +894,13 @@ async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path
         entered.set()
         await await_or_fail(asyncio.Event().wait(), timeout=60, what="resumed child runs until close")
 
-    accounts = SimpleNamespace(
-        restore_child_snapshot=lambda provider, pins: SimpleNamespace(
-            snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {},
-        ),
-    )
+    restored: list[dict[str, str]] = []
+
+    def restore(provider, pins):
+        restored.append(dict(pins))
+        return SimpleNamespace(snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {})
+
+    accounts = SimpleNamespace(restore_child_snapshot=restore)
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
     monkeypatch.setattr(runner, "consume_child", park)
     root = tmp_path / "sessions"
@@ -863,6 +930,11 @@ async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path
             )
             await store._commit_storage_command(switch)
             await store._commit_storage_command(switch)  # a replay of the same switch is accepted
+        if crash == "after_account_move":
+            await store._commit_storage_command(_SwitchChildModelCommand(
+                run_id=run_id, expected=("codex", "gpt-6.2-sol"), provider="codex", model="gpt-6.2-sol",
+                pins={"codex": "codex:second"},
+            ))
 
     with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
         backend = FakeBackend([])
@@ -882,6 +954,9 @@ async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path
         assert child_lifecycle["provider_switch"]["state"] == "switched"
         assert child_lifecycle["provider_switch"]["reason"] == "recovered"
         assert lifecycle["resume"]["provider"] == "claude"
+    elif crash == "after_account_move":
+        assert resolved == ["gpt-6.2-sol"] and restored == [{"codex": "codex:second"}], "resume on the new account"
+        assert "provider_switch" not in child_lifecycle, "a move is not a provider switch"
     else:
         assert resolved == ["gpt-6.2-sol"]
         assert "provider_switch" not in child_lifecycle, "still eligible on the next hold"
@@ -906,6 +981,13 @@ def test_child_hold_cards_render_switch_outcomes() -> None:
     text = _plain(switched)
     assert "switch ←" in text and "switched" in text and f"gpt-6.2-sol → {OPUS}" in text
     assert identities.resolve("root:1").model == OPUS, "later cards show the new model"
+    moved = render_agent_notification_message(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+        **base, "provider_switch": {
+            "state": "moved", "from_model": "gpt-6.2-sol", "to_model": "gpt-6.2-sol",
+            "from_account": "codex:first", "to_account": "codex:second",
+        },
+    }), identities)
+    assert "move ←" in _plain(moved) and "moved" in _plain(moved) and "codex:first → codex:second" in _plain(moved)
     for reason, shown in (("target_account_held", "no switch: target account held"), ("a_newer_reason", "no switch: unknown")):
         card = render_agent_notification_message(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
             **base, "provider_switch": {"state": "not_switched", "reason": reason},

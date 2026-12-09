@@ -611,6 +611,13 @@ def _render_child_hold(
             result=f"{switch.get('from_model')} → {to_model}",
             state="switched",
         )
+    if switch.get("state") == "moved":
+        return render_agent_message(
+            _notice_header(event, "move", identity, "moved"),
+            body=report,
+            result=f"{switch.get('from_account')} → {switch.get('to_account')}",
+            state="moved",
+        )
     result = f"{reason.replace('_', ' ')} until {until}"
     if switch:
         not_switched = switch.get("reason")
