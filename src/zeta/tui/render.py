@@ -669,7 +669,7 @@ def _project_notification(
         if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
             return NotificationDisposition.SUPPRESSED
         if event.data.get("display_only") is True and kind in (
-            "agent_completion", "child_question", "child_idle", "child_hold"
+            "agent_completion", "child_question", "child_idle", "child_hold", "child_stall"
         ):
             return NotificationDisposition.SUPPRESSED
         return (
@@ -932,8 +932,8 @@ def render_event(
     return None
 
 
-def _display_state(state: str) -> str:
-    """Name a root loop state as the status bar shows it; other states (startup "loading") read as streaming."""
+def display_state(state: str) -> str:
+    """Name a root loop state as the status bar and agent list show it; other states (startup "loading") read as streaming."""
 
     return (
         state
@@ -1009,7 +1009,7 @@ def format_status(
         attention.append(f"{decisions_fyi} FYI")
     decisions_marker = "● " + " · ".join(attention) if attention else None
 
-    state = loop_state if parent_state is not None else _display_state(loop_state)
+    state = loop_state if parent_state is not None else display_state(loop_state)
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
@@ -1020,7 +1020,7 @@ def format_status(
             part
             for part in (
                 state_text,
-                parent_state != "idle" and f"parent: {_display_state(parent_state)}",
+                parent_state != "idle" and f"parent: {display_state(parent_state)}",
             )
             if part
         )

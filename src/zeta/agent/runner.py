@@ -81,7 +81,7 @@ from .child_context import (
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
-from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
+from .conversation_channel import NO_HOLD_WAKE, HoldWake, StallWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
 from .finish_gate import FinishGateControl, FinishGateState, run_finish_gate
@@ -567,6 +567,7 @@ async def _build_child_loop(
         )
         child_loop._child_run_owner = run_owner
         child_loop.explicit_finish = explicit_finish
+        child_loop.stall_notice_minutes = loop.stall_notice_minutes
         child_loop.one_shot = getattr(loop, "one_shot", False)
         child_loop.account_context = child_registry.account_context
         if child_loop.explicit_finish:
@@ -1307,6 +1308,9 @@ async def _run_installed_child(
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
+        stall_wake = loop._create_task(StallWake(
+            loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+        ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
@@ -1329,9 +1333,9 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
-            if progress_saver is not None:
-                progress_saver.cancel()
-                await asyncio.gather(progress_saver, return_exceptions=True)
+            for watcher in filter(None, (progress_saver, stall_wake)):
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 

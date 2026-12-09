@@ -486,6 +486,8 @@ def render_agent_notification_message(
         return _render_child_idle(event, identities)
     if kind == "child_hold":
         return _render_child_hold(event, identities)
+    if kind == "child_stall":
+        return _render_child_stall(event, identities)
     if kind == "agent_completion":
         return _render_child_completion(event, identities, cards_for)
     return None
@@ -609,6 +611,13 @@ def _render_child_hold(
             result=f"{switch.get('from_model')} → {to_model}",
             state="switched",
         )
+    if switch.get("state") == "moved":
+        return render_agent_message(
+            _notice_header(event, "move", identity, "moved"),
+            body=report,
+            result=f"{switch.get('from_account')} → {switch.get('to_account')}",
+            state="moved",
+        )
     result = f"{reason.replace('_', ' ')} until {until}"
     if switch:
         not_switched = switch.get("reason")
@@ -619,6 +628,23 @@ def _render_child_hold(
         body=report,
         result=result,
         state="held",
+    )
+
+
+def _render_child_stall(
+    event: StreamEvent,
+    identities: AgentIdentityIndex,
+) -> Panel | Text:
+    identity = _notification_identity(event, identities)
+    report = event.data.get("text")
+    stalled = event.data.get("stalled_seconds")
+    if identity is None or not isinstance(report, str) or type(stalled) is not int:
+        return _unavailable_notification()
+    return render_agent_message(
+        _notice_header(event, "stall", identity, "stalled"),
+        body=report,
+        result=f"no progress for {stalled // 60}m",
+        state="stalled",
     )
 
 

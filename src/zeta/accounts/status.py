@@ -139,6 +139,7 @@ def _has_headroom(item: AccountDisplay, now: datetime) -> bool:
         and usage is not None
         and usage.freshness == "now"
         and _live_windows(usage, now)
+        and not usage.auth_failed
         and not usage.known_exhausted(now)
     )
 

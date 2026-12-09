@@ -18,6 +18,8 @@ from ...core.store._row_history import (
     starts_next_group,
     wake_turn_start_data,
 )
+from ...protocol.host_context import HOST_CONTEXT_METADATA
+from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
@@ -677,6 +679,12 @@ def _history_entry_rows(
         and isinstance(metadata.get(CLIENT_DELIVERY_METADATA), str)
     ):
         row["delivery_id"] = metadata[CLIENT_DELIVERY_METADATA]
+    if (
+        message["role"] == "user"
+        and isinstance(metadata, dict)
+        and isinstance(context := metadata.get(HOST_CONTEXT_METADATA), dict)
+    ):
+        row["host_context"] = host_context_wire(context)
     rows = [row]
     for approval in entry.data.get("approval_requests", []):
         payload = {

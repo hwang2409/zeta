@@ -23,6 +23,7 @@ from zeta.context_eviction.range_receipts import (
 )
 from zeta.context_eviction.receipt_constructors import _tool_call_receipt
 from zeta.core.store import ConversationStore
+from zeta.protocol import host_context
 from zeta.protocol.types import (
     ImageContent,
     Message,
@@ -785,6 +786,26 @@ def test_coarse_receipt_user_summary_is_transitive_across_passes() -> None:
         "3 user requests: first request; second request; third request"
         in _range_text(receipt)
     )
+
+
+def test_coarse_fold_drops_host_context_with_its_user_message() -> None:
+    context = host_context.validate({"label": "ticket", "data": {"secret_marker": "NM-174 body"}})
+    asked = host_context.attach(Message(MessageRole.USER, [TextContent("first request")]), context)
+    assert "NM-174 body" in json.dumps(build_responses_payload([asked], [], model="m")["input"])
+    folded = range_receipt_candidate(
+        [(1, asked), (2, _assistant_receipt(2)), (3, Message(MessageRole.USER, [TextContent("later")]))],
+        allows=lambda seq: seq != 3,
+        is_smaller=lambda _records, _messages: True,
+        coarse=True,
+    )
+
+    receipt = folded.records[0][1]
+    assert "first request" in _range_text(receipt)
+    assert host_context.HOST_CONTEXT_METADATA not in receipt.metadata
+    messages = [message for _seq, message in folded.records]
+    payload = build_responses_payload(messages, [], model="m")
+    assert "NM-174 body" not in json.dumps(payload)
+    assert "client-supplied host context" not in json.dumps(payload)
 
 
 def test_transitive_user_excerpts_stay_within_cap() -> None:

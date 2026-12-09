@@ -166,6 +166,7 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
+from zeta.protocol import host_context
 from zeta.protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_FAILED,
@@ -216,6 +217,7 @@ from zeta.tui.render import (
     EventRow,
     _render_tool_output,
     _scan_tool_output,
+    display_state,
     event_row,
     format_status,
     format_thought,
@@ -6316,6 +6318,41 @@ def test_background_start_event_reaches_presenter_with_depth(tmp_path: Path) -> 
     assert "depth 2" in output.getvalue()
 
 
+@pytest.mark.asyncio
+async def test_approval_and_resumed_tool_end_leave_an_idle_root_idle(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("child-approval", "bash", {"command": "ls"})
+    resumed = ToolCall("resumed", "bash", {"command": "ls"})
+    with ConversationStore(tmp_path) as store:
+        app = _test_tui_app(store, StringIO())
+        async with owned_app(app):
+            for event_type in (
+                StreamEventType.TOOL_APPROVAL_START,
+                StreamEventType.TOOL_APPROVAL_END,
+            ):
+                app._handle_background_event(
+                    StreamEvent(
+                        event_type,
+                        tool_call=call,
+                        data={"child_instance_id": "root:1"},
+                    )
+                )
+            assert display_state(app._loop_state) == "idle", "child approval end left the root streaming"
+
+            app._handle_tool_event(
+                StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=resumed)
+            )
+            app._handle_tool_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_END,
+                    tool_call=resumed,
+                    tool_result=ToolResult(resumed.id, "ok"),
+                )
+            )
+            assert display_state(app._loop_state) == "idle", "resumed tool end left the root streaming"
+
+
 def test_child_message_delivered_background_event_renders_parent_receipt(
     tmp_path: Path,
 ) -> None:
@@ -8152,7 +8189,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
         "vim_mode: on\nplan_mode: off\nexplicit_finish: on\nmax_agent_depth: 3\n"
         "retained_tail: 6\ntokens_used_this_session: 150\n"
         "tokens_in_current_context: 120\ncompaction_marker_count: 1\n"
-        "checkpoint_count: 2\nenforce_approvals (ask locked by policy): off\n"
+        "checkpoint_count: 2\napproval_mode: ask\napproval_policy_lock: off\n"
         "live_pending_approvals: 1 (approval-1 (bash))\n"
         "mcp: 1 mounted, 0 failed\nusage:\n  input_tokens: 10\n"
         "  output_tokens: 50\n  cache_read_tokens: 60\n  cache_write_tokens: 30\n"
@@ -11399,6 +11436,38 @@ def test_rebuild_user_attachment_hides_file_content(
     assert "inspect @notes.txt" in rendered
     assert "file · /tmp/notes.txt · 12 bytes" in rendered
     assert "secret contents" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_rebuild_user_message_shows_host_context_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    store = ConversationStore(tmp_path / "sessions")
+    context = host_context.validate({"label": "NM-174 · ticket", "data": {"title": "fix sync"}})
+    store.append_message(
+        host_context.attach(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("what blocks this?")]),
+                MessageOrigin.USER,
+            ),
+            context,
+        )
+    )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    async with owned_app(app):
+        app._active_session = app._make_session()
+        await app._rebuild_transcript_async()
+
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+    assert "what blocks this?" in rendered
+    assert f"context · NM-174 · ticket · {host_context.size(context)} bytes" in rendered
+    assert "fix sync" not in rendered
 
 
 def test_markdown_stream_keeps_model_blank_lines_without_inserting_more(
@@ -15549,6 +15618,33 @@ async def test_unknown_slash_command_is_rendered_without_model_request(
         await app._submissions.close()
         await app.loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_unknown_slash_command_clears_the_composer_so_the_next_command_is_not_merged(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend([])
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = TUIApp(
+            AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+            provider="codex",
+            model="offline",
+            console=Console(file=StringIO(), force_terminal=False),
+        )
+        async with owned_app(app):
+            session = app._make_session()
+            app._active_session = session
+            rendered: list[str] = []
+            app._print_system = rendered.append
+            for text in ("/exit", "/quit"):
+                await app._handle_prompt_value(text)
+
+                assert session.default_buffer.text == "", "rejected command stayed in the composer"
+                assert rendered[-1] == (
+                    f"unknown command {text}. ctrl+d exits. type // to send it as text."
+                )
+            assert backend.calls == []
 
 
 @pytest.mark.parametrize(

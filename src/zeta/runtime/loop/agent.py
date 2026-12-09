@@ -22,6 +22,7 @@ from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
     HARD_MAX_AGENT_DEPTH,
     agent_tool_available,
 )
@@ -256,6 +257,7 @@ class AgentLoop(
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
+        self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
         self._delivering_prompt_id: str | None = None
         # Preserve provider metadata if the partial assistant stream fails.
