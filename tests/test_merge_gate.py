@@ -444,7 +444,8 @@ def test_a_gh_call_that_misses_the_fake_fails_closed(gate: Harness) -> None:
     gate.env["PATH"] = os.environ["PATH"]
     code, output = gate.run("run", "12", "--lane", "a")
     assert code in (2, 3) and gate.calls() == [], output
-    assert "To get started with GitHub CLI" in output or "gh not found" in output, output
+    # gh not logged in (its message differs on actions runners), or no gh at all
+    assert "GH_TOKEN environment variable" in output or "gh not found" in output, output
 
 
 def test_head_change_before_merge_refuses(gate: Harness) -> None:
