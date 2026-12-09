@@ -1277,6 +1277,8 @@ def test_virtual_card_collapse_reclamps_near_tail() -> None:
     transcript.start_tool(call.id, call, render_module.render_event(start))
     transcript.finish_tool(call.id, render_module.render_event(end), end)
     transcript.create_content(80, 10)
+    assert transcript.toggle_fold_in_view(), "open the folded card at the tail"
+    transcript.create_content(80, 10)
     transcript.page_up()
     transcript.create_content(80, 10)
 

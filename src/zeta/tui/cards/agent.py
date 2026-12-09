@@ -261,6 +261,7 @@ class AgentCard:
         self._turns = 0
         self._child_session_path = ""
         self._expanded = True
+        self._failed = False
         self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
@@ -276,6 +277,11 @@ class AgentCard:
     @property
     def expanded(self) -> bool:
         return self._expanded
+
+    @property
+    def foldable(self) -> bool:
+        """A failed or canceled agent stays open: its reason is the result."""
+        return self._supported and not self._failed
 
     @property
     def active(self) -> bool:
@@ -929,6 +935,9 @@ class AgentCard:
             can_refresh_final_tail = False
         else:
             can_refresh_final_tail = True
+        self._failed = result is not None and (result.is_error or result.is_canceled)
+        # A failed or canceled agent shows open and cannot fold.
+        self._expanded = self._expanded or self._failed
         self._final_tail_pending = bool(
             can_refresh_final_tail
             and self._expanded
@@ -936,6 +945,10 @@ class AgentCard:
         )
         if not self._final_tail_pending:
             self.release_transcript_source()
+        if not self._failed and isinstance(event.data.get("notification_id"), str):
+            # A finished background agent folds to one line: its completion box
+            # carries the reply. A foreground agent's card is its only answer.
+            self._expanded = False
         self._lifecycle_projection = (
             result.lifecycle_projection if result is not None else None
         ) or _read_lifecycle(path if isinstance(path, str) else "")
@@ -953,6 +966,8 @@ class AgentCard:
         if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
             header = receipt.header if isinstance(receipt, _Receipt) else receipt
             return self._expanded_panel(header, self._tail)
+        if not self._expanded and isinstance(receipt, _Receipt):
+            return receipt.header
         return receipt
 
     def _active_render(self) -> Panel | None:

@@ -33,6 +33,7 @@ from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.project import _inspect_project
+from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 load_project_context = partial(
@@ -306,7 +307,9 @@ def test_project_tool_pages_state_left_out_of_the_prompt(tmp_path: Path) -> None
         tool_result=validated_tool_result(result, "project-call"),
     )
     output = io.StringIO()
-    Console(file=output, width=200, force_terminal=False).print(render_event(end))
+    card = render_event(end)
+    assert isinstance(card, Fold) and card.summary.plain == f"⏺ project action=inspect kind=state offset={arguments['offset']}"
+    Console(file=output, width=200, force_terminal=False).print(card.full)
     rendered = output.getvalue()
     assert f"kind=state offset={arguments['offset']}" in rendered
     assert f"state entries from offset {arguments['offset']}" in rendered

@@ -448,14 +448,19 @@ class TranscriptWidget(
         start_event: StreamEvent | None = None,
     ) -> None:
         unit = _ToolUnit(call, renderable, start_event)
-        if unit.card.supported and self._fold_open.get(
-            ("tool", call.id), unit.card.expanded
-        ) != unit.card.expanded:
-            unit.toggle()
+        self._apply_fold_choice(unit)
         lifecycle_key = _tool_lifecycle_key(call_id, start_event)
         self._append_unit(unit)
         self._tools[lifecycle_key] = unit
         self._card_units[lifecycle_key] = unit
+
+    def _apply_fold_choice(self, unit: _ToolUnit) -> None:
+        """Give a recreated or finished agent card the user's recorded fold choice."""
+
+        if unit.card.foldable and self._fold_open.get(
+            ("tool", unit.call.id), unit.card.expanded
+        ) != unit.card.expanded:
+            unit.toggle()
 
     def update_tool(
         self,
@@ -540,6 +545,7 @@ class TranscriptWidget(
         unit = self._tools.pop(lifecycle_key, None)
         if unit is not None:
             unit.finish(rendered, event)
+            self._apply_fold_choice(unit)
 
             def publish() -> None:
                 self._bump_revision()
@@ -721,7 +727,7 @@ class TranscriptWidget(
         value = unit.value if unit is not None else None
         if isinstance(value, _ToolUnit):
             if value.card.supported:
-                return ("tool", value.call.id), value.card.expanded
+                return (("tool", value.call.id), value.card.expanded) if value.card.foldable else None
             value = value.renderable
         if isinstance(value, Fold):
             return value.key, self._fold_open.get(value.key, value.default_open)
@@ -921,6 +927,8 @@ class TranscriptWidget(
         self._search_anchor_key = anchor_key
         self._render_cache.clear()
         self._parsed_cache.clear()
+        # Search shows folds open, so their rows map to other lines than outside it.
+        self._locations_cache.clear()
         self._search_cache.clear()
         self._highlight_cache = None
 

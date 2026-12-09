@@ -53,6 +53,7 @@ from zeta.providers.codex import build_responses_payload
 from zeta.runtime.loop.agent import _validated_tool_result
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
+from zeta.tui.cards.base import Fold
 from zeta.tui.checkpoints import CheckpointTranscriptMixin
 from zeta.tui.render import render_event
 from zeta.tui.session_prompt_history import SessionPromptHistory
@@ -631,8 +632,10 @@ async def test_tui_renders_compact_image_read_card(tmp_path: Path) -> None:
             tool_result=tool_result,
         )
     )
+    assert isinstance(rendered, Fold)
+    assert rendered.summary.plain == "⏺ read screenshot.png · image 1x1"
     output = io.StringIO()
-    Console(file=output, width=100, force_terminal=False).print(rendered)
+    Console(file=output, width=100, force_terminal=False).print(rendered.full)
 
     assert output.getvalue().count("filename=screenshot.png original=1x1 70B png sent=1x1 70B png") == 1
 
@@ -713,8 +716,9 @@ def test_tui_resume_renders_receipt_for_corrupt_stored_image(tmp_path: Path) -> 
     )
 
     assert len(printed) == 1
+    (card,) = printed
     output = io.StringIO()
-    Console(file=output, width=100, force_terminal=False).print(printed[0])
+    Console(file=output, width=100, force_terminal=False).print(card.full if isinstance(card, Fold) else card)
     assert IMAGE_DEGRADATION_WARNING in output.getvalue()
 
 

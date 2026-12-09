@@ -1496,3 +1496,44 @@ def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None
     output = Text.from_ansi(transcript.render(120)).plain
 
     assert "send → retry worker :3 · queued" in output
+
+
+def _finish_agent_card(presenter: TranscriptPresenter, *, failed: bool) -> None:
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    presenter.handle_tool_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+        tool_result=ToolResult(call.id, "child failed" if failed else REPLY, is_error=failed, structured_content={
+            "status": "error" if failed else "completed", "child_session_path": str(CHILD_PATH), "turns_used": 1,
+        }),
+        data={"notification_id": "note-1"},  # a background agent's terminal event
+    ), aborted=False)
+
+
+def test_finished_agent_card_folds_and_its_completion_keeps_the_reply_once() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
+    _finish_agent_card(presenter, failed=False)
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    folded = Text.from_ansi(transcript.render(120)).plain
+
+    card_line, completion = folded.split("\n", 1)
+    assert DESCRIPTION in card_line and " · completed" in card_line, "the card folds to its header line"
+    assert REPLY not in card_line
+    assert folded.count(REPLY) == 1 and REPLY in completion.split("complete ←")[1], "the completion box keeps it"
+
+    assert transcript.toggle_all_folds()
+    opened = Text.from_ansi(transcript.render(120)).plain
+    assert ONE_LINE in opened and opened.count(REPLY) == 1, "the open card shows it; the completion is one line"
+
+
+def test_failed_agent_card_stays_open_and_its_completion_keeps_the_reason() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", "partial work")])
+    _finish_agent_card(presenter, failed=True)
+    _print_completion(presenter, {
+        "status": "error", "text": "child failed",
+        "stats": {"elapsed": 0.8, "turns_used": 1, "error": True, "canceled": False},
+    })
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert "assistant: partial work" in output, "a failed agent card stays open"
+    assert "reason: child failed" in output.split("complete ←")[1]
+    assert not transcript.toggle_all_folds(), "a failed agent card does not fold"

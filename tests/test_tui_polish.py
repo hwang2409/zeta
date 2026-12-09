@@ -313,10 +313,12 @@ def test_todo_and_skill_cards_show_useful_summaries() -> None:
             tool_result=ToolResult(skill.id, "long skill prompt"),
         )
     )
-    assert todo_card is not None and skill_card is not None
-    assert "test the solver" in _plain(todo_card)
-    assert "skill review" in _plain(skill_card)
-    assert "long skill prompt" not in _plain(skill_card)
+    assert isinstance(todo_card, Fold) and isinstance(skill_card, Fold)
+    assert _plain(todo_card).strip() == "⏺ todo · 1 active · 1 pending · 2 done"
+    assert _plain(skill_card).strip() == "⏺ skill review"
+    assert "test the solver" in _plain(todo_card.full)
+    assert "skill review" in _plain(skill_card.full)
+    assert "long skill prompt" not in _plain(skill_card.full)
 
 
 def test_expanded_agent_shows_tool_status_without_raw_result(tmp_path) -> None:
@@ -370,6 +372,7 @@ def test_gruvbox_transcript_stays_readable_at_narrow_widths() -> None:
                 )
             )
         )
+        assert transcript.toggle_all_folds()
         for width in (40, 80):
             ansi = transcript.render(width)
             plain = Text.from_ansi(ansi).plain

@@ -95,7 +95,8 @@ ENTER = "\r"
 ESCAPE = "\x1b"
 BACKSPACE = "\x7f"
 SCREEN = Size(rows=40, columns=120)
-ROW_ORDER = re.compile(r"(prompt|answer|line one)[- ](\d+)(?:-(\d+))?")
+# A read card folds to its one line, which names its numbered file.
+ROW_ORDER = re.compile(r"(prompt|answer|line one|file)[- ](\d+)(?:-(\d+))?")
 
 
 def _prompt(turn: int) -> str:
@@ -184,7 +185,7 @@ def _write_root_home(home: Path) -> RootHome:
                 compaction()
             # The last turn is short, so its prompt cannot reach the top row.
             for tool in range(TOOLS_PER_TURN if turn < TURNS - 1 else 0):
-                call = ToolCall(f"call-{turn}-{tool}", "read", {"path": f"f{tool}.txt"})
+                call = ToolCall(f"call-{turn}-{tool}", "read", {"path": f"file-{turn}-{tool}.txt"})
                 message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
                 message(
                     Message(
@@ -2250,8 +2251,13 @@ async def test_paging_up_past_a_long_live_turn_shows_the_rows_above_without_a_ju
                 )
                 continue
             if before and after and after != before:
-                # Older rows, touching or overlapping the rows seen before.
-                assert min(after) < min(before) and (
+                # Older rows, touching or overlapping the rows seen before. Folded
+                # one-line cards fit a turn on screen, so a press that reaches the
+                # resident top shows only an unnumbered marker above the same rows.
+                moved_up = min(after) < min(before) or (
+                    min(after) == min(before) and max(after) < max(before)
+                )
+                assert moved_up and (
                     min(before)[0] - 1 <= max(after)[0] and max(after) <= max(before)
                 ), (
                     f"PageUp from {min(before)} did not show the rows just above it: "

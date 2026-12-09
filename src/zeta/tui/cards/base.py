@@ -164,7 +164,7 @@ def tool_header(call: ToolCall) -> RenderableType:
         lines = value.rstrip("\n").split("\n", MAX_HEADER_COMMAND_LINES)
         shown: RenderableType = shell_syntax("\n".join(lines[:MAX_HEADER_COMMAND_LINES]))
         if len(lines) > MAX_HEADER_COMMAND_LINES:
-            # A heredoc must not fill the header, which is all a collapsed card shows.
+            # A heredoc must not fill the header and push the output down.
             hidden = lines[MAX_HEADER_COMMAND_LINES].count("\n") + 1
             shown = Group(shown, Text(f"… +{hidden} lines", style=theme.AFFORDANCE))
         return header_row(Text.assemble((call.name, theme.COMMAND)), shown)
@@ -308,8 +308,7 @@ def tool_card(
         if event.tool_result is not None:
             # Generic cards (failed read/write/edit and other tools) have no
             # dedicated status line, so surface the outcome in the header
-            # instead of with a red frame. Keeping it in the header means the
-            # marker survives folding to the header-only summary.
+            # instead of with a red frame.
             marker = failure_status(event.tool_result)
     header = tool_header(call)
     if marker is not None:
@@ -353,8 +352,8 @@ def failure_status(result: ToolResult) -> Text | None:
 def header_with_status(header: RenderableType, marker: Text) -> RenderableType:
     """Attach a status marker to a tool header so it stays on the header line.
 
-    A folded card keeps only the header, so markers must live here (not in
-    the body) to remain visible in both the open and folded views.
+    The header row is the first thing the user reads, so the outcome sits on
+    it rather than at the end of a long body.
     """
 
     if isinstance(header, Text):
@@ -392,25 +391,3 @@ class Fold:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         yield self.full if self.default_open else self.summary
 
-
-def fold_card(key: Hashable, card: RenderableType, *, default_open: bool) -> RenderableType:
-    """Wrap a bordered card in a Fold whose summary keeps only its header row."""
-
-    if not isinstance(card, Panel):
-        return card
-    content = card.renderable
-    if isinstance(content, Group) and content.renderables:
-        header = content.renderables[0]
-    elif isinstance(content, Text):
-        header = content.split("\n")[0]
-    else:
-        return card
-    summary = Panel(
-        header,
-        box=card.box,
-        border_style=card.border_style,
-        style=card.style,
-        padding=card.padding,
-        expand=card.expand,
-    )
-    return Fold(key, summary, card, default_open)

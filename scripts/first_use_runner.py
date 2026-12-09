@@ -1695,9 +1695,16 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
             return False
         short = f":{leaf}"
         header = rf"{title} {short} \(agy\) · {state} · [0-9]+ turns? · {seconds} · [0-9]+ tool calls? · {_AGY_MODEL}"
-        # The completed card shows the text production persisted, split as the card renderer splits it.
-        body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() if line.strip())]
-                if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
+        if state == Terminal.COMPLETED:
+            # A completed card folds to its header line, so its completion box below shows
+            # the text production persisted, one line per non-blank line.
+            # The box formats elapsed as _notification_stats does: 5.0s, then 1m15s from 60 s, then 2h03m.
+            elapsed = r"(?:[0-9]+\.[0-9]s|[0-9]+m[0-5][0-9]s|[0-9]+h[0-5][0-9]m)"
+            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · {elapsed} · [0-9]+ turns?"
+            reply = [f"model: {_AGY_MODEL}", *(line.strip() for line in persisted.splitlines() if line.strip())]
+            return any(re.fullmatch(header, line.strip()) for line in obs.value.splitlines()) and any(
+                re.fullmatch(done, title_line) and tail == reply for title_line, *tail in _cards(obs.value))
+        body = [_AGY_CANCELED, *user]
     for title_line, *tail in _cards(obs.value):
         # The ZETA-95 progress age shows only once progress is stale, so it may or may not be present.
         tail = [line for line in tail if not re.fullmatch(r"last progress .+ ago", line)]
@@ -1725,7 +1732,8 @@ async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state:
                 obs = wait.seen(tui.capture())
                 if _agy_card(obs, child, run_id, state, persisted):
                     return obs
-                titles = [card[0] for card in _cards(str(obs.value))]
+                # A folded completed card is an unboxed header line, not a card title.
+                titles = [card[0] for card in _cards(str(obs.value))] + [line.strip() for line in str(obs.value).splitlines()]
                 ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} \(agy\) · ({'|'.join(Terminal)}) · .*", line))}
                 if ended - {state}:
                     # The production card is terminal; waiting longer cannot produce the awaited card.
