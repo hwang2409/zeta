@@ -13,6 +13,7 @@ from typing import Any
 from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.commands.custom_commands import CustomCommand, InlineShellResult
+from ..core.commands.slash_errors import UnknownSlashCommand
 from ..core.slash import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
@@ -514,7 +515,9 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host._print_system(f"submission failed: {exc}")
             self._cancel_entry(entry)
             return
-        if isinstance(slash_output, SlashPromptError):
+        if isinstance(slash_output, SlashPromptError) and not isinstance(
+            slash_output, UnknownSlashCommand
+        ):
             self._host._restore_pending_submission(entry.submission)
             self._host._print_system(slash_output.message)
             self._finish_entry(entry, SubmissionState.CANCELED)

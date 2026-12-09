@@ -542,7 +542,7 @@ class ComposerAttachmentMixin:
                 if self._approval_policy is not None:
                     self._approval_policy.abort(request.key)
                 self.loop.finalize_canceled(request.tool_call)
-            if self._loop_state == "tool-running" and not self._resuming_tool:
+            if self._loop_state == "tool-running":
                 self._abort_requested = True
             else:
                 task.cancel()

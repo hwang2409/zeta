@@ -78,6 +78,7 @@ from .child_context import (
     consume_run,
     refuse_held_child_backend,
     resolve_child_backend,
+    snapshot_child_accounts,
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
@@ -770,6 +771,8 @@ async def _start_child(
         )
     child_backend = None
     external_child = None
+    child_account_pins = None
+    account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:
             external_child = await _ExternalChild.select(loop, preset.harness, background=background, selected_model=effective_model)
@@ -778,15 +781,26 @@ async def _start_child(
             return failure(exc.detail, code=exc.code, public_detail=True)
     else:
         reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
-        if reuses_backend and getattr(loop, "account_context", None) is None:
-            child_backend, backend_error = resolve_child_backend(loop, effective_model)
-        else:
-            child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
+        backend_error = None
+        if account_context is not None:
+            # Pin before the build, so the backend runs on the account the pins name.
+            # A shared backend keeps its account; pin_provider keeps the parent's.
+            child_account_pins, backend_error = await await_joined_offload(
+                snapshot_child_accounts, loop, effective_model,
+                spread=not reuses_backend and arguments.get("pin_provider") is not True,
+            )
+        if backend_error is None:
+            if reuses_backend and account_context is None:
+                child_backend, backend_error = resolve_child_backend(loop, effective_model)
+            else:
+                child_backend, backend_error = await asyncio.to_thread(
+                    resolve_child_backend, loop, effective_model, pinned_context=child_account_pins
+                )
         if external and isinstance(backend_error, ChildControlError):
             raise backend_error
         if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
             return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
-        if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
+        if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
             return failure(hold_error, code="state_unavailable", public_detail=True)
         try:
             await loop._ensure_mcp_servers()
@@ -854,7 +868,6 @@ async def _start_child(
     explicit_finish = explicit_finish_eligible(
         global_enabled=loop.explicit_finish, preset=preset, background=background,
     )
-    account_context = getattr(loop, "account_context", None)
 
     def record_lifecycle(selected_accounts: dict[str, object]) -> None:
         make_record_child_lifecycle(
@@ -905,18 +918,6 @@ async def _start_child(
     assert setup_task is not None
     store_bound = False
 
-    # Pin the child's accounts before its marker, so the one marker write holds them.
-    try:
-        child_account_pins = (
-            await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None)
-            )
-            if account_context is not None and external_child is None
-            else None
-        )
-    except BaseException:
-        await release_setup_store()
-        raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if external_child is not None:
