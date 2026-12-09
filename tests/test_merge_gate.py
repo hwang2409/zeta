@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1278,13 +1279,16 @@ def test_own_result_applies_its_rules_in_order(case: str, runs: list, landed_age
 
 
 def listed(workflow: str, run: int, status: str, conclusion: str | None, age: float = 0, event: str = "push",
-           created_age: float | None = None) -> dict:
-    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago)."""
+           created_age: float | None = None) -> Callable[[], dict]:
+    """A workflow run whose current attempt started age seconds ago (the run was created created_age ago).
+
+    Lazy: parametrize builds it at collection, and a slow shard can run the test 20 min later.
+    """
     def stamp(seconds: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds))
 
-    return {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
-            "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
+    return lambda: {"id": run, "name": workflow, "status": status, "conclusion": conclusion, "event": event,
+                    "created_at": stamp(age if created_age is None else created_age), "run_started_at": stamp(age)}
 
 
 STARTUP = [listed("CI", 601, "completed", "startup_failure"), listed("CI py3.12", 602, "completed", "startup_failure")]
@@ -1322,7 +1326,7 @@ def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate.set(f"GET commits/{commits[0]}/check-runs", own_checks)
     for sha, reply in zip(commits[1:], later):
         gate.set(f"GET commits/{sha}/check-runs", reply)
-    gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": own_runs}})
+    gate.set(f"GET actions/runs?head_sha={commits[0]}*", {"body": {"workflow_runs": [run() for run in own_runs]}})
     gate.set("GET actions/runs/601/jobs", {"body": {"total_count": 2 if code == 6 else 0}})
     gate.set("GET actions/runs/602/jobs", {"body": {"total_count": 0}})
     gate.set("GET actions/runs/603/jobs", {"body": {"total_count": 0}})
