@@ -2142,7 +2142,7 @@ async def test_adopted_background_grandchild_releases_foreground_ancestor(
         )
         await asyncio.wait_for(tracked_ready.wait(), timeout=10)
         # Adoption moved the grandchild's edge to the root; the finished child no longer pins its store.
-        await asyncio.wait_for(owner.wait_for_store_closes(), timeout=10)
+        await await_or_fail(owner.wait_for_store_closes(), what="close the finished child's store")
         with pytest.raises(OSError):
             os.fstat(tracked[0].directory_fd)
         os.fstat(tracked[1].directory_fd)

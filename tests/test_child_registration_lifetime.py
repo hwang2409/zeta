@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent import resume_child, runner
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.provider_failover import ChildFailover
@@ -212,7 +212,7 @@ async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_pat
             await await_or_fail(held.wait(), what="X closes its questions")
             gates[1].set()
             # Before the fix B's cleanup waits for X here; either order must keep both notices.
-            await asyncio.wait({b_watcher}, timeout=3)
+            await asyncio.wait({b_watcher}, timeout=hang_guard(10))
             hold.set()
             await await_or_fail(owner.wait(), what="both children complete")
             notices = store.agent_completion_notifications_by_child()
@@ -299,7 +299,7 @@ async def test_adopted_grandchild_follows_its_live_parent(tmp_path, monkeypatch,
                 # test-contract: seam drive the provider-recovery owner the completion run calls.
                 suspending = asyncio.create_task(run.provider_suspend("server_error", 0.0))
                 try:
-                    async with asyncio.timeout(10):  # C suspends
+                    async with asyncio.timeout(hang_guard(10)):  # C suspends
                         while run._provider_phase != "provider_suspended":
                             await asyncio.sleep(0)
                     await await_or_fail(
