@@ -622,7 +622,7 @@ class CheckpointTranscriptMixin:
             self._submit_input(value, internal=internal)
         return True
 
-    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[None] | None:
+    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[list[str]] | None:
         if not notification_ids:
             return None
         task = asyncio.create_task(
