@@ -77,7 +77,7 @@ from ...skills.agent_catalog import AgentCatalog
 from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    register_send,
+    _agent_send,
     send_to_run,
 )
 from ..registry import (
@@ -1250,7 +1250,8 @@ def agent_model_policy(
                     "in the repository of your bash session cwd, and start the child there. "
                     "Pass cwd or worktree, not both; unavailable in plan mode. When the child ends, "
                     "the worktree is removed if it is clean and its HEAD is base or pushed; otherwise "
-                    "it stays, and the completion or agent_status says why. The branch always stays."
+                    "it stays, and the completion or agent_status says why. The branch always stays. "
+                    "Gitignored files in the worktree are removed with it."
                 ),
             },
             "background": {
@@ -1304,7 +1305,8 @@ def register(registry: ToolRegistry) -> None:
             "list responses; query by handle for their results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
-            "child may switch provider once, and model and provider_switch show it. A zero "
+            "child moves to another account of its provider with cached headroom; "
+            "otherwise it may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "
@@ -1366,4 +1368,26 @@ def register(registry: ToolRegistry) -> None:
         parallel_safe=True,
         requires_approval=False,
     )
-    register_send(registry)
+    registry.register_session_tool(
+        "agent_send",
+        _agent_send,
+        binding="shared",
+        description=(
+            "Send a follow-up to an eligible child you started. A running child "
+            "receives it after its current tool call, before its next model call. "
+            "An idle child receives it at its next turn. When answering ask_parent, "
+            'start the message with the exact prefix "Re <question_id>: ", '
+            "using the question id from the notification."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "child_instance_id": {"type": "string", "minLength": 1},
+                "message": {"type": "string", "minLength": 1},
+            },
+            "required": ["child_instance_id", "message"],
+            "additionalProperties": False,
+        },
+        requires_approval=False,
+        parallel_safe=True,
+    )

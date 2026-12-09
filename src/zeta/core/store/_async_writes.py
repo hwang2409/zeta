@@ -461,7 +461,7 @@ class _SwitchChildModelCommand(_StoreMutationCommand):
 class _RecordProviderSwitchCommand(_StoreMutationCommand):
     model: str
     selected_accounts: dict[str, str]
-    record: dict[str, str | None]
+    record: dict[str, str | None] | None
     current_step: str | None = None
 
     def apply(self, store: Any) -> None:

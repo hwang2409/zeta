@@ -1122,7 +1122,7 @@ async def test_cas_exhaustion_keeps_pending_range_and_retries(
 
     monkeypatch.setattr(registry, "compare_and_swap_memory", burst)
     runner.before_eviction(1, 2)
-    await asyncio.wait_for(runner.drain(), timeout=2)
+    await await_or_fail(runner.drain(), what="memory drain after CAS conflicts")
 
     assert calls == 4
     assert runner.last_reconciled_seq == 2
@@ -1153,6 +1153,7 @@ async def test_close_stops_retrying_persistent_cas_conflicts(
     while attempts == 0:
         await await_or_fail(asyncio.sleep(0), what="CAS conflict attempt")
 
+    # test-contract: latency close must stop retrying, not wait out shutdown_grace_seconds
     await asyncio.wait_for(runner.close(), timeout=0.2)
 
     assert runner.last_reconciled_seq == 0

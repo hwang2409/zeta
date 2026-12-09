@@ -51,7 +51,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
-from ..agent.budget import DEFAULT_MAX_AGENT_DEPTH, HARD_MAX_AGENT_DEPTH
+from ..agent.budget import (
+    DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
+    HARD_MAX_AGENT_DEPTH,
+)
 from ..core.approval import parse_approval_rule
 from ..mcp.envelope import MCPCallLimits
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
@@ -123,7 +127,7 @@ _INBOX_KEYS = frozenset({"enabled"})
 _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
-_AGENTS_KEYS = frozenset({"explicit_finish", "max_depth"})
+_AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 
@@ -182,6 +186,7 @@ class Settings:
     anthropic_oauth_compat: bool | None = None
     agents_explicit_finish: bool | None = None
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
+    agents_stall_notice_minutes: int = DEFAULT_STALL_NOTICE_MINUTES
     tool_allow: tuple[str, ...] | None = None
     tool_deny: tuple[str, ...] = ()
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
@@ -225,6 +230,7 @@ class ResolvedConfig:
     enforce_approvals: bool = False
     agents_explicit_finish: bool = False
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
+    agents_stall_notice_minutes: int = DEFAULT_STALL_NOTICE_MINUTES
     tool_allow: tuple[str, ...] | None = None
     tool_deny: tuple[str, ...] = ()
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
@@ -451,6 +457,7 @@ def resolve(
         enforce_approvals=settings.enforce_approvals,
         agents_explicit_finish=settings.agents_explicit_finish is True,
         agents_max_depth=settings.agents_max_depth,
+        agents_stall_notice_minutes=settings.agents_stall_notice_minutes,
         tool_allow=settings.tool_allow if cli_allow is None else cli_allow,
         tool_deny=settings.tool_deny if cli_deny is None else cli_deny,
         tool_allow_layers=(
@@ -714,6 +721,11 @@ def _validate(
         raise SettingsError(
             f"agents.max_depth must be an integer from 0 to {HARD_MAX_AGENT_DEPTH}"
         )
+    agents_stall_notice_minutes = agents_table.get(
+        "stall_notice_minutes", DEFAULT_STALL_NOTICE_MINUTES
+    )
+    if type(agents_stall_notice_minutes) is not int or agents_stall_notice_minutes < 0:
+        raise SettingsError("agents.stall_notice_minutes must be a nonnegative integer")
     allow_hooks = _validated_bool(data, "allow_hooks", notices)
     allow_external_tools = _validated_bool(data, "allow_external_tools", notices)
     code_mode = data.get("code_mode", {})
@@ -798,6 +810,7 @@ def _validate(
         anthropic_oauth_compat=anthropic_oauth_compat,
         agents_explicit_finish=agents_explicit_finish,
         agents_max_depth=agents_max_depth,
+        agents_stall_notice_minutes=agents_stall_notice_minutes,
         tool_allow=tool_allow,
         tool_deny=tool_deny or (),
         tool_allow_layers=() if tool_allow is None else (tool_allow,),

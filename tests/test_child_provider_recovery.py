@@ -366,7 +366,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                 parent_store=parent, parent_instance_id=None, description="work",
                 explicit_finish=False, background=True,
             )
-            owner.bind_provider_recovery(loop, backend, "work")
+            owner.bind_provider_recovery(backend)
             execution = start(execute())
             owner.attach_runtime(execution, execution.cancel, noop)
             commit = ConversationStore._commit_storage_command

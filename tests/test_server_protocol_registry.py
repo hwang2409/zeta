@@ -1301,6 +1301,18 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32003,"message":"session is not attached","data":{"code":"host_binding_required"}}}\n',
     ),
     (
+        ErrorDescriptor.HOST_CONTEXT_INVALID,
+        "host_context must be an object with data and an optional one-line label",
+        {"reason": "label"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"host_context must be an object with data and an optional one-line label","data":{"code":"host_context_invalid","reason":"label"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,
+        "host_context exceeds 16384 bytes",
+        {"limit_bytes": 16384, "bytes": 16385},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"host_context exceeds 16384 bytes","data":{"code":"host_context_too_large","limit_bytes":16384,"bytes":16385}}}\n',
+    ),
+    (
         ErrorDescriptor.INVALID_CONTENT_READ,
         "invalid content read",
         None,

@@ -220,11 +220,9 @@ class ChildRunTransitionOwner:
     def provider_recovery_enabled(self) -> bool:
         return self._background and self._store.provider_recovery_enabled
 
-    def bind_provider_recovery(self, parent: AgentLoop, backend, description: str) -> None:
+    def bind_provider_recovery(self, backend) -> None:
         self._provider_backend = backend
         self._provider_account = recovery_account(backend)
-        self._provider_parent = parent
-        self._provider_description = description
 
     @property
     def provider_suspended(self) -> bool:
@@ -239,9 +237,13 @@ class ChildRunTransitionOwner:
         if hasattr(self, "_provider_account"):
             self._recovery.unsubscribe(self._provider_account, self.run_id)
 
-    async def publish_suspension_notice(self, parent: AgentLoop, description: str, episode: int, suspension=None) -> None:
+    async def publish_suspension_notice(self, episode: int, suspension=None) -> None:
+        """Record the notice in the live parent: an adopted child's edge, not its spawner."""
         from ..core.store._async_writes import _AppendChildRecoveredCommand
 
+        assert self._tree is not None
+        store, _parent_id = self._tree.conversation_channel._live_parent(self.run_id)
+        description = self._tree.description(self.run_id)
         kind = "child_suspended" if suspension is not None else "child_recovered"
         data = self.lifecycle_notice({
             "kind": kind, "origin": "notification",
@@ -250,9 +252,9 @@ class ChildRunTransitionOwner:
             "child_session_path": str(self._store.session_dir), "description": description[:4096],
             "text": "child recovered", "display_only": True, **(suspension or {}),
         })
-        notice, created = await parent.store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
+        notice, created = await store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
-            parent._publish_background_event(StreamEvent(
+            self._tree.publish_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
             ))
 
@@ -291,7 +293,7 @@ class ChildRunTransitionOwner:
             state = await self._persist_provider_wait(schedule, stopped=stopped)
             next_at = state.get("next_retry_at")
             self._provider_episode = episode = state["suspension_episode"]
-            await self.publish_suspension_notice(self._provider_parent, self._provider_description, episode, {
+            await self.publish_suspension_notice(episode, {
                 "text": state["current_step"], "code": code,
                 **({"next_retry_at": next_at} if next_at is not None else {}),
             })
@@ -349,7 +351,7 @@ class ChildRunTransitionOwner:
         try:
             schedule = self._retry_schedule
             assert schedule is not None
-            committed = await self._commit_activation(self._provider_parent, self._provider_description, episode, schedule)
+            committed = await self._commit_activation(episode, schedule)
             if not self._provider_stopping():
                 if not committed:
                     self._subscribe_provider(episode)
@@ -455,9 +457,7 @@ class ChildRunTransitionOwner:
                     if task is not None and not task.done() and task is not asyncio.current_task():
                         task.cancel()
 
-    async def _commit_activation(
-        self, parent: AgentLoop, description: str, episode: int, schedule: RecoverySchedule | None = None,
-    ) -> bool:
+    async def _commit_activation(self, episode: int, schedule: RecoverySchedule | None = None) -> bool:
         from ..core.store._async_writes import _ChildSuspensionCommand
         from .background_lifecycle import _complete_despite_cancellation
 
@@ -468,7 +468,7 @@ class ChildRunTransitionOwner:
             ))
             if state is None or state["state"] not in {"running", "idle"}:
                 return False
-            await self.publish_suspension_notice(parent, description, episode)
+            await self.publish_suspension_notice(episode)
             return True
 
         task = asyncio.create_task(commit_and_notify())
@@ -476,15 +476,15 @@ class ChildRunTransitionOwner:
             raise asyncio.CancelledError
         return task.result()
 
-    async def activate_recovered(self, parent: AgentLoop, description: str, episode: int) -> None:
+    async def activate_recovered(self, episode: int) -> None:
         async with self._lock:
-            if not await self._commit_activation(parent, description, episode) or self._provider_stopping():
+            if not await self._commit_activation(episode) or self._provider_stopping():
                 raise asyncio.CancelledError
             await self._store._to_thread_store(self._store.activate_runtime_lease)
 
-    async def repair_activation_notice(self, parent: AgentLoop, description: str, state: dict) -> None:
+    async def repair_activation_notice(self, state: dict) -> None:
         if (episode := state.get("last_activated_episode")) is not None:
-            await self.publish_suspension_notice(parent, description, episode)
+            await self.publish_suspension_notice(episode)
 
     async def block_recovery(self, reason: str) -> None:
         from ..core.store._async_writes import _ChildSuspensionCommand

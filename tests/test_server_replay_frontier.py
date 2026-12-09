@@ -466,6 +466,9 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.CHILD_HOLD: lambda store: store._append_row(
         "notification", {**notification_payloads()["child_hold"], "child_instance_id": "child-hold"}
     ),
+    EventDescriptor.CHILD_STALL: lambda store: store._append_row(
+        "notification", {**notification_payloads()["child_stall"], "child_instance_id": "child-stall"}
+    ),
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
         task_id="task-1", command="true", exit_code=0
     ),

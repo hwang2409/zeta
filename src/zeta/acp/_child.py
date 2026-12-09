@@ -91,7 +91,9 @@ class _ExternalChild:
             raise missing_dependency_error(exc) from exc
 
         async def checkpoint(**fields: object) -> None:
-            await parent_store._commit_storage_command(_CheckpointExternalChildCommand(
+            # The marker follows adoption; ``parent_store`` is only the spawning default.
+            marker_store = owner._tree.parent_store(owner.run_id, parent_store)
+            await marker_store._commit_storage_command(_CheckpointExternalChildCommand(
                 run_id=owner.run_id, checkpoint=fields,
             ))
 
