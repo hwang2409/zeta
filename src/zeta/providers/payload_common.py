@@ -26,10 +26,6 @@ from ..protocol.types import (
     harness_notice,
 )
 
-HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER = (
-    "[harness-injected system message; not written by the user]"
-)
-
 
 def is_harness_notification(message: Message) -> bool:
     """Return whether a system-role message is conversational harness data."""

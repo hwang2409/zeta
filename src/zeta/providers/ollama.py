@@ -13,6 +13,7 @@ import httpx
 from ..core.slash import DEFAULT_OLLAMA_TOKEN_BUDGET, context_window
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     Message,
     MessageRole,
@@ -38,7 +39,6 @@ from .completion import (
     complete as own_completion,
 )
 from .payload_common import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     is_harness_notification,
     provider_messages,
 )

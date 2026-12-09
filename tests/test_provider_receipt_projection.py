@@ -19,6 +19,7 @@ from zeta.context_eviction.receipt_constructors import (
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     MESSAGE_ORIGIN_METADATA,
     Message,
     MessageOrigin,
@@ -33,7 +34,6 @@ from zeta.providers.anthropic import serialize_request_payload
 from zeta.providers.anthropic_payload import build_messages_payload
 from zeta.providers.codex_payload import _cache_affinity_json, build_responses_payload
 from zeta.providers.ollama import _messages as build_ollama_messages
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 
 NOTE_PREFIX = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n[zeta] context eviction: "
 THINKING = ThinkingContent("weighing the options " * 40, signature="sig")
