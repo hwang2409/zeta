@@ -131,9 +131,8 @@ async def test_resources_notice_throttles_on_interval_and_change(
         "[zeta] resources: account anthropic:work2 · 5h 62% · week 88% · resets 12-13 08:59"
         " · started 0 min ago"
     )
-    assert await at(9) is None, "a second line came within 10 min"
-    assert await at(11) is None, "unchanged usage repeated before 30 min"
     usage["state"] = changed
+    assert await at(9) is None, "a second line came within 10 min"
     assert "week 90%" in (await at(12) or ""), "changed usage after 10 min was not shown"
     assert await at(41) is None, "unchanged usage repeated before 30 min"
     usage["state"] = OSError("unreadable")
