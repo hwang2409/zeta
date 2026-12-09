@@ -412,14 +412,20 @@ class IteratorProviderAttempt:
                 self._queue.put_nowait(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
-        except GeneratorExit:
-            # the task was destroyed pending because its owner dropped the
-            # attempt unclosed: nobody reads the queue, and a close never waits.
-            raise
-        except BaseException as error:  # noqa: BLE001 - forward control exceptions
+        except BaseException as error:  # forward control exceptions too
+            if isinstance(error, GeneratorExit) and not self._in_producer_task():
+                # the task was destroyed pending because its owner dropped the
+                # attempt unclosed: nobody reads the queue, so forward nothing.
+                raise
             self._producer_error = error
             self._queue.put_nowait(error)
         self._queue.put_nowait(_ATTEMPT_END)
+
+    def _in_producer_task(self) -> bool:
+        try:
+            return asyncio.current_task() is self._producer
+        except RuntimeError:  # a garbage-collected close runs with no loop
+            return False
 
     async def __anext__(self) -> AttemptSignal:
         if self._producer is None:
