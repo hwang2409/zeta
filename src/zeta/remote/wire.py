@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from functools import cache
 
 from ..protocol import MAX_FRAME_BYTES
+from ..protocol.host_context import HOST_CONTEXT_METADATA
 from ..protocol.types import Message, StreamEvent, StreamEventType
 
 MAX_HISTORY_ROWS = 4096
@@ -107,6 +108,15 @@ def _history_message(row: dict) -> Message | None:
                 block for block in fields["content"]
                 if not (isinstance(block, dict) and block.get("type") == "attachment")
             ]
+        context = row.get("host_context")
+        if fields.get("role") == "user" and isinstance(context, dict):
+            # the row adds the size; the viewer recomputes it from the stored value.
+            fields["metadata"] = {
+                **(fields.get("metadata") or {}),
+                HOST_CONTEXT_METADATA: {
+                    key: context[key] for key in ("label", "data") if key in context
+                },
+            }
         return Message.from_dict(fields)
     except (KeyError, TypeError, ValueError, AttributeError):
         return None

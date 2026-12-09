@@ -59,6 +59,18 @@ def notification_payloads() -> dict[str, dict[str, object]]:
             "retry_after": 524749.0,
             "text": "child root:1 is held by a provider rate limit",
         },
+        "child_stall": {
+            "origin": "notification",
+            "kind": "child_stall",
+            "child_instance_id": "root:1",
+            "child_session_path": "/sessions/root/agents/1",
+            "description": "worker",
+            "status": "stalled",
+            "last_progress_at": "2026-01-07T09:30:00Z",
+            "stalled_seconds": 2040,
+            "current_step": "running bash",
+            "text": "child root:1 has made no progress for 34 min",
+        },
         "task_exited": {
             "origin": "notification",
             "kind": "task_exited",
