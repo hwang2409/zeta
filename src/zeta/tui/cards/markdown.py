@@ -12,11 +12,13 @@ from mdit_py_plugins.tasklists import tasklists_plugin
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
+from rich.style import Style
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
 from .. import theme
+from ..hyperlinks import linkify, safe_url
 from .base import strip_terminal_controls as _strip_terminal_controls
 
 _MARKDOWN = (
@@ -62,7 +64,7 @@ def _inline_style(active: set[str], *, link: bool = False) -> str:
 def _render_inline_tokens(tokens: Iterable[Any]) -> Text:
     rendered = Text()
     active: set[str] = set()
-    link_href: list[str] = []
+    link_href: list[tuple[str, int]] = []
     strike_seen = False
 
     def append(value: str, *, style: str | None = None) -> None:
@@ -97,9 +99,12 @@ def _render_inline_tokens(tokens: Iterable[Any]) -> Text:
             active.discard("strike")
         elif token_type == "link_open":
             href = token.attrGet("href") or ""
-            link_href.append(href)
+            link_href.append((href, len(rendered)))
         elif token_type == "link_close":
-            href = link_href.pop() if link_href else ""
+            href, start = link_href.pop() if link_href else ("", 0)
+            url = safe_url(href)
+            if url is not None:
+                rendered.stylize(Style(link=url), start, len(rendered))
             if href:
                 append(f" ({href})", style=theme.CHROME)
         elif token_type == "image":
@@ -114,7 +119,7 @@ def _render_inline_tokens(tokens: Iterable[Any]) -> Text:
             append(token.content)
     if not strike_seen:
         rendered.style = theme.BODY
-    return rendered
+    return linkify(rendered)
 
 
 def _inline_child(node: _MarkdownNode) -> Text:

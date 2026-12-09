@@ -17,6 +17,7 @@ import zeta.accounts.store as account_store_module
 import zeta.cli.main as cli_main
 import zeta.server.accounts as server_accounts
 from tests.support.credentials import named_account_credentials
+from tests.support.owned import hang_guard
 from tests.support.processes import wait_path, wait_readable
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountError, AccountId, AccountStore
@@ -394,7 +395,7 @@ def test_accounts_status_is_bounded_while_every_account_lock_is_held(
             expect(holder.stdout, "reacquired")
             send(status_process, "continue")
 
-        stdout, stderr = status_process.communicate(timeout=2)
+        stdout, stderr = status_process.communicate(timeout=hang_guard())
         assert stderr == ""
         assert status_process.returncode == 1
         rows = json.loads(stdout)

@@ -14,6 +14,7 @@ from rich.text import Text
 from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
+from ..hyperlinks import linked_lines
 from .base import (
     failure_status,
     header_with_status,
@@ -542,18 +543,32 @@ class _BoundedDetail:
 
     def __rich_console__(self, _console: Any, options: ConsoleOptions):
         width = max(1, options.max_width)
-        rendered: list[str] = []
+        rendered: list[Text] = []
         for label, value in self.fields:
             prefix = f"{label}: " if label else ""
             lines = hard_wrap_by_cells(value, max(1, width - len(prefix)))
             lines = lines or [""]
             visible = lines[:MAX_CARD_LINES]
-            rendered.append(prefix + visible[0])
-            rendered.extend(" " * len(prefix) + line for line in visible[1:])
+            prefixes = [prefix, *[" " * len(prefix)] * (len(visible) - 1)]
+            if strip_terminal_controls(value) == value:
+                # Link from the unfolded value, so a folded URL stays whole.
+                rendered.extend(
+                    Text(lead, style=theme.BODY) + line
+                    for lead, line in zip(
+                        prefixes, linked_lines(value, visible, theme.BODY)
+                    )
+                )
+            else:
+                rendered.append(
+                    safe_text(
+                        "\n".join(map(str.__add__, prefixes, visible)),
+                        style=theme.BODY,
+                    )
+                )
             omitted = len(lines) - len(visible)
             if omitted:
-                rendered.append(f"… +{omitted} lines")
-        yield safe_text("\n".join(rendered), style=theme.BODY, wrap=False)
+                rendered.append(Text(f"… +{omitted} lines", style=theme.BODY))
+        yield Text("\n", overflow="ellipsis", no_wrap=True).join(rendered)
 
 
 def _wrapped_detail_card(

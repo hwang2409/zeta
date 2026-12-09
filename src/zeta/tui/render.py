@@ -44,6 +44,7 @@ from .cards.agent_message import (
 from .cards.approval_card import render_approval_card as _render_approval_card
 from .cards.base import (
     MAX_TOOL_LINES,
+    fold_card,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -86,6 +87,7 @@ from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
 from .cards.tool import TOOL_CARD_REGISTRY
+from .hyperlinks import linkify
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -406,9 +408,8 @@ def render_thought(
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    trace = Text(trace_value, style=theme.THOUGHT)
-    rendered = Text.assemble(format_thought(duration), "\n", trace)
-    return rendered
+    trace = linkify(Text(trace_value, style=theme.THOUGHT))
+    return Text.assemble(format_thought(duration), "\n", trace)
 
 
 def render_thought_live(value: str, *, provider: str | None = None) -> Text:
@@ -419,7 +420,7 @@ def render_thought_live(value: str, *, provider: str | None = None) -> Text:
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
-    return Text(trace_value, style=theme.THOUGHT)
+    return linkify(Text(trace_value, style=theme.THOUGHT))
 
 
 def _incomplete_control_start(value: str) -> int | None:
@@ -648,6 +649,14 @@ def project_agent_notification(
     identity_index: AgentIdentityIndex | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
+    projected = _project_notification(event, identity_index)
+    return linkify(projected) if isinstance(projected, Text) else projected
+
+
+def _project_notification(
+    event: StreamEvent,
+    identity_index: AgentIdentityIndex | None,
+) -> RenderableType | NotificationDisposition | None:
     if event.data.get("tui_presented") is True:
         return None
     kind = event.data.get("kind", "agent_completion")
@@ -749,9 +758,11 @@ def approval_row_text(decision: str, tool_name: str) -> str | None:
 
 
 def system_row(output: str) -> Text:
-    return Text(
-        f"system · {output}",
-        style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+    return linkify(
+        Text(
+            f"system · {output}",
+            style=theme.ERROR if output.startswith("mcp error:") else theme.CHROME,
+        )
     )
 
 
@@ -761,6 +772,15 @@ def render_agent_notification(
 ) -> RenderableType | None:
     projected = project_agent_notification(event, identity_index)
     return None if projected is NotificationDisposition.SUPPRESSED else projected
+
+
+def fold_tool_result(event: StreamEvent, card: RenderableType) -> RenderableType:
+    """Make a finished tool card foldable. Code cells start folded."""
+
+    assert event.tool_result is not None
+    code = event.tool_call is not None and event.tool_call.name == "code"
+    # The result id is the key: replay has no call when its row was paged out.
+    return fold_card(("tool", event.tool_result.tool_call_id), card, default_open=not code)
 
 
 def render_event(
@@ -875,12 +895,12 @@ def render_event(
         if event.tool_call is not None:
             card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
             if card_renderer is not None:
-                return card_renderer(event, False)
+                return fold_tool_result(event, card_renderer(event, False))
         content = _tool_content(event)
         scan = _scan_tool_output(content)
         if tool_render_mode(event, scan=scan) == "receipt":
             return _tool_receipt(event, scan)
-        return _tool_card(event, scan=scan)
+        return fold_tool_result(event, _tool_card(event, scan=scan))
     if event.type is StreamEventType.ERROR:
         return render_error_card(event)
     if event.type in {
