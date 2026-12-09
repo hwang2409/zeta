@@ -6375,13 +6375,12 @@ async def test_agent_returns_child_text_and_persists_child_session(
     assert result.content.startswith("done")
     child_dir = store.session_dir / "agents" / "1"
     assert (child_dir / "conversation.jsonl").exists()
-    # the child's first request carries the hidden resources line before its prompt
     assert [
         message.role
         for message in branch_messages(ConversationStore(
             store.session_dir / "agents", session_id="1"
         ))
-    ] == [MessageRole.SYSTEM, MessageRole.USER, MessageRole.ASSISTANT]
+    ] == [MessageRole.USER, MessageRole.ASSISTANT]
     assert "agent" in {schema["name"] for schema in backend.calls[1][1]}
     assert {schema["name"] for schema in backend.calls[1][1]} == {
         schema["name"]

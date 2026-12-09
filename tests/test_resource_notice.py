@@ -37,6 +37,11 @@ def utc_local_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     time.tzset()
 
 
+@pytest.fixture
+def quiet_resource_notice() -> None:
+    """Override the conftest fixture: this module tests the real line."""
+
+
 def _state(windows: tuple[UsageWindow, ...], age: timedelta) -> UsageState:
     snapshot = UsageSnapshot(NOW - age, "usage_endpoint", windows)
     return UsageState(snapshot, usage_freshness(snapshot, NOW))
@@ -177,10 +182,8 @@ async def test_resources_notice_is_model_only_and_after_cached_history(tmp_path:
     cached = plain(first)
     assert plain(second)[: len(cached)] == cached, "the notice changed cached history"
     added = [block["text"] for message in plain(second)[len(cached):] for block in message["content"]]
-    assert any(
-        text.endswith("[zeta] resources: started 40 min ago") for text in added
-    ), added
-    assert added[-1] == "second task"
+    assert added[-2] == "second task"
+    assert added[-1].endswith("[zeta] resources: started 40 min ago"), added
 
     page = history(SimpleNamespace(opened=SimpleNamespace(store=child)), {"offset": 0})
     served = repr(page["messages"])
