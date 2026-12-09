@@ -1698,7 +1698,9 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
         if state == Terminal.COMPLETED:
             # A completed card folds to its header line, so its completion box below shows
             # the text production persisted, one line per non-blank line.
-            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · {seconds} · [0-9]+ turns?"
+            # The box formats elapsed as _notification_stats does: 5.0s, then 1m15s from 60 s, then 2h03m.
+            elapsed = r"(?:[0-9]+\.[0-9]s|[0-9]+m[0-5][0-9]s|[0-9]+h[0-5][0-9]m)"
+            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · {elapsed} · [0-9]+ turns?"
             reply = [f"model: {_AGY_MODEL}", *(line.strip() for line in persisted.splitlines() if line.strip())]
             return any(re.fullmatch(header, line.strip()) for line in obs.value.splitlines()) and any(
                 re.fullmatch(done, title_line) and tail == reply for title_line, *tail in _cards(obs.value))
@@ -1730,7 +1732,8 @@ async def _wait_agy_card(tui: TuiObserver, child: _AgyChild, run_id: str, state:
                 obs = wait.seen(tui.capture())
                 if _agy_card(obs, child, run_id, state, persisted):
                     return obs
-                titles = [card[0] for card in _cards(str(obs.value))]
+                # A folded completed card is an unboxed header line, not a card title.
+                titles = [card[0] for card in _cards(str(obs.value))] + [line.strip() for line in str(obs.value).splitlines()]
                 ended = {m[1] for line in titles if (m := re.fullmatch(rf"{title} :{leaf} \(agy\) · ({'|'.join(Terminal)}) · .*", line))}
                 if ended - {state}:
                     # The production card is terminal; waiting longer cannot produce the awaited card.

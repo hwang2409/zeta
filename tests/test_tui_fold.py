@@ -469,3 +469,50 @@ def test_opened_cards_keep_main_borders_and_user_padding() -> None:
         "╭" + "─" * 58 + "╮", "│ bash false · exit 1" + " " * 38 + "│",
         "│ boom" + " " * 53 + "│", "╰" + "─" * 58 + "╯",
     ]
+
+
+AGENT = ToolCall("agent-1", "agent", {"prompt": "plan it", "description": "fg planner"})
+ANSWER = "the plan has three steps"
+
+
+def _agent_end(status: str, *, background: bool = False) -> StreamEvent:
+    # Only a background agent's terminal event carries its completion notification id.
+    result = ToolResult(AGENT.id, "running" if status == "running" else ANSWER,
+                        structured_content={"status": status, "turns_used": 2})
+    data = {"notification_id": "note-1"} if background else {}
+    return StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=AGENT, tool_result=result, data=data)
+
+
+@pytest.mark.parametrize("full_screen", [True, False])
+def test_foreground_agent_answer_stays_visible_live_and_after_replay(full_screen: bool) -> None:
+    widget = TranscriptWidget()
+    scrollback = StringIO()
+    console = Console(file=scrollback, width=WIDTH)
+    presenter = TranscriptPresenter(widget, console, lambda: full_screen, widget.append if full_screen else console.print)
+    presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=AGENT), aborted=False)
+    presenter.handle_tool_event(_agent_end("completed"), aborted=False)
+    shown = _plain(widget) if full_screen else scrollback.getvalue()
+    assert ANSWER in shown, "a foreground agent's card is the only place its answer shows"
+
+    if full_screen:
+        stored = _agent_end("completed")
+        entries = (
+            SimpleNamespace(type="message", id="a-agent", message=Message(MessageRole.ASSISTANT, [ToolUseContent(AGENT)])),
+            SimpleNamespace(type="message", id="r-agent",
+                            message=Message(MessageRole.TOOL_RESULT, [], tool_result=stored.tool_result)),
+        )
+        _root_repaint(presenter, entries)
+        assert ANSWER in _plain(widget), "a replayed foreground agent card shows its answer"
+
+
+def test_open_choice_on_a_running_background_agent_survives_its_finish() -> None:
+    for choose_open in (False, True):
+        presenter = _presenter()
+        widget = presenter.transcript
+        presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=AGENT), aborted=False)
+        presenter.handle_tool_event(_agent_end("running"), aborted=False)
+        if choose_open:
+            # Fold the running card, then open it again: the user chose open.
+            assert widget.toggle_all_folds() and widget.toggle_all_folds()
+        presenter.handle_tool_event(_agent_end("completed", background=True), aborted=False)
+        assert (ANSWER in _plain(widget)) is choose_open, "the card folds unless the user chose it open"

@@ -1505,6 +1505,7 @@ def _finish_agent_card(presenter: TranscriptPresenter, *, failed: bool) -> None:
         tool_result=ToolResult(call.id, "child failed" if failed else REPLY, is_error=failed, structured_content={
             "status": "error" if failed else "completed", "child_session_path": str(CHILD_PATH), "turns_used": 1,
         }),
+        data={"notification_id": "note-1"},  # a background agent's terminal event
     ), aborted=False)
 
 

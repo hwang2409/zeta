@@ -1309,6 +1309,8 @@ async def test_resident_background_agent_card_shows_terminal_state_and_tail(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=call,
                 tool_result=receipt_tool_result(call.id, payload),
+                # The background terminal event carries its completion notification id.
+                data={} if state == "running" else {"notification_id": "note-1"},
             ),
             aborted=False,
         )
@@ -6814,8 +6816,6 @@ def test_agent_card_expansion_reads_bounded_child_tail(tmp_path: Path) -> None:
         render_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)),
     )
     transcript.finish_tool(call.id, render_event(event), event)
-    assert "child line" not in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_fold_in_view(), "a finished agent card opens to its tail"
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "child line 5" not in rendered

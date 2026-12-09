@@ -945,9 +945,9 @@ class AgentCard:
         )
         if not self._final_tail_pending:
             self.release_transcript_source()
-        if not self._failed and (structured or {}).get("status") != "running":
-            # A finished successful agent folds to one line; its final tail still
-            # loads above, so opening the card shows it.
+        if not self._failed and isinstance(event.data.get("notification_id"), str):
+            # A finished background agent folds to one line: its completion box
+            # carries the reply. A foreground agent's card is its only answer.
             self._expanded = False
         self._lifecycle_projection = (
             result.lifecycle_projection if result is not None else None

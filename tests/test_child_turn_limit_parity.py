@@ -354,8 +354,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
             "tool_calls": 2,
             "turns_used": 6,
         },
-        # The receipt retains model identity without the display-only nested mirror;
-        # a finished successful agent shows its folded header line (ZETA-379 T2).
-        "tui_sha256": "9bc2d535a3095faaa80379d77205496ff1a01c9cf238df13a20c44bc17bbdc14",
+        # The receipt retains model identity without the display-only nested mirror.
+        "tui_sha256": "c48b53ac503852515fccffc413d420d1d0a1763964fde578f1cf0ea10fb2d681",
     }
     assert snapshot == expected

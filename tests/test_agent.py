@@ -124,7 +124,6 @@ from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
 from zeta.tui.agent_card import AgentRunCommandMixin
 from zeta.tui.app import TUIApp
-from zeta.tui.cards.base import Fold
 from zeta.tui.render import (
     project_agent_notification,
     render_approval_card,
@@ -17470,10 +17469,7 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
         assert terminal.tool_result.structured_content is not None
         console_output = StringIO()
         console = Console(file=console_output, width=120, color_system=None)
-        card = render_event(terminal)
-        # A finished successful agent folds to its header line; the receipt is its open view.
-        assert isinstance(card, Fold)
-        console.print(card.full)
+        console.print(render_event(terminal))
         rendered = console_output.getvalue()
         assert "done: exact-head remote tests" in rendered
         assert "… +" in rendered

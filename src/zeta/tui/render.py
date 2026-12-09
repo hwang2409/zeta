@@ -28,7 +28,6 @@ from ..protocol.types import (
 )
 from . import theme
 from .cards.agent import AgentCard
-from .cards.agent import _Receipt as _AgentReceipt
 from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
@@ -928,9 +927,6 @@ def render_event(
         if message_render is not None:
             return message_render
         agent_render = AgentCard.render_receipt(event)
-        if isinstance(agent_render, _AgentReceipt) and not tool_stays_open(event):
-            # A stored agent result folds to its header line, as the live card does.
-            return Fold(("tool", event.tool_result.tool_call_id), agent_render.header, agent_render, default_open=False)
         if agent_render is not None:
             return agent_render
         if event.data.get("macro"):

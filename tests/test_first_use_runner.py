@@ -24,7 +24,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
-from tests.support.owned import await_or_fail, close_owned_app
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from tests.test_server_child_control import _session
 from zeta.acp import _child
@@ -1312,7 +1312,8 @@ def test_agy_rejects_invalid_tui_card(state, old, new):
 
 
 @pytest.mark.asyncio
-async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ended", ["failed", "completed"])
+async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch, ended):
     # Rehearsal 2: the peer exited at 25 s while the runner waited 1800 s for a running card.
     child = COMPLETE
     evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-offline")
@@ -1322,12 +1323,14 @@ async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frame
     # A failed card stays open, so its header is inside the box.
     failed = (f"  ╭─╮\n  │ {runner._AGY_PRESET} · {child.description} :1 (agy) · failed · 1 turn · 0.2s"
               " · 1 tool call · gemini-4-neon-high │\n  │ child failed │\n  ╰─╯\n")
+    # A completed card folds to its unboxed header line.
+    failed = failed if ended == "failed" else agy_card(child, "completed")
     frames = iter([live, live, failed])
     # test-contract: seam feed witnessed panes without tmux; the last pane repeats
     monkeypatch.setattr(tui, "capture", lambda: runtime.observe(runner.Source.TUI, next(frames, failed)))
     with pytest.raises(runner._WaitError) as caught:
-        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", None, 2), 10)
-    assert "TUI shows the run terminal: failed" in str(caught.value)
+        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", None, 2), hang_guard(10))
+    assert f"TUI shows the run terminal: {ended}" in str(caught.value)
     assert caught.value.last.value == failed
     rows = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
     assert [row["observation"]["value"] for row in rows if row["outcome"] == "observed"] == [live]
@@ -1456,6 +1459,10 @@ def test_agy_real_history_drives_card_text():
     obs = runner.Observation(runner.Source.TUI, card)
     assert runner._agy_card(obs, complete, "disposable:1", "completed", persisted)
     assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
+    # The completion box shows elapsed as 1m15s from 60 s and 1h02m from an hour.
+    for elapsed in ("1m15s", "1h02m"):
+        long_run = runner.Observation(runner.Source.TUI, card.replace("completed · 0.1s", f"completed · {elapsed}"))
+        assert runner._agy_card(long_run, complete, "disposable:1", "completed", persisted), elapsed
 
 
 @pytest.mark.parametrize("unsafe", [None, "relative", "symlink", "not-executable", "group-writable", "other-owner"])

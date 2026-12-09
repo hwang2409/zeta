@@ -52,7 +52,6 @@ from zeta.skills import SkillCatalog
 from zeta.tools.agent import _active_agent_receipts, agent_result
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.cards.agent import AgentCard
-from zeta.tui.cards.base import Fold
 from zeta.tui.render import render_event
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -916,8 +915,8 @@ def test_foreground_receipt_shows_lifecycle_stats(tmp_path: Path) -> None:
     )
 
     rendered = render_event(event)
-    assert isinstance(rendered, Fold), "a finished successful agent folds to its header line"
-    assert "2 tool calls" in rendered.summary.plain
+    assert rendered is not None
+    assert "2 tool calls" in rendered.plain
 
 
 async def _terminal_agent_event(
