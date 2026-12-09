@@ -1341,13 +1341,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         code_frame: bool = False,
     ) -> StructuredToolResult:
         structured = result.get("structuredContent")
-        terminal_agent = (
-            tool_call.name.casefold() == "agent"
-            and not (
-                isinstance(structured, Mapping)
-                and structured.get("status") == "running"
-            )
-        )
+        running = isinstance(structured, Mapping) and structured.get("status") == "running"
+        terminal_agent = tool_call.name.casefold() == "agent" and not running
         output_limit = (
             max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
             if terminal_agent
@@ -1355,15 +1350,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             else inner_text_limit(result["content"]) if code_frame
             else self.max_output_chars
         )
-        normalized = await _normalize_result_async(
-            result,
-            output_limit,
-            spill=lambda texts: self.spills.awrite_text_group(
-                tool_call.name,
-                tool_call.id,
-                texts,
-            ),
-        )
+        normalized = await _normalize_result_async(result, output_limit, spill=lambda texts: (
+            self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
         return _apply_error_governance(normalized, tool_call.name)
 
     async def _run_tool_handler(
