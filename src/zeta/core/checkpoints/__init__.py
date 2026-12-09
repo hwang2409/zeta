@@ -322,11 +322,18 @@ class CheckpointForkMixin:
             )
             return self._snapshot_entry(entry)
 
-    def append_fork(self, selector: str) -> ConversationEntry:
-        """Append a fork entry whose parent is an active checkpoint."""
+    def resolve_checkpoint(self, selector: str) -> ConversationEntry:
+        """Return the active checkpoint ``/fork <selector>`` would fork from."""
 
         if not selector.strip():
             raise ValueError("fork requires a checkpoint label or sequence")
+        return self._resolve_checkpoint(
+            selector.strip(), self.relation_payloads({"checkpoint"})
+        )
+
+    def append_fork(self, selector: str) -> ConversationEntry:
+        """Append a fork entry whose parent is an active checkpoint."""
+
         with self._append_lock():
             self._load()
             self._load_session_state_file()  # another store instance may have changed session_state
@@ -334,9 +341,7 @@ class CheckpointForkMixin:
                 raise ConversationIntegrityError(
                     "cannot fork while a turn is in flight"
                 )
-            checkpoint = self._resolve_checkpoint(
-                selector.strip(), self.relation_payloads({"checkpoint"})
-            )
+            checkpoint = self.resolve_checkpoint(selector)
             entry = self._append_row_unlocked(
                 "fork",
                 {

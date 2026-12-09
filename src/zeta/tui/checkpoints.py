@@ -315,6 +315,9 @@ class CheckpointTranscriptMixin:
         self, index, source, snapshots, target_snapshot, forced
     ) -> str:
         async def commit_and_rebuild() -> str:
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
             try:
                 entry = await self.loop.store.append_message_fork_async(source.id)
             except (ValueError, ConversationIntegrityError) as exc:
@@ -348,10 +351,17 @@ class CheckpointTranscriptMixin:
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
             try:
+                checkpoint = self.loop.store.resolve_checkpoint(selector)
+            except ValueError as exc:
+                return f"fork failed: {exc}"
+            target_snapshot = snapshots.by_checkpoint(checkpoint.id)
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
+            try:
                 entry = await self.loop.store.append_fork_async(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
-            target_snapshot = _resolve_fork_snapshot(snapshots, entry)
             _, restore_note = _restore_workspace(
                 snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
             )
@@ -1145,13 +1155,20 @@ def _snapshot_note(snapshot: WorkspaceSnapshot | None) -> str:
     return f"workspace: {snapshot.file_count} files"
 
 
-def _resolve_fork_snapshot(
-    snapshots: WorkspaceSnapshotStore, fork_entry: object
-) -> WorkspaceSnapshot | None:
-    from_id = fork_entry.data.get("from_entry_id")  # type: ignore[attr-defined]
-    if not isinstance(from_id, str):
+def _restore_refusal(
+    snapshots: WorkspaceSnapshotStore,
+    target: WorkspaceSnapshot | None,
+    forced: bool,
+) -> str | None:
+    """Return why a fork must not start, checked before anything is written."""
+
+    if target is None:
         return None
-    return snapshots.by_checkpoint(from_id)
+    try:
+        snapshots.check_restore(target)
+    except WorkspaceSnapshotError as exc:
+        return f"fork refused: {exc}, then run the command again{' with --force' if forced else ''}"
+    return None
 
 
 def _dirty_guard(
