@@ -15,7 +15,7 @@ from tests.support.owned import await_or_fail
 from tests.test_accounts_exhaustion import _account_context, _codex_token
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts.availability import AccountDisplay
-from zeta.accounts.status import pick_child_account
+from zeta.accounts.status import account_status, pick_child_account
 from zeta.accounts.store import AccountId
 from zeta.accounts.usage import (
     UsageSnapshot,
@@ -288,3 +288,17 @@ _PARENT = AccountId("anthropic", "parent")
 def test_pick_child_account(displays, default, expected) -> None:
     chosen = pick_child_account(_PARENT, displays, _NOW, default=default)
     assert (chosen.name if chosen else None) == expected
+
+
+def test_auth_failed_alternative_counts_as_no_headroom() -> None:
+    # a held child moves only when the count says so; the count must agree with the pick
+    now = datetime.now(UTC)
+
+    def display(name, error=None):
+        window = UsageWindow("five_hour", 10, 300, now + timedelta(hours=1))
+        usage = UsageState(UsageSnapshot(now, "usage_endpoint", (window,)), "now", error)
+        return AccountDisplay(AccountId("anthropic", name), name, usage=usage)
+
+    displays = [display("parent"), display("b", error="authentication failed; log in again")]
+    assert account_status(displays, _PARENT)["usable_alternatives"] == 0
+    assert pick_child_account(_PARENT, displays[1:], now) is None
