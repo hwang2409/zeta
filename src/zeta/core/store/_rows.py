@@ -168,6 +168,21 @@ class StartupFactsMixin:
                 records.append(facts.calibration)
         return tuple(records)
 
+    def current_request_estimate(self) -> int | None:
+        """Return the newest stored request estimate, unless a newer compaction
+        marker has replaced that request's context."""
+        for ref in reversed(self._resident_rows.branch_refs()):
+            if ref.type == "compaction":
+                return None
+            facts = ref.facts
+            if (
+                isinstance(facts, MessageFacts)
+                and facts.calibration is not None
+                and facts.calibration.estimate is not None
+            ):
+                return facts.calibration.estimate
+        return None
+
 
 def _message_identity_digest(message: Mapping[str, object]) -> str:
     return hashlib.sha256(encode_json(message)).hexdigest()
