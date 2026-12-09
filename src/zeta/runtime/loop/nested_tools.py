@@ -29,7 +29,14 @@ if TYPE_CHECKING:
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "agent_send",
+    "agent_status", "agent_output", "list_attention",
 })
+STALLED_CHILDREN_EXAMPLE: Final = (
+    " Example, children with no progress for 30 minutes: `let o = 0, r = []; do { const s = "
+    "(await tools.agent_status({offset: o})).structuredContent; "
+    "r.push(...s.children.filter(c => c.seconds_since_progress > 1800).map(c => c.handle)); "
+    "o = s.next_offset; } while (o); output(r);`"
+)
 
 
 def authority_snapshot(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> Mapping[str, ToolDefinition]:
@@ -51,6 +58,7 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
+        + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
     )
 
 

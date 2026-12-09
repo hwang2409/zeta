@@ -741,6 +741,12 @@ def bounded_child_harness(value: object) -> str | None:
     return "agy" if type(value) is str and value == "agy" else None
 
 
+# Providers send this line before each harness-authored system message.
+HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER = (
+    "[harness-injected system message; not written by the user]"
+)
+
+
 def harness_notice(
     label: str,
     text: str,

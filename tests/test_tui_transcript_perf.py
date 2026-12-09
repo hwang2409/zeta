@@ -74,7 +74,7 @@ def _streaming_app() -> tuple[TUIApp, TranscriptWidget]:
     app = TUIApp.__new__(TUIApp)
     app.provider = "codex"
     app._presenter = presenter
-    app._pending_answer = PendingAnswer(PagedTranscriptHistory(None))
+    app._pending_answer = PendingAnswer(PagedTranscriptHistory(None), transcript)
     app._stream_kind = app._stream_identity = None
     app._assistant_chunks = []
     app._thinking_chunks = []
