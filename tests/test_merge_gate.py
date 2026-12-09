@@ -690,6 +690,29 @@ def test_gate_settles_a_covered_skip_head_from_its_green_ancestor_and_never_from
         assert gate.merges() == []
 
 
+def test_covered_skip_head_behind_an_environment_change_on_main_updates_and_waits_for_real_macos(
+    gate: Harness,
+) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"c.txt": "c"})
+    skipped = gate.repo.merge_main_into(12, mac)
+    gate.repo.advance_main({"pyproject.toml": "x"})
+    new = gate.repo.merge_main_into(12, skipped)
+    gate.set("GET pulls/12", *[pr_reply(skipped, ("macos",))] * 3, pr_reply(new, ("macos",)))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN))
+    gate.set(f"GET commits/{skipped}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED],
+        ("pytest (macos-latest, shard ${{ matrix.shard }}/2)", "completed", "skipped"), (MAC, "completed", "success"),
+    ))
+    gate.set(f"GET commits/{new}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN))
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code == 0, output
+    assert f"waiting for macOS on {new[:12]}" in output, output
+    assert [argv[5] for argv in gate.merges()] == [new]
+
+
 def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     gate.set("GET pulls/12", pr_reply(h12))

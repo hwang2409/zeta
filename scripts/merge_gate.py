@@ -803,10 +803,10 @@ def macos_state(runs: list[dict]) -> str | None:
     if state != "success":
         return "red" if state == "failure" else None
     suite = (check.get("check_suite") or {}).get("id")
-    shards: dict[str, dict] = {}
-    for run in sorted(runs, key=lambda run: run.get("id", 0)):
-        if str(run.get("name", "")).startswith(MACOS_SHARD_PREFIX) and (run.get("check_suite") or {}).get("id") == suite:
-            shards[run["name"]] = run
+    shards = {  # newest run per shard name
+        run["name"]: run for run in sorted(runs, key=lambda run: run.get("id", 0))
+        if str(run.get("name", "")).startswith(MACOS_SHARD_PREFIX) and (run.get("check_suite") or {}).get("id") == suite
+    }
     return "green" if shards and all(outcome(run) == "success" for run in shards.values()) else None
 
 
@@ -823,8 +823,10 @@ def macos_cover(gate: Gate, head: str) -> str | None:
 
 
 def macos_covers(gate: Gate, mac_head: str, head: str) -> bool:
-    """True when head is mac_head plus main merges only, and nothing merged since (main, or a merge's own edit)
-    touches a PR file or a macOS test-environment file (MACOS_ENV_FILES)."""
+    """True when head is mac_head plus main merges only, and nothing merged since (the main that head contains, or a
+    merge's own edit) touches a PR file or a macOS test-environment file (MACOS_ENV_FILES). Main commits that head
+    does not contain yet do not count: they are not in what head tests, and the gate brings head up to date and
+    checks the cover again before it merges, so the merged head is judged against all of main."""
     if mac_head == head:
         return True
     code, _ = gate.git("merge-base", "--is-ancestor", mac_head, head)
@@ -833,7 +835,7 @@ def macos_covers(gate: Gate, mac_head: str, head: str) -> bool:
     pr_base_code, pr_base = gate.git("merge-base", head, "origin/main")
     if code or extra_code or extra or base_code or pr_base_code:
         return False
-    main_code, main_files = gate.git("diff", "--name-only", mac_base, "origin/main")
+    main_code, main_files = gate.git("diff", "--name-only", mac_base, pr_base)
     merged_code, merged_files = gate.git("diff", "--name-only", mac_head, head)
     pr_code, pr_files = gate.git("diff", "--name-only", pr_base, head)
     if main_code or merged_code or pr_code:
