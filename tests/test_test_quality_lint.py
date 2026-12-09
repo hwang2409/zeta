@@ -1575,8 +1575,11 @@ def test_main_macos_coalesces_by_workflow_and_pr_macos_supersedes_per_pr() -> No
 
     pr = workflows["ci-macos-label.yml"]
     assert "push" not in pr[True]
+    # closing the PR cancels its running macOS run through the group and starts no job (ZETA-388)
+    assert "closed" in pr[True]["pull_request"]["types"]
     for job in ("macos-shards", "macos"):
         assert "concurrency" not in pr["jobs"][job]
+        assert pr["jobs"][job]["if"].startswith("${{ github.event.action != 'closed' && ")
     concurrency = pr["concurrency"]
     assert "format('ci-macos-pr-{0}', github.event.pull_request.number)" in concurrency["group"]
     assert concurrency["cancel-in-progress"] is True
