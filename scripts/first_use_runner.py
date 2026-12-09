@@ -1695,9 +1695,14 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
             return False
         short = f":{leaf}"
         header = rf"{title} {short} \(agy\) · {state} · [0-9]+ turns? · {seconds} · [0-9]+ tool calls? · {_AGY_MODEL}"
-        # The completed card shows the text production persisted, split as the card renderer splits it.
-        body = ([*user, *(f"assistant: {line}".rstrip() for line in persisted.splitlines() if line.strip())]
-                if state == Terminal.COMPLETED else [_AGY_CANCELED, *user])
+        if state == Terminal.COMPLETED:
+            # A completed card folds to its header line, so its completion box below shows
+            # the text production persisted, one line per non-blank line.
+            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · {seconds} · [0-9]+ turns?"
+            reply = [f"model: {_AGY_MODEL}", *(line.strip() for line in persisted.splitlines() if line.strip())]
+            return any(re.fullmatch(header, line.strip()) for line in obs.value.splitlines()) and any(
+                re.fullmatch(done, title_line) and tail == reply for title_line, *tail in _cards(obs.value))
+        body = [_AGY_CANCELED, *user]
     for title_line, *tail in _cards(obs.value):
         # The ZETA-95 progress age shows only once progress is stale, so it may or may not be present.
         tail = [line for line in tail if not re.fullmatch(r"last progress .+ ago", line)]

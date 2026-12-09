@@ -1021,8 +1021,11 @@ def agy_card(child, state):
         lines = [f"{description} (agy) · 0.2s · gemini-4-neon-high · running",
                  "turn 1: thinking", *user]
     elif state == "completed":
-        lines = [f"{description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high",
-                 *user, "assistant: offline agy result"]
+        # A completed card folds to its header line; its completion box keeps the result.
+        lines = [f"complete ← {child.description} :1 (agy) · completed · 0.1s · 1 turn",
+                 "model: gemini-4-neon-high", "offline agy result"]
+        return (f"  {description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high\n"
+                "  ╭─╮\n" + "".join(f"  │ {line} │\n" for line in lines) + "  ╰─╯\n")
     else:
         lines = [f"{description} :2 (agy) · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",
                  "background child canceled", *user]
@@ -1316,7 +1319,9 @@ async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frame
     runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", evidence, runner.agy_offline_scenario())
     tui = runner.TuiObserver(runtime)
     live = agy_card(child, "running").replace("turn 1: thinking", "child transcript unavailable")
-    failed = agy_card(child, "completed").replace("· completed ·", "· failed ·")
+    # A failed card stays open, so its header is inside the box.
+    failed = (f"  ╭─╮\n  │ {runner._AGY_PRESET} · {child.description} :1 (agy) · failed · 1 turn · 0.2s"
+              " · 1 tool call · gemini-4-neon-high │\n  │ child failed │\n  ╰─╯\n")
     frames = iter([live, live, failed])
     # test-contract: seam feed witnessed panes without tmux; the last pane repeats
     monkeypatch.setattr(tui, "capture", lambda: runtime.observe(runner.Source.TUI, next(frames, failed)))
@@ -1447,7 +1452,7 @@ def test_agy_real_history_drives_card_text():
     _, persisted = runner._require_agy_history(runner.Observation(runner.Source.CHILD_HISTORY, history),
                                                complete, completed=True)
     assert persisted == "NEONQUAL.\n"
-    card = agy_card(complete, "completed").replace("assistant: offline agy result", "assistant: NEONQUAL.")
+    card = agy_card(complete, "completed").replace("offline agy result", "NEONQUAL.")
     obs = runner.Observation(runner.Source.TUI, card)
     assert runner._agy_card(obs, complete, "disposable:1", "completed", persisted)
     assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
