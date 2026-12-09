@@ -180,7 +180,7 @@ class ChildFailover:
         return SwitchOutcome(record, "", accounts=context, retired=retired)
 
     async def _account_for(self, provider: str) -> tuple[SessionAccountContext, Any] | _Refusal:
-        """S1: the parent's resolved account for the target provider, checked off-loop."""
+        """S1: the target provider's account with the most cached headroom, checked off-loop."""
         label = _PROVIDER_LABELS[account_provider(provider) or ""]
         try:
             context, account, problem = await await_joined_offload(self._target_account, provider)
@@ -244,7 +244,7 @@ class ChildFailover:
         canonical = account_provider(provider)
         try:
             # a nested parent's frozen context raises when it never pinned this provider
-            context = parent_accounts.child_snapshot(provider)
+            context = parent_accounts.child_snapshot(provider, spread=True)
             account = context.snapshot().get(canonical or "")
             if api_key_mode(provider) or account is None:
                 return None, None, "no_target_account"

@@ -2322,7 +2322,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
     child_backend._completion_wait = _retry_now
     resolved_off_loop = False
 
-    def resolve_child_backend(_loop, _model):
+    def resolve_child_backend(_loop, _model, *, pinned_context=None):
         nonlocal resolved_off_loop
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
@@ -2339,7 +2339,7 @@ async def test_child_backend_build_runs_off_loop_and_retries_server_error(
         skill_catalog=SkillCatalog.empty(),
     )
     loop.account_context = SimpleNamespace(
-        child_snapshot=lambda _provider: None, spawn_hold_refusal=lambda _provider: None
+        child_snapshot=lambda _provider, spread=False: None, spawn_hold_refusal=lambda _provider: None
     )
     call = ToolCall(
         "agent-1",
