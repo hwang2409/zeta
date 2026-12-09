@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,8 +14,15 @@ from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.test_accounts_exhaustion import _account_context, _codex_token
 from tests.test_rate_limit_hold import _collect
+from zeta.accounts.availability import AccountDisplay
+from zeta.accounts.status import pick_child_account
 from zeta.accounts.store import AccountId
-from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
+from zeta.accounts.usage import (
+    UsageSnapshot,
+    UsageState,
+    UsageWindow,
+    record_usage_snapshot,
+)
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import MessageOrigin, StreamEventType, TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
@@ -116,8 +124,8 @@ async def test_spawn_on_codex_model_refuses_a_four_day_cached_hold(
 
     def seed(context, first, second) -> None:
         # the session pins codex:first; it is held for days (its other spent
-        # window resets sooner), codex:second has room, codex:third only has a
-        # stale low reading, so it is not confirmed headroom
+        # window resets sooner), codex:second is held too, so the spawn stays on
+        # first; codex:third only has a stale low reading, so it is not a pick
         _seed(
             context,
             first,
@@ -125,7 +133,7 @@ async def test_spawn_on_codex_model_refuses_a_four_day_cached_hold(
             resets_in=hold,
             also_resets_in=timedelta(hours=2),
         )
-        _seed(context, second, used=10.0, resets_in=timedelta(hours=1))
+        _seed(context, second, used=100.0, resets_in=timedelta(days=1))
         third = AccountId("codex", "third")
         named_account_credentials(context.store.home, "codex", "third").save(
             OAuthTokens(_codex_token("third"), "refresh", 4_000_000_000)
@@ -148,10 +156,10 @@ async def test_spawn_on_codex_model_refuses_a_four_day_cached_hold(
         assert (
             before + hold - timedelta(minutes=1) <= end <= datetime.now(UTC) + hold
         ), f"the hold must end at the last spent window's reset: {text}"
-        assert "codex:second" in text, "the refusal must name the account with headroom"
-        assert "codex:third" not in text, (
-            "a stale account must not be named as headroom"
+        assert "codex:second" not in text and "codex:third" not in text, (
+            "the child already took the best codex account; only other providers help"
         )
+        assert "no other provider account has confirmed cached headroom" in text, text
         assert await _child_count(loop) == 0, (
             "a refused spawn must not create a child row"
         )
@@ -188,3 +196,90 @@ async def test_spawn_without_a_long_hold_on_the_child_account_starts(
         assert await _child_count(loop) == 1
     finally:
         await _close(loop, opened)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [({}, "codex:second"), ({"pin_provider": True}, "codex:first")],
+)
+async def test_new_child_runs_on_the_same_provider_account_with_most_headroom(
+    tmp_path: Path, monkeypatch, arguments, expected
+) -> None:
+    from zeta.agent import child_context
+
+    built = []
+    original_build = child_context.build_backend
+
+    def build_backend(provider, model, **kwargs):
+        built.append(str(kwargs.get("account")))
+        return original_build(provider, model, **kwargs)
+
+    # test-contract: seam record which account the real child backend is built on.
+    monkeypatch.setattr(child_context, "build_backend", build_backend)
+
+    def seed(context, first, second) -> None:
+        # the parent is pinned to codex:first at 90%; codex:second is at 10%
+        _seed(context, first, used=90.0, resets_in=timedelta(hours=1))
+        _seed(context, second, used=10.0, resets_in=timedelta(hours=1))
+
+    result, loop, opened = await _spawn(
+        tmp_path, {"model": "gpt-5.6-luna", **arguments}, seed
+    )
+    try:
+        assert not result.is_error, result.content
+        lifecycle = json.loads(
+            (opened.store.session_dir / "agents" / "1" / "agent_lifecycle.json").read_text()
+        )
+        assert lifecycle["selected_accounts"]["codex"] == expected, lifecycle
+        assert built == [expected]
+        assert loop.account_context.snapshot()["codex"] == AccountId("codex", "first"), (
+            "the parent keeps its own account"
+        )
+    finally:
+        await _close(loop, opened)
+
+
+_NOW = datetime(2026, 12, 9, 12, tzinfo=UTC)
+
+
+def _display(name, *windows, freshness="now", error=None, available=True, provider="anthropic"):
+    """``windows`` are (five_hour %, week %) pairs or one codex %; a negative reset means past."""
+    usage = UsageState(
+        UsageSnapshot(_NOW, "usage_endpoint", tuple(
+            UsageWindow(kind, abs(used), 300, _NOW + timedelta(hours=1 if used >= 0 else -1))
+            for kind, used in windows
+        )),
+        freshness, error,
+    )
+    return AccountDisplay(AccountId(provider, name), name, usage=usage, available=available)
+
+
+_PARENT = AccountId("anthropic", "parent")
+
+
+@pytest.mark.parametrize(
+    ("displays", "default", "expected"),
+    [
+        # the most headroom wins; headroom counts the higher of 5h and week
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 10))], None, "b"),
+        ([_display("parent", ("five_hour", 50)), _display("b", ("five_hour", 5), ("seven_day", 95))], None, "parent"),
+        # a window past its reset counts as 0
+        ([_display("parent", ("five_hour", 50)), _display("b", ("five_hour", -99))], None, "b"),
+        # stale, unknown, auth-failed, logged-out, spent and other-provider accounts are not candidates
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 0), freshness="stale")], None, "parent"),
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 0), error="authentication failed; log in again")], None, "parent"),
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 0), available=False)], None, "parent"),
+        ([_display("parent", ("five_hour", 100)), _display("b", ("seven_day", 100))], None, None),
+        ([_display("parent", ("five_hour", 90)), _display("b", ("primary", 0), provider="codex")], None, "parent"),
+        ([_display("parent", ("five_hour", 90), freshness="stale")], None, None),
+        # within 5 points the parent stays, then the default, then the lowest name
+        ([_display("parent", ("five_hour", 14)), _display("b", ("five_hour", 10))], None, "parent"),
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 12)), _display("c", ("five_hour", 10))], AccountId("anthropic", "c"), "c"),
+        ([_display("parent", ("five_hour", 90)), _display("c", ("five_hour", 10)), _display("b", ("five_hour", 12))], None, "b"),
+        ([_display("parent", ("five_hour", 90)), _display("b", ("five_hour", 20)), _display("c", ("five_hour", 10))], AccountId("anthropic", "b"), "c"),
+    ],
+)
+def test_pick_child_account(displays, default, expected) -> None:
+    chosen = pick_child_account(_PARENT, displays, _NOW, default=default)
+    assert (chosen.name if chosen else None) == expected
