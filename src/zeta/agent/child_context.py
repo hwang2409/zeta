@@ -97,9 +97,7 @@ def resolve_child_backend(
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
     except AccountCredentialLockTimeoutError:
-        return None, ChildControlError(
-            "operation_busy", detail="agent error: credentials are busy; retry starting the child"
-        )
+        return None, _credentials_busy()
     try:
         child_budget = effective_budget_for_model(
             provider, model, loop.context_assembler.token_budget
@@ -112,12 +110,39 @@ def resolve_child_backend(
     return backend, None
 
 
-async def refuse_held_child_backend(loop: AgentLoop, child_backend: object) -> str | None:
-    """Refusal text when the child's account has a long cached hold, read off-loop.
+def _credentials_busy() -> ChildControlError:
+    return ChildControlError(
+        "operation_busy", detail="agent error: credentials are busy; retry starting the child"
+    )
+
+
+def snapshot_child_accounts(
+    loop: AgentLoop, model: str, *, spread: bool
+) -> tuple[Any, ChildControlError | None]:
+    """Freeze the child's account pins before its backend is built from them."""
+    accounts = getattr(loop, "account_context", None)
+    if accounts is None:
+        return None, None
+    if model == getattr(loop.backend, "model", None):
+        provider = getattr(loop.backend, "provider", None)
+    else:
+        try:
+            provider = provider_for_model(model)
+        except ValueError:
+            return None, None  # resolve_child_backend names the bad model
+    try:
+        return accounts.child_snapshot(provider, spread=spread), None
+    except AccountCredentialLockTimeoutError:
+        return None, _credentials_busy()
+
+
+async def refuse_held_child_backend(
+    loop: AgentLoop, child_backend: object, accounts: Any
+) -> str | None:
+    """Refusal text when the child's own account has a long cached hold, read off-loop.
 
     On refusal, a backend built only for this child is closed before returning.
     """
-    accounts = getattr(loop, "account_context", None)
     if accounts is None:
         return None
     refusal = await asyncio.to_thread(
