@@ -59,6 +59,7 @@ from zeta.tui import agent_card, theme
 from zeta.tui.agent_card import AgentNavigation
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import RuntimeResult
+from zeta.tui.render import format_status
 
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
@@ -391,7 +392,7 @@ async def test_running_child_streams_text_in_real_tui(
 
 
 @pytest.mark.asyncio
-async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
+async def test_child_view_status_bar_and_undo_leave_the_streaming_parent_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     child_streaming, parent_streaming, release = (asyncio.Event() for _ in range(3))
@@ -444,10 +445,28 @@ async def test_child_view_status_bar_shows_the_child_not_the_streaming_parent(
             assert " offline " in bar, bar
             assert "claude-haiku-4-5" not in bar, bar
             assert "running  parent: streaming" in bar, bar
+            # ctrl+u from the agent list acts on the root's turn: it must refuse with a hint.
+            navigation = app._agent_navigation
+            await _send(pipe, "\x1b[B")
+            await _wait_until(navigation.list_focused, what="agent list focus in child view")
+            await _send(pipe, "\x15")
+            await _wait_for_screen(
+                app, "undo applies to the main session", "ctrl+u hint in child view"
+            )
+            assert navigation.child_view_active
+            assert app._loop_state == "streaming", app._loop_state
+            assert app._active_task is not None and not app._active_task.done()
         finally:
             release.set()
             app.request_exit()
             await await_or_fail(task, what="child bar TUI shutdown")
+
+
+def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
+    # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
+    assert "streaming" in format_status("codex", "offline", "loading").plain
+    child_bar = format_status("codex", "offline", "running", parent_state="loading").plain
+    assert "parent: streaming" in child_bar, child_bar
 
 
 @pytest.mark.parametrize(

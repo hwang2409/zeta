@@ -766,6 +766,14 @@ class ComposerAttachmentMixin:
 
         if self._reject_during_startup_replay("undo"):
             return
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # Undo acts on the root's turn; a child view must not abort it unseen.
+            # The hint goes to the viewed child transcript (a root notice is hidden there); a page reload clears it.
+            navigation.viewed_transcript.append(
+                system_row("undo applies to the main session; return to it first")
+            )
+            return
         if not self._submissions.has_pending:
             candidate = self._undo_candidate
             if (

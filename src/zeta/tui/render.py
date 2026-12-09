@@ -913,6 +913,16 @@ def render_event(
     return None
 
 
+def _display_state(state: str) -> str:
+    """Name a root loop state as the status bar shows it; other states (startup "loading") read as streaming."""
+
+    return (
+        state
+        if state in {"streaming", "tool-running", "approval", "idle", "interrupted", "compacting"}
+        else "streaming"
+    )
+
+
 def format_status(
     provider: str,
     model: str,
@@ -980,20 +990,7 @@ def format_status(
         attention.append(f"{decisions_fyi} FYI")
     decisions_marker = "● " + " · ".join(attention) if attention else None
 
-    state = (
-        loop_state
-        if parent_state is not None
-        or loop_state
-        in {
-            "streaming",
-            "tool-running",
-            "approval",
-            "idle",
-            "interrupted",
-            "compacting",
-        }
-        else "streaming"
-    )
+    state = loop_state if parent_state is not None else _display_state(loop_state)
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
@@ -1002,7 +999,10 @@ def format_status(
     if parent_state is not None:
         state_segment = "  ".join(
             part
-            for part in (state_text, parent_state != "idle" and f"parent: {parent_state}")
+            for part in (
+                state_text,
+                parent_state != "idle" and f"parent: {_display_state(parent_state)}",
+            )
             if part
         )
     model_segment: str | None = None
