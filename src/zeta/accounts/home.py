@@ -22,6 +22,7 @@ from .registry import AccountError, AccountId
 if TYPE_CHECKING:
     from ..providers.google import GoogleCredentialDriver
     from .store import AccountCredentials, AccountStore, ExistingCredentialAttempt
+    from .usage import UsageRefresher
 
 logger = logging.getLogger(__name__)
 
@@ -323,8 +324,14 @@ class _RefreshTasks:
 class AccountHome:
     """Borrow credential access for one verified home, without shutdown authority."""
 
-    def __init__(self, store: AccountStore) -> None:
+    def __init__(self, store: AccountStore, usage: UsageRefresher | None = None) -> None:
         self.store = store
+        self._usage = usage
+
+    def start_usage_refresh(self) -> None:
+        """Start the owning root's periodic usage refresh; a standalone home has none."""
+        if self._usage is not None:
+            self._usage.start()
 
     def credentials(self, provider: str, account: AccountId | None) -> AccountCredentials:
         from ..codex import CodexCredentialDriver
@@ -364,6 +371,7 @@ class AccountHomes:
     ) -> AccountHome:
         """Bind off-loop using the store's checked directory open, not a leaf resolve."""
         from .store import AccountStore
+        from .usage import UsageRefresher
 
         with self._lock:
             if self._refreshes.stopping:
@@ -384,10 +392,15 @@ class AccountHomes:
                 candidate._expected_identity = identity
                 # Prevent a deleted inode from being reused while it is an owner key.
                 self._pins.append(weakref.finalize(candidate, os.close, os.dup(fd)))
-                bound = self._homes[identity] = AccountHome(candidate)
+                bound = self._homes[identity] = AccountHome(candidate, UsageRefresher(candidate))
                 return bound
 
     def begin_stop(self, *, close_request_admission: Callable[[], None]) -> RefreshStopSnapshot:
+        with self._lock:
+            homes = tuple(self._homes.values())
+        for home in homes:  # cancel usage first, so it does not fail on closed admission
+            if home._usage is not None:
+                home._usage.stop()
         return self._refreshes.begin_stop(close_request_admission)
 
     def refresh_publication_state(self, snapshot: RefreshStopSnapshot) -> RefreshStopSnapshot:
@@ -404,6 +417,10 @@ class AccountHomes:
         await self._close_task.wait(finish_before_cancel=False)
 
     async def _close(self, snapshot: RefreshStopSnapshot) -> None:
+        for home in tuple(self._homes.values()):
+            if home._usage is not None:
+                home._usage.stop()  # a home bound during begin_stop missed its stop
+                await home._usage.join()
         await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._refreshes.receipts(snapshot)))
         for home in self._homes.values():
             if home.store._google_driver is not None:
