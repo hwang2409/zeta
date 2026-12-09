@@ -197,8 +197,19 @@ async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_pat
             await await_or_fail(hold.wait(), what="test releases X's close_questions")
         return await produce(self, target, item)
 
+    handed = asyncio.Event()
+    take_deliveries = ConversationChannel.released_deliveries
+
+    def note_handoff(self, store, /):
+        deliveries = take_deliveries(self, store)
+        if deliveries:
+            handed.set()
+        return deliveries
+
     # test-contract: seam hold X's first close_questions produce (into the root target).
     monkeypatch.setattr(ConversationChannel, "_produce_to_target", hold_first_close)
+    # test-contract: seam observe B's store close taking over X's held delivery.
+    monkeypatch.setattr(ConversationChannel, "released_deliveries", note_handoff)
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         loop = _root(store)
         owner = loop._background_owner
@@ -211,8 +222,16 @@ async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_pat
             gates[0].set()
             await await_or_fail(held.wait(), what="X closes its questions")
             gates[1].set()
-            # Before the fix B's cleanup waits for X here; either order must keep both notices.
-            await asyncio.wait({b_watcher}, timeout=hang_guard(10))
+            # B ends and closes its store, or its store close waits for X's delivery; both must keep X's notice.
+            handoff = asyncio.ensure_future(asyncio.wait_for(handed.wait(), hang_guard(10)))
+            try:
+                await await_or_fail(
+                    asyncio.wait({b_watcher, handoff}, return_when=asyncio.FIRST_COMPLETED),
+                    what="B ends or hands X's delivery to its store close",
+                )
+            finally:
+                handoff.cancel()
+            assert b_watcher.done() or handed.is_set(), "B neither ended nor handed X's delivery to its store close"
             hold.set()
             await await_or_fail(owner.wait(), what="both children complete")
             notices = store.agent_completion_notifications_by_child()
