@@ -11438,7 +11438,8 @@ def test_rebuild_user_attachment_hides_file_content(
     assert "secret contents" not in rendered
 
 
-def test_rebuild_user_message_shows_host_context_row(
+@pytest.mark.asyncio
+async def test_rebuild_user_message_shows_host_context_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -11459,11 +11460,11 @@ def test_rebuild_user_message_shows_host_context_row(
         provider="codex",
         model="offline",
     )
-    app._active_session = app._make_session()
+    async with owned_app(app):
+        app._active_session = app._make_session()
+        await app._rebuild_transcript_async()
 
-    app._rebuild_transcript()
-
-    rendered = Text.from_ansi(app._transcript.render(120)).plain
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
     assert "what blocks this?" in rendered
     assert f"context · NM-174 · ticket · {host_context.size(context)} bytes" in rendered
     assert "fix sync" not in rendered
