@@ -105,7 +105,7 @@ DEFS: dict[str, dict[str, object]] = {
                 {"type": {"const": "attachment"}, "name": STRING, "size": _nullable(INTEGER)},
             )]}),
             "tool_result": _nullable(_ref("ToolResult")),
-        }),
+        }, {"host_context": _ref("HostContextRow")}),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
@@ -373,6 +373,7 @@ _SESSION = {
     "send": (
         {**_object(optional={
             "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
+            "host_context": _ref("HostContext"),
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
         # a duplicate delivery returns the stored outcome, which may lack session_id
         _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),

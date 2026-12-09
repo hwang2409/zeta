@@ -664,6 +664,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         *,
         attachment_row: tuple[int, str] | None = None,
+        host_context: dict[str, Any] | None = None,
     ) -> None:
         """Echo an accepted user message so observers can rebuild the transcript."""
         fields: dict[str, object] = {
@@ -673,6 +674,8 @@ class ServeControl:
         }
         if delivery_id is not None:
             fields["delivery_id"] = delivery_id
+        if host_context is not None:
+            fields["host_context"] = host_context  # the host_context.wire() row shape
         if attachment_row is not None:
             seq, row_id = attachment_row
             fields["_attachment_row_id"] = row_id

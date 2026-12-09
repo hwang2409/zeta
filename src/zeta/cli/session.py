@@ -45,6 +45,16 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
         default=None,
         help="write to a file instead of stdout",
     )
+    from .session_stats import STATS_HELP
+
+    stats = verbs.add_parser(
+        "stats",
+        help="count tool calls in a session and its agents (read-only)",
+        description=STATS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    stats.add_argument("session_id", help="session id or unique prefix")
+    stats.add_argument("--json", action="store_true", help="print the stable JSON shape below")
     push = verbs.add_parser("push", help="upload a session through SSH")
     push.add_argument("host", help="configured remote alias or explicit SSH host")
     push.add_argument("session_id", nargs="?", help="session id (default: most recent)")
@@ -73,6 +83,10 @@ def run(
     verb = args.session_verb
     if verb in {"push", "pull"}:
         return _run_transfer(args, out, err)
+    if verb == "stats":
+        from .session_stats import run_stats
+
+        return run_stats(args.session_id, as_json=args.json, out=out, err=err)
     if verb == "list" and args.retention_dry_run:
         return _run_retention_dry_run(out, err)
     manager = SessionManager(env_home())

@@ -353,6 +353,7 @@ def compose_runtime(
         if metadata.project_id and not metadata.parent_session_id:
             loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.explicit_finish = config.agents_explicit_finish
+        loop.stall_notice_minutes = config.agents_stall_notice_minutes
 
         def prepare_project_context(projection: Any) -> ProjectContext:
             cwd_project = (

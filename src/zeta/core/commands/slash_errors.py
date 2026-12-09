@@ -9,9 +9,13 @@ from pathlib import Path
 from ...mcp.prompt_commands import SlashPromptError
 
 
+class UnknownSlashCommand(SlashPromptError):
+    """A rejected command name; the composer clears it so it cannot merge with the next input."""
+
+
 async def unknown_slash_command(
     value: str, name: str, arguments: str, names: Iterable[str]
-) -> SlashPromptError | None:
+) -> UnknownSlashCommand | None:
     """An unknown command is one line, plain-name, non-path input with no arguments or a close match; otherwise send it to the model unchanged."""
     if "\n" in value or "\r" in value or not name or not all(
         "a" <= character <= "z"
@@ -26,7 +30,9 @@ async def unknown_slash_command(
     suggestion = difflib.get_close_matches(name, list(names), n=1, cutoff=0.6)
     if arguments and not suggestion:
         return None
-    return SlashPromptError(
-        f"unknown command /{name}. type // to send it as text."
+    return UnknownSlashCommand(
+        f"unknown command /{name}."
+        + (" ctrl+d exits." if name in {"exit", "quit"} else "")
+        + " type // to send it as text."
         + (f" did you mean /{suggestion[0]}?" if suggestion else "")
     )

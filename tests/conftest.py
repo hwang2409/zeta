@@ -48,6 +48,21 @@ def reset_process_update_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(update_notice, "_process_monitor", None)
 
 
+@pytest.fixture(autouse=True)
+def quiet_resource_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the clock-dependent resources line out of exact transcripts.
+
+    tests/test_resource_notice.py overrides this fixture to exercise it.
+    """
+    from zeta.runtime.loop.resource_notice import ResourceNotice
+
+    async def none(self: ResourceNotice, loop: object) -> None:
+        del self, loop
+
+    # test-contract: seam the resources line depends on wall-clock time and account files
+    monkeypatch.setattr(ResourceNotice, "due", none)
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _OWNER_COUNTS
     if not _IS_REPOSITORY_TESTS:

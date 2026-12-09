@@ -117,6 +117,16 @@ class ErrorDescriptor(Enum):
         "host_binding_required",
         "the session requires a host binding",
     )
+    HOST_CONTEXT_INVALID = (
+        -32602,
+        "host_context_invalid",
+        "send host_context has the wrong keys, label, or data",
+    )
+    HOST_CONTEXT_TOO_LARGE = (
+        -32602,
+        "host_context_too_large",
+        "send host_context is larger than the server limit",
+    )
     INVALID_CONTENT_READ = (
         -32602,
         "invalid_content_read",
@@ -263,6 +273,7 @@ class FeatureDescriptor(StrEnum):
     PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
     ABORT_SCOPE = "abort_scope"
     TURN_CONTEXT = "turn_context"
+    SEND_HOST_CONTEXT = "send_host_context"
     DELIVERY_ID = "delivery_id"
     SERVE_OBSERVERS = "serve_observers"
     APPROVAL_HISTORY = "approval_history"
@@ -370,6 +381,7 @@ class EventDescriptor(StrEnum):
     CHILD_RECOVERED = "child_recovered", _EventRoute(("child_recovery",))
     CHILD_SUSPENDED = "child_suspended", _EventRoute(("child_recovery",))
     CHILD_HOLD = "child_hold"
+    CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"

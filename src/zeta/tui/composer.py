@@ -72,7 +72,7 @@ from .render import (
     render_event,
     system_row,
 )
-from .user import displayed_user_text, user_message
+from .user import rendered_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
@@ -542,7 +542,7 @@ class ComposerAttachmentMixin:
                 if self._approval_policy is not None:
                     self._approval_policy.abort(request.key)
                 self.loop.finalize_canceled(request.tool_call)
-            if self._loop_state == "tool-running" and not self._resuming_tool:
+            if self._loop_state == "tool-running":
                 self._abort_requested = True
             else:
                 task.cancel()
@@ -811,7 +811,7 @@ class ComposerAttachmentMixin:
         if isinstance(user, str):
             self._presenter.print_user(user_message(Text(user, style=theme.BODY)))
             return
-        rendered = Text(displayed_user_text(user), style=theme.BODY)
+        rendered = rendered_user_text(user)
         for block in user.content:
             if isinstance(block, TextContent) and block.path is not None:
                 label = self._display_attachment_path(Path(block.path))
