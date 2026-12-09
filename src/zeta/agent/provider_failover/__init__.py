@@ -3,8 +3,9 @@ profile model on the other provider, once.
 
 ``HoldWake`` triggers an attempt on the first subscription hold of an episode; this
 module owns the steps. An account move keeps the model and records no
-``provider_switch``, so it never blocks a later provider switch. The marker commit (S3) is the truth: the lifecycle write (S4)
-follows it, and restart reconciliation repairs a lifecycle that missed it.
+``provider_switch``, so it never blocks a later provider switch. The marker commit
+(S3) is the truth: the lifecycle write (S4) follows it, and restart reconciliation
+repairs a lifecycle that missed it.
 """
 
 from __future__ import annotations
