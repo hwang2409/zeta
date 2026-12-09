@@ -10,6 +10,7 @@ from rich.text import Text
 
 from ..protocol.types import Message, TextContent
 from . import theme
+from .hyperlinks import linkify
 
 USER_DISPLAY_TEXT_METADATA = "zeta.user_display_text"
 # Marks full-screen rows of a sent-message band; only these bleed into margins.
@@ -60,4 +61,4 @@ def user_message(text: Text) -> RenderableType:
     the transcript tags band rows with ``USER_BAND_CLASS`` and the full-screen
     layout extends those rows into its side margins.
     """
-    return Padding(text, (1, 0), style=theme.USER_BG, expand=True)
+    return Padding(linkify(text), (1, 0), style=theme.USER_BG, expand=True)

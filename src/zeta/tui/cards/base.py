@@ -16,6 +16,7 @@ from rich.text import Text
 
 from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
 from .. import theme
+from ..hyperlinks import linkify
 from .shared import PARTIAL_ESC_RE, BoundedToolOutput, scan_tool_output
 
 MAX_TOOL_LINES = 15
@@ -136,18 +137,22 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
         character in value
         for character in "\x1b\x9b\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
     ) and not value.endswith("\n"):
-        return Text(
+        return linkify(
+            Text(
+                clean,
+                style=style,
+                overflow="fold" if wrap else "ellipsis",
+                no_wrap=not wrap,
+                tab_size=8,
+            )
+        )
+    return linkify(
+        Text.from_ansi(
             clean,
             style=style,
             overflow="fold" if wrap else "ellipsis",
             no_wrap=not wrap,
-            tab_size=8,
         )
-    return Text.from_ansi(
-        clean,
-        style=style,
-        overflow="fold" if wrap else "ellipsis",
-        no_wrap=not wrap,
     )
 
 
