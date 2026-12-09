@@ -1526,6 +1526,26 @@ def test_finished_agent_card_folds_and_its_completion_keeps_the_reply_once() -> 
     assert ONE_LINE in opened and opened.count(REPLY) == 1, "the open card shows it; the completion is one line"
 
 
+def test_finished_agent_row_and_its_completion_show_one_duration() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    # The receipt carries the stats the completion notification gets; the lifecycle is
+    # written later at finalize, so its elapsed runs a little longer.
+    receipt = f"{REPLY} · 1 turns · 0.6s · 0 tool calls · error=false · canceled=false"
+    presenter.handle_tool_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+        tool_result=ToolResult(call.id, receipt, structured_content={
+            "status": "completed", "child_session_path": str(CHILD_PATH), "turns_used": 1,
+        }, lifecycle_projection={"state": "completed", "elapsed": 0.74, "tool_calls": 0}),
+        data={"notification_id": "note-1"},
+    ), aborted=False)
+    _print_completion(presenter, {"status": "completed", "text": REPLY, "stats": {"elapsed": 0.6, "turns_used": 1}})
+    card_line, completion = Text.from_ansi(transcript.render(120)).plain.split("\n", 1)
+
+    assert " · 0.6s" in completion.split("complete ←")[1]
+    assert " · 0.6s" in card_line and "0.7s" not in card_line, card_line
+
+
 def test_failed_agent_card_stays_open_and_its_completion_keeps_the_reason() -> None:
     transcript, presenter, _ = _agent_card([_said("assistant", "partial work")])
     _finish_agent_card(presenter, failed=True)
