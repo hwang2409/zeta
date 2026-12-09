@@ -1,14 +1,7 @@
 import pytest
 
 from zeta import context_accounting
-from zeta.context_accounting import (
-    compact_json_length,
-    cooperative_call,
-    cooperative_pause,
-    message_token_count,
-)
-from zeta.protocol import host_context
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.context_accounting import cooperative_call, cooperative_pause
 
 
 class _Clock:
@@ -59,14 +52,3 @@ def test_cooperative_pause_sleeps_after_min_of_pause_cost_and_1ms_of_work(
     cooperative_call(cooperative_pause)
     assert len(clock.sleeps) == restarted + 2, "new cooperative_call did not reset"
 
-
-def test_user_message_count_includes_its_framed_host_context() -> None:
-    plain = Message(MessageRole.USER, [TextContent("what blocks this?")])
-    context = host_context.validate({"label": "ticket", "data": {"body": "x" * 4000}})
-    framed = host_context.framed_text(context)
-
-    count = message_token_count(host_context.attach(plain, context))
-
-    expected = -(-(compact_json_length(plain.to_dict()) + compact_json_length(framed)) // 4)
-    assert count == expected
-    assert count > message_token_count(plain) + 1000

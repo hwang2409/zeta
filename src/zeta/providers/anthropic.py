@@ -27,7 +27,6 @@ from .anthropic_payload import (
     build_messages_payload as _build_messages_payload,
 )
 from .payload_common import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     is_harness_notification,
 )
 from ..oauth import (
@@ -73,6 +72,7 @@ from .transport import (
 )
 from .usage import normalize_usage
 from ..protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     Message,
     MessageRole,

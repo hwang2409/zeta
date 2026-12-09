@@ -43,7 +43,7 @@ from zeta.providers.anthropic import (
     build_messages_payload,
     model_output_limits,
 )
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
+from zeta.protocol.types import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.providers.completion import (
     MAX_PROVIDER_ATTEMPTS,
     MAX_PROVIDER_RETRY_SECONDS,

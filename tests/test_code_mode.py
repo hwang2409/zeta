@@ -4,8 +4,11 @@ import asyncio
 import inspect
 import io
 import json
+import re
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import httpx
@@ -38,6 +41,7 @@ from zeta.protocol.types import (
     StreamEventType,
     TextContent,
     ToolCall,
+    ToolResult,
     ToolUseContent,
 )
 from zeta.providers.anthropic_payload import build_messages_payload
@@ -61,13 +65,14 @@ from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
 
 
-async def run_script(tmp_path, script, *, policy=None, delegated=False, configure=None, on_event=None, outer_id="outer"):
+async def run_script(tmp_path, script, *, policy=None, delegated=False, configure=None, on_event=None, outer_id="outer",
+                     tool_deny=()):
     skills = SkillCatalog.empty()
     store = ConversationStore(tmp_path / "session", session_id="test", cwd=tmp_path)
     if delegated:
         policy = ChildApprovalPolicy(policy, store, "proof", "code-child", child_cwd=tmp_path)
     registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=skills,
-                            approval_policy=policy, code_mode_enabled=True)
+                            approval_policy=policy, code_mode_enabled=True, tool_deny=tool_deny)
     backend = FakeBackend([
         ScriptedTurn(tool_calls=[ToolCall(outer_id, "code", {"script": script})]),
         ScriptedTurn(content=[TextContent("finished")]),
@@ -308,11 +313,13 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 566, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 890, f"code adds {delta} bytes to the Responses tool list"
+    full, = (tool for tool in on if tool["name"] == "code")
+    assert full["description"].endswith(nested_tools.STALLED_CHILDREN_EXAMPLE)
 
     limited = await wire_tools(True, allow=["code", "read", "todo"])
     restricted, = (tool for tool in limited if tool["name"] == "code")
-    assert "`await tools.<name>(args)` with read;" in restricted["description"]
+    assert restricted["description"].endswith("`await tools.<name>(args)` with read; call `output(value)` once.")
 
 
 @pytest.mark.parametrize("inject_snapshot", [False, True], ids=["production", "executor"])
@@ -430,9 +437,9 @@ async def test_inner_deny_is_catchable(tmp_path, delegated):
 
 
 async def test_unexposed_controls(tmp_path):
-    names = ["finish", "ask_parent", "agent", "agent_status", "agent_output",
+    names = ["finish", "ask_parent", "agent",
              "agent_cancel", "agent_handoff", "request_attention", "resolve_attention",
-             "list_attention", "inbox", "session_push", "task_input", "task_kill", "todo",
+             "inbox", "session_push", "task_input", "task_kill", "todo",
              "skill", "mcp_discover", "code", "unknown", "read"]
 
     def configure(registry):
@@ -448,6 +455,101 @@ async def test_unexposed_controls(tmp_path):
         """.replace("NAMES", json.dumps(names)), configure=configure)
     assert json.loads(result.content) == [f"tool {name!r} is not exposed to code mode" for name in names]
     assert not [event for event in events if event.data.get("code_parent_id") == "outer"]
+
+
+def _suspended_child(store, index, *, progress_at, words, started_at=None):
+    child = ConversationStore(store.session_dir / "agents", session_id=str(index))
+    handle = f"{store.session_id}:{index}"
+    try:
+        child.start_agent_lifecycle(model="offline", handle=handle, started_at=started_at or progress_at, depth=1,
+                                    agent_type="general", description=f"child {index}")
+        child.append_message(Message(MessageRole.ASSISTANT, [TextContent(words)]))
+        child.transition_agent_suspension(reason="normal_exit")
+    finally:
+        child.close()
+    lifecycle = json.loads(child.agent_lifecycle_path.read_text(encoding="utf-8"))
+    child.agent_lifecycle_path.write_text(json.dumps({**lifecycle, "last_progress_at": progress_at}), encoding="utf-8")
+    call = ToolCall(f"agent-{index}", "agent", {"prompt": "inspect", "description": f"child {index}"})
+    store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    store.append_message(Message(MessageRole.TOOL_RESULT, [TextContent("started")], tool_result=ToolResult(
+        call.id, "started", structured_content={"child_session_path": str(child.session_dir),
+                                                "child_instance_id": handle})))
+    return handle
+
+
+async def test_description_example_finds_stalled_child_and_reads_its_output(tmp_path):
+    # Run the exact example the code description shows, so a wrong field name fails here.
+    example = nested_tools.STALLED_CHILDREN_EXAMPLE.split("`")[1]
+    script = example.replace("output(", "const stalled = (", 1) + """
+        const text = stalled.length ? (await tools.agent_output({handle: stalled[0]})).content : null;
+        output({stalled, text});
+        """
+    handles = {}
+    fresh_count = 20
+
+    def configure(registry):
+        store = registry.session_store
+        # Fresh children start first, so the stalled child sorts past the first 10 KB status page.
+        for index in range(fresh_count):
+            _suspended_child(store, index + 2, started_at="2025-01-01T00:00:00+00:00",
+                             progress_at=datetime.now(UTC).isoformat(), words="fresh words")
+        handles["stalled"] = _suspended_child(store, 1, progress_at="2026-01-01T00:00:00+00:00", words="stalled words")
+
+    result, events, _ = await run_script(tmp_path, script, configure=configure)
+    assert not result.is_error, result.content
+    value = json.loads(result.content)
+    assert value["stalled"] == [handles["stalled"]], value
+    assert "stalled words" in value["text"], value
+    calls = result.structured_content["code_mode"]["calls"]
+    # The stalled child is past the first page, so the example must follow next_offset.
+    assert [(call["name"], call["state"]) for call in calls] == [("agent_status", "completed")] * 2 + [
+        ("agent_output", "completed")]
+    nested = [event.tool_call.name for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
+              and event.data.get("code_parent_id") == "outer"]
+    assert nested == ["agent_status", "agent_status", "agent_output"]
+
+    # serve: the outer tool_end keeps both rows; each nested tool_end names its code cell.
+    ends = [tool_end(event, fidelity=True) for event in events if event.type is StreamEventType.TOOL_EXECUTION_END]
+    assert [(row["data"].get("code_parent_id"), row["data"].get("code_call_index")) for row in ends] == [
+        ("outer", 1), ("outer", 2), ("outer", 3), (None, None)]
+    served = ends[-1]["tool_result"]["structured_content"]["code_mode"]["calls"]
+    assert [call["name"] for call in served] == ["agent_status", "agent_status", "agent_output"]
+
+    # TUI: live events and a resumed transcript both show the cell with its two nested calls.
+    console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+    live = TranscriptPresenter(TranscriptWidget(), console, lambda: False, console.print)
+    for event in events:
+        live.handle_tool_event(event, aborted=False)
+    live.commit_tool_region()
+    live_text = console.file.getvalue()
+    assert len(re.findall(r"agent_status · \d+ children", live_text)) == 2, live_text
+    assert "stalled words" in live_text and "code · 3 calls" in live_text, live_text
+    reopened = ConversationStore(tmp_path / "session", session_id=next((tmp_path / "session").glob("*/conversation.jsonl")).parent.name)
+    try:
+        console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+        replay = TranscriptPresenter(TranscriptWidget(), console, lambda: False, console.print)
+        tools = {}
+        for entry in map(reopened.entry, reopened.branch_refs()):
+            if entry.type == "message":
+                render_replayed_message(Message.from_dict(entry.data["message"]), presenter=replay,
+                                        print_unit=console.print, tool_calls=tools,
+                                        replay_tool_results=True, entry_id=None)
+        replay_text = console.file.getvalue()
+    finally:
+        reopened.close()
+    # Resume has only the cell's text summary: the nested card must not claim it is still running.
+    assert "agent_status · completed" in replay_text and "running" not in replay_text, replay_text
+    assert "code · 3 calls" in replay_text, replay_text
+
+
+async def test_read_only_coordination_stays_under_deny_authority(tmp_path):
+    result, _, _ = await run_script(tmp_path, """
+        const errors = [];
+        try { await tools.call('agent_status', {}); } catch (error) { errors.push(error.message); }
+        try { await tools.list_attention({}); } catch (error) { errors.push(error.name); }
+        output(errors);
+        """, policy=ApprovalPolicy(always_deny=["list_attention"]), tool_deny=["agent_status"])
+    assert json.loads(result.content) == ["tool 'agent_status' is not exposed to code mode", "ToolDenied"]
 
 
 @pytest.mark.parametrize(("decision", "delegated"), [
@@ -1097,3 +1199,39 @@ const selected = await tools.read({path: 'selected'});'''
             assert [r.get('code_parent_id') for r in indexed] == ['outer', 'outer']
     finally:
         await close_serve(server, writer)
+
+
+async def _run_bash_script(tmp_path, script):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, _ = await run_script(tmp_path, script, policy=policy, on_event=approve)
+    assert not result.is_error, result.content
+    return json.loads(result.content)
+
+
+async def test_nested_result_under_frame_reaches_script_in_full(tmp_path):
+    seen = await _run_bash_script(tmp_path, r'''
+        const r = await tools.bash({command: "head -c 40000 /dev/zero | tr '\\0' a", max_output: 50000});
+        output({full: r.content.includes("a".repeat(40000)), truncated: r.content.includes("output truncated"),
+                exit: r.structuredContent.exit_code});
+    ''')
+    assert seen == {"full": True, "truncated": False, "exit": 0}, seen
+
+
+async def test_nested_result_over_frame_degrades_with_spill_path(tmp_path):
+    # JSON escaping doubles each quote, so the framed reply is far over one frame.
+    seen = await _run_bash_script(tmp_path, r'''
+        const r = await tools.bash({command: "head -c 100000 /dev/zero | tr '\\0' '\"'", max_output: 200000});
+        output({spill: /full output saved to (\S+)\. /.exec(r.content)?.[1] ?? null,
+                structured: r.structuredContent});
+    ''')
+    assert seen["spill"] is not None, seen
+    spilled = await asyncio.to_thread(Path(seen["spill"]).read_text)
+    assert spilled.startswith("stdout:\n" + '"' * 100000)
+    assert seen["structured"]["exit_code"] == 0
+    assert "stdout" not in seen["structured"]
+    assert "stdout" in seen["structured"]["omitted_keys"]
