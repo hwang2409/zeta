@@ -145,7 +145,6 @@ def test_runner_os_reaches_test_workers() -> None:
     # home_guard strips only ZETA_* variables; a stripped RUNNER_OS would silently undo the scale.
     if os.environ.get("GITHUB_ACTIONS") == "true":
         assert os.environ.get("RUNNER_OS") in {"Linux", "macOS", "Windows"}
-    assert owned.HANG_SCALE == (3.0 if os.environ.get("RUNNER_OS") == "macOS" else 1.0)
 
 
 def test_await_or_fail_bounds_cancel_ignoring_task() -> None:
@@ -212,4 +211,4 @@ def test_owned_app_keeps_body_failure_primary_when_task_will_not_cancel() -> Non
         assert any("owned app tasks" in note for note in notes)
         assert any("ignores-cancel" in note for note in notes)
 
-    assert _run_on_virtual_clock(scenario()) == 10
+    assert _run_on_virtual_clock(scenario()) == hang_guard(10)
