@@ -187,8 +187,18 @@ def test_session_history_keeps_frame_fitting_approval_and_notification_bytes() -
 
 
 @pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "resident"])
-def test_session_history_shows_a_delivered_card_between_its_wake_start_and_answer(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, indexed: bool
+@pytest.mark.parametrize(
+    ("presented_later", "expected"),
+    [
+        (False, ["prompt", "turn_start", "card", "answer"]),
+        # A presentation marker wins over the earlier ack, as in the TUI rebuild.
+        (True, ["prompt", "turn_start", "answer", "next", "card"]),
+    ],
+    ids=["ack", "presented-wins"],
+)
+def test_session_history_shows_a_delivered_card_at_its_settling_marker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, indexed: bool,
+    presented_later: bool, expected: list[str],
 ) -> None:
     store = ConversationStore(tmp_path)
     try:
@@ -206,6 +216,11 @@ def test_session_history_shows_a_delivered_card_between_its_wake_start_and_answe
             ("notification_ack", {"notification_id": card.id}),
         ])
         store.append_message(Message(MessageRole.ASSISTANT, [TextContent("answer")]))
+        if presented_later:
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("next")]), MessageOrigin.USER
+            ))
+            store.append_many([("notification_tui_presented", {"notification_id": card.id})])
         if not indexed:
             monkeypatch.setattr(store, "history_index_page", lambda request: None)
         else:
@@ -218,7 +233,7 @@ def test_session_history_shows_a_delivered_card_between_its_wake_start_and_answe
         "card" if row.get("notification") else row.get("event") or row["content"][0]["text"]
         for row in rows
     ]
-    assert order == ["prompt", "turn_start", "card", "answer"], order
+    assert order == expected, order
     assert next(row for row in rows if row.get("notification"))["id"] == card.id
 
 

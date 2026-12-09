@@ -78,36 +78,50 @@ def settling_marker_ids(markers: Iterable[tuple[str, str, str]]) -> dict[str, st
     return {**acked, **presented}
 
 
+# The partial index and its lookup must spell this filter the same way, so
+# SQLite proves the query implies the index's WHERE clause.
+_MARKER_ROWS = (
+    "type IN ('notification_ack','notification_tui_presented') AND history_group IS NOT NULL"
+)
+_MARKER_KEY = "json_extract(data,'$.notification_id')"
+
+
+def _settling_for(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, str]:
+    """``settling_marker_ids`` over the active branch for ``ids``; one index probe each."""
+    return settling_marker_ids(connection.execute(
+        f"SELECT type,{_MARKER_KEY},id FROM entries "
+        f"WHERE {_MARKER_ROWS} AND {_MARKER_KEY} IN ({','.join('?' for _ in ids)}) "
+        "ORDER BY seq",
+        tuple(ids),
+    ).fetchall())
+
+
+def _card_data(connection: sqlite3.Connection, ids: Sequence[str]) -> dict[str, str]:
+    """The stored notification data for each id on the active branch."""
+    if not ids:
+        return {}
+    return dict(connection.execute(
+        "SELECT id,data FROM entries WHERE type='notification' AND history_group IS NOT NULL "
+        f"AND id IN ({','.join('?' for _ in ids)})",
+        tuple(ids),
+    ).fetchall())
+
+
 def settle_notifications(
     connection: sqlite3.Connection, groups: tuple[tuple[ConversationEntry, ...], ...]
 ) -> tuple[tuple[ConversationEntry, ...], ...]:
     """Mark settled notification rows and attach each card to its settling marker."""
+    entries = [entry for group in groups for entry in group]
     wanted = {
         entry.id if entry.type == "notification" else entry.data["notification_id"]
-        for group in groups
-        for entry in group
+        for entry in entries
         if entry.type == "notification" or entry.type in NOTIFICATION_MARKERS
     }
     if not wanted:
         return groups
-    ids = tuple(wanted)
-    placeholders = ",".join("?" for _ in ids)
-    settling = settling_marker_ids(connection.execute(
-        "SELECT type,json_extract(data,'$.notification_id'),id FROM entries "
-        "WHERE type IN ('notification_ack','notification_tui_presented') "
-        f"AND history_group IS NOT NULL AND json_extract(data,'$.notification_id') IN ({placeholders}) "
-        "ORDER BY seq",
-        ids,
-    ).fetchall())
+    settling = _settling_for(connection, tuple(wanted))
     shown_at = {marker_id: notification_id for notification_id, marker_id in settling.items()}
-    cards = tuple({
-        shown_at[entry.id] for group in groups for entry in group if entry.id in shown_at
-    })
-    stored = dict(connection.execute(
-        "SELECT id,data FROM entries WHERE type='notification' AND history_group IS NOT NULL "
-        f"AND id IN ({','.join('?' for _ in cards)})",
-        cards,
-    ).fetchall()) if cards else {}
+    stored = _card_data(connection, tuple({shown_at[e.id] for e in entries if e.id in shown_at}))
 
     def settled(entry: ConversationEntry) -> ConversationEntry:
         if entry.type == "notification" and entry.id in settling:
@@ -381,6 +395,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
         "entry_seq INTEGER NOT NULL, entry_id TEXT NOT NULL, "
         "unit_ordinal INTEGER NOT NULL, text TEXT NOT NULL, "
         "PRIMARY KEY(entry_seq,unit_ordinal))"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS entries_notification_marker "
+        f"ON entries({_MARKER_KEY},seq) WHERE {_MARKER_ROWS}"
     )
 
 
