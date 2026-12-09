@@ -409,7 +409,9 @@ class TranscriptPresenter:
         self, event: StreamEvent
     ) -> RenderableType | NotificationDisposition | None:
         self._agent_identities.observe(event)
-        return project_agent_notification(event, self._agent_identities)
+        # Scrollback prints the card only into an erasable live region: keep the box there.
+        cards_for = self.transcript.card_units_for if self._full_screen_active() else None
+        return project_agent_notification(event, self._agent_identities, cards_for=cards_for)
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)

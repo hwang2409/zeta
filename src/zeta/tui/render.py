@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
@@ -89,6 +89,9 @@ from .cards.shared import (
 )
 from .cards.tool import TOOL_CARD_REGISTRY
 from .hyperlinks import linkify
+
+if TYPE_CHECKING:
+    from .transcript.transcript import _ToolUnit
 
 MAX_RESULT = 180
 MAX_ERROR_REASON = 400
@@ -625,8 +628,6 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ERROR: _error_row,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
-    # wake turn_start row
-    StreamEventType.TURN_START: EventRow.ECHO,
     # the deferred `[zeta] skill refresh` harness row
     StreamEventType.CONFIG_CHANGED: EventRow.ECHO,
     # Not read: the tool presenter prints tool rows, echoes of stored tool messages.
@@ -653,15 +654,19 @@ class NotificationDisposition(Enum):
 def project_agent_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
-    projected = _project_notification(event, identity_index)
+    projected = _project_notification(event, identity_index, cards_for=cards_for)
     return linkify(projected) if isinstance(projected, Text) else projected
 
 
 def _project_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
 ) -> RenderableType | NotificationDisposition | None:
     if event.data.get("tui_presented") is True:
         return None
@@ -711,7 +716,10 @@ def _project_notification(
             "agent_completion", "child_question", "child_idle", "child_hold"
         ):
             return NotificationDisposition.SUPPRESSED
-        return render_agent_notification_message(event, identity_index) or _unavailable_notification()
+        return (
+            render_agent_notification_message(event, identity_index, cards_for=cards_for)
+            or _unavailable_notification()
+        )
 
     description = event.data.get("description")
     if type(description) is not str or not description:
@@ -915,18 +923,6 @@ def render_event(
         StreamEventType.COMPACTION_END,
     }:
         return None
-    if event.type is StreamEventType.TURN_START:
-        cause = event.data.get("cause")
-        if event.data.get("turn") != 1 or not cause:
-            return None
-        labels = []
-        for wake in cause:
-            if wake["kind"] == "project_inbox" and wake.get("messages"):
-                senders = dict.fromkeys(item["sender"]["project"] for item in wake["messages"])
-                labels.append("project inbox: " + ", ".join(senders))
-            else:
-                labels.append(wake["kind"].replace("_", " "))
-        return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
     if event.type is StreamEventType.MESSAGE_UPDATE:
         if isinstance(event.content, ThinkingContent):
             return render_thought(event.content.text, _duration(event.data), key=object())
@@ -937,6 +933,16 @@ def render_event(
         if isinstance(event.content, TextContent) or event.delta is not None:
             return None
     return None
+
+
+def _display_state(state: str) -> str:
+    """Name a root loop state as the status bar shows it; other states (startup "loading") read as streaming."""
+
+    return (
+        state
+        if state in {"streaming", "tool-running", "approval", "idle", "interrupted", "compacting"}
+        else "streaming"
+    )
 
 
 def format_status(
@@ -1006,20 +1012,7 @@ def format_status(
         attention.append(f"{decisions_fyi} FYI")
     decisions_marker = "● " + " · ".join(attention) if attention else None
 
-    state = (
-        loop_state
-        if parent_state is not None
-        or loop_state
-        in {
-            "streaming",
-            "tool-running",
-            "approval",
-            "idle",
-            "interrupted",
-            "compacting",
-        }
-        else "streaming"
-    )
+    state = loop_state if parent_state is not None else _display_state(loop_state)
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
@@ -1028,7 +1021,10 @@ def format_status(
     if parent_state is not None:
         state_segment = "  ".join(
             part
-            for part in (state_text, parent_state != "idle" and f"parent: {parent_state}")
+            for part in (
+                state_text,
+                parent_state != "idle" and f"parent: {_display_state(parent_state)}",
+            )
             if part
         )
     model_segment: str | None = None

@@ -786,6 +786,8 @@ async def test_live_notification_presentation_survives_tui_resume(
         # Shown once live, and once by the resume from its presentation marker.
         assert output.getvalue().count("child child-presentation · completed") == 1
         assert resumed_output.getvalue().count("child child-presentation · completed") == 1
+        # No agent card here shows the reply, so the stored completion keeps it.
+        assert "child presentation done" in resumed_output.getvalue()
     finally:
         await resumed_app.loop.close()
         reopened.close()
@@ -2304,11 +2306,11 @@ def test_every_stream_event_has_one_tui_owner() -> None:
 
 
 def test_every_rendered_event_row_is_an_echo_or_a_notice() -> None:
-    # TURN_START (wake) and TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
+    # TURN_END (refusal) rows render outside STREAM_EVENTS_RENDERED.
     rendered = (
         STREAM_EVENTS_RENDERED
         | BACKGROUND_EVENTS_RENDERED_IMMEDIATELY
-        | {StreamEventType.TURN_START, StreamEventType.TURN_END}
+        | {StreamEventType.TURN_END}
     )
     assert set(EVENT_ROWS) == rendered
     for kind in rendered:
@@ -15811,7 +15813,8 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         await app._consume_turn("", notification=True)
 
         rendered = Text.from_ansi(output.getvalue()).plain
-        assert "turn started by agent completion" in rendered
+        assert "turn started by" not in rendered
+        assert "complete ← child child-1 · completed" in rendered
         assert "model returned an empty response" not in rendered
         assert "no response" not in rendered
 
@@ -15819,7 +15822,8 @@ async def test_notification_turn_empty_reply_is_silent(tmp_path: Path) -> None:
         output.seek(0)
         await app._rebuild_transcript_async()
         replayed = Text.from_ansi(output.getvalue()).plain
-        assert replayed.count("turn started by agent completion") == 1
+        assert "turn started by" not in replayed
+        assert replayed.count("complete ← child child-1 · completed") == 1
     finally:
         await app.loop.close()
         store.close()

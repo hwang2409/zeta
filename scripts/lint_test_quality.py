@@ -17,8 +17,13 @@ TIME_ERROR = (
     "when real product latency is the contract)"
 )
 SHORT_TIMEOUT_ERROR = (
-    "use a generous hang guard (>= 10 s) and wait on the event; use an injected "
-    "clock for timeout behavior"
+    "use a generous hang guard, hang_guard(N) with N >= 10 from "
+    "tests/support/owned.py, and wait on the event; use an injected clock for "
+    "timeout behavior"
+)
+LITERAL_HANG_GUARD_ERROR = (
+    "literal hang guard does not scale on slow runners: use "
+    "await_or_fail(x, what=...) or hang_guard(N) from tests/support/owned.py"
 )
 DIGEST_ERROR = "assert semantic fields, not a hash"
 CONTRACT_ERROR = (
@@ -94,14 +99,17 @@ GLOBAL_BOOTSTRAP_ERROR = (
 MIN_HANG_GUARD_SECONDS = 10
 AWAIT_DEADLINE_ERROR = (
     "await without a deadline: use `await await_or_fail(x, what=...)` "
-    "(tests/support/owned.py), or asyncio.wait_for(x, 10)"
+    "(tests/support/owned.py), or asyncio.wait_for(x, hang_guard())"
 )
 POLLING_SPIN_ERROR = (
     "polling loop without a deadline: wrap the wait in await_or_fail "
     "(tests/support/owned.py) or give it an explicit deadline "
-    "(asyncio.timeout(N)), or wait on an event set by the producer"
+    "(asyncio.timeout(hang_guard(N))), or wait on an event set by the producer"
 )
-SYNC_DEADLINE_ERROR = "blocking wait without a deadline: pass timeout=10"
+SYNC_DEADLINE_ERROR = (
+    "blocking wait without a deadline: pass timeout=hang_guard() "
+    "(tests/support/owned.py)"
+)
 AWAIT_DEADLINE_CODE = "TQ004"
 RATCHET_PATH = Path("tests/test_quality_ratchet.txt")
 POLLING_SPIN_RATCHET_PATH = Path("tests/test_polling_spin_ratchet.txt")
@@ -448,14 +456,46 @@ def _mock_contract_assertion(node: ast.AST) -> bool:
     return False
 
 
+SUBPROCESS_WAIT_FUNCTIONS = {"run", "call", "check_call", "check_output"}
+
+
 def _wait_timeout(node: ast.Call) -> float | None:
+    """Return the literal timeout of a known wait call, else None.
+
+    Only the listed wait calls count, so a product API under test that takes a
+    `timeout=` argument is not read as a hang guard.
+    """
     function = _name(node.func)
-    if function not in {"asyncio.wait_for", "wait_for", "await_or_fail"}:
+    method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+    keyword_name = "timeout"
+    position: int | None = None
+    if function in {"asyncio.wait_for", "wait_for"}:
+        position = 1
+    elif function in {"asyncio.timeout", "timeout"}:
+        keyword_name, position = "delay", 0
+    elif function in {"await_or_fail", "asyncio.wait"} or (
+        function.startswith("subprocess.") and method in SUBPROCESS_WAIT_FUNCTIONS
+    ):
+        pass
+    elif method in {"wait", "join", "result"}:
+        position = 0
+    elif method == "communicate":
+        position = 1
+    elif method == "get":
+        # queue.get(block, timeout) only; dict.get(key, default) and
+        # client.get(url, timeout=...) take a non-bool first argument.
+        if node.args and not (
+            isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, bool)
+        ):
+            return None
+        position = 1
+    else:
         return None
-    if function in {"asyncio.wait_for", "wait_for"} and len(node.args) > 1:
-        return _literal_number(node.args[1])
+    if position is not None and len(node.args) > position:
+        return _literal_number(node.args[position])
     for keyword in node.keywords:
-        if keyword.arg == "timeout":
+        if keyword.arg == keyword_name:
             return _literal_number(keyword.value)
     return None
 
@@ -463,16 +503,15 @@ def _wait_timeout(node: ast.Call) -> float | None:
 def _timing_findings(path: Path, node: ast.AST, lines: list[str]) -> list[Finding]:
     if isinstance(node, ast.Call):
         timeout = _wait_timeout(node)
-        if (
-            timeout is not None
-            and 0 < timeout < MIN_HANG_GUARD_SECONDS
-            and not _has_marker(lines, node.lineno, {"latency"})
-        ):
-            return [
-                Finding(
-                    path, node.lineno, node.col_offset + 1, "TQ001", SHORT_TIMEOUT_ERROR
-                )
-            ]
+        message = None
+        if timeout is not None and timeout > 0:
+            if timeout < MIN_HANG_GUARD_SECONDS:
+                message = SHORT_TIMEOUT_ERROR
+            # await_or_fail applies hang_guard to its own timeout.
+            elif _name(node.func) != "await_or_fail":
+                message = LITERAL_HANG_GUARD_ERROR
+        if message and not _has_marker(lines, node.lineno, {"latency"}):
+            return [Finding(path, node.lineno, node.col_offset + 1, "TQ001", message)]
         if _name(node.func) in {"time.sleep", "asyncio.sleep"}:
             delay = _literal_number(node.args[0]) if node.args else None
             if (

@@ -2462,11 +2462,12 @@ async def test_a_wake_turn_completion_card_precedes_its_answer_live_and_after_a_
         await driver.settle("idle after the turn")
 
         def order() -> list[str]:
-            marks = ("turn started by agent completion", "zzchild", "answer zz-wake")
+            marks = ("turn started by", "zzchild", "answer zz-wake")
             return [mark for line in _lines(driver) for mark in marks if mark in line]
 
         live = order()
-        assert live == ["turn started by agent completion", "zzchild", "answer zz-wake"], driver.screen()
+        # The wake-cause row stays out of the transcript; the causing card shows.
+        assert live == ["zzchild", "answer zz-wake"], driver.screen()
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order() == live, f"the reload moved the card:\n{driver.screen()}"
@@ -2484,8 +2485,10 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
     ])
     marks = (
         "approval · approved bash", "bash echo zz-out", "answer zz-tool",
-        "turn started by agent completion", "zzchild", "answer zz-wake",
+        "turn started by", "zzchild", "answer zz-wake",
     )
+    # The wake-cause row stays out of the transcript live, after a reload and a resume.
+    expected = [mark for mark in marks if mark != "turn started by"]
 
     def order(driver: Driver) -> list[str]:
         found = [mark for line in _lines(driver) for mark in marks if mark in line]
@@ -2511,7 +2514,7 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
         await driver.until(lambda: app._loop_state == "idle", what="the end of the wake turn")
         await driver.settle("idle after the turns")
         live = order(driver)
-        assert live == list(marks), driver.screen()
+        assert live == expected, driver.screen()
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order(driver) == live, f"the reload moved or lost a row:\n{driver.screen()}"
@@ -2972,7 +2975,7 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             await driver.send("prompt zz-table" + ENTER)
             if isinstance(backend, _PartialThenRetryBackend):
                 # The reset attempt's partial is gone from the screen; the retry waits.
-                await await_or_fail(backend.waiting.wait(), what="the retry wait")
+                await driver.until(backend.waiting.is_set, what="the retry wait")
             else:
                 await driver.until(lambda: answer in driver.screen(), what="the printed answer")
             await driver.until(write.entered.is_set, what="the answer write held")
