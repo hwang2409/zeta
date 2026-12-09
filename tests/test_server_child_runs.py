@@ -1210,6 +1210,8 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                     if boundary == "live":
                         # test-contract: seam fail the synchronous live publish after the durable write.
                         faults.setattr(loop, "_publish_background_event", fail)
+                        # Recovery notices publish through the tree's root sink.
+                        faults.setattr(tree, "publish_event", fail)
                     else:
                         # test-contract: seam fail child_ended after the parent receipt commits.
                         faults.setattr(conversation_channel, "publish_child_ended", fail)
@@ -1277,9 +1279,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             if scenario == "restart":
                 kind = "child_recovered"
             suspension = {"code": "server_error", "text": "provider unavailable"} if scenario == "suspended" else None
-            await publish(lambda: owner.publish_suspension_notice(loop, "work", 1, suspension))
+            await publish(lambda: owner.publish_suspension_notice(1, suspension))
             first = await check(kind, live=boundary not in {"live", "after_commit"})
-            await owner.publish_suspension_notice(loop, "duplicate", 1, suspension)
+            await owner.publish_suspension_notice(1, suspension)
             assert root.agent_notifications(pending_only=False)[-1].id == first.id
             assert root.agent_notifications(pending_only=False)[-1].data == first.data
             if scenario != "restart":

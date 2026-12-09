@@ -844,9 +844,8 @@ async def _run_child(
         loop._agent_child_stores.pop(tool_call.id, None)
         loop._agent_child_turns.pop(tool_call.id, None)
         loop._agent_child_types.pop(tool_call.id, None)
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
         loop._background_owner.unregister(child_instance_id)
-        loop._background_owner.finish_store(child_instance_id, child_store)
+        loop._background_owner.finish_store(child_store)
         await loop._background_owner.wait_for_store_closes()
 
     async def prepare_setup_cancel() -> None:
@@ -981,9 +980,7 @@ async def _run_child(
             child_turn_control=child_turn_control,
             run_owner=run_owner,
         )
-        loop._background_owner.project_context_loops[child_store.session_id] = (
-            child_loop
-        )
+        loop._background_owner.attach_loop(child_loop)
         child_loop.agent_background = background
     except asyncio.CancelledError:
         await _complete_despite_cancellation(asyncio.create_task(end_setup()))
@@ -998,7 +995,6 @@ async def _run_child(
             if interrupted:
                 raise asyncio.CancelledError
             raise
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
         failure_text = f"agent error: {error_message(exc)}"
         terminal_stats = _foreground_terminal_stats(child_store, "failed", 0)
         failure_payload = loop._child_result_payload(
@@ -1019,7 +1015,6 @@ async def _run_child(
             ))
         finally:
             loop._background_owner.unregister(child_instance_id)
-            loop._background_owner.mark_store_finished(child_store)
         if external:
             if await _complete_despite_cancellation(asyncio.create_task(end_setup(failure_text))):
                 raise asyncio.CancelledError
@@ -1118,7 +1113,7 @@ async def _run_installed_child(
         loop._create_task(notify_parent())
 
     if external_child is None and run_owner.provider_recovery_enabled:
-        run_owner.bind_provider_recovery(loop, child_loop.backend, description)
+        run_owner.bind_provider_recovery(child_loop.backend)
     child_loop._set_pre_dispatch_step = set_pre_dispatch_step
     child_loop._report_pre_dispatch_stall = report_pre_dispatch_stall
 
@@ -1303,7 +1298,7 @@ async def _run_installed_child(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
             None if child_account_pins is None
-            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store, description),
+            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
@@ -1369,22 +1364,13 @@ async def _run_installed_child(
             await loop._background_owner.wait_for_descendant_watchers(
                 child_instance_id
             )
-            await loop._background_owner.conversation_channel.unregister_delivery_flow(
-                child_instance_id
-            )
             loop._agent_child_stores.pop(tool_call.id, None)
             loop._agent_child_turns.pop(tool_call.id, None)
             loop._agent_child_types.pop(tool_call.id, None)
             loop._background_child_cancellers.pop(tool_call.id, None)
             loop._background_child_watchers.pop(tool_call.id, None)
-            loop._background_owner.conversation_channel.unregister_loop(
-                child_instance_id
-            )
-            loop._background_owner.project_context_loops.pop(
-                child_store.session_id, None
-            )
-            loop._background_owner.finish_store(child_instance_id, child_store)
             loop._background_owner.unregister(child_instance_id)
+            loop._background_owner.finish_store(child_store)
             if child_policy is not None:
                 await child_policy.cleanup()
 
@@ -1484,8 +1470,6 @@ async def _run_installed_child(
         await _complete_despite_cancellation(asyncio.create_task(run_owner.cancel_and_join()))
         raise
     finally:
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
-        loop._background_owner.project_context_loops.pop(child_store.session_id, None)
         loop._background_owner.unregister(child_instance_id)
         try:
             if child_policy is not None:
