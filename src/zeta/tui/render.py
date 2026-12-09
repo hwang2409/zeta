@@ -651,13 +651,15 @@ def project_agent_notification(
     cards_for: Callable[[str], Sequence[_ToolUnit]] | None = None,
 ) -> RenderableType | NotificationDisposition | None:
     """Project a card, a cardless settlement, or an already handled/unrenderable notice."""
-    projected = _project_notification(event, identity_index)
+    projected = _project_notification(event, identity_index, cards_for=cards_for)
     return linkify(projected) if isinstance(projected, Text) else projected
 
 
 def _project_notification(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None,
+    *,
+    cards_for: Callable[[str], Sequence[_ToolUnit]] | None,
 ) -> RenderableType | NotificationDisposition | None:
     if event.data.get("tui_presented") is True:
         return None
