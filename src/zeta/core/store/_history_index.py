@@ -343,9 +343,11 @@ class HistoryIndex:
                 ).fetchone()
                 if unsupported_message is not None:
                     return None
+                # Only active-branch rows reach the delivery fold, as on a cold open.
                 payload_rows = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE type='compaction' OR seq>? ORDER BY seq",
+                    "WHERE tui_group IS NOT NULL AND (type='compaction' OR seq>?) "
+                    "ORDER BY seq",
                     (max(0, len(rows) - 1024),),
                 ).fetchall()
                 payloads = [
