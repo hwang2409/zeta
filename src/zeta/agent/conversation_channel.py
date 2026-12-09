@@ -319,6 +319,8 @@ class StallWake:
         self._clock = clock
         self._sleep = sleep
         self._notified: float | None = None
+        # a provider hold is quiet time by design: its end restarts the stall clock
+        self._held_seen: float | None = None
 
     async def run(self) -> None:
         while True:
@@ -332,6 +334,7 @@ class StallWake:
             return _MAX_STALL_CHECK_SECONDS
         account = lifecycle.get("account_status")
         if isinstance(account, dict) and account.get("held") is True:
+            self._held_seen = self._clock()
             return _MAX_STALL_CHECK_SECONDS
         descendants = live_subtree_progress(self._session_dir)
         stamps = [
@@ -339,13 +342,15 @@ class StallWake:
             for value in (lifecycle.get("last_progress_at"), *descendants)
             if (stamp := _progress_stamp(value)) is not None
         ]
+        if self._held_seen is not None:
+            stamps.append(self._held_seen)
         if not stamps:
             return _MAX_STALL_CHECK_SECONDS
         progress = max(stamps)
         stalled = self._clock() - progress
         if stalled < self._threshold:
             return min(_MAX_STALL_CHECK_SECONDS, self._threshold - stalled)
-        if self._notified == progress:
+        if self._notified is not None and progress <= self._notified:
             return _MAX_STALL_CHECK_SECONDS
         self._notified = progress
         await self._publish(lifecycle, progress, stalled, has_descendants=bool(descendants))

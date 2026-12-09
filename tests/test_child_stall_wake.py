@@ -130,6 +130,35 @@ async def test_descendant_progress_hold_and_idle_suppress_the_stall(tmp_path: Pa
         tree.close()
 
 
+@pytest.mark.asyncio
+async def test_hold_time_counts_as_progress_and_a_stall_reports_once(tmp_path: Path) -> None:
+    tree, channel, now = _Tree(tmp_path), _Channel(), [NOW + 5 * 60]
+    wake = StallWake(channel, "root:7", tree.child, "worker", T, clock=lambda: now[0])  # type: ignore[arg-type]
+    grandchild = tree.child / "agents" / "1"
+    try:
+        tree.publish(tree.child, last_progress_at=_iso(NOW + 5 * 60), account_status={"held": True})
+        for minute in (6, 60, 120, 184):
+            now[0] = NOW + minute * 60
+            await wake.check()
+        tree.publish(tree.child, last_progress_at=_iso(NOW + 5 * 60))
+        now[0] = NOW + 185 * 60
+        await wake.check()
+        assert channel.notices == [], "the end of a provider hold is not a stall"
+        now[0] = NOW + 184 * 60 + T + 60
+        await wake.check()
+        assert len(channel.notices) == 1, "the stall counts from the end of the hold"
+
+        tree.publish(grandchild, last_progress_at=_iso(NOW + 230 * 60))
+        now[0] = NOW + 230 * 60 + T + 60
+        await wake.check()
+        assert len(channel.notices) == 2
+        remove_live_agent_lifecycle(grandchild / "agent_lifecycle.json")
+        await wake.check()
+        assert len(channel.notices) == 2, "an ended descendant does not report the same stall again"
+    finally:
+        tree.close()
+
+
 class _FakeTimer:
     """A fake clock whose sleeps wait until the test releases them."""
 
