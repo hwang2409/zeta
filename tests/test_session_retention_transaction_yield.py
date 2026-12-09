@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import zeta.session_retention.transaction as transaction_module
+from tests.support.owned import hang_guard
 from tests.support.retention_owner import _age_tree, _create_closed, _run_sweep
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.session import SessionManager
@@ -77,13 +78,13 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
         if charge_calls == 1:
             checkpoint.set()
             if request_kind == "user":
-                assert request_seen.wait(10)
+                assert request_seen.wait(hang_guard())
             else:
-                assert stop_seen.wait(10)
+                assert stop_seen.wait(hang_guard())
             raise transaction_module.TransactionYield
         elif charge_calls == 2:
             second_checkpoint.set()
-            assert second_continue.wait(10), "second transaction charge did not receive stop"
+            assert second_continue.wait(hang_guard()), "second transaction charge did not receive stop"
         return original_charge(budget, size)
 
     monkeypatch.setattr(transaction_module._Budget, "charge", charge)
@@ -118,7 +119,7 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
     opened = None
     request_fd = None
     try:
-        await asyncio.wait_for(asyncio.to_thread(checkpoint.wait, 10), 10)
+        await asyncio.wait_for(asyncio.to_thread(checkpoint.wait, hang_guard()), hang_guard())
         if request_kind == "user":
             request_fd = os.open(
                 home / ".domain-locks" / domain_lock_name(RETENTION_HOME_ID, "user-open-request"),
@@ -126,15 +127,19 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
             )
             # bounded: a timeout leaves the fd open only until finally closes it,
             # which drops the lock if the thread got it late
-            await asyncio.wait_for(asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_SH), 10)
+            await asyncio.wait_for(
+                asyncio.to_thread(fcntl.flock, request_fd, fcntl.LOCK_SH), hang_guard()
+            )
             assert await asyncio.to_thread(planner_request_pending, home)
             request_seen.set()
             open_task = asyncio.create_task(asyncio.to_thread(manager.open, session_id))
-            opened = await asyncio.wait_for(open_task, 10)
+            opened = await asyncio.wait_for(open_task, hang_guard())
             opened.store.close()
             fcntl.flock(request_fd, fcntl.LOCK_UN)
             owner.wake()
-            assert await asyncio.wait_for(asyncio.to_thread(second_checkpoint.wait, 10), 10), (
+            assert await asyncio.wait_for(
+                asyncio.to_thread(second_checkpoint.wait, hang_guard()), hang_guard()
+            ), (
                 "second transaction charge did not reach its checkpoint"
             )
             owner._stop.set()
@@ -143,7 +148,7 @@ async def test_real_transaction_checkpoint_yield_has_no_projection(
         else:
             stop_task = asyncio.create_task(owner.stop())
             stop_seen.set()
-            await asyncio.wait_for(stop_task, 10)
+            await asyncio.wait_for(stop_task, hang_guard())
 
         assert episodes
         assert probes

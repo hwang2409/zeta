@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.support.server_client import event, request
 from tests.support.sockets import short_socket_path as _socket_path
 from zeta.project_inbox import ProjectInbox
@@ -284,7 +285,7 @@ async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
         project = await asyncio.to_thread(registry.create_project, "project", "wake test", tmp_path)
         project_id = project.project_id
         inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-        async with asyncio.timeout(45):
+        async with asyncio.timeout(hang_guard(45)):
             async with _serve_process(home, socket_path, tmp_path) as (reader, writer):
                 created = (await request(reader, writer, "new", "new_session"))[-1]
                 sid = created["result"]["session"]["session_id"]

@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.layout.dimension import AnyDimension, Dimension
@@ -29,6 +27,7 @@ from ...protocol.types import (
 )
 from .. import theme
 from ..agent_card import AgentCard
+from ..hyperlinks import ansi_lines
 from ..cards.agent_sync import AgentTranscriptSource, refresh_agent_cards
 from ..render import render_tool_progress
 from ..theme import RICH_THEME
@@ -999,8 +998,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             if width != self._content_width:
                 del self._parsed_cache[width]
         for line in cache[1].changed_lines:
-            fragments = to_formatted_text(ANSI(cache[1].fragments[line]))
-            updated = list(split_lines(fragments)) or [[]]
+            updated = ansi_lines(cache[1].fragments[line]) or [[]]
             if len(updated) != 1:
                 self._parsed_cache.clear()
                 return
@@ -1191,7 +1189,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         if cached is not None and cached[0] is rendered:
             return cached[1]
         lines = (
-            list(split_lines(to_formatted_text(ANSI(rendered)))) if rendered else [[]]
+            ansi_lines(rendered) if rendered else [[]]
         )
         if unit in self._user_unit_set:
             lines = [mark_band(line) for line in lines]
@@ -1229,8 +1227,7 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             return cached
         if self._search_active and self._search_query:
             # Search highlights restyle matched lines across the whole render.
-            fragments = to_formatted_text(ANSI(self.render(width)))
-            lines = list(split_lines(fragments)) or [[]]
+            lines = ansi_lines(self.render(width)) or [[]]
             lines = mark_bands(lines, self._locations(width), self._user_unit_set)
         else:
             lines = self._assembled_lines(width)

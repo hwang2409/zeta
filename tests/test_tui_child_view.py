@@ -22,7 +22,7 @@ from rich.text import Text
 
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.tui_child_view_home import (
     CHILD_ID,
     CHILD_PROMPT,
@@ -63,7 +63,7 @@ from zeta.tui.fork_session import RuntimeResult
 
 async def _wait_until(check: Callable[[], bool], *, what: str) -> None:
     try:
-        async with asyncio.timeout(90):
+        async with asyncio.timeout(hang_guard(90)):
             while not check():
                 # test-contract: latency real prompt-toolkit input processing
                 await asyncio.sleep(0.01)

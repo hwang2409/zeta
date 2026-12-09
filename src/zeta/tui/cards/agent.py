@@ -39,6 +39,7 @@ from ...protocol.types import (
 )
 from ...tools.agent import send_to_run
 from .. import theme
+from ..hyperlinks import linked_lines
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
@@ -114,11 +115,11 @@ class _BoundedTail:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         del console
-        projected: list[str] = []
+        projected: list[Text] = []
         for line in self._lines:
-            projected.extend(
-                hard_wrap_by_cells(str(line), options.max_width) if line.wrap else (str(line),)
-            )
+            value = str(line)
+            folded = hard_wrap_by_cells(value, options.max_width) if line.wrap else (value,)
+            projected.extend(linked_lines(value, folded, theme.BODY))
         omitted = (
             len(projected) - MAX_TAIL_LINES + 1
             if len(projected) > MAX_TAIL_LINES
@@ -126,11 +127,10 @@ class _BoundedTail:
         )
         if omitted:
             projected = [
-                f"… +{omitted} lines",
+                Text(f"… +{omitted} lines", style=theme.BODY, overflow="ellipsis", no_wrap=True),
                 *projected[-(MAX_TAIL_LINES - 1) :],
             ]
-        for line in projected:
-            yield Text(line, style=theme.BODY, overflow="ellipsis", no_wrap=True)
+        yield from projected
 
 
 def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:

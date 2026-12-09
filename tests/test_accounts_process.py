@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.account_homes import build_account_home
+from tests.support.owned import hang_guard
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path
 from zeta.accounts import AccountId, AccountStore
@@ -18,7 +19,7 @@ from zeta.oauth import OAuthTokens
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
-_PROCESS_TIMEOUT = 30
+_PROCESS_TIMEOUT = hang_guard(30)
 
 
 def _entrypoint() -> Path:
