@@ -23,6 +23,7 @@ from zeta.core.context import ContextAssembler
 from zeta.core.slash import SlashStatus, _format_status
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     Message,
     MessageOrigin,
     MessageRole,
@@ -47,7 +48,6 @@ from zeta.providers.codex import (
 from zeta.providers.codex_payload import _cache_affinity_json
 from zeta.providers.completion import owned_completion
 from zeta.providers.factory import credential_store
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 

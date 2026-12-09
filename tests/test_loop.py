@@ -32,6 +32,7 @@ from zeta.core.context import AssembledContext, ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.prompts import load_identity
 from zeta.protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     ErrorInfo,
     Message,
@@ -48,7 +49,6 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import _messages as ollama_messages
-from zeta.providers.payload_common import HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.agent import _validated_tool_result
 from zeta.runtime.loop.empty_turn import (
