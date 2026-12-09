@@ -183,14 +183,14 @@ class HoldWake:
         ):
             return False
         hold = event.data
-        if self._switched_from is not None and hold.get("provider") != self._switched_from:
-            # a hold on the switch target is a new hold, not a repeat of the one that switched
+        if self._switched_from is not None and _held_on(hold) != self._switched_from:
+            # a hold on the switch or move target is a new hold, not a repeat of the one that left
             self._woken = self._attempted_this_hold = False
             self._switched_from = None
         if self._status is None or not self._status["held"]:
             await self._update_status(held=True)
         switch = await self._try_switch(hold)
-        if switch is not None and switch.switched:
+        if switch is not None and switch.continues:
             return False
         if self._channel is None or self._woken or not caller_outwaited(hold):
             return True
@@ -199,18 +199,18 @@ class HoldWake:
         return True
 
     async def _try_switch(self, hold: Mapping[str, Any]) -> SwitchOutcome | None:
-        """Try the provider switch once per subscription hold; a switch ends the hold."""
+        """Try an account move or provider switch once per subscription hold; either ends the hold."""
         if self._failover is None or hold.get("limit") != "subscription" or self._attempted_this_hold:
             return None
         # inline on the only consumer task: the producer waits, so no event races the attempt
         self._attempted_this_hold = True
         switch = await self._failover.attempt(hold, self._status)
-        if switch.switched:
+        if switch.continues:
             self._accounts, self._status = switch.accounts, None
             await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
             await self._failover.close_retired(switch.retired)  # S6
             await self._update_status(held=False)
-            self._woken, self._switched_from = True, hold.get("provider")
+            self._woken, self._switched_from = True, _held_on(hold)
         return switch
 
     async def _publish(self, hold: Mapping[str, Any], switch: SwitchOutcome | None) -> None:
@@ -237,12 +237,24 @@ class HoldWake:
             )
 
 
+def _held_on(hold: Mapping[str, Any]) -> tuple[object, object]:
+    """A hold's provider and account: a move keeps the provider, so both name the hold."""
+    return hold.get("provider"), hold.get("account")
+
+
 def _hold_text(
     child_instance_id: str, hold: Mapping[str, Any], account: str | None,
     status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
 ) -> str:
-    """The parent's one hold notice: the switch it made, or why the child keeps waiting."""
-    if switch is not None and switch.switched:
+    """The parent's one hold notice: the move or switch it made, or why the child keeps waiting."""
+    if switch is not None and switch.record["state"] == "moved":
+        record = switch.record
+        return (
+            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
+            f"(resets {until}) and moved to {record['to_account']} on the same model {record['to_model']}. "
+            "It keeps its worktree and conversation and continues."
+        )
+    if switch is not None and switch.continues:
         record = switch.record
         return (
             f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
