@@ -28,6 +28,7 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
+from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -293,7 +294,7 @@ async def _bash(
         else None
     )
     output_limit = arguments.get(
-        "max_output", min(registry.max_output_chars, MAX_OUTPUT_BYTES)
+        "max_output", min(output_budget(registry, execution_context), MAX_OUTPUT_BYTES)
     )
     if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_BYTES:
         raise ValueError(f"max_output must be an integer from 1 to {MAX_OUTPUT_BYTES}")

@@ -22,6 +22,7 @@ from ...core.abort import AbortSignal
 from ...core.thread_call import run_owned_thread_call
 from ...protocol.types import StructuredToolResult
 from .._web_clients import SessionWebClients
+from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -846,7 +847,7 @@ async def _fetch(
                     "notice: target resolves to a private or loopback address"
                 )
 
-            effective_limit = min(MAX_OUTPUT_BYTES, registry.max_output_chars)
+            effective_limit = min(MAX_OUTPUT_BYTES, output_budget(registry, execution_context))
             spill_path = None
             artifacts: list[dict[str, str | int]] = []
             if (

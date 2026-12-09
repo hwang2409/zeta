@@ -1332,7 +1332,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         result = await self._run_tool_handler(
             tool_call, definition, arguments, execution_signal, approved_execution,
             _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
-            _log_path, _background, _capture_output,
+            _log_path, _background, _capture_output, _code_frame,
         )
         return await finalize(result)
 
@@ -1368,6 +1368,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _log_path: str | Path | None = None,
         _background: bool = False,
         _capture_output: bool = False,
+        _code_frame: bool = False,
     ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
@@ -1380,7 +1381,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             _lifecycle_sink,
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
-            nested_tool_executor=_nested_tool_executor,
+            nested_tool_executor=_nested_tool_executor, code_frame=_code_frame,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(
