@@ -696,6 +696,9 @@ class CheckpointTranscriptMixin:
             # Here, not at the press: a frame during the read follows the tail again.
             transcript.stop_following_tail()
         self._paint_loaded_history(transcript, active=same_view)
+        if root and same_view:
+            # A row stored while this read was in flight counts as unread: read it now.
+            self._request_history_edge("newer")
         if then is not None:
             then()
         if self._history_marker_tasks:
