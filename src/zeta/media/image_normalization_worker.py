@@ -388,9 +388,13 @@ def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, obj
         if (
             isinstance(exc, Image.DecompressionBombError)
             and media_type is not None
-            and media_type != "image/jpeg"
             and dimensions is not None
         ):
+            if media_type == "image/jpeg":
+                # Known to be within MAX_NORMALIZABLE_PIXELS above; draft() decodes it
+                # scaled down, and the parent's RSS and time watchdog still bound it.
+                Image.MAX_IMAGE_PIXELS = None
+                return _normalize_pillow(handle, file_size, policy)
             try:
                 return _normalize_vips(
                     handle,
