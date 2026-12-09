@@ -124,6 +124,11 @@ WAIT_CALLS = [
     "subprocess.check_output(command, timeout={timeout})",
     "process.communicate(timeout={timeout})",
     "process.communicate(data, {timeout})",
+    "async with asyncio.timeout_at(loop.time() + {timeout}):\n        await ready.wait()",
+    "await asyncio.to_thread(ready.wait, {timeout})",
+    "await asyncio.to_thread(worker.join, timeout={timeout})",
+    "from subprocess import run; run(command, timeout={timeout})",
+    "import subprocess as sp; sp.check_output(command, timeout={timeout})",
 ]
 
 
@@ -154,6 +159,20 @@ def test_time_rule_accepts_scaled_hang_guards_in_wait_calls(
     assert _lint(tmp_path, source) == []
 
 
+@pytest.mark.parametrize("call", WAIT_CALLS)
+@pytest.mark.parametrize("timeout", ["hang_guard(2)", "hang_guard(seconds=9.5)"])
+def test_time_rule_rejects_short_scaled_hang_guards_in_wait_calls(
+    tmp_path: Path, call: str, timeout: str
+) -> None:
+    source = f"async def test_wait():\n    {call.format(timeout=timeout)}\n"
+
+    findings = _lint(tmp_path, source)
+
+    assert [(finding.code, finding.line, finding.message) for finding in findings] == [
+        ("TQ001", 2, SHORT_HANG_GUARD)
+    ]
+
+
 @pytest.mark.parametrize("timeout", [2, 30])
 def test_time_rule_accepts_latency_marker_on_literal_wait(
     tmp_path: Path, timeout: int
@@ -176,6 +195,8 @@ def test_time_rule_accepts_latency_marker_on_literal_wait(
         "store.load(timeout=30)",
         "await agent.run(prompt, timeout=30)",
         "condition.wait_for(ready, 30)",
+        "run(command, timeout=30)",
+        "await asyncio.to_thread(store.load, timeout=30)",
         "ready.wait(timeout=None)",
         "sleep_budget = 30",
     ],

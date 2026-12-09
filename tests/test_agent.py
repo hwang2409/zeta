@@ -6035,6 +6035,46 @@ async def test_child_marker_registration_all_fields_match_transfer_paths(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "canceled"])
+async def test_background_child_end_moves_unwatched_grandchild_marker_to_root(
+    tmp_path: Path, ending: str
+) -> None:
+    backend = BackgroundBackend([_background_agent_call("child")])
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(backend.child_started.wait(), what="child start")
+        child_store = loop._agent_child_stores["child"]
+        # A grandchild marker with no live watcher (for example a suspended one) survives the cascade.
+        child_store.register_agent_child(
+            _background_agent_call("grandchild"),
+            child_session_path=str(child_store.session_dir / "agents" / "1"),
+            description="grandchild",
+            background=True,
+            child_instance_id=f"{store.session_id}:1:1",
+        )
+        if ending == "canceled":
+            outcome = await await_or_fail(
+                loop._background_owner.cancel_and_wait(f"{store.session_id}:1"),
+                what="child cancel",
+            )
+            assert outcome.status == "confirmed"
+        else:
+            backend.release_child.set()
+        await wait_background_owner(loop)
+
+        store.refresh()
+        assert [
+            marker["child_instance_id"] for marker in store.agent_children().values()
+        ] == [f"{store.session_id}:1:1"]
+    finally:
+        backend.release_child.set()
+        await await_or_fail(loop.close(), what="agent loop close")
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_resume_keeps_same_id_adopted_background_grandchildren_separate(
     tmp_path: Path,
 ) -> None:
