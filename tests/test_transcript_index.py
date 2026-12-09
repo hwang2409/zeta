@@ -2364,6 +2364,22 @@ async def test_refresh_sqlite_failure_is_reported(
     assert "could not refresh transcript index" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_unexpected_refresh_error_reaches_the_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args, **kwargs) -> None:
+        raise RuntimeError("index bug")
+
+    # test-contract: seam inject an error outside the handled refresh failures
+    monkeypatch.setattr(refresh_module, "_refresh_sources", fail)
+    refresh = refresh_transcript_index(
+        ProjectRegistry(tmp_path / "projects"), PROJECT_A, "one", tmp_path / "missing"
+    )
+    with pytest.raises(RuntimeError, match="index bug"):
+        await await_or_fail(refresh, what="refresh waiter after an unexpected error")
+
+
 def test_failed_final_refresh_is_indexed_by_a_later_process_search(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
