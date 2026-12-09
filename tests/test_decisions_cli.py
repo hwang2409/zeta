@@ -230,7 +230,7 @@ raise SystemExit(main())
                 remaining = remaining[os.write(fd, remaining):]
             # Keep the producer open: an oversized stream must be rejected without EOF.
             try:
-                status = child.wait(timeout=hang_guard(5))
+                status = child.wait(timeout=hang_guard())
             except subprocess.TimeoutExpired:
                 pytest.fail("oversized input did not fail until EOF")
             stdout, stderr = child.communicate()
