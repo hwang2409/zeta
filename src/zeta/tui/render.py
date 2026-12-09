@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Hashable, Sequence
 from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
@@ -28,6 +28,7 @@ from ..protocol.types import (
 )
 from . import theme
 from .cards.agent import AgentCard
+from .cards.agent import _Receipt as _AgentReceipt
 from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
@@ -45,7 +46,7 @@ from .cards.approval_card import render_approval_card as _render_approval_card
 from .cards.base import (
     MAX_TOOL_LINES,
     Fold,
-    fold_card,
+    command,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -87,13 +88,19 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
-from .cards.tool import TOOL_CARD_REGISTRY
+from .cards.tool import (
+    TOOL_CARD_REGISTRY,
+    code_label,
+    is_image_read,
+    read_content,
+    read_header,
+    todo_label,
+)
 from .hyperlinks import linkify
 
 if TYPE_CHECKING:
     from .transcript.transcript import _ToolUnit
 
-MAX_RESULT = 180
 MAX_ERROR_REASON = 400
 MAX_AGENT_NOTIFICATION_NAME = 64
 MAX_AGENT_NOTIFICATION_REASON = 80
@@ -104,7 +111,6 @@ RECEIPT_TOOLS = frozenset(
     {"read", "glob", "grep", "search", "find", "list", "websearch"}
 )
 SUMMARY_TOOLS = frozenset({"glob", "grep", "search", "find", "websearch"})
-ToolRenderMode = Literal["card", "receipt"]
 
 
 def infer_language(path: str) -> str:
@@ -115,39 +121,6 @@ render_agent_expanded = AgentCard.render_expanded
 render_agent_progress = AgentCard.render_progress
 render_agent_receipt = AgentCard.render_receipt
 render_approval_card = _render_approval_card
-
-
-def tool_render_mode(
-    event: StreamEvent,
-    *,
-    scan: _BoundedToolOutput | None = None,
-) -> ToolRenderMode:
-    """Choose the one display mode for completed tool results."""
-
-    if event.data.get("macro"):
-        return "receipt"
-    call = event.tool_call
-    result = event.tool_result
-    if call is None or result is None or call.name.lower() not in RECEIPT_TOOLS:
-        return "card"
-    if result.is_error or any(
-        block.get("type") != "text" for block in result.content_blocks or []
-    ):
-        return "card"
-    if _websearch_summary(call, result.structured_content) is not None:
-        return "receipt"
-    content = _tool_content(event)
-    scan = _scan_tool_output(content) if scan is None else scan
-    line_count = (
-        scan.total_lines if scan.total_lines is not None else MAX_TOOL_LINES + 1
-    )
-    if any(
-        cell_len(_strip_terminal_controls(line)) > MAX_RESULT for line in scan.lines
-    ):
-        return "card"
-    if line_count < 3 or call.name.lower() in SUMMARY_TOOLS:
-        return "receipt"
-    return "card"
 
 
 def _websearch_summary(call: ToolCall, structured: object) -> str | None:
@@ -788,13 +761,66 @@ def render_agent_notification(
     return None if projected is NotificationDisposition.SUPPRESSED else projected
 
 
-def fold_tool_result(event: StreamEvent, card: RenderableType) -> RenderableType:
-    """Make a finished tool card foldable. Code cells start folded."""
+# A session's final report is the result, not the work: it stays open.
+UNFOLDED_TOOLS = frozenset({"finish", "agent_handoff"})
+
+
+def tool_stays_open(event: StreamEvent) -> bool:
+    """Whether a finished tool card stays open and cannot fold: an error, denial,
+    cancel, non-zero exit, timeout, or a background start that is still running."""
+
+    result = event.tool_result
+    assert result is not None
+    structured = result.structured_content if isinstance(result.structured_content, dict) else {}
+    exit_code = structured.get("exit_code")
+    return (
+        result.is_error
+        or (type(exit_code) is int and exit_code != 0)
+        or structured.get("timed_out") is True
+        or structured.get("status") == "running"
+        or structured.get("running") is True
+    )
+
+
+def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> Text:
+    """The one line a folded tool card shows."""
+
+    call = event.tool_call
+    result = event.tool_result
+    assert result is not None
+    name = call.name.strip().lower() if call is not None else ""
+    if call is None:
+        line = "tool"
+    elif name == "read":
+        line = read_header(call, read_content(event)[0], result, is_image_read(result)).plain
+    elif name in {"bash", "exec"}:
+        lines = (command(call.arguments) or "").strip("\n").split("\n", 1)
+        line = f"{call.name} {_strip_terminal_controls(lines[0])}".rstrip() + (" …" if len(lines) > 1 else "")
+        structured = result.structured_content
+        if isinstance(structured, dict) and type(structured.get("exit_code")) is int:
+            line += f" · exit {structured['exit_code']}"
+    elif name == "code":
+        line = f"code · {code_label(event)}"
+    elif name == "todo" and (label := todo_label(result.structured_content)) is not None:
+        line = f"todo · {label}"
+    elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
+        line = f"skill {_strip_terminal_controls(skill)}"
+    else:
+        return _tool_receipt(event, scan)
+    return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
+
+
+def fold_tool_result(
+    event: StreamEvent, card: RenderableType, scan: _BoundedToolOutput | None = None
+) -> RenderableType:
+    """Fold a finished successful tool card to one line; failures stay open."""
 
     assert event.tool_result is not None
-    code = event.tool_call is not None and event.tool_call.name == "code"
+    name = event.tool_call.name.strip().lower() if event.tool_call is not None else ""
+    if isinstance(card, Fold) or name in UNFOLDED_TOOLS or name in {"write", "edit"} or tool_stays_open(event):
+        return card
     # The result id is the key: replay has no call when its row was paged out.
-    return fold_card(("tool", event.tool_result.tool_call_id), card, default_open=not code)
+    return Fold(("tool", event.tool_result.tool_call_id), tool_summary(event, scan), card, default_open=False)
 
 
 def render_event(
@@ -902,6 +928,9 @@ def render_event(
         if message_render is not None:
             return message_render
         agent_render = AgentCard.render_receipt(event)
+        if isinstance(agent_render, _AgentReceipt) and not tool_stays_open(event):
+            # A stored agent result folds to its header line, as the live card does.
+            return Fold(("tool", event.tool_result.tool_call_id), agent_render.header, agent_render, default_open=False)
         if agent_render is not None:
             return agent_render
         if event.data.get("macro"):
@@ -910,11 +939,8 @@ def render_event(
             card_renderer = TOOL_CARD_REGISTRY.get(event.tool_call.name.strip().lower())
             if card_renderer is not None:
                 return fold_tool_result(event, card_renderer(event, False))
-        content = _tool_content(event)
-        scan = _scan_tool_output(content)
-        if tool_render_mode(event, scan=scan) == "receipt":
-            return _tool_receipt(event, scan)
-        return fold_tool_result(event, _tool_card(event, scan=scan))
+        scan = _scan_tool_output(_tool_content(event))
+        return fold_tool_result(event, _tool_card(event, scan=scan), scan)
     if event.type is StreamEventType.ERROR:
         return render_error_card(event)
     if event.type in {

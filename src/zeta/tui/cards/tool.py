@@ -16,6 +16,7 @@ from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
 from ..hyperlinks import linked_lines
 from .base import (
+    Fold,
     failure_status,
     header_with_status,
     safe_text,
@@ -36,6 +37,7 @@ from .shared import (
 ToolCardRenderer = Callable[[StreamEvent, bool], RenderableType]
 TOOL_CARD_REGISTRY: dict[str, ToolCardRenderer] = {}
 DIFF_CONTEXT_LINES = 3
+SHORT_DIFF_LINES = 8
 LEADING_EXIT_CODE_RE = re.compile(r"\Aexit_code:[^\n]*\n?")
 # The bash tool appends one `hint:` line for the model after the output (and
 # before any truncation note); the transcript shows the output only.
@@ -123,6 +125,15 @@ def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> 
     )
 
 
+def is_image_read(result: Any) -> bool:
+    return bool(
+        result.content_blocks
+        and any(block.get("type") == "image" for block in result.content_blocks)
+        and isinstance(result.structured_content, dict)
+        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
+    )
+
+
 def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
     if call is None:
@@ -135,12 +146,7 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
             no_wrap=True,
         )
     result = event.tool_result
-    image_read = bool(
-        result.content_blocks
-        and any(block.get("type") == "image" for block in result.content_blocks)
-        and isinstance(result.structured_content, dict)
-        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
-    )
+    image_read = is_image_read(result)
     if result.is_error or (
         any(block.get("type") != "text" for block in result.content_blocks or [])
         and not image_read
@@ -413,7 +419,18 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (f" {path}", theme.BODY),
         (" · diff", theme.DIM),
     )
-    return tool_panel(call, render_diff(lines, note, omitted), header=header)
+    card = tool_panel(call, render_diff(lines, note, omitted), header=header)
+    hidden = len(lines) + omitted - SHORT_DIFF_LINES
+    if hidden <= 0:
+        return card
+    # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
+    short = render_diff(lines[:SHORT_DIFF_LINES], "")
+    short.append(f"\n… +{hidden} lines", style=theme.AFFORDANCE)
+    if note:
+        short.append(f"\n{note}", style=theme.DIM)
+    return Fold(
+        ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
+    )
 
 
 @register_tool_card("read")
@@ -459,6 +476,24 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     )
 
 
+def code_label(event: StreamEvent) -> str:
+    """The code cell's size: its calls and output once finished, else its script lines."""
+
+    assert event.tool_call is not None
+    script = event.tool_call.arguments.get("script", "")
+    result = event.tool_result
+    projection = code_projection(result.structured_content if result else None)
+    calls = projection.get("calls")
+    if not isinstance(calls, list) or result is None:
+        return f"{len(script.splitlines()) if isinstance(script, str) else 0} lines"
+    omitted = projection.get("omitted_calls", 0)
+    label = f"{len(calls) + (omitted if type(omitted) is int else 0)} calls"
+    output_bytes = projection.get("output_bytes")
+    if type(output_bytes) is int:
+        label += f" · emitted {output_bytes} bytes"
+    return label
+
+
 @register_tool_card("code")
 def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -468,17 +503,9 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(script, str):
         script = ""
     result = event.tool_result
-    projection = code_projection(result.structured_content if result else None)
-    calls = projection.get("calls")
-    label = f"{len(script.splitlines())} lines"
-    if isinstance(calls, list) and result is not None:
-        omitted = projection.get("omitted_calls", 0)
-        count = len(calls) + (omitted if type(omitted) is int else 0)
-        output_bytes = projection.get("output_bytes")
-        label = f"{count} calls"
-        if type(output_bytes) is int:
-            label += f" · emitted {output_bytes} bytes"
-    header = header_with_status(Text("code", style=theme.COMMAND), Text(f"· {label}", style=theme.DIM))
+    header = header_with_status(
+        Text("code", style=theme.COMMAND), Text(f"· {code_label(event)}", style=theme.DIM)
+    )
     marker = failure_status(result) if result is not None else None
     if marker is not None:
         header = header_with_status(header, marker)
@@ -498,6 +525,16 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     return tool_panel(call, Group(source, output) if output is not None else source, header=header)
 
 
+def todo_label(structured: Any) -> str | None:
+    counts = structured.get("counts") if isinstance(structured, dict) else None
+    if not isinstance(counts, dict):
+        return None
+    active = counts.get("in_progress", 0)
+    pending = counts.get("pending", 0)
+    complete = counts.get("completed", 0)
+    return f"{active} active · {pending} pending · {complete} done"
+
+
 @register_tool_card("todo")
 def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -506,16 +543,10 @@ def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if running or event.tool_result is None or event.tool_result.is_error:
         return tool_card(event, running=running)
     structured = event.tool_result.structured_content
-    counts = structured.get("counts") if isinstance(structured, dict) else None
-    if not isinstance(counts, dict):
+    label = todo_label(structured)
+    if label is None:
         return tool_card(event)
-    active = counts.get("in_progress", 0)
-    pending = counts.get("pending", 0)
-    complete = counts.get("completed", 0)
-    header = Text.assemble(
-        ("todo", theme.COMMAND),
-        (f" · {active} active · {pending} pending · {complete} done", theme.DIM),
-    )
+    header = Text.assemble(("todo", theme.COMMAND), (f" · {label}", theme.DIM))
     items = structured.get("items", [])
     current = (
         next(

@@ -104,25 +104,25 @@ def _shown(widget: TranscriptWidget) -> list[bool]:
     return [f"out-{n}" in plain for n in range(3)]
 
 
-def test_click_folds_one_card_and_the_choice_survives_repaints() -> None:
+def test_click_opens_one_card_and_the_choice_survives_repaints() -> None:
     presenter = _presenter()
     widget = presenter.transcript
     _live(presenter)
-    assert _shown(widget) == [True, True, True]
+    assert _shown(widget) == [False, False, False], "finished successful cards start folded"
 
+    summary = _row(widget, "echo 1")
+    assert summary > 0 and _click(widget, summary) is None
+    assert _shown(widget) == [False, True, False]
     body = _row(widget, "out-1")
     assert _click(widget, body) is NotImplemented, "a body click must not fold an open card"
-    header = _row(widget, "echo 1")
-    assert header > 0 and _click(widget, header) is None
-    assert _shown(widget) == [True, False, True]
 
     # live card -> static stored row, then a second repaint as a page reload
     for _ in range(2):
         _root_repaint(presenter, _entries())
-        assert _shown(widget) == [True, False, True]
+        assert _shown(widget) == [False, True, False]
 
     _click(widget, _row(widget, "echo 1"))
-    assert _shown(widget) == [True, True, True]
+    assert _shown(widget) == [False, False, False]
 
 
 def test_replay_without_its_tool_call_keeps_the_fold() -> None:
@@ -132,7 +132,7 @@ def test_replay_without_its_tool_call_keeps_the_fold() -> None:
     _click(widget, _row(widget, "echo 1"))
     # The assistant rows with the calls were evicted with an older page.
     _root_repaint(presenter, _entries(with_calls=False))
-    assert _shown(widget) == [True, False, True]
+    assert _shown(widget) == [False, True, False]
 
 
 def test_child_view_rerender_keeps_the_fold() -> None:
@@ -144,9 +144,9 @@ def test_child_view_rerender_keeps_the_fold() -> None:
     control.render_pages(pages)
     widget = control.transcript
     _click(widget, _row(widget, "echo 2"))
-    assert _shown(widget) == [True, True, False]
+    assert _shown(widget) == [False, False, True]
     control.render_pages(pages)
-    assert _shown(widget) == [True, True, False]
+    assert _shown(widget) == [False, False, True]
 
 
 def test_keyboard_toggles_the_lowest_card_on_screen_and_all_cards() -> None:
@@ -158,7 +158,7 @@ def test_keyboard_toggles_the_lowest_card_on_screen_and_all_cards() -> None:
     widget.scroll_to_top()
     widget.create_content(WIDTH, middle_header + 1)
     assert widget.toggle_fold_in_view()
-    assert _shown(widget) == [True, False, True]
+    assert _shown(widget) == [False, True, False]
 
     assert widget.toggle_all_folds()
     assert _shown(widget) == [True, True, True]
@@ -187,19 +187,19 @@ def test_click_that_opens_a_card_at_the_tail_keeps_following_new_output() -> Non
     presenter = _presenter()
     widget = presenter.transcript
     _live(presenter)
-    assert widget.toggle_all_folds()
     height = 6
-    assert _click(widget, _row(widget, "echo 2", height)) is None
-    assert _shown(widget) == [False, False, True]
-    widget.create_content(WIDTH, height)
-    assert widget.follow_tail, "a click at the tail must keep following the tail"
+    for opened, fresh in (([False, False, True], "echo fresh"), ([False, False, False], "echo later")):
+        assert _click(widget, _row(widget, "echo 2", height)) is None
+        assert _shown(widget) == opened
+        widget.create_content(WIDTH, height)
+        assert widget.follow_tail, "a toggle at the tail must keep following the tail"
 
-    call = ToolCall("call-new", "bash", {"command": "echo fresh"})
-    presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False)
-    content = widget.create_content(WIDTH, height)
-    top = widget.vertical_scroll(None)
-    screen = ["".join(fragment[1] for fragment in content.get_line(y)) for y in range(top, top + height)]
-    assert any("echo fresh" in row for row in screen), "new output must show below the opened card"
+        call = ToolCall(fresh, "bash", {"command": fresh})
+        presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False)
+        content = widget.create_content(WIDTH, height)
+        top = widget.vertical_scroll(None)
+        screen = ["".join(fragment[1] for fragment in content.get_line(y)) for y in range(top, top + height)]
+        assert any(fresh in row for row in screen), "new output must show below the toggled card"
 
 
 def test_key_on_a_replayed_nested_call_toggles_its_code_cell() -> None:
@@ -217,7 +217,7 @@ def test_key_on_a_replayed_nested_call_toggles_its_code_cell() -> None:
     )
     _root_repaint(presenter, entries)
     lines = _plain(widget).splitlines()
-    nested = next(index for index, line in enumerate(lines) if "nested-out" in line)
+    nested = next(index for index, line in enumerate(lines) if "⏺ read" in line)
     assert script not in _plain(widget), "code cells start folded"
     widget.scroll_to_top()
     widget.create_content(WIDTH, nested + 1)
@@ -234,7 +234,7 @@ def test_clicks_do_not_fold_while_search_shows_every_card_open() -> None:
     widget.update_search("echo")
     assert _click(widget, header) is NotImplemented
     widget.end_search()
-    assert _shown(widget) == [True, True, True]
+    assert _shown(widget) == [True, False, False], "only the match search stopped on stays open"
 
 
 def _thought_presenter(*lines: str) -> TranscriptPresenter:
