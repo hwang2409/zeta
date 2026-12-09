@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import io
 import json
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -308,7 +309,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 800, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 880, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     assert full["description"].endswith(nested_tools.STALLED_CHILDREN_EXAMPLE)
 
@@ -452,11 +453,11 @@ async def test_unexposed_controls(tmp_path):
     assert not [event for event in events if event.data.get("code_parent_id") == "outer"]
 
 
-def _suspended_child(store, index, *, progress_at, words):
+def _suspended_child(store, index, *, progress_at, words, started_at=None):
     child = ConversationStore(store.session_dir / "agents", session_id=str(index))
     handle = f"{store.session_id}:{index}"
     try:
-        child.start_agent_lifecycle(model="offline", handle=handle, started_at=progress_at, depth=1,
+        child.start_agent_lifecycle(model="offline", handle=handle, started_at=started_at or progress_at, depth=1,
                                     agent_type="general", description=f"child {index}")
         child.append_message(Message(MessageRole.ASSISTANT, [TextContent(words)]))
         child.transition_agent_suspension(reason="normal_exit")
@@ -476,15 +477,19 @@ async def test_description_example_finds_stalled_child_and_reads_its_output(tmp_
     # Run the exact example the code description shows, so a wrong field name fails here.
     example = nested_tools.STALLED_CHILDREN_EXAMPLE.split("`")[1]
     script = example.replace("output(", "const stalled = (", 1) + """
-        const out = await tools.agent_output({handle: stalled[0]});
-        output({stalled, text: out.content});
+        const text = stalled.length ? (await tools.agent_output({handle: stalled[0]})).content : null;
+        output({stalled, text});
         """
     handles = {}
+    fresh_count = 20
 
     def configure(registry):
         store = registry.session_store
+        # Fresh children start first, so the stalled child sorts past the first 10 KB status page.
+        for index in range(fresh_count):
+            _suspended_child(store, index + 2, started_at="2025-01-01T00:00:00+00:00",
+                             progress_at=datetime.now(UTC).isoformat(), words="fresh words")
         handles["stalled"] = _suspended_child(store, 1, progress_at="2026-01-01T00:00:00+00:00", words="stalled words")
-        handles["fresh"] = _suspended_child(store, 2, progress_at=datetime.now(UTC).isoformat(), words="fresh words")
 
     result, events, _ = await run_script(tmp_path, script, configure=configure)
     assert not result.is_error, result.content
@@ -492,17 +497,19 @@ async def test_description_example_finds_stalled_child_and_reads_its_output(tmp_
     assert value["stalled"] == [handles["stalled"]], value
     assert "stalled words" in value["text"], value
     calls = result.structured_content["code_mode"]["calls"]
-    assert [(call["name"], call["state"]) for call in calls] == [("agent_status", "completed"), ("agent_output", "completed")]
+    # The stalled child is past the first page, so the example must follow next_offset.
+    assert [(call["name"], call["state"]) for call in calls] == [("agent_status", "completed")] * 2 + [
+        ("agent_output", "completed")]
     nested = [event.tool_call.name for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
               and event.data.get("code_parent_id") == "outer"]
-    assert nested == ["agent_status", "agent_output"]
+    assert nested == ["agent_status", "agent_status", "agent_output"]
 
     # serve: the outer tool_end keeps both rows; each nested tool_end names its code cell.
     ends = [tool_end(event, fidelity=True) for event in events if event.type is StreamEventType.TOOL_EXECUTION_END]
     assert [(row["data"].get("code_parent_id"), row["data"].get("code_call_index")) for row in ends] == [
-        ("outer", 1), ("outer", 2), (None, None)]
+        ("outer", 1), ("outer", 2), ("outer", 3), (None, None)]
     served = ends[-1]["tool_result"]["structured_content"]["code_mode"]["calls"]
-    assert [call["name"] for call in served] == ["agent_status", "agent_output"]
+    assert [call["name"] for call in served] == ["agent_status", "agent_status", "agent_output"]
 
     # TUI: live events and a resumed transcript both show the cell with its two nested calls.
     console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
@@ -511,8 +518,8 @@ async def test_description_example_finds_stalled_child_and_reads_its_output(tmp_
         live.handle_tool_event(event, aborted=False)
     live.commit_tool_region()
     live_text = console.file.getvalue()
-    assert "agent_status · 2 children" in live_text and "stalled words" in live_text, live_text
-    assert "code · 2 calls" in live_text, live_text
+    assert len(re.findall(r"agent_status · \d+ children", live_text)) == 2, live_text
+    assert "stalled words" in live_text and "code · 3 calls" in live_text, live_text
     reopened = ConversationStore(tmp_path / "session", session_id=next((tmp_path / "session").glob("*/conversation.jsonl")).parent.name)
     try:
         console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
@@ -528,7 +535,7 @@ async def test_description_example_finds_stalled_child_and_reads_its_output(tmp_
         reopened.close()
     # Resume has only the cell's text summary: the nested card must not claim it is still running.
     assert "agent_status · completed" in replay_text and "running" not in replay_text, replay_text
-    assert "code · 2 calls" in replay_text, replay_text
+    assert "code · 3 calls" in replay_text, replay_text
 
 
 async def test_read_only_coordination_stays_under_deny_authority(tmp_path):

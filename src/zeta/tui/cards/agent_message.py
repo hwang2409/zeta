@@ -370,7 +370,12 @@ def _render_agent_status(
     children = structured.get("children") if isinstance(structured, dict) else None
     if running or not isinstance(children, list):
         # A code cell replays a finished nested call as its text summary only.
-        state = "running" if running or result is None else "error" if result.is_error else "completed"
+        state = (
+            "running" if running or result is None
+            else "error" if result.is_error
+            else "canceled" if result.is_canceled
+            else "completed"
+        )
         handle = _control_handle(event)
         target = f" · {identities.resolve(handle).label}" if handle is not None else ""
         return render_agent_message(

@@ -32,8 +32,10 @@ CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "agent_status", "agent_output", "list_attention",
 })
 STALLED_CHILDREN_EXAMPLE: Final = (
-    " Example, children with no progress for 30 minutes: `const s = await tools.agent_status({}); "
-    "output(s.structuredContent.children.filter(c => c.seconds_since_progress > 1800).map(c => c.handle));`"
+    " Example, children with no progress for 30 minutes: `let o = 0, r = []; do { const s = "
+    "(await tools.agent_status({offset: o})).structuredContent; "
+    "r.push(...s.children.filter(c => c.seconds_since_progress > 1800).map(c => c.handle)); "
+    "o = s.next_offset; } while (o); output(r);`"
 )
 
 
