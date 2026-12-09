@@ -21,14 +21,31 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts/merge_gate.py"
 GUARD = 20
+# verify --deadline-min: WAITS ends a verify that must stop waiting; SETTLES leaves a loaded runner's slow gh calls
+# time to finish a verify that settles by itself (the gate's 1 s floor per call outlasts a 1.2 s deadline)
+WAITS, SETTLES = "0.02", "0.25"
 REQUIRED = ["pytest (ubuntu-latest, py3.14)", "ruff"]
 MAC = "pytest (macos-latest)"
 PY312 = "pytest (ubuntu-latest)"  # main only, not required
+GH_AUTH_ENV = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO",
+               "https_proxy", "http_proxy", "all_proxy", "no_proxy"}
 
 FAKE_GH = """\
 import fcntl, fnmatch, json, os, re, sys, time
 scenario_path, log_path = os.environ["GH_FAKE"], os.environ["GH_FAKE_LOG"]
 args = sys.argv[1:]
+
+
+def refuse(key, why):
+    # loud: the gate fixture fails the test on this record, even when a re-run hides the exit
+    with open(log_path, "a") as log:
+        log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
+    sys.stderr.write(f"fake gh: {why}: gh {' '.join(args)}\\n")
+    sys.stderr.flush()
+    os._exit(97)
+
+
+sys.excepthook = lambda kind, error, tb: refuse("FAKE ERROR", f"{kind.__name__}: {error}")
 if args[:2] == ["api", "--include"]:
     path = args[4].removeprefix("repos/{owner}/{repo}/")
     # a workflow-run listing is per commit only in its query; every other key drops the query
@@ -40,7 +57,7 @@ elif args[0] == "api":  # a raw read such as a job log; real gh refuses a log wi
 elif args[:2] in (["pr", "merge"], ["run", "rerun"]):
     key = args[1] + " " + args[2]
 else:
-    key = "unknown " + " ".join(args)
+    refuse("UNSCRIPTED", "no fake for this command")
 with open(scenario_path + ".lock", "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     scenario = json.load(open(scenario_path))
@@ -67,7 +84,10 @@ with open(scenario_path + ".lock", "a") as lock:
     if event and isinstance(reply.get("body"), dict) and "workflow_runs" in reply["body"]:
         kept = [run for run in reply["body"]["workflow_runs"] if run.get("event", "push") == event[1]]
         reply = {**reply, "body": {**reply["body"], "workflow_runs": kept}}
-    json.dump(counts, open(counts_path, "w"))
+    # atomic: a gate stopped by a signal kills this process mid-call; a torn counts file breaks every later call
+    with open(counts_path + ".tmp", "w") as tmp:
+        json.dump(counts, tmp)
+    os.replace(counts_path + ".tmp", counts_path)
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
 status = reply.get("status", 200)
@@ -213,7 +233,14 @@ class Harness:
         bin_dir.mkdir()
         (bin_dir / "gh").write_text(f"#!{sys.executable}\n{inspect.getsource(merge_sha)}{FAKE_GH}")
         (bin_dir / "gh").chmod(0o755)
-        self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        # fail closed past the fake: a real gh has no login and no route out
+        gh_home = tmp_path / "gh-home"
+        gh_home.mkdir()
+        offline = "http://127.0.0.1:9"
+        self.env = {**{k: v for k, v in os.environ.items() if k not in GH_AUTH_ENV},
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_CONFIG_DIR": str(gh_home),
+                    **{f"XDG_{kind}_HOME": str(gh_home) for kind in ("CONFIG", "STATE", "CACHE", "DATA")},
+                    "HTTPS_PROXY": offline, "HTTP_PROXY": offline, "ALL_PROXY": offline, "NO_PROXY": "",
                     "GH_FAKE": str(self.scenario_path), "GH_FAKE_LOG": str(self.log_path)}
         self.runs: list[Run] = []
 
@@ -304,6 +331,8 @@ def gate(tmp_path: Path):
             assert "--admin" not in argv
             assert argv[3:5] == ["--merge", "--match-head-commit"] and len(argv[5]) == 40
         assert not any("--admin" in call["argv"] for call in harness.calls())
+        # every gh call reached a scripted fake reply
+        assert not [c for c in harness.calls() if c["key"] in ("UNSCRIPTED", "FAKE ERROR")], harness.calls()
 
 
 def hold_pending(gate: Harness, pr: int, head: str) -> Path:
@@ -406,6 +435,17 @@ def test_sigterm_while_holding_and_while_queued_merges_nothing_and_frees_locks(g
     c.wait_for("#14 is #2 in the queue; lock free")
     c.proc.send_signal(signal.SIGTERM)
     assert c.finish() == 128 + signal.SIGTERM, c.output
+
+
+def test_a_gh_call_that_misses_the_fake_fails_closed(gate: Harness) -> None:
+    """Routing broken, so gh resolves past the fake: a real gh has no login and no route out, and nothing merges."""
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.env["PATH"] = os.environ["PATH"]
+    code, output = gate.run("run", "12", "--lane", "a")
+    assert code in (2, 3) and gate.calls() == [], output
+    # gh not logged in (its message differs on actions runners), or no gh at all
+    assert "GH_TOKEN environment variable" in output or "gh not found" in output, output
 
 
 def test_head_change_before_merge_refuses(gate: Harness) -> None:
@@ -550,7 +590,7 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
         a.proc.send_signal(signal.SIGKILL)
         assert a.finish() == -signal.SIGKILL
         # a later verify still sees the cancelled run as latest: it waits, and never reruns it a second time
-        code, output = gate.run("verify", "--deadline-min", "0.02")
+        code, output = gate.run("verify", "--deadline-min", WAITS)
         assert code == 5 and reran not in output, output
         go.touch()
         code, output = gate.run("verify")
@@ -971,7 +1011,7 @@ def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")
     assert code == 0 and f"{main} verifying #12 (a) no verifier: run verify" in output, output
-    code, output = gate.run("verify", "--deadline-min", "0.02")
+    code, output = gate.run("verify", "--deadline-min", WAITS)
     assert code == 5 and "re-run verify" in output and "queue place" not in output, output
     assert gate.receipt(main)["state"] == "verifying"
     go.touch()
@@ -1162,9 +1202,10 @@ def test_red_wins_over_a_stop_while_another_receipt_is_pending(gate: Harness) ->
     assert "main not verified yet: re-run verify" in run.output and "no merge started" not in run.output, run.output
     put_receipt(gate, red, "verifying", 12)
     gate.set(f"GET commits/{red}/check-runs", runs_reply(("ruff", "completed", "failure")))
-    code, output = gate.run("verify", "--deadline-min", "0.02")
+    code, output = gate.run("verify", "--deadline-min", WAITS)
     assert code == 6, output
-    assert "deadline reached; main red, 1 receipt(s) not verified yet" in output and "queue place" not in output, output
+    # the stop is the deadline, or a gh call it cut short on a loaded runner
+    assert "; main red, 1 receipt(s) not verified yet" in output and "queue place" not in output, output
     assert gate.receipt(red)["state"] == "red" and gate.receipt(pending)["state"] == "verifying"
 
 
@@ -1318,7 +1359,7 @@ def test_main_macos_verify_settles_from_the_commit_that_ran_it(
     if marked:  # its verifier reran it: the receipt names the red check it waits past
         path = gate.state / "receipts" / f"{sha}.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), "macos_rerun": 4}))
-    got, output = gate.run("verify", sha, "--deadline-min", "0.02")
+    got, output = gate.run("verify", sha, "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(sha)
     assert got == code, output
     assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
@@ -1339,10 +1380,10 @@ def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
     gate.set("GET actions/runs/777", {"body": {"status": "in_progress", "run_attempt": 2}, "until": str(go)},
              {"body": {"status": "completed", "run_attempt": 2}})
     put_receipt(gate, commits[1], "verifying", 22)
-    got, output = gate.run("verify", commits[1], "--deadline-min", "0.02")
+    got, output = gate.run("verify", commits[1], "--deadline-min", WAITS)
     assert got == 5 and gate.receipt(commits[1])["state"] == "verifying", output
     go.touch()
-    got, output = gate.run("verify", commits[1], "--deadline-min", "0.02")
+    got, output = gate.run("verify", commits[1], "--deadline-min", SETTLES)
     assert got == 0 and gate.receipt(commits[1])["macos_covered_by"] == commits[3], output
     assert not [call for call in gate.calls() if call["key"].startswith("rerun")]
 
@@ -1426,7 +1467,7 @@ def test_main_checks_with_no_own_run_settle_from_a_later_green_commit(
     gate.set("GET actions/runs/602/jobs", {"body": {"total_count": 0}})
     gate.set("GET actions/runs/603/jobs", {"body": {"total_count": 0}})
     put_receipt(gate, commits[0], "verifying", 21)
-    got, output = gate.run("verify", commits[0], "--deadline-min", "0.02")
+    got, output = gate.run("verify", commits[0], "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(commits[0])
     assert got == code, output
     assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt

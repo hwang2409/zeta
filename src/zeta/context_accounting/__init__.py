@@ -10,7 +10,11 @@ from math import ceil
 from typing import Any
 
 from ..protocol import host_context
-from ..protocol.types import Message, MessageRole
+from ..protocol.types import (
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
+    Message,
+    MessageRole,
+)
 
 IMAGE_TOKEN_ESTIMATE = 1024
 _JSON_STRING_CHUNK = 65_536
@@ -89,7 +93,7 @@ def message_token_count(message: Message) -> int:
     never sent: Codex replays its output items instead of the content, and the
     content already holds the same text, calls, and encrypted reasoning. The one
     exception is a user message's host context, which the provider projection
-    sends as framed text, so that text is counted.
+    sends as framed text after the harness marker line, so both are counted.
     """
     # shortcut: uncounted: codex JSON-string args escape quotes twice (~1.2-1.5x on code-heavy args) and replayed reasoning_text (none in retained sessions); count replay items if replays undercount.
 
@@ -142,7 +146,11 @@ def message_token_count(message: Message) -> int:
             )
     context = host_context.of(message) if message.role is MessageRole.USER else None
     context_length = (
-        0 if context is None else compact_json_length(host_context.framed_text(context))
+        0
+        if context is None
+        else compact_json_length(
+            f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{host_context.framed_text(context)}"
+        )
     )
     return max(
         1,
