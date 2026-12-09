@@ -227,10 +227,14 @@ class AccountStore(_AccountRegistry):
             return None
 
     def _write_usage_bytes(self, account: AccountId, data: bytes) -> None:
-        with (
-            self._home() as home_fd,
-            _account_directory(home_fd, account) as account_fd,
-        ):
+        """Publish usage.json; skip an account that logout removed meanwhile."""
+        with self._home() as home_fd, ExitStack() as stack:
+            if str(account) not in self._read_registry(home_fd)["accounts"]:
+                return
+            try:
+                account_fd = stack.enter_context(_open_account_directory(home_fd, account))
+            except FileNotFoundError:
+                return  # logged out after the registry read; never recreate its directory
             publish_mapping(
                 self.home, account_fd, "usage.json", json.loads(data), atomic_publish
             )

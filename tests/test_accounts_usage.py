@@ -148,6 +148,24 @@ def test_rejects_out_of_range_nonfinite_and_unknown_values() -> None:
         normalize_usage("other", base, NOW)
 
 
+def test_usage_write_after_logout_does_not_recreate_account_directory(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("codex", "work")
+    _seed(store, account)
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "in_flight")
+
+    store.logout(account, sessions_root=tmp_path / "sessions")
+    # a usage refresh that started before the logout finishes after it
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "succeeded", finished=NOW)
+
+    assert not (tmp_path / "accounts" / account.provider / account.name).exists()
+    assert store.list() == []
+
+
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
