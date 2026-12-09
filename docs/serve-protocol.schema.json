@@ -410,6 +410,9 @@
               },
               "type": "array"
             },
+            "host_context": {
+              "$ref": "#/$defs/HostContextRow"
+            },
             "id": {
               "type": "string"
             },
@@ -525,6 +528,37 @@
       "required": [
         "approval",
         "telemetry"
+      ],
+      "type": "object"
+    },
+    "HostContext": {
+      "additionalProperties": false,
+      "properties": {
+        "data": true,
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "type": "object"
+    },
+    "HostContextRow": {
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "data": true,
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "data"
       ],
       "type": "object"
     },
@@ -1361,6 +1395,54 @@
       },
       "data_code": "host_binding_required",
       "meaning": "the session requires a host binding"
+    },
+    "host_context_invalid": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "host_context_invalid"
+          },
+          "reason": {
+            "enum": [
+              "keys",
+              "label",
+              "data"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "host_context_invalid",
+      "meaning": "send host_context has the wrong keys, label, or data"
+    },
+    "host_context_too_large": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "code": {
+            "const": "host_context_too_large"
+          },
+          "limit_bytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes",
+          "code",
+          "limit_bytes"
+        ],
+        "type": "object"
+      },
+      "data_code": "host_context_too_large",
+      "meaning": "send host_context is larger than the server limit"
     },
     "internal_error": {
       "code": -32000,
@@ -2987,6 +3069,91 @@
         "type": "object"
       }
     },
+    "child_stall": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "child_instance_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "child_session_path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "current_step": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "description": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "child_stall"
+              },
+              "last_progress_at": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              },
+              "stalled_seconds": {
+                "type": "integer"
+              },
+              "status": {
+                "const": "stalled"
+              },
+              "text": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "child_instance_id",
+              "child_session_path",
+              "current_step",
+              "description",
+              "kind",
+              "last_progress_at",
+              "stalled_seconds",
+              "status",
+              "text"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "child_stall"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "child_started": {
       "access": "read",
       "destination": "session",
@@ -4310,6 +4477,67 @@
               },
               {
                 "properties": {
+                  "child_instance_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "child_session_path": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "current_step": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "harness": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_stall"
+                  },
+                  "last_progress_at": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  },
+                  "stalled_seconds": {
+                    "type": "integer"
+                  },
+                  "status": {
+                    "const": "stalled"
+                  },
+                  "text": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "child_instance_id",
+                  "child_session_path",
+                  "current_step",
+                  "description",
+                  "kind",
+                  "last_progress_at",
+                  "stalled_seconds",
+                  "status",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
                   "exit_code": {
                     "anyOf": [
                       {
@@ -4933,6 +5161,9 @@
           "event": {
             "const": "user_message"
           },
+          "host_context": {
+            "$ref": "#/$defs/HostContextRow"
+          },
           "mode": {
             "type": "string"
           },
@@ -5155,6 +5386,10 @@
       "requires": []
     },
     "run_work": {
+      "implies": [],
+      "requires": []
+    },
+    "send_host_context": {
       "implies": [],
       "requires": []
     },
@@ -9029,6 +9264,9 @@
         "properties": {
           "delivery_id": {
             "type": "string"
+          },
+          "host_context": {
+            "$ref": "#/$defs/HostContext"
           },
           "input_id": {
             "minLength": 1,

@@ -35,7 +35,7 @@ from ..cards.picker_card import HINT_MARKER, SELECTED_MARKER
 from ..checkpoints import render_replayed_message
 from ..render import render_markdown, system_row
 from ..transcript import TranscriptPresenter, TranscriptWidget
-from ..user import displayed_user_text, user_message
+from ..user import rendered_user_text, user_message
 
 
 @dataclass
@@ -153,7 +153,7 @@ class RemoteViewState:
             render_replayed_message(
                 event.message, presenter=self.presenter,
                 print_user=lambda message: self.presenter.print_user(
-                    user_message(Text(displayed_user_text(message), style=theme.BODY))
+                    user_message(rendered_user_text(message))
                 ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
                 replay_tool_starts=True, replay_tool_results=True,
                 # history rows carry no entry id; the viewer does not replay thoughts.

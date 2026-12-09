@@ -42,6 +42,15 @@ class _CancellationConfirmation:
     instance_id: str
     task: asyncio.Task[bool] | asyncio.Task[None]
 
+
+async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
+    """Close a released store after every delivery still producing into it."""
+    if deliveries:
+        # wait, not gather: canceling the close must not cancel the producer.
+        await asyncio.wait(deliveries)
+    await store._to_thread_store(store.close)
+
+
 class BackgroundAgentOwner:
     """Own cancellation and watcher state for one complete agent tree."""
 
@@ -93,7 +102,7 @@ class BackgroundAgentOwner:
         ] = {}
         self._watchers: dict[str, asyncio.Task[Any]] = {}
         self._parent_stores: dict[str, ConversationStore] = {}
-        self._active_stores: dict[str, tuple[ConversationStore, ...]] = {}
+        self._child_stores: dict[str, ConversationStore] = {}
         self.project_context_loops: dict[str, Any] = {}
         self._descriptions: dict[str, str] = {}
         self._canceling = False
@@ -105,7 +114,7 @@ class BackgroundAgentOwner:
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
         self.first_storage_failure: SessionFileIntegrityError | None = None
-        self.storage_failure_sink: Callable[[StreamEvent], None] | None = None
+        self.event_sink: Callable[[StreamEvent], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
         self.conversation_channel = ConversationChannel(self, notification_store)
 
@@ -113,11 +122,15 @@ class BackgroundAgentOwner:
         if self.first_storage_failure is not None:
             return
         self.first_storage_failure = error
-        if self.storage_failure_sink is not None:
-            self.storage_failure_sink(StreamEvent(
-                StreamEventType.ERROR,
-                error=ErrorInfo("session_storage_integrity", str(error)),
-            ))
+        self.publish_event(StreamEvent(
+            StreamEventType.ERROR,
+            error=ErrorInfo("session_storage_integrity", str(error)),
+        ))
+
+    def publish_event(self, event: StreamEvent) -> None:
+        """Publish through the root's background sink; every child sink forwards there."""
+        if self.event_sink is not None:
+            self.event_sink(event)
 
     def _notify_frontend(self) -> None:
         if self._wake_callback is not None:
@@ -299,10 +312,9 @@ class BackgroundAgentOwner:
 
         self._stores.append(store)
 
-    def finish_store(self, instance_id: str, store: ConversationStore) -> None:
-        """Schedule a finished child store while its watcher remains owned."""
+    def finish_store(self, store: ConversationStore) -> None:
+        """Schedule a finished child store; close it once nothing references it."""
 
-        self._active_stores.pop(instance_id, None)
         self.mark_store_finished(store)
         self.release_unused_stores()
 
@@ -318,9 +330,7 @@ class BackgroundAgentOwner:
         that descendant's own completion.
         """
 
-        referenced = set(self._parent_stores.values())
-        for stores in self._active_stores.values():
-            referenced.update(stores)
+        referenced = {*self._parent_stores.values(), *self._child_stores.values()}
         for store in self._stores:
             if store not in self._pending_stores or store in referenced:
                 continue
@@ -341,7 +351,7 @@ class BackgroundAgentOwner:
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
             close_task = asyncio.create_task(
-                store._to_thread_store(store.close),
+                _close_store(store, self.conversation_channel.released_deliveries(store)),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)
@@ -401,9 +411,8 @@ class BackgroundAgentOwner:
             self._parent_stores[instance_id] = parent_store
         self._parent_ids[instance_id] = parent_instance_id
         self._original_parent_ids[instance_id] = parent_instance_id
-        self._active_stores[instance_id] = tuple(
-            store for store in (active_store, parent_store) if store is not None
-        )
+        if active_store is not None:
+            self._child_stores[instance_id] = active_store
         if description is not None:
             self._descriptions[instance_id] = description
         # A child whose parent child has ended or is canceling starts canceled.
@@ -415,12 +424,19 @@ class BackgroundAgentOwner:
         ):
             self._request_cancellation(instance_id)
 
+    def attach_loop(self, loop: Any) -> None:
+        """Record a built child loop for project-context reads; ``unregister`` drops it."""
+        self.project_context_loops[loop.store.session_id] = loop
+
     def unregister(self, instance_id: str) -> None:
+        """Release every registration of one child; synchronous and idempotent."""
+        self.conversation_channel.release(instance_id)
         self._runs.pop(instance_id, None)
         self._cancellers.pop(instance_id, None)
         self._watchers.pop(instance_id, None)
         self._parent_stores.pop(instance_id, None)
-        self._active_stores.pop(instance_id, None)
+        if (store := self._child_stores.pop(instance_id, None)) is not None:
+            self.project_context_loops.pop(store.session_id, None)
         self._descriptions.pop(instance_id, None)
         parent_id = self._parent_ids.pop(instance_id, None)
         self._original_parent_ids.pop(instance_id, None)

@@ -93,7 +93,7 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
@@ -949,6 +949,7 @@ class HistoryIndex:
     ) -> IndexedHistoryPage:
         start, stop = self._page_bounds(request, total)
         groups, request_ids = self._read_groups(connection, start, stop)
+        groups = _row_history.settle_notifications(connection, groups)
         endpoint_row = connection.execute(
             "SELECT id FROM entries WHERE history_group=? AND type IN "
             "('message','notification','warning') ORDER BY seq DESC LIMIT 1",

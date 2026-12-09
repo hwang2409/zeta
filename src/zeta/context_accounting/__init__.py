@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable
 from math import ceil
 from typing import Any
 
+from ..protocol import host_context
 from ..protocol.types import Message, MessageRole
 
 IMAGE_TOKEN_ESTIMATE = 1024
@@ -86,7 +87,9 @@ def message_token_count(message: Message) -> int:
     estimate that keeps images near the 4 MiB transport cap usable. Tool results
     count the union of fields sent by Anthropic, Codex, and Ollama. Metadata is
     never sent: Codex replays its output items instead of the content, and the
-    content already holds the same text, calls, and encrypted reasoning.
+    content already holds the same text, calls, and encrypted reasoning. The one
+    exception is a user message's host context, which the provider projection
+    sends as framed text, so that text is counted.
     """
     # shortcut: uncounted: codex JSON-string args escape quotes twice (~1.2-1.5x on code-heavy args) and replayed reasoning_text (none in retained sessions); count replay items if replays undercount.
 
@@ -137,9 +140,13 @@ def message_token_count(message: Message) -> int:
                 isinstance(block, dict) and block.get("type") == "image"
                 for block in blocks
             )
+    context = host_context.of(message) if message.role is MessageRole.USER else None
+    context_length = (
+        0 if context is None else compact_json_length(host_context.framed_text(context))
+    )
     return max(
         1,
-        ceil(compact_json_length(value) / 4)
+        ceil((compact_json_length(value) + context_length) / 4)
         + image_count * IMAGE_TOKEN_ESTIMATE,
     )
 

@@ -76,7 +76,7 @@ from ...protocol.types import (
 from ...skills.agent_catalog import AgentCatalog
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    register_send,
+    _agent_send,
     send_to_run,
 )
 from ..registry import (
@@ -1280,7 +1280,8 @@ def register(registry: ToolRegistry) -> None:
             "list responses; query by handle for their results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
-            "child may switch provider once, and model and provider_switch show it. A zero "
+            "child moves to another account of its provider with cached headroom; "
+            "otherwise it may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "
@@ -1342,4 +1343,26 @@ def register(registry: ToolRegistry) -> None:
         parallel_safe=True,
         requires_approval=False,
     )
-    register_send(registry)
+    registry.register_session_tool(
+        "agent_send",
+        _agent_send,
+        binding="shared",
+        description=(
+            "Send a follow-up to an eligible child you started. A running child "
+            "receives it after its current tool call, before its next model call. "
+            "An idle child receives it at its next turn. When answering ask_parent, "
+            'start the message with the exact prefix "Re <question_id>: ", '
+            "using the question id from the notification."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "child_instance_id": {"type": "string", "minLength": 1},
+                "message": {"type": "string", "minLength": 1},
+            },
+            "required": ["child_instance_id", "message"],
+            "additionalProperties": False,
+        },
+        requires_approval=False,
+        parallel_safe=True,
+    )
