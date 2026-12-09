@@ -50,112 +50,29 @@ from __future__ import annotations
 
 import argparse
 import calendar
-import contextlib
-import fcntl
 import hashlib
-import json
+import importlib.util
 import os
-import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-REFUSED, USAGE = 1, 2
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The generic core (receipts, flock, create, remove) is zeta's own worktree module, loaded by path
+# so this script runs without the zeta install.
+_CORE = Path(__file__).resolve().parents[1] / "src" / "zeta" / "worktrees.py"
+_spec = importlib.util.spec_from_file_location("zeta_worktrees_core", _CORE)
+assert _spec is not None and _spec.loader is not None
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
+Refused, Repo, git, remove, GIT_TIMEOUT, USAGE = core.Refused, core.Repo, core.git, core.remove, core.GIT_TIMEOUT, core.USAGE
+
 SYNC_COMMAND = ("uv", "sync", "--locked")
-RECEIPT_KEYS = ("path", "owner", "branch")
-GIT_TIMEOUT = 120
 # launchers between the owner and this script; macOS ps prints login shells as "-zsh"
 # and short-lived forking wrappers, whose pid dies as soon as prepare returns
 LAUNCHERS = {"sh", "bash", "zsh", "dash", "fish", "uv", "env", "timeout", "gtimeout", "xargs", "time", "nohup", "caffeinate", "script", "make", "gmake"}
 # stale keeps a receipt younger than this, so a wrong owner_pid (for example a python helper that ran prepare) cannot remove a fresh worktree
 GRACE_HOURS = 6
-
-
-class Refused(Exception):
-    def __init__(self, message: str, code: int = REFUSED) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-def git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False)
-    if proc.returncode:
-        raise Refused(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
-    return proc.stdout
-
-
-class Repo:
-    """The repository of the current directory: its main checkout and its git common dir."""
-
-    def __init__(self) -> None:
-        try:
-            common = git(Path.cwd(), "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
-        except Refused:
-            raise Refused("run worktree.py inside a checkout of the repository", USAGE) from None
-        self.common = Path(common).resolve()
-        if self.common.name != ".git":
-            raise Refused(f"{self.common} is not a .git directory of a checkout", USAGE)
-        self.root = self.common.parent
-        self.receipts = self.common / "worktree-receipts"
-
-    def path(self, name: str) -> Path:
-        if not NAME.fullmatch(name):
-            raise Refused(f"bad worktree name {name!r}: use letters, digits, '.', '_', '-'", USAGE)
-        return self.root / ".worktrees" / name
-
-    def receipt(self, name: str) -> Path:
-        return self.receipts / f"{name}.json"
-
-    def read_receipt(self, name: str) -> dict | None:
-        """The receipt, None when absent; Refused when it is not a JSON object with string path, owner, branch."""
-        try:
-            receipt = json.loads(self.receipt(name).read_text())
-        except FileNotFoundError:
-            return None
-        except (ValueError, UnicodeDecodeError) as error:
-            raise Refused(f"receipt {self.receipt(name)} is invalid ({error}); fix or delete it by hand") from None
-        if not isinstance(receipt, dict) or not all(isinstance(receipt.get(k), str) for k in RECEIPT_KEYS):
-            keys = ", ".join(RECEIPT_KEYS)
-            raise Refused(f"receipt {self.receipt(name)} is invalid (needs string {keys}); fix or delete it by hand")
-        return receipt
-
-    @contextlib.contextmanager
-    def locked(self, name: str):
-        """Hold the per-name flock; a second holder fails at once. A killed holder frees it."""
-        self.receipts.mkdir(exist_ok=True)
-        fd = os.open(self.receipts / f"{name}.lock", os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Refused(f"another prepare or cleanup of {name} is running") from None
-            yield
-        finally:
-            os.close(fd)
-
-    def registered(self) -> dict[Path, str | None]:
-        """Registered worktree paths and their branch ref (None when detached)."""
-        out: dict[Path, str | None] = {}
-        for block in git(self.root, "worktree", "list", "--porcelain").split("\n\n"):
-            fields = dict(line.partition(" ")[::2] for line in block.splitlines())
-            if "worktree" in fields:
-                out[Path(fields["worktree"]).resolve()] = fields.get("branch")
-        return out
-
-    def state(self, receipt: dict) -> str:
-        """gone: not registered and nothing at the path; missing: registered without its directory, or
-        something unregistered at the path."""
-        path = Path(receipt["path"]).resolve()
-        registered = self.registered()
-        if path not in registered:
-            return "missing" if path.exists() else "gone"
-        if not path.is_dir():
-            return "missing"
-        if registered[path] != f"refs/heads/{receipt['branch']}":
-            return "mismatched"
-        return "dirty" if git(path, "status", "--porcelain", "--untracked-files=all") else "present"
 
 
 def owner_pid() -> int:
@@ -204,14 +121,10 @@ def sha256(path: Path) -> str:
 
 
 def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
-    path = repo.path(name)
-    with repo.locked(name):
-        if repo.read_receipt(name) is not None:
-            raise Refused(f"{name} already has a receipt; clean it up first")
-        if path.exists():
-            raise Refused(f"{path} already exists without a receipt; this command does not touch it")
-        base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
-        git(repo.root, "worktree", "add", "-b", branch, str(path), base_sha)
+    imported = ""
+
+    def synced(path: Path) -> dict:
+        nonlocal imported
         orphan = f"{path} stays without a receipt (list shows it as an orphan)"
         lockfile = path / "uv.lock"
         if not lockfile.is_file():
@@ -219,10 +132,10 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
         env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
         sync = " ".join(SYNC_COMMAND)
         try:
-            synced = subprocess.run(SYNC_COMMAND, cwd=path, env=env, check=False).returncode == 0
+            ok = subprocess.run(SYNC_COMMAND, cwd=path, env=env, check=False).returncode == 0
         except FileNotFoundError:
             raise Refused(f"`{sync}` cannot run: uv is not on PATH; {orphan}") from None
-        if not synced:
+        if not ok:
             raise Refused(f"`{sync}` failed (is uv.lock out of date with pyproject.toml?); {orphan}")
         python = path / ".venv" / "bin" / "python"
         probe = subprocess.run(
@@ -233,22 +146,10 @@ def prepare(repo: Repo, name: str, branch: str, base: str, owner: str) -> None:
         if probe.returncode or not Path(imported).resolve().is_relative_to((path / "src").resolve()):
             found = imported or (probe.stderr.strip().splitlines() or ["no output"])[-1]
             raise Refused(f"zeta does not import from {path / 'src'} with {python}: {found}; {orphan}")
-        receipt = {
-            "name": name,
-            "path": str(path),
-            "owner": owner,
-            "branch": branch,
-            "base": base_sha,
-            "head": git(path, "rev-parse", "HEAD").strip(),
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "lockfile_sha256": sha256(lockfile),
-            "python": str(python),
-            "owner_pid": owner_pid(),
-        }
-        tmp = repo.receipt(name).with_suffix(".tmp")
-        tmp.write_text(json.dumps(receipt, indent=2) + "\n")
-        os.replace(tmp, repo.receipt(name))
-    print(f"prepared {path} on {branch} from {base_sha[:12]} for {owner}; zeta imports from {imported}")
+        return {"lockfile_sha256": sha256(lockfile), "python": str(python)}
+
+    receipt = core.create(repo, name, branch=branch, base=base, owner=owner, owner_pid=owner_pid(), verify=synced)
+    print(f"prepared {receipt['path']} on {branch} from {receipt['base'][:12]} for {owner}; zeta imports from {imported}")
 
 
 def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
@@ -256,49 +157,7 @@ def cleanup(repo: Repo, name: str, owner: str, apply: bool) -> None:
         if receipt.get("owner") != owner:
             raise Refused(f"{name} is owned by {receipt.get('owner')!r}, not {owner!r}")
 
-    remove(repo, name, apply, owned)
-
-
-def remove(repo: Repo, name: str, apply: bool, allowed) -> None:
-    """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals."""
-    path = repo.path(name)
-    no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
-    # check before the lock so a receipt-less name gets no lock file (list reads lock files as prepare attempts)
-    if repo.read_receipt(name) is None:
-        raise Refused(no_receipt)
-    with repo.locked(name):
-        receipt = repo.read_receipt(name)
-        if receipt is None:
-            raise Refused(no_receipt)
-        if Path(receipt.get("path", "")) != path:
-            raise Refused(f"receipt path {receipt.get('path')!r} is not {path}")
-        state = repo.state(receipt)
-        allowed(receipt, state)
-        if state == "gone":
-            # e.g. a cleanup killed between `git worktree remove` and the receipt delete
-            if not apply:
-                print(f"dry run: {path} is gone and not registered; would delete only its receipt; add --apply")
-                return
-            repo.receipt(name).unlink()
-            print(f"{path} is gone and not registered; deleted its receipt")
-            return
-        if state != "present":
-            details = {
-                "missing": f"{path} is not a registered worktree directory (moved, deleted, or prunable)",
-                "mismatched": f"{path} is not on branch {receipt['branch']}",
-                "dirty": f"{path} has tracked changes or untracked files",
-            }
-            raise Refused(f"refusing: {details[state]}")
-        # .worktrees/ is gitignored, so `git status` does not see a worktree nested inside this one
-        nested = sorted(str(p) for p in repo.registered() if p != path.resolve() and p.is_relative_to(path.resolve()))
-        if nested:
-            raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
-        if not apply:
-            print(f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply")
-            return
-        git(repo.root, "worktree", "remove", str(path))
-        repo.receipt(name).unlink()
-    print(f"removed {path} and its receipt; branch {receipt['branch']} stays")
+    print(remove(repo, name, apply, owned))
 
 
 def stale_one(repo: Repo, name: str, apply: bool, cwds: list[Path]) -> None:
@@ -323,7 +182,7 @@ def stale_one(repo: Repo, name: str, apply: bool, cwds: list[Path]) -> None:
         if alive(pid):
             raise Refused(f"refusing: {name} owner {receipt['owner']!r} is alive (pid {pid})")
 
-    remove(repo, name, apply, abandoned)
+    print(remove(repo, name, apply, abandoned))
 
 
 def old(created_at: object) -> bool:
@@ -386,7 +245,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     try:
-        repo = Repo()
+        try:
+            repo = Repo(Path.cwd())
+        except Refused:
+            raise Refused("run worktree.py inside a checkout of the repository", USAGE) from None
         if args.command == "prepare":
             prepare(repo, args.name, args.branch, args.base, args.owner)
         elif args.command == "cleanup":
