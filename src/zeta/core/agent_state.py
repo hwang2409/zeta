@@ -1197,17 +1197,6 @@ class AgentStateMixin:
             await self._commit_storage_command(
                 _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
             )
-            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
-            await self._commit_storage_command(
-                _UpdateAgentLifecycleResultCommand(
-                    final_result=final_result,
-                    turns_used=turns_used,
-                    killed_task_ids=killed_task_ids,
-                    killed_task_count=killed_task_count,
-                    killed_task_ids_truncated=killed_task_ids_truncated,
-                )
-            )
-            return ()
         transferred: list[str] = []
         for marker_key, marker in self.agent_children().items():
             tool_call, registration_values = _agent_child_registration_values(
@@ -1224,6 +1213,18 @@ class AgentStateMixin:
             child_instance_id = marker.get("child_instance_id")
             if type(child_instance_id) is str:
                 transferred.append(child_instance_id)
+        if canceled_tool_call_id is not None:
+            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
+            await self._commit_storage_command(
+                _UpdateAgentLifecycleResultCommand(
+                    final_result=final_result,
+                    turns_used=turns_used,
+                    killed_task_ids=killed_task_ids,
+                    killed_task_count=killed_task_count,
+                    killed_task_ids_truncated=killed_task_ids_truncated,
+                )
+            )
+            return tuple(transferred)
         await self._commit_storage_command(_FinishAgentParentCommand())
         await self._commit_storage_command(
             _FinishAgentLifecycleCommand(

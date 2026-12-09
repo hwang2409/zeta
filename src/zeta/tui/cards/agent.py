@@ -573,7 +573,15 @@ class AgentCard:
         lifecycle = lifecycle or result.lifecycle_projection or _read_lifecycle(
             child_path if type(child_path) is str else ""
         )
-        if lifecycle:
+        canonical_receipt = has_agent_receipt_suffix(result.content)
+        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
+        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
+        # The receipt's stats are the ones the completion notification carries, so the
+        # row and the completion card show one duration; the later lifecycle write differs.
+        receipt_elapsed = receipt_parts[2].removesuffix("s") if canonical_receipt else ""
+        if re.fullmatch(r"\d+(?:\.\d+)?", receipt_elapsed) and float(receipt_elapsed) > 0:
+            elapsed_seconds = float(receipt_elapsed)
+        elif lifecycle:
             lifecycle_elapsed = lifecycle.get("elapsed")
             if type(lifecycle_elapsed) in {int, float} and lifecycle_elapsed > 0:
                 elapsed_seconds = float(lifecycle_elapsed)
@@ -615,13 +623,6 @@ class AgentCard:
             error=result.is_error,
             canceled=result.is_canceled,
         )
-        canonical_receipt = has_agent_receipt_suffix(result.content)
-        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
-        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
-        if canonical_receipt and elapsed_seconds is None:
-            elapsed_text = receipt_parts[2].removesuffix("s")
-            if re.fullmatch(r"\d+(?:\.\d+)?", elapsed_text):
-                elapsed = float(elapsed_text)
         tool_calls = lifecycle.get("tool_calls") if lifecycle else None
         if type(tool_calls) is not int or tool_calls < 0:
             tool_calls_text = receipt_parts[3] if canonical_receipt else ""
