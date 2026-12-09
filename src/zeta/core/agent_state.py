@@ -871,18 +871,21 @@ class AgentStateMixin:
             post_child_progress(self, lifecycle)
 
     def record_agent_provider_switch(
-        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None],
+        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None] | None,
         current_step: str | None = None,
     ) -> None:
-        """Durably record this child's provider switch, then publish its row."""
+        """Durably record this child's provider switch or account move (``record`` None), then publish its row."""
         resolve_recorded_child_model({"model": model})
-        _validate_provider_switch({"provider_switch": record})
+        if record is not None:
+            _validate_provider_switch({"provider_switch": record})
         with self._append_lock():
             self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return
-            lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
+            lifecycle.update(model=model, selected_accounts=selected_accounts)
+            if record is not None:
+                lifecycle["provider_switch"] = record
             if current_step is not None:
                 lifecycle["current_step"] = current_step
             self._write_agent_lifecycle()
@@ -1194,17 +1197,6 @@ class AgentStateMixin:
             await self._commit_storage_command(
                 _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
             )
-            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
-            await self._commit_storage_command(
-                _UpdateAgentLifecycleResultCommand(
-                    final_result=final_result,
-                    turns_used=turns_used,
-                    killed_task_ids=killed_task_ids,
-                    killed_task_count=killed_task_count,
-                    killed_task_ids_truncated=killed_task_ids_truncated,
-                )
-            )
-            return ()
         transferred: list[str] = []
         for marker_key, marker in self.agent_children().items():
             tool_call, registration_values = _agent_child_registration_values(
@@ -1221,6 +1213,18 @@ class AgentStateMixin:
             child_instance_id = marker.get("child_instance_id")
             if type(child_instance_id) is str:
                 transferred.append(child_instance_id)
+        if canceled_tool_call_id is not None:
+            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
+            await self._commit_storage_command(
+                _UpdateAgentLifecycleResultCommand(
+                    final_result=final_result,
+                    turns_used=turns_used,
+                    killed_task_ids=killed_task_ids,
+                    killed_task_count=killed_task_count,
+                    killed_task_ids_truncated=killed_task_ids_truncated,
+                )
+            )
+            return tuple(transferred)
         await self._commit_storage_command(_FinishAgentParentCommand())
         await self._commit_storage_command(
             _FinishAgentLifecycleCommand(

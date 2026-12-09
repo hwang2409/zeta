@@ -7,7 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.notification_fixtures import seed_completion
 from zeta.core.store import ConversationStore
+from zeta.protocol.types import (
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+    with_message_origin,
+)
 from zeta.server.connections import ConnectionRegistry
 from zeta.server.handlers import history, history_projection
 from zeta.server.protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec
@@ -176,6 +184,57 @@ def test_session_history_keeps_frame_fitting_approval_and_notification_bytes() -
     notification = next(row for row in messages if row.get("notification") is not None)
     assert approval["tool_call"]["arguments"]["command"] == command
     assert notification["notification"]["payload"] == payload
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "resident"])
+@pytest.mark.parametrize(
+    ("presented_later", "expected"),
+    [
+        (False, ["prompt", "turn_start", "card", "answer"]),
+        # A presentation marker wins over the earlier ack, as in the TUI rebuild.
+        (True, ["prompt", "turn_start", "answer", "next", "card"]),
+    ],
+    ids=["ack", "presented-wins"],
+)
+def test_session_history_shows_a_delivered_card_at_its_settling_marker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, indexed: bool,
+    presented_later: bool, expected: list[str],
+) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(with_message_origin(
+            Message(MessageRole.USER, [TextContent("prompt")]), MessageOrigin.USER
+        ))
+        card = seed_completion(
+            store, "root:1", child_session_path=str(tmp_path / "child"),
+            description="worker", status="completed", text="child done",
+        )
+        # The wake turn writes its start, then acks the card it delivers, then answers.
+        store.append_many([
+            ("warning", {"kind": "wake_start", "message": "turn started by a wake",
+                         "cause": [{"notification_id": card.id}]}),
+            ("notification_ack", {"notification_id": card.id}),
+        ])
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("answer")]))
+        if presented_later:
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("next")]), MessageOrigin.USER
+            ))
+            store.append_many([("notification_tui_presented", {"notification_id": card.id})])
+        if not indexed:
+            monkeypatch.setattr(store, "history_index_page", lambda request: None)
+        else:
+            monkeypatch.setattr(history, "history_projection", None)
+        rows = history.history(_runtime(store), {"offset": 0})["messages"]
+    finally:
+        store.close()
+
+    order = [
+        "card" if row.get("notification") else row.get("event") or row["content"][0]["text"]
+        for row in rows
+    ]
+    assert order == expected, order
+    assert next(row for row in rows if row.get("notification"))["id"] == card.id
 
 
 def test_session_history_oversized_group_uses_group_marker(tmp_path) -> None:

@@ -12,7 +12,14 @@ from typing import TYPE_CHECKING, Any
 from ...agent.turn_limit import project_notification_data, project_tool_result_data
 from ...core.context_parts.code_audit import nested_approval_anchors, nested_call_data
 from ...core.store._client_delivery import CLIENT_DELIVERY_METADATA
-from ...core.store._row_history import starts_next_group, wake_turn_start_data
+from ...core.store._row_history import (
+    NOTIFICATION_MARKERS,
+    settling_marker_ids,
+    starts_next_group,
+    wake_turn_start_data,
+)
+from ...protocol.host_context import HOST_CONTEXT_METADATA
+from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
@@ -334,7 +341,21 @@ def history_projection(
     runs: set[str] = set()
     started_entries: list[Any] = []
     ended_run_ids: set[str] = set()
+    # A settled card shows at its settling marker, where the TUI shows it.
+    settling = settling_marker_ids(
+        (entry.type, entry.data["notification_id"], entry.id)
+        for entry in branch
+        if entry.type in NOTIFICATION_MARKERS
+    )
+    shown_at = {marker_id: notification_id for notification_id, marker_id in settling.items()}
+    notifications: dict[str, object] = {}
     for entry in branch:
+        if entry.type == "notification":
+            notifications[entry.id] = entry.data
+            if entry.id in settling:
+                entry = replace(entry, data={**entry.data, "_settled": True})
+        elif (notification := notifications.get(shown_at.get(entry.id))) is not None:
+            entry = replace(entry, data={**entry.data, "_notification": notification})
         if entry.type == "child_run_started":
             if child_runs:
                 started = child_run_lifecycle.started_entry(store, entry, runs)
@@ -375,6 +396,7 @@ def history_projection(
             "client_delivery",
             "approval_resolution",
             "approval_history",
+            *NOTIFICATION_MARKERS,
         } or (entry.type == "turn_end" and served_turn_end):
             entries[-1].append(entry)
 
@@ -489,6 +511,28 @@ def _transcript_recovery_history_row(entry: object) -> dict[str, object]:
     }
 
 
+def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[str, object]:
+    data = project_notification_data(stored)
+    kind = data.get("kind", "agent_completion")
+    if kind == "task_exited":
+        text = (
+            f"background task {data.get('task_id', '?')} exited "
+            f"({data.get('exit_code')}); {data.get('headline', '')}"
+        )
+        note = data.get("note")
+        if isinstance(note, str) and note:
+            text += f"; {note}"
+    else:
+        text = data.get("text", "background agent notification")
+    return {
+        "id": notification_id,
+        "role": "system",
+        "content": [{"type": "text", "text": bounded(text, 8000)}],
+        "tool_result": None,
+        "notification": notification_payload(data),
+    }
+
+
 def _history_entry_rows(
     entry: object,
     approval_calls: Mapping[str, object],
@@ -539,27 +583,10 @@ def _history_entry_rows(
             return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
     if entry_type == "notification":
-        data = project_notification_data(entry.data)
-        kind = data.get("kind", "agent_completion")
-        if kind == "task_exited":
-            text = (
-                f"background task {data.get('task_id', '?')} exited "
-                f"({data.get('exit_code')}); {data.get('headline', '')}"
-            )
-            note = data.get("note")
-            if isinstance(note, str) and note:
-                text += f"; {note}"
-        else:
-            text = data.get("text", "background agent notification")
-        return [
-            {
-                "id": entry.id,
-                "role": "system",
-                "content": [{"type": "text", "text": bounded(text, 8000)}],
-                "tool_result": None,
-                "notification": notification_payload(data),
-            }
-        ]
+        return [] if entry.data.get("_settled") else [_notification_row(entry.id, entry.data)]
+    if entry_type in NOTIFICATION_MARKERS:
+        stored = entry.data.get("_notification")
+        return [] if stored is None else [_notification_row(entry.data["notification_id"], stored)]
 
     message = entry.data["message"]
     content = []
@@ -652,6 +679,12 @@ def _history_entry_rows(
         and isinstance(metadata.get(CLIENT_DELIVERY_METADATA), str)
     ):
         row["delivery_id"] = metadata[CLIENT_DELIVERY_METADATA]
+    if (
+        message["role"] == "user"
+        and isinstance(metadata, dict)
+        and isinstance(context := metadata.get(HOST_CONTEXT_METADATA), dict)
+    ):
+        row["host_context"] = host_context_wire(context)
     rows = [row]
     for approval in entry.data.get("approval_requests", []):
         payload = {

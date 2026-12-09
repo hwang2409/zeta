@@ -3969,7 +3969,7 @@ async def test_close_cancels_adopted_grandchild_after_child_publication(
         await await_or_fail(completion_published.wait(), what="child publishes completion")
         grandchild_id, = (run_id for run_id in owner.active_instance_ids if run_id.count(":") == 2)
         assert owner.controls_child(store, grandchild_id)
-        grandchild_store, _ = owner._active_stores[grandchild_id]
+        grandchild_store = owner._child_stores[grandchild_id]
         closing = asyncio.create_task(loop.close())
 
         # Watch close itself too, so a premature exception cannot look like a stuck wake.
@@ -4338,13 +4338,9 @@ async def test_child_finish_gate_handoff_requires_reason_and_outputs(
         _collect(loop.run_turn("start", origin=MessageOrigin.USER)), timeout=10
     )
 
-    # test-contract: seam inspect the child through its resident owner
-    child_store = next(
-        child_store
-        for child_store in loop._background_owner._stores
-        if child_store.tool_result("handoff-grandchild") is not None
-    )
-    invalid = child_store.tool_result("handoff-grandchild")
+    # The adopted grandchild no longer pins the finished child's store, so read it from disk.
+    with ConversationStore(store.session_dir / "agents", session_id="1") as child_store:
+        invalid = child_store.tool_result("handoff-grandchild")
     assert invalid is not None
     assert invalid.is_error
     assert "outputs" in invalid.content
@@ -6032,6 +6028,46 @@ async def test_child_marker_registration_all_fields_match_transfer_paths(
             "turns_used": 7,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "canceled"])
+async def test_background_child_end_moves_unwatched_grandchild_marker_to_root(
+    tmp_path: Path, ending: str
+) -> None:
+    backend = BackgroundBackend([_background_agent_call("child")])
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(backend.child_started.wait(), what="child start")
+        child_store = loop._agent_child_stores["child"]
+        # A grandchild marker with no live watcher (for example a suspended one) survives the cascade.
+        child_store.register_agent_child(
+            _background_agent_call("grandchild"),
+            child_session_path=str(child_store.session_dir / "agents" / "1"),
+            description="grandchild",
+            background=True,
+            child_instance_id=f"{store.session_id}:1:1",
+        )
+        if ending == "canceled":
+            outcome = await await_or_fail(
+                loop._background_owner.cancel_and_wait(f"{store.session_id}:1"),
+                what="child cancel",
+            )
+            assert outcome.status == "confirmed"
+        else:
+            backend.release_child.set()
+        await wait_background_owner(loop)
+
+        store.refresh()
+        assert [
+            marker["child_instance_id"] for marker in store.agent_children().values()
+        ] == [f"{store.session_id}:1:1"]
+    finally:
+        backend.release_child.set()
+        await await_or_fail(loop.close(), what="agent loop close")
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -8537,21 +8573,15 @@ async def _run_nested_loop_bound_case(
 
     monkeypatch.setattr(ToolRegistry, "clone_for_session", observe_clone)
     original_unregister = loop._background_owner.unregister
-    original_finish_store = loop._background_owner.finish_store
-
-    def observe_finish_store(instance_id: str, child_store: ConversationStore) -> None:
-        if loop._background_owner._descriptions.get(instance_id) == "child a":
-            backend.child_a_path = child_store.session_dir
-        original_finish_store(instance_id, child_store)
 
     def observe_unregister(instance_id: str) -> None:
         if loop._background_owner._descriptions.get(instance_id) == "child a":
+            backend.child_a_path = loop._background_owner._child_stores[instance_id].session_dir
             backend.child_a_id = instance_id
             backend.child_a_finished.set()
         original_unregister(instance_id)
 
-    # test-contract: seam the runner finishes the child store before unregistering it
-    monkeypatch.setattr(loop._background_owner, "finish_store", observe_finish_store)
+    # test-contract: seam observe the one release of child a's registration
     monkeypatch.setattr(loop._background_owner, "unregister", observe_unregister)
     await _collect(loop.run_turn("root", origin=MessageOrigin.USER))
     await await_or_fail(
@@ -12658,18 +12688,24 @@ async def test_mid_turn_delivery_publishes_before_the_next_answer(
         max_turns=2,
         skill_catalog=SkillCatalog.empty(),
     )
+    # One delivery staged for the first request, so each request announces its own.
+    seeded = await loop.step_delivery.produce(_task_exit_input("task-before-turn"))
 
     events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
 
     types = [event.type for event in events]
-    notification = types.index(StreamEventType.AGENT_NOTIFICATION)
+    notifications = [
+        index for index, kind in enumerate(types) if kind is StreamEventType.AGENT_NOTIFICATION
+    ]
     tool_result = types.index(StreamEventType.TOOL_EXECUTION_END)
-    second_message = [
+    first_message, second_message = [
         index for index, kind in enumerate(types) if kind is StreamEventType.MESSAGE_START
-    ][1]
-    assert events[notification].data["notification_id"] == produced[0]
-    assert types.count(StreamEventType.AGENT_NOTIFICATION) == 1
-    assert tool_result < notification < second_message
+    ]
+    assert [events[index].data["notification_id"] for index in notifications] == [
+        seeded.entries[0].id,
+        produced[0],
+    ], "each request announces the delivery it carries"
+    assert notifications[0] < first_message < tool_result < notifications[1] < second_message
     assert store.agent_notifications() == []
     await loop.close()
     store.close()
@@ -19151,7 +19187,7 @@ async def test_explicit_finish_child_ending_with_text_gets_one_immediate_reminde
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(task, what="join idle child")
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19256,7 +19292,7 @@ async def test_idle_child_is_running_during_wake_turn(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await await_or_fail(task, what="cancelled wake run")
-        owner.conversation_channel.unregister_loop("parent:1")
+        owner.conversation_channel.release("parent:1")
         await registry.close()
         child_store.close()
         parent_store.close()
@@ -19395,7 +19431,7 @@ async def test_account_lock_exhaustion_keeps_child_alive_for_follow_up(
                 await await_or_fail(run, what="cancelled child run")
         elif not run.cancelled():
             run.exception()
-        channel.unregister_loop("root:1")
+        channel.release("root:1")
         await loop.close()
 
 
@@ -19542,7 +19578,7 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
     )
     await asyncio.wait_for(run, 1)
     assert len(turns) == 4
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19669,7 +19705,7 @@ async def test_idle_task_safety_timer_restarts_after_tasks_drain(
     finally:
         run.cancel()
         await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), timeout=10)
-        owner.conversation_channel.unregister_loop("root:1")
+        owner.conversation_channel.release("root:1")
         await asyncio.wait_for(registry.close(), timeout=10)
         store.close()
 
@@ -19760,7 +19796,7 @@ async def test_idle_nudge_after_ten_minutes_without_running_work(
     ]
     assert notices[1].content[0].text.startswith("[zeta] idle reminder:")
     assert "user asked" not in notices[1].content[0].text.casefold()
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19797,7 +19833,7 @@ async def test_idle_nudge_waits_for_task_child_active_turn_and_input(
     await asyncio.wait_for(run, 10)
     assert waits == [None, None, 600.0]
     assert len(prompts) == 2
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19859,7 +19895,7 @@ async def test_idle_nudge_loses_to_prompt_committed_after_eligibility_check(
     await await_or_fail(run, what="idle nudge yields to the committed prompt")
     await await_or_fail(commit, what="join prompt commit")
     assert prompts == ["work", "real follow-up"]
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19880,7 +19916,7 @@ async def test_idle_wake_resets_nudge_clock(
     await asyncio.wait_for(run, 1)
     assert waits == [600.0, 600.0]
     assert len(prompts) == 3
-    owner.conversation_channel.unregister_loop("root:1")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19905,8 +19941,8 @@ async def test_idle_nudge_stops_after_three_lifetime_nudges(
     assert len(prompts) == 4
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
-    owner.conversation_channel.unregister_loop("root:1")
+        await await_or_fail(run, what="cancelled idle run")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 
@@ -19970,8 +20006,8 @@ async def test_idle_child_never_auto_finishes_for_time_or_count(
     assert len(prompts) == 4
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
-    owner.conversation_channel.unregister_loop("root:1")
+        await await_or_fail(run, what="cancelled idle run")
+    owner.conversation_channel.release("root:1")
     await registry.close()
     store.close()
 

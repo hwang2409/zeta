@@ -22,6 +22,7 @@ from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
+    DEFAULT_STALL_NOTICE_MINUTES,
     HARD_MAX_AGENT_DEPTH,
     agent_tool_available,
 )
@@ -133,6 +134,7 @@ from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
 from .relay import RelayMixin
+from .resource_notice import ResourceNotice
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
@@ -255,6 +257,7 @@ class AgentLoop(
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
+        self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
         self._delivering_prompt_id: str | None = None
         # Preserve provider metadata if the partial assistant stream fails.
@@ -345,6 +348,7 @@ class AgentLoop(
             self.hooks.bind_session(store.session_id)
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
+        self._resource_notice = ResourceNotice()
         self._plan_mode = False
         self._plan_mode_policy = PLAN_MODE_POLICY
         self._plan_mode_prior_prompt: str | Message | None = None
@@ -390,6 +394,9 @@ class AgentLoop(
                 schema["description"] = self.child_model_policy().provider_description
                 break
         return canonical_tool_schemas(schemas)
+    async def _append_resource_notice(self) -> None:
+        if (notice := await self._resource_notice.due(self)) is not None:
+            await self._append_turn_message(notice)
     def _account_safe_context(self, messages: list[Message]) -> list[Message]:
         account_context = getattr(self, "account_context", None)
         provider = account_context.active_provider if account_context is not None else None
@@ -441,7 +448,7 @@ class AgentLoop(
         """Set the sink for progress from children that outlive their turn."""
         self._background_event_sink = sink
         if self.agent_depth == 0:
-            self._background_owner.storage_failure_sink = sink
+            self._background_owner.event_sink = sink
 
     @property
     def background_children_running(self) -> bool:
@@ -901,6 +908,7 @@ class AgentLoop(
                 if reload_child_profile:
                     await self.refresh_live_config()
                     await self._flush_live_config_notices()
+                await self._append_resource_notice()
                 self.tool_registry.start_batch()
             watchdog = PreDispatchWatchdog(self._pre_dispatch_clock, self._report_pre_dispatch_stall)
             self._set_pre_dispatch_step("preparing context")

@@ -20,7 +20,12 @@ from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
-from .status import AccountStatus, account_status, spawn_hold_refusal
+from .status import (
+    AccountStatus,
+    account_status,
+    pick_child_account,
+    spawn_hold_refusal,
+)
 from .store import AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
 
@@ -273,7 +278,8 @@ class SessionAccountContext:
 
         return await asyncio.to_thread(load)
 
-    def child_snapshot(self, provider: str | None) -> SessionAccountContext:
+    def child_snapshot(self, provider: str | None, *, spread: bool = False) -> SessionAccountContext:
+        """Freeze a child's pins; ``spread`` moves its provider to the account with most headroom."""
         needed = {"codex"}
         canonical = account_provider(provider or "")
         if canonical is not None:
@@ -283,6 +289,8 @@ class SessionAccountContext:
             source = "claude" if name == "anthropic" else name
             if not api_key_mode(source):
                 child_pins[name] = self.resolve(source)
+        if spread and canonical in child_pins:
+            child_pins[canonical] = self._most_headroom(child_pins[canonical])
         return SessionAccountContext(
             self.home,
             self.store,
@@ -295,6 +303,20 @@ class SessionAccountContext:
             _switch_sequences=dict(self._switch_sequences),
             _unavailable_accounts=self._unavailable_accounts,
         )
+
+    def _most_headroom(self, current: AccountId) -> AccountId:
+        """Cached usage only, never the network; unknown usage keeps ``current``."""
+        try:
+            chosen = pick_child_account(
+                current, self.store.list_display(), datetime.now(UTC),
+                default=self.store.default(current.provider),
+            )
+            if chosen is None or chosen == current:
+                return current
+            # the same crash recovery the default gets; a busy or broken pick keeps current
+            return self.store.resolve_account(chosen.provider, chosen)
+        except (AccountError, OSError, ValueError):
+            return current
 
     def restore_child_snapshot(self, provider: str, pins: dict[str, str]) -> SessionAccountContext:
         canonical = account_provider(provider)

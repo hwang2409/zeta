@@ -967,11 +967,12 @@ def render_replayed_message(
     replay_tool_results: bool = False,
     replay_tool_starts: bool = False,
     provider: str | None = None,
-    entry_id: str | None = None,
+    entry_id: str | None,
 ) -> None:
     """Render one persisted message through the live transcript pipeline.
 
-    ``entry_id`` keys the fold state of the message's thoughts.
+    ``entry_id`` keys the fold state of the message's thoughts; it has no default so
+    a caller that replays thoughts cannot drop it and collide fold keys.
     """
 
     message = _sanitize_replayed_message(message)

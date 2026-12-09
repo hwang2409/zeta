@@ -18,13 +18,9 @@ from rich.text import Text
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
-    RedactedThinkingContent,
     StreamEvent,
     StreamEventType,
-    TextContent,
-    ThinkingContent,
     ToolCall,
-    ToolUseContent,
 )
 from . import theme
 from .cards.agent import AgentCard
@@ -492,18 +488,6 @@ def render_thought_live_delta(
     return render_thought_live(stable, provider=provider), pending
 
 
-def _duration(data: dict[str, Any]) -> float | None:
-    for key in ("duration", "elapsed_seconds", "thinking_duration"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value)
-    for key in ("duration_ms", "elapsed_ms", "thinking_duration_ms"):
-        value = data.get(key)
-        if isinstance(value, (int, float)):
-            return float(value) / 1000
-    return None
-
-
 def _compact_notification_text(value: str, limit: int) -> str:
     """Return one bounded, terminal-safe notification fragment."""
 
@@ -685,7 +669,7 @@ def _project_notification(
         if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
             return NotificationDisposition.SUPPRESSED
         if event.data.get("display_only") is True and kind in (
-            "agent_completion", "child_question", "child_idle", "child_hold"
+            "agent_completion", "child_question", "child_idle", "child_hold", "child_stall"
         ):
             return NotificationDisposition.SUPPRESSED
         return (
@@ -945,20 +929,11 @@ def render_event(
         StreamEventType.COMPACTION_END,
     }:
         return None
-    if event.type is StreamEventType.MESSAGE_UPDATE:
-        if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data), key=object())
-        if isinstance(event.content, RedactedThinkingContent):
-            return _redacted_thought(_duration(event.data))
-        if isinstance(event.content, ToolUseContent):
-            return None
-        if isinstance(event.content, TextContent) or event.delta is not None:
-            return None
     return None
 
 
-def _display_state(state: str) -> str:
-    """Name a root loop state as the status bar shows it; other states (startup "loading") read as streaming."""
+def display_state(state: str) -> str:
+    """Name a root loop state as the status bar and agent list show it; other states (startup "loading") read as streaming."""
 
     return (
         state
@@ -1034,7 +1009,7 @@ def format_status(
         attention.append(f"{decisions_fyi} FYI")
     decisions_marker = "● " + " · ".join(attention) if attention else None
 
-    state = loop_state if parent_state is not None else _display_state(loop_state)
+    state = loop_state if parent_state is not None else display_state(loop_state)
     if show_spinner and state not in {"interrupted", "compacting"}:
         state_text = f"{SPINNER_FRAMES[spinner_frame % len(SPINNER_FRAMES)]} {state}"
     else:
@@ -1045,7 +1020,7 @@ def format_status(
             part
             for part in (
                 state_text,
-                parent_state != "idle" and f"parent: {_display_state(parent_state)}",
+                parent_state != "idle" and f"parent: {display_state(parent_state)}",
             )
             if part
         )

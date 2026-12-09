@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
 # a cached hold that ends sooner than this is left for the child's own hold to wait out
 SPAWN_REFUSE_HOLD_OVER = timedelta(minutes=10)
+# headroom within this many points of the best counts as a tie, so children do not flap
+CHILD_PICK_TIE_POINTS = 5.0
 _MODEL_PROVIDER = {"anthropic": "claude", "codex": "codex"}
 
 
@@ -50,12 +52,52 @@ def account_status(
     }
 
 
+def pick_child_account(
+    current: AccountId,
+    displays: Sequence[AccountDisplay],
+    now: datetime,
+    *,
+    default: AccountId | None = None,
+) -> AccountId | None:
+    """The ``current.provider`` account with the most fresh cached headroom.
+
+    Headroom is 100 minus the highest live window use. Accounts within
+    ``CHILD_PICK_TIE_POINTS`` of the best tie; a tie keeps ``current``, then
+    ``default``, then the lowest ``provider:name``. None when no account has
+    fresh usage, credentials, and room.
+    """
+    headroom: dict[AccountId, float] = {}
+    for item in displays:
+        usage = item.usage
+        if (
+            item.account.provider != current.provider
+            or not item.available
+            or usage is None
+            or usage.freshness != "now"
+            or usage.auth_failed
+            or usage.known_exhausted(now)
+        ):
+            continue
+        headroom[item.account] = 100.0 - max(_live_windows(usage, now), default=0.0)
+    if not headroom:
+        return None
+    best = max(headroom.values())
+    tied = [account for account, room in headroom.items() if room >= best - CHILD_PICK_TIE_POINTS]
+    for preferred in (current, default):
+        if preferred in tied:
+            return preferred
+    return min(tied, key=str)
+
+
 def spawn_hold_refusal(
     usage: UsageState,
     account: AccountId,
     displays: Callable[[], Sequence[AccountDisplay]],
 ) -> str | None:
-    """Name a long cached hold on ``account`` and the accounts with cached headroom.
+    """Name a long cached hold on a child's ``account`` and other providers with headroom.
+
+    The child already took the best account of its own provider, so only other
+    providers can help.
 
     ``displays`` reads every account, so it runs only when a refusal is returned.
     """
@@ -65,22 +107,17 @@ def spawn_hold_refusal(
         return None
     local = end.astimezone().strftime("%b %d %H:%M %Z").lower()
     others = [
-        f"{item.account} (model {DEFAULT_MODELS[_MODEL_PROVIDER[item.account.provider]]}"
-        + (
-            ")"
-            if item.account.provider != account.provider
-            else "; switch with /accounts)"
-        )
+        f"{item.account} (model {DEFAULT_MODELS[_MODEL_PROVIDER[item.account.provider]]})"
         for item in displays()
-        if item.account != account and _has_headroom(item, now)
+        if item.account.provider != account.provider and _has_headroom(item, now)
     ]
     return (
         f"agent error: {account} is at its subscription limit until "
         f"{end.isoformat(timespec='seconds')} ({local}, cached); the child was not started. "
         + (
-            "accounts with cached headroom: " + ", ".join(others)
+            "other provider accounts with cached headroom: " + ", ".join(others)
             if others
-            else "no other account has confirmed cached headroom"
+            else "no other provider account has confirmed cached headroom"
         )
         + ". pass model=... for another provider, or wait for the reset."
     )
@@ -102,6 +139,7 @@ def _has_headroom(item: AccountDisplay, now: datetime) -> bool:
         and usage is not None
         and usage.freshness == "now"
         and _live_windows(usage, now)
+        and not usage.auth_failed
         and not usage.known_exhausted(now)
     )
 
