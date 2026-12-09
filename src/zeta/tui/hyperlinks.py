@@ -43,11 +43,14 @@ MAX_URL_LENGTH = 2048
 _URL_CLASS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]"
 _URL_CHARS = re.compile(_URL_CLASS + "+")
 _SCHEME = re.compile(r"(?:https?|file)://", re.IGNORECASE)
-# A URL ends at the first other character (space, CJK or full-width
-# punctuation, ``|``, an em dash), but a control character right after it
-# drops the whole URL: that is an escape sequence, not prose.
+# A URL ends at the first other character (whitespace, CJK or full-width
+# punctuation, ``|``, an em dash), but a non-whitespace control character right
+# after it starts an escape sequence, not prose: the URL and the rest of its
+# whitespace-delimited run are dropped, so no URL inside the sequence links.
 URL_RE = re.compile(
-    r"(?:https?|file)://" + _URL_CLASS + r"++(?![\x00-\x1f\x7f-\x9f])", re.IGNORECASE
+    r"(?:https?|file)://" + _URL_CLASS
+    + r"++(?P<escape>[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f]\S*)?",
+    re.IGNORECASE,
 )
 _TRAILING = ".,;:!?'\"*"
 _CLOSERS = {")": "(", "]": "[", "}": "{"}
@@ -87,6 +90,8 @@ def url_spans(text: str) -> list[tuple[int, int, str]]:
 
     spans = []
     for match in URL_RE.finditer(text):
+        if match.group("escape") is not None:
+            continue
         url = safe_url(_trim(match.group()))
         if url is not None:
             spans.append((match.start(), match.start() + len(url), url))

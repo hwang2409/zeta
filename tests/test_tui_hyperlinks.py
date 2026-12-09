@@ -48,6 +48,12 @@ def _link_targets(text: Text) -> list[str]:
         ("(https://x.com)\u2014next", ["https://x.com"]),
         ("https://x.com/a\uff0cnext", ["https://x.com/a"]),
         ("https://example.com/\x1b]8;;https://evil.test\x1b\\x", []),
+        # A dropped URL drops its whole run, so no URL inside it links.
+        ("https://a.com/\x1b]8;;https://evil.test x", []),
+        # Whitespace controls end a URL like a space does.
+        ("https://a.com/x\n", ["https://a.com/x"]),
+        ("https://a.com/x\r\nnext", ["https://a.com/x"]),
+        ("https://a.com/x\tnext", ["https://a.com/x"]),
         # rich drops BEL from text before it is linked, so no BEL reaches OSC 8.
         ("https://example.com/\x07ring", ["https://example.com/ring"]),
         ("https://example.com/\x9dosc", []),
