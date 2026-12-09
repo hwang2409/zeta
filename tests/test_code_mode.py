@@ -151,7 +151,7 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     presenter = TranscriptPresenter(widget, console, lambda: True, console.print)
     for event in events:
         presenter.handle_tool_event(event, aborted=False)
-    assert widget.toggle_latest_agent()
+    assert widget.toggle_fold_in_view()
     rendered = widget.render(100)
     assert "Nested call 1: read (error)." in rendered and "wasm backtrace" not in rendered, rendered
 
@@ -981,19 +981,21 @@ const selected = await tools.read({path: 'selected'});'''
             assert not outer.is_error and outer.content == '"selected"'
         console = Console(file=io.StringIO(), width=100, no_color=True, force_terminal=False)
         widget = TranscriptWidget()
-        replay = TranscriptPresenter(widget, console, lambda: True, console.print)
+        # Root replay prints stored cards into the widget, as the app's print does.
+        replay = TranscriptPresenter(widget, console, lambda: True, widget.append)
         tool_calls = {}
         for ref in store.branch_refs():
             entry = store.entry(ref)
             if entry.type == 'message':
                 render_replayed_message(Message.from_dict(entry.data['message']), presenter=replay,
-                                        print_unit=console.print, tool_calls=tool_calls)
+                                        print_unit=replay.print_unit, tool_calls=tool_calls)
         def render():
             return re.sub(r'\x1b\[[0-9;]*m', '', widget.render(100))
 
         collapsed = render()
         assert 'const selected' not in collapsed and '2 calls' in collapsed
-        assert widget.toggle_latest_agent() and 'const selected' in render()
+        widget.create_content(100, 40)  # the code cell must be on screen
+        assert widget.toggle_fold_in_view() and 'const selected' in render()
         if invariant == 'usage-error':
             assert 'catch ToolDenied or ToolError' in render()
         assert 'UNSELECTED_REPLAY_FIXTURE_' in collapsed  # durable approved read, not the outer projection

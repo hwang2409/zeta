@@ -60,7 +60,12 @@ DEFAULTS: Final[Mapping[str, tuple[str, ...]]] = {
     "history-search": ("c-r",),
     "transcript-previous-user": ("c-up",),
     "transcript-next-user": ("c-down",),
+    # Folds or opens the lowest foldable card on screen (the name predates
+    # folding; renaming it would break remap files). A click toggles any card.
     "toggle-agent": ("c-x", "c-o"),
+    # Opens every loaded card, or folds them all when all are open. c-x c-a
+    # would clash with the common tmux prefix c-a.
+    "toggle-all-folds": ("c-x", "c-w"),
     "plan-mode-toggle": ("s-tab",),
     # Bash-style external-editor chord: opens $EDITOR (fallback vi) on the
     # composer buffer via prompt-toolkit's ``Buffer.open_in_editor``, which
@@ -348,6 +353,7 @@ def build_key_bindings(
     on_previous_user: Callable[[], None] | None = None,
     on_next_user: Callable[[], None] | None = None,
     on_toggle_agent: Callable[[], None] | None = None,
+    on_toggle_all_folds: Callable[[], None] | None = None,
     on_voice_toggle: Callable[[], None] | None = None,
     on_voice_cancel: Callable[[], None] | None = None,
     voice_active: Callable[[], bool] | None = None,
@@ -1136,6 +1142,13 @@ def build_key_bindings(
         def toggle_agent(event: KeyPressEvent) -> None:
             del event
             on_toggle_agent()
+
+    if on_toggle_all_folds is not None:
+
+        @bindings.add(*resolved_keys["toggle-all-folds"], filter=~panel_mode)
+        def toggle_all_folds(event: KeyPressEvent) -> None:
+            del event
+            on_toggle_all_folds()
 
     if on_voice_toggle is not None:
 

@@ -43,7 +43,7 @@ from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
+from .base import strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 from .tasks_panel import format_runtime
@@ -254,14 +254,13 @@ class AgentCard:
     def __init__(self, call: ToolCall) -> None:
         self.call = call
         self._supported = call.name.casefold() == "agent"
-        self._disclosure_supported = not self._supported
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = call.name.casefold() != "code"
-        self._receipt: Text | _Receipt | Panel | None = None
+        self._expanded = True
+        self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -272,6 +271,10 @@ class AgentCard:
     @property
     def supported(self) -> bool:
         return self._supported
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
 
     @property
     def active(self) -> bool:
@@ -887,22 +890,9 @@ class AgentCard:
             return None
         return self._active_render()
 
-    def finish(
-        self,
-        event: StreamEvent | None,
-        rendered: RenderableType | None = None,
-    ) -> RenderableType | None:
-        if event is None:
+    def finish(self, event: StreamEvent | None) -> RenderableType | None:
+        if event is None or not self._supported:
             return None
-        if not self._supported and not self._disclosure_supported:
-            return None
-        if not self._supported:
-            if rendered is None or not isinstance(rendered, Panel):
-                return None
-            self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
         self._finished = True
         elapsed = self._elapsed()
         result = event.tool_result
@@ -973,13 +963,8 @@ class AgentCard:
         )
 
     def toggle(self) -> RenderableType | None:
-        if not self._supported and not self._disclosure_supported:
-            return None
         if not self._supported:
-            if self._receipt is None:
-                return None
-            self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            return None
         self._expanded = not self._expanded
         if self._finished:
             return self.terminal_render()

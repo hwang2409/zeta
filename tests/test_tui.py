@@ -57,7 +57,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich import box
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -194,7 +194,7 @@ from zeta.protocol.types import (
 from zeta.tui import theme
 from zeta.tui.bootstrap import surface_shutdown_notifications
 from zeta.tui.cards import markdown as markdown_module
-from zeta.tui.cards.base import compact_tool_card, failure_status
+from zeta.tui.cards.base import Fold, failure_status, fold_card
 from zeta.tui.cards.decisions import DecisionsPanel
 from zeta.tui.cards.shared import MAX_CARD_LINES
 from zeta.tui.cards.tasks_panel import BackgroundTasksPanel
@@ -1896,7 +1896,19 @@ def paced_vi_timeouts(session: PromptSession[str]) -> None:
     session.app.timeoutlen = 0.5
 
 
+def _shown_by_default(renderable: object) -> object:
+    if isinstance(renderable, Fold):
+        return renderable.full if renderable.default_open else renderable.summary
+    return renderable
+
+
+def _unfolded(renderable: object) -> object:
+    """The full card behind a Fold, as an open fold shows it."""
+    return renderable.full if isinstance(renderable, Fold) else renderable
+
+
 def renderable_plain(renderable: object) -> str:
+    renderable = _shown_by_default(renderable)
     if hasattr(renderable, "plain"):
         return renderable.plain
     if hasattr(renderable, "code"):
@@ -1916,6 +1928,7 @@ def renderable_plain(renderable: object) -> str:
 
 
 def renderable_spans(renderable: object) -> list[object]:
+    renderable = _shown_by_default(renderable)
     spans = getattr(renderable, "spans", None)
     if spans is not None:
         return list(spans)
@@ -2066,7 +2079,7 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
 
 def _assert_tool_contract(name: str) -> None:
     start, success, error = _tool_contract_events(name)
-    rendered = [render_event(event) for event in (start, success, error)]
+    rendered = [_unfolded(render_event(event)) for event in (start, success, error)]
     assert all(item is not None for item in rendered), name
     plain = [terminal_plain(item).lower() for item in rendered]
     assert name.lower() in plain[0], name
@@ -2397,7 +2410,7 @@ def test_render_event_compacts_tool_call_and_result() -> None:
     assert "read" in renderable_plain(start)
     assert "README.md" in renderable_plain(start)
     assert result is not None
-    assert isinstance(result, Panel)
+    assert isinstance(_unfolded(result), Panel)
     assert "read README.md" in renderable_plain(result)
 
 
@@ -2773,7 +2786,7 @@ def test_read_card_highlights_content_and_shows_line_range() -> None:
     assert rendered is not None
     assert "src/example.py" in renderable_plain(rendered)
     assert "lines 5-7" in renderable_plain(rendered)
-    assert any(isinstance(item, Syntax) for item in rendered.renderable.renderables)
+    assert any(isinstance(item, Syntax) for item in _unfolded(rendered).renderable.renderables)
     output = StringIO()
     _test_console(output).print(rendered)
     assert not _contains_background_sgr(output.getvalue())
@@ -2795,7 +2808,7 @@ def test_read_card_uses_the_path_lexer(path: str, lexer: str) -> None:
 
     assert rendered is not None
     syntax = next(
-        item for item in rendered.renderable.renderables if isinstance(item, Syntax)
+        item for item in _unfolded(rendered).renderable.renderables if isinstance(item, Syntax)
     )
     assert syntax.lexer.name == lexer
 
@@ -2835,7 +2848,7 @@ def test_read_card_bounds_long_lines_before_syntax_rendering() -> None:
 
     assert rendered is not None
     syntax = next(
-        item for item in rendered.renderable.renderables if isinstance(item, Syntax)
+        item for item in _unfolded(rendered).renderable.renderables if isinstance(item, Syntax)
     )
     assert syntax.code == "x" * MAX_CARD_COLUMNS
 
@@ -2896,12 +2909,12 @@ def test_per_tool_cards_start_expanded_and_toggle_their_body() -> None:
     assert "line-0" in expanded
     assert "expand: ctrl+x ctrl+o" not in expanded
     assert "collapse: ctrl+x ctrl+o" not in expanded
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     collapsed = Text.from_ansi(transcript.render(120)).plain
     assert "line-0" not in collapsed
     assert "expand: ctrl+x ctrl+o" not in collapsed
     assert "collapse: ctrl+x ctrl+o" not in collapsed
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     assert "line-0" in Text.from_ansi(transcript.render(120)).plain
 
 
@@ -2930,7 +2943,7 @@ def test_bash_and_unknown_cards_start_expanded_and_toggle(
     assert content in expanded
     assert "expand: ctrl+x ctrl+o" not in expanded
     assert "collapse: ctrl+x ctrl+o" not in expanded
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     collapsed = Text.from_ansi(transcript.render(120)).plain
     assert content not in collapsed
     assert "expand: ctrl+x ctrl+o" not in collapsed
@@ -2950,13 +2963,13 @@ def test_short_read_card_toggles_to_a_highlighted_body() -> None:
     transcript.finish_tool(call.id, render_event(end), end)
 
     assert "return 1" in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     assert "return 1" not in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     expanded = Text.from_ansi(transcript.render(120)).plain
     assert "return 1" in expanded
     unit = next(iter(transcript._card_units.values()))
-    children = getattr(unit.renderable.renderable, "renderables", ())
+    children = getattr(unit.renderable.full.renderable, "renderables", ())
     assert any(isinstance(child, Syntax) for child in children)
 
 
@@ -4650,7 +4663,7 @@ def test_generic_tool_card_keeps_exit_code_lines() -> None:
 
 
 def _bash_card(exit_code: int) -> Panel:
-    rendered = render_event(
+    rendered = _unfolded(render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("bash-x", "bash", {"command": "run"}),
@@ -4665,7 +4678,7 @@ def _bash_card(exit_code: int) -> Panel:
                 is_error=exit_code != 0,
             ),
         )
-    )
+    ))
     assert isinstance(rendered, Panel)
     return rendered
 
@@ -4698,6 +4711,7 @@ def test_failed_read_card_keeps_success_border_and_shows_marker() -> None:
             tool_result=ToolResult("read-bad", "file not found", is_error=True),
         )
     )
+    success, failure = _unfolded(success), _unfolded(failure)
     assert isinstance(success, Panel)
     assert isinstance(failure, Panel)
 
@@ -4708,14 +4722,20 @@ def test_failed_read_card_keeps_success_border_and_shows_marker() -> None:
     assert "· error" in renderable_plain(failure)
 
 
+def _folded_summary(card: Panel) -> RenderableType:
+    folded = fold_card("summary", card, default_open=True)
+    assert isinstance(folded, Fold)
+    return folded.summary
+
+
 def _generic_failed_card(result: ToolResult) -> Panel:
-    rendered = render_event(
+    rendered = _unfolded(render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=ToolCall("gen", "fetch", {"url": "x"}),
             tool_result=result,
         )
-    )
+    ))
     assert isinstance(rendered, Panel)
     return rendered
 
@@ -4764,7 +4784,7 @@ def test_failure_status_classifies_outcomes_neutrally() -> None:
 def test_failed_generic_tool_card_marker_survives_compact_toggle() -> None:
     failure = _generic_failed_card(ToolResult("gen", "boom", is_error=True))
     expanded = renderable_plain(failure)
-    compact = renderable_plain(compact_tool_card(failure))
+    compact = renderable_plain(_folded_summary(failure))
     # The marker lives in the header, so it shows in both the expanded card and
     # the collapsed (header-only) card instead of vanishing on toggle.
     assert "· error" in expanded
@@ -4777,7 +4797,7 @@ def test_canceled_tool_card_shows_single_neutral_canceled_status() -> None:
     )
     for view in (
         renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
+        renderable_plain(_folded_summary(failure)),
     ):
         assert view.count("· canceled") == 1
         assert "· error" not in view
@@ -4795,7 +4815,7 @@ def test_denied_tool_card_shows_single_neutral_denied_status() -> None:
     )
     for view in (
         renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
+        renderable_plain(_folded_summary(failure)),
     ):
         assert view.count("· denied") == 1
         assert "· error" not in view
@@ -4806,7 +4826,7 @@ def test_real_failure_tool_card_shows_single_error_status() -> None:
     failure = _generic_failed_card(ToolResult("gen", "boom", is_error=True))
     for view in (
         renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
+        renderable_plain(_folded_summary(failure)),
     ):
         assert view.count("· error") == 1
         assert "· canceled" not in view
@@ -4817,7 +4837,7 @@ def test_failed_bash_card_keeps_single_exit_status_in_both_views() -> None:
     failure = _bash_card(1)
     for view in (
         renderable_plain(failure),
-        renderable_plain(compact_tool_card(failure)),
+        renderable_plain(_folded_summary(failure)),
     ):
         # Bash surfaces failure through its own exit status, never a second
         # generic "· error" marker, and the status survives the compact toggle.
@@ -4858,7 +4878,7 @@ def test_no_tui_card_uses_a_red_border() -> None:
             )
         ),
     ]
-    for card in cards:
+    for card in map(_unfolded, cards):
         assert isinstance(card, Panel)
         assert card.border_style != theme.ERROR
         assert card.border_style == theme.CARD_BORDER
@@ -5127,14 +5147,14 @@ def test_long_command_header_is_capped_and_collapse_keeps_the_box() -> None:
     theme.set_active_palette(theme.GRUVBOX_DARK)
     try:
         heredoc = "cat <<'EOF' > notes.txt\n" + "".join(f"line {n}\n" for n in range(30)) + "EOF"
-        rendered = render_event(
+        rendered = _unfolded(render_event(
             StreamEvent(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=ToolCall("long-1", "bash", {"cmd": heredoc}),
                 tool_result=ToolResult("long-1", "ok"),
             )
-        )
-        compact = compact_tool_card(rendered)
+        ))
+        compact = _folded_summary(rendered)
         console = _test_console(width=120)
         expanded_lines = console.render_lines(rendered, pad=False)
         compact_text = "\n".join(
@@ -7096,7 +7116,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     assert "live tail" in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
     assert "expand: ctrl+x ctrl+o" not in transcript.render(120)
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     assert "live tail" not in transcript.render(120)
     assert "collapse: ctrl+x ctrl+o" not in transcript.render(120)
     assert "expand: ctrl+x ctrl+o" not in transcript.render(120)
@@ -7116,7 +7136,7 @@ def test_agent_card_toggle_is_symmetric_during_and_after_execution(
     now[0] += 0.1
     transcript.finish_tool(call.id, render_event(event), event)
     assert "completed · 1 turn · 0.1s" in Text.from_ansi(transcript.render(120)).plain
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert "expand: ctrl+x ctrl+o" not in rendered
     assert "collapse: ctrl+x ctrl+o" not in rendered
@@ -7775,7 +7795,7 @@ def test_read_card_header_and_truncation_footer() -> None:
     assert _screen_lines(rendered)[1:6] == [
         "read t.py · lines 1-3", "l1", "l2", "l3", "[truncated: 8 of 99999 bytes]",
     ]
-    _header, body = rendered.renderable.renderables
+    _header, body = _unfolded(rendered).renderable.renderables
     assert isinstance(body.renderables[0], Syntax) and body.renderables[0].code == "l1\nl2\nl3"
 
 
@@ -7797,7 +7817,7 @@ def test_handoff_code_and_todo_cards_show_status() -> None:
     )
 
     assert _screen_lines(render_event(handoff))[1].endswith("· error")
-    code_lines = _screen_lines(render_event(code))
+    code_lines = _screen_lines(_unfolded(render_event(code)))
     assert code_lines[1] == "code · 200 lines · canceled"
     assert len(code_lines) < 25 and "… +185 lines" in code_lines
     assert _screen_lines(render_event(todo))[1] == "todo · 0 active · 5 pending · 0 done"
