@@ -7483,6 +7483,56 @@ async def test_code_cell_shortcut_reveals_source(tmp_path: Path, resume: bool) -
             await asyncio.wait_for(running, timeout=10)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resume"])
+async def test_code_cell_renders_nested_agent_send_card(tmp_path: Path, resume: bool) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    outer = ToolCall("cell", "code", {"script": "await tools.agent_send(answer);"})
+    inner = ToolCall("cell:code:1", "agent_send", {"child_instance_id": "root:1", "message": "Re q-7f2a: approved"})
+    sent = ToolResult(inner.id, "queued a follow-up for root:1", structured_content={"child_instance_id": "root:1"})
+    output = ToolResult(outer.id, "done", structured_content={"code_mode": {
+        "version": 1, "state": "completed",
+        "calls": [{"id": inner.id, "name": inner.name, "summary": sent.content, "state": "completed"}],
+    }})
+    if resume:
+        try:
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("answer the child")]), MessageOrigin.USER,
+            ))
+            for message in (
+                Message(MessageRole.ASSISTANT, [ToolUseContent(outer)]),
+                Message(MessageRole.ASSISTANT, [ToolUseContent(inner)]),
+                Message(MessageRole.TOOL_RESULT, tool_result=sent),
+                Message(MessageRole.TOOL_RESULT, tool_result=output),
+            ):
+                store.append_message(message)
+        finally:
+            store.close()
+        store = ConversationStore(store.root_dir, session_id=store.session_id)
+
+    app = _test_tui_app(store, StringIO())
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        running = asyncio.create_task(app.run(app._make_session()))
+        try:
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            if not resume:
+                data = {"code_parent_id": outer.id, "code_call_index": 1}
+                for event in (
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=outer),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=inner, data=data),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=inner, data=data, tool_result=sent),
+                    StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=outer, tool_result=output),
+                ):
+                    app._handle_tool_event(event)
+            rendered = Text.from_ansi(app._transcript.render(120)).plain
+            # The nested send keeps its own agent card, as at top level.
+            for line in ("code · 1 call", "send → child :1 · answer to q-7f2a · queued", "Re q-7f2a: approved"):
+                assert line in rendered, rendered
+        finally:
+            app.request_exit()
+            await await_or_fail(running, what="TUI exits")
+
+
 def test_agent_card_binding_preserves_native_ctrl_o_in_both_edit_modes() -> None:
     bindings = build_key_bindings(
         on_history_previous=lambda _buffer: None,
