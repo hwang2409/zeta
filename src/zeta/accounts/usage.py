@@ -446,6 +446,8 @@ class UsageRefresher:
 
     async def _periodic(self) -> None:
         while True:
+            # wait first: startup sends no request, and short runs (-p, tests) send none
+            await asyncio.sleep(BACKGROUND_REFRESH_SECONDS)
             self._run = run = asyncio.ensure_future(asyncio.to_thread(asyncio.run, self._refresh()))
             run.add_done_callback(_consume_result)
             try:
@@ -455,7 +457,6 @@ class UsageRefresher:
             except Exception as exc:  # noqa: BLE001 - a failed run must not end the refresher
                 # the type only: an exception message can carry response text
                 logger.warning("background usage refresh failed: %s", type(exc).__name__)
-            await asyncio.sleep(BACKGROUND_REFRESH_SECONDS)
 
     async def _refresh(self) -> None:
         with self._lock:

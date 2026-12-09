@@ -743,6 +743,7 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
         raise AssertionError("unreachable")
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", blocked)
+    monkeypatch.setattr(usage_module, "BACKGROUND_REFRESH_SECONDS", 0)
     homes = AccountHomes()
     home = await asyncio.to_thread(homes.open, tmp_path)
     closed = False
