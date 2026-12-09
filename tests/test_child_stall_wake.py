@@ -106,7 +106,8 @@ async def test_stall_notifies_once_and_progress_rearms(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_descendant_progress_hold_and_idle_suppress_the_stall(tmp_path: Path) -> None:
     tree, channel = _Tree(tmp_path), _Channel()
-    wake = StallWake(channel, "root:7", tree.child, "worker", T, clock=lambda: NOW + T + 60)  # type: ignore[arg-type]
+    now = [NOW + T + 60]
+    wake = StallWake(channel, "root:7", tree.child, "worker", T, clock=lambda: now[0])  # type: ignore[arg-type]
     grandchild = tree.child / "agents" / "1" / "agents" / "2"
     try:
         tree.publish(tree.child, last_progress_at=_iso(NOW))
@@ -123,6 +124,7 @@ async def test_descendant_progress_hold_and_idle_suppress_the_stall(tmp_path: Pa
         assert channel.notices == [], "an idle child waits for follow-ups"
 
         tree.publish(tree.child, last_progress_at=_iso(NOW))
+        now[0] += T
         await wake.check()
         assert len(channel.notices) == 1
         assert "Its subtree made no progress either." in str(channel.notices[0]["text"])
