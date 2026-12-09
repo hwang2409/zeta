@@ -415,6 +415,10 @@ class BackgroundAgentOwner:
         ):
             self._request_cancellation(instance_id)
 
+    def running_cwds(self, excluding: str) -> tuple[str, ...]:
+        """The starting directory of every other child run whose store is still active."""
+        return tuple(str(stores[0].cwd) for child, stores in self._active_stores.items() if child != excluding and stores)
+
     def unregister(self, instance_id: str) -> None:
         self._runs.pop(instance_id, None)
         self._cancellers.pop(instance_id, None)

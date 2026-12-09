@@ -815,6 +815,7 @@ class AgentStateMixin:
         harness: str | None = None,
         model: str,
         provider_switch: dict[str, str] | None = None,
+        worktree: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
 
@@ -854,6 +855,7 @@ class AgentStateMixin:
                     else {}
                 ),
                 **({"provider_switch": provider_switch} if provider_switch is not None else {}),
+                **({"worktree": dict(worktree)} if worktree is not None else {}),
             }
             self._write_agent_lifecycle()
 
@@ -888,6 +890,19 @@ class AgentStateMixin:
             self._write_agent_lifecycle()
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
+
+    def record_agent_worktree_state(self, state: str) -> None:
+        """Durably record what became of the child's own worktree (`removed` or `kept: <reason>`)."""
+        if not state:
+            raise ValueError("agent worktree state must be nonempty")
+        with self._append_lock():
+            self._load_session_state_with_live_lifecycle()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or type(lifecycle.get("worktree")) is not dict:
+                return
+            lifecycle["worktree"] = {**lifecycle["worktree"], "state": state}
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
 
     def update_agent_lifecycle(
         self,

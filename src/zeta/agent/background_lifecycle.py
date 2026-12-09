@@ -452,6 +452,7 @@ async def finish_background_child(
     run_owner: ChildRunTransitionOwner,
     child_loop: Any | None = None,
     finish_gate_state: FinishGateState | None = None,
+    release_worktree: Callable[[], Awaitable[str | None]] | None = None,
 ) -> None:
     """Persist a background child result and publish its terminal card event."""
     status = "completed"
@@ -549,6 +550,17 @@ async def finish_background_child(
             if killed_tasks
             else None
         )
+        # The child's tools are closed; an unproven external tree may still write in its worktree.
+        worktree_line = None
+        if release_worktree is not None and not cleanup_unproven:
+            worktree_line = await release_worktree()
+        if worktree_line is not None:
+            if explicit_finish_report is not None:
+                explicit_finish_report = {
+                    **explicit_finish_report, "summary": f"{explicit_finish_report['summary']}\n{worktree_line}",
+                }
+            else:
+                kill_notice = f"\n{worktree_line}{kill_notice or ''}"
         terminal_error = (
             read_terminal_error(explicit_finish_content.get("terminal_error"))
             if status == "error" and explicit_finish_report is None and explicit_finish_content is not None

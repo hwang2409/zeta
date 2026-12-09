@@ -472,6 +472,14 @@ class _RecordProviderSwitchCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _RecordWorktreeStateCommand(_StoreMutationCommand):
+    state: str
+
+    def apply(self, store: Any) -> None:
+        store.record_agent_worktree_state(self.state)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _ChildTurnsCommand(_StoreMutationCommand):
     run_id: str
     turns: int
