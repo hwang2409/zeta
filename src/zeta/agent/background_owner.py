@@ -424,6 +424,10 @@ class BackgroundAgentOwner:
         ):
             self._request_cancellation(instance_id)
 
+    def running_cwds(self, excluding: str) -> tuple[str, ...]:
+        """The starting directory of every other child run whose store is still active."""
+        return tuple(str(store.cwd) for child, store in self._child_stores.items() if child != excluding)
+
     def attach_loop(self, loop: Any) -> None:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
         self.project_context_loops[loop.store.session_id] = loop

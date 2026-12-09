@@ -58,6 +58,8 @@ _RAW_PUBLICATION = {
     ("project_inbox.py", "_recover_stale", "os.rename"),
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
+    # worktree receipts live in the repository's git dir, not the zeta home.
+    ("worktrees/__init__.py", "create", "os.replace"),
     ("core/session.py", "_publish_created_session", "os.replace"),
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
@@ -98,6 +100,8 @@ _RAW_PUBLICATION = {
 }
 
 _RAW_DELETION = {
+    # a removed worktree's receipt, in the repository's git dir
+    ("worktrees/__init__.py", "remove", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.

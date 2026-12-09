@@ -27,6 +27,7 @@ from ..protocol.types import (
     ToolResult,
     ToolUseContent,
 )
+from ..worktrees.child import release_finished_worktree
 from . import conversation_channel
 from .background_owner import BackgroundAgentOwner
 from .child_run_owner import ChildRunTransitionOwner
@@ -549,6 +550,17 @@ async def finish_background_child(
             if killed_tasks
             else None
         )
+        # The child's tools are closed; an unproven external tree may still write in its worktree.
+        worktree_line = None if cleanup_unproven else await release_finished_worktree(
+            background_owner, child_store, child_instance_id,
+        )
+        if worktree_line is not None:
+            if explicit_finish_report is not None:
+                explicit_finish_report = {
+                    **explicit_finish_report, "summary": f"{explicit_finish_report['summary']}\n{worktree_line}",
+                }
+            else:
+                kill_notice = f"\n{worktree_line}{kill_notice or ''}"
         terminal_error = (
             read_terminal_error(explicit_finish_content.get("terminal_error"))
             if status == "error" and explicit_finish_report is None and explicit_finish_content is not None

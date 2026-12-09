@@ -74,6 +74,7 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...skills.agent_catalog import AgentCatalog
+from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
     _agent_send,
@@ -563,6 +564,8 @@ def _project_agent_status(
         item["final_result"] = projection.readable_text
     if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
         item["terminal_error"] = dict(error)
+    if (worktree := read_worktree_record(lifecycle)) is not None:
+        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}"
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -655,13 +658,16 @@ def _status_response(
             "child {handle}: state: {state}; started_at: {started_at}; "
             "finished_at: {finished_at}; elapsed: {elapsed:.2f}s; "
             "turns_used: {turns_used}; step: {current_step}; "
-            "{progress_field}{cwd_field}result: {final_result}{report_status_field}{reason_field}"
+            "{progress_field}{cwd_field}{worktree_field}result: {final_result}{report_status_field}{reason_field}"
         ).format(
             **{
                 **child,
                 "final_result": child.get("final_result", ""),
                 "cwd_field": (
                     f"cwd: {child['cwd']}; " if child.get("cwd") else ""
+                ),
+                "worktree_field": (
+                    f"worktree: {child['worktree']}; " if child.get("worktree") else ""
                 ),
                 "progress_field": _progress_text(child),
                 "report_status_field": (
@@ -1180,7 +1186,8 @@ def agent_model_policy(
         "Pass model to run the child on another provider's model and "
         "orchestrate it from here. Pass cwd to start the child in another "
         "directory or git worktree so its bash session and relative file "
-        "paths resolve there instead of your own working directory. The "
+        "paths resolve there instead of your own working directory, or "
+        "worktree to create a new git worktree for the child. The "
         "returned child_instance_id is the "
         "stable handle for agent_status. Background completion is announced "
         "automatically: while you run, after your current tool call and "
@@ -1227,6 +1234,24 @@ def agent_model_policy(
                     "git worktree so the child does not run in your checkout. "
                     "Omit to inherit your starting directory unless the preset requires cwd."
                     + (f" Required for these presets: {cwd_required}." if cwd_required else "")
+                ),
+            },
+            "worktree": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Directory name under <repo>/.worktrees/."},
+                    "base": {"type": "string", "description": "Revision the new branch starts from."},
+                    "branch": {"type": "string", "description": "New branch; defaults to name."},
+                },
+                "required": ["name", "base"],
+                "additionalProperties": False,
+                "description": (
+                    "Create a new git worktree <repo>/.worktrees/<name> on a new branch from base, "
+                    "in the repository of your bash session cwd, and start the child there. "
+                    "Pass cwd or worktree, not both; unavailable in plan mode. When the child ends, "
+                    "the worktree is removed if it is clean and its HEAD is base or pushed; otherwise "
+                    "it stays, and the completion or agent_status says why. The branch always stays. "
+                    "Gitignored files in the worktree are removed with it."
                 ),
             },
             "background": {
