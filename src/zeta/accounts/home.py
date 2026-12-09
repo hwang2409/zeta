@@ -396,13 +396,12 @@ class AccountHomes:
                 return bound
 
     def begin_stop(self, *, close_request_admission: Callable[[], None]) -> RefreshStopSnapshot:
-        snapshot = self._refreshes.begin_stop(close_request_admission)
         with self._lock:
             homes = tuple(self._homes.values())
-        for home in homes:
+        for home in homes:  # cancel usage first, so it does not fail on closed admission
             if home._usage is not None:
                 home._usage.stop()
-        return snapshot
+        return self._refreshes.begin_stop(close_request_admission)
 
     def refresh_publication_state(self, snapshot: RefreshStopSnapshot) -> RefreshStopSnapshot:
         return self._refreshes.publication_state(snapshot)
