@@ -21,7 +21,6 @@ from .. import theme
 from ..cards.agent import is_background_agent_start
 from ..cards.agent_message import AgentIdentityIndex
 from ..cards.agent_sync import refresh_agent_cards
-from ..cards.base import compact_tool_card
 from ..layout import CONTENT_MARGIN
 from ..render import NotificationDisposition, project_agent_notification, render_event
 from .transcript import (
@@ -544,11 +543,7 @@ class TranscriptPresenter:
             lifecycle_key = _event_tool_lifecycle_key(event)
             unit = self._tool_region_units.get(lifecycle_key)
             if unit is not None and rendered is not None:
-                unit.finish(
-                    rendered,
-                    event,
-                    compact=event.tool_call.name == "code",
-                )
+                unit.finish(rendered, event)
 
                 def invalidate_region() -> None:
                     if self._tool_region is not None:
@@ -582,13 +577,7 @@ class TranscriptPresenter:
         """Render a persisted tool result with the live card lifecycle."""
 
         call = event.tool_call
-        if not self._full_screen_active():
-            rendered = self.render_event(event)
-            if rendered is not None and call is not None and call.name == "code":
-                rendered = compact_tool_card(rendered)
-            self.print_unit(rendered)
-            return
-        if call is None:
+        if not self._full_screen_active() or call is None:
             self.print_unit(self.render_event(event))
             return
         start_event = StreamEvent(
