@@ -1943,6 +1943,20 @@ def renderable_spans(renderable: object) -> list[object]:
     return renderable_spans(inner) if inner is not None else []
 
 
+def _record_prints(app: TUIApp) -> list[object]:
+    """Keep every renderable the app prints, and still print it."""
+
+    printed: list[object] = []
+    show = app._print
+
+    def record(renderable: object) -> None:
+        printed.append(renderable)
+        show(renderable)
+
+    app._print = record
+    return printed
+
+
 def terminal_plain(renderable: object) -> str:
     output = StringIO()
     _test_console(output).print(renderable)
@@ -7875,7 +7889,7 @@ def test_live_tool_preview_shows_the_latest_raw_output() -> None:
     assert "… earlier lines" in plain
 
 
-def test_thought_renders_full_trace_with_header_and_duration() -> None:
+def test_thought_folds_to_its_header_and_opens_to_the_full_trace() -> None:
     rendered = render_event(
         StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
@@ -7884,9 +7898,10 @@ def test_thought_renders_full_trace_with_header_and_duration() -> None:
         )
     )
 
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "✱ thought · 2.7s\nPlan first.\nHide the rest."
-    assert all("italic" in span.style for span in rendered.spans)
+    assert isinstance(rendered, Fold) and not rendered.default_open
+    assert terminal_plain(rendered) == "✱ thought · 2.7s"
+    assert rendered.full.plain == "✱ thought · 2.7s\nPlan first.\nHide the rest."
+    assert all("italic" in span.style for span in rendered.full.spans)
 
 
 @pytest.mark.parametrize(
@@ -7906,9 +7921,9 @@ def test_thought_renders_full_trace_with_header_and_duration() -> None:
 def test_thought_rendering_strips_only_paired_markers_outside_code(
     value: str, expected: str
 ) -> None:
-    rendered = render_thought(value, provider="codex")
+    rendered = render_thought(value, provider="codex", key="t")
 
-    assert terminal_plain(rendered) == f"✱ thought\n{expected}"
+    assert terminal_plain(rendered.full) == f"✱ thought\n{expected}"
 
 
 def test_live_thought_rendering_strips_matched_markers() -> None:
@@ -7920,17 +7935,17 @@ def test_live_thought_rendering_strips_matched_markers() -> None:
 def test_anthropic_thought_rendering_preserves_model_markers() -> None:
     value = "**claude thought**"
 
-    rendered = render_thought(value, provider="claude")
+    rendered = render_thought(value, provider="claude", key="t")
     live = render_thought_live(value, provider="claude")
 
-    assert terminal_plain(rendered) == f"✱ thought\n{value}"
+    assert terminal_plain(rendered.full) == f"✱ thought\n{value}"
     assert terminal_plain(live) == value
 
 
 def test_empty_thought_rendering_keeps_empty_trace() -> None:
-    rendered = render_thought("", provider="codex")
+    rendered = render_thought("", provider="codex", key="t")
 
-    assert terminal_plain(rendered) == "✱ thought\n"
+    assert terminal_plain(rendered.full) == "✱ thought\n"
 
 
 def test_thought_header_has_duration_only() -> None:
@@ -8051,15 +8066,17 @@ async def test_codex_thought_blocks_reach_tui_as_separate_units(
         model=DEFAULT_CODEX_MODEL,
         console=Console(file=output, force_terminal=False),
     )
+    printed = _record_prints(app)
 
     await app._consume_turn("hello")
     await client.aclose()
 
     rendered = output.getvalue()
     assert rendered.count("✱ thought ·") == expected_thought_rows
-    assert all(text in rendered for text in expected)
+    traces = "\n".join(terminal_plain(row.full) for row in printed if isinstance(row, Fold))
+    assert all(text in traces for text in expected)
     if case == "summary-and-raw":
-        assert "raw" not in rendered
+        assert "raw" not in traces
 
 
 @pytest.mark.asyncio
@@ -8134,6 +8151,7 @@ async def test_anthropic_mixed_thinking_blocks_reach_tui_as_separate_lines(
         model="claude-sonnet-4-6",
         console=Console(file=output, force_terminal=False),
     )
+    printed = _record_prints(app)
 
     await app._consume_turn("hello")
     await client.aclose()
@@ -8141,7 +8159,8 @@ async def test_anthropic_mixed_thinking_blocks_reach_tui_as_separate_lines(
     rendered = output.getvalue()
     assert rendered.count("✱ thought · redacted") == 1
     assert rendered.count("✱ thought ·") == 2
-    assert rendered.count("\n  plan") == 1
+    traces = [terminal_plain(row.full) for row in printed if isinstance(row, Fold)]
+    assert [trace.splitlines()[1:] for trace in traces] == [["plan"]]
 
 
 def test_status_card_output_fixture_uses_shared_status_text() -> None:
@@ -8681,9 +8700,10 @@ def test_stream_kind_switch_keeps_partial_assistant_transient(tmp_path: Path) ->
         )
     )
 
-    assert rendered[0].plain.startswith("✱ thought · ")
-    assert rendered[0].plain.endswith("\nplan\n")
-    assert all("| name | value |" not in item.plain for item in rendered)
+    assert isinstance(rendered[0], Fold)
+    assert rendered[0].full.plain.startswith("✱ thought · ")
+    assert rendered[0].full.plain.endswith("\nplan\n")
+    assert all("| name | value |" not in terminal_plain(item) for item in rendered)
 
 
 def test_thought_stream_is_visible_before_completion(tmp_path: Path) -> None:
@@ -8721,7 +8741,9 @@ def test_thought_stream_is_visible_before_completion(tmp_path: Path) -> None:
 
     app._flush_pending_stream()
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
-    assert rendered[0].startswith("✱ thought · ")
+    assert len(rendered) == 1 and rendered[0].startswith("✱ thought · ")
+    assert app._transcript.toggle_all_folds()
+    rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert rendered[1:] == ["first", "second"]
 
 
@@ -8746,6 +8768,8 @@ def test_adjacent_signed_thought_blocks_keep_separate_units(tmp_path: Path) -> N
 
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert sum(line.startswith("✱ thought ·") for line in rendered) == 2
+    assert app._transcript.toggle_all_folds()
+    rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert rendered.count("block-one") == 1
     assert rendered.count("block-two") == 1
 
@@ -8772,8 +8796,9 @@ def test_thought_commit_keeps_logical_lines_for_resize(tmp_path: Path) -> None:
     app._flush_pending_stream()
 
     assert any(
-        source in getattr(unit, "plain", "") for unit in app._transcript.units if unit
+        isinstance(unit, Fold) and source in unit.full.plain for unit in app._transcript.units
     )
+    assert app._transcript.toggle_all_folds()
     narrow = [Text.from_ansi(line).plain for line in app._transcript.lines(18)]
     wide = [Text.from_ansi(line).plain for line in app._transcript.lines(80)]
     assert len([line for line in narrow if line]) > len(wide)
@@ -8797,7 +8822,8 @@ def test_thought_updates_keep_active_unit_after_interleaved_output(
     app._presenter.start_thinking(render_thought_live("partial"))
     app._transcript.append(Text("tool output"))
     app._presenter.update_thinking(render_thought_live("complete"))
-    app._presenter.finish_thinking(render_thought("complete", 1.0))
+    app._presenter.finish_thinking(render_thought("complete", 1.0, key="t"))
+    assert app._transcript.toggle_all_folds()
 
     rendered = [Text.from_ansi(line).plain for line in app._transcript.lines(120)]
     assert sum(line.startswith("✱ thought ·") for line in rendered) == 1
@@ -8834,6 +8860,7 @@ def test_thought_duration_survives_unrelated_background_output(
             )
         )
         app._flush_pending_stream()
+        assert app._transcript.toggle_all_folds()
 
         rendered = "\n".join(
             Text.from_ansi(line).plain for line in app._transcript.lines(120)
@@ -8872,7 +8899,9 @@ def test_thought_duration_uses_local_monotonic_lifecycle_clock(
     rendered = "\n".join(
         line.strip() for line in Text.from_ansi(output.getvalue()).plain.splitlines()
     )
-    assert "✱ thought · 0.2s\nplan" in rendered
+    # Printed outside the full-screen view, a thought shows its folded line.
+    assert "✱ thought · 0.2s" in rendered
+    assert "plan" not in rendered
     monkeypatch.undo()
     asyncio.run(app.close())
 
@@ -11403,7 +11432,7 @@ def test_inline_message_commits_canonical_text_once(
     assert plain.count("before bold after") == 1
     assert "**" not in plain
     if boundary == "thinking":
-        assert plain.count("plan") == 1
+        assert plain.count("✱ thought") == 1
 
 
 def test_rebuild_user_attachment_hides_file_content(
@@ -12928,7 +12957,7 @@ async def test_visual_snapshot_fake_turn_has_cards_receipt_and_thought(
     panel_lines = [line for line in lines if line.startswith(("  ╭", "  │", "  ╰"))]
     assert "inspect the session" in snapshot
     assert "✱ thought ·" in snapshot
-    assert "Plan the inspection.\n  More reasoning stays visible." in snapshot
+    assert "Plan the inspection." not in snapshot
     assert "read README.md" in snapshot
     assert "finished" in snapshot
     assert len(panel_lines) == 28

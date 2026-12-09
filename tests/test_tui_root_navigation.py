@@ -3046,10 +3046,11 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
 def _painted(app: TUIApp) -> str:
     """The plain text of every row the transcript holds, on screen or not."""
 
-    transcript = app._transcript
-    return "\n".join(
-        re.sub(r"\x1b\[[0-9;]*m", "", transcript._render_unit(unit, 120)) for unit in transcript._units
-    )
+    return "\n".join(_painted_unit(app, unit) for unit in app._transcript._units)
+
+
+def _painted_unit(app: TUIApp, unit: object) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", app._transcript._render_unit(unit, 120))
 
 
 _LONG_TURN_CASES = {
@@ -3074,8 +3075,8 @@ _LONG_TURN_CASES = {
     "thinking answer": (
         ["prompt zz-a"],
         [ScriptedTurn(content=[ThinkingContent("thought zz-t"), TextContent("answer zz-a")])],
-        # The stored answer paints no thought: the printed thought stays.
-        ["thought zz-t"],
+        # The stored answer paints no thought: the printed thought stays, folded.
+        ["✱ thought ·"],
     ),
 }
 
@@ -3142,6 +3143,29 @@ async def test_a_repaint_after_the_turn_shows_the_stored_answer_once(root_home: 
         await driver.settle("idle after the repaint")
         painted = _painted(app)
         assert painted.count("answer zz-a") == 1, f"the repaint shows the answer {painted.count('answer zz-a')}x:\n{painted}"
+
+
+@pytest.mark.asyncio
+async def test_a_repaint_keeps_the_finished_thought_header_and_its_fold(root_home: RootHome) -> None:
+    turn = ScriptedTurn(content=[ThinkingContent("plan zz-t"), TextContent("answer zz-t")])
+    backend = FakeBackend([turn])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-t" + ENTER)
+        await driver.until(lambda: backend.calls and app._loop_state == "idle", what="the turn")
+        await driver.settle("idle after the turn")
+        app._paint_loaded_history(app._transcript, active=False)
+        await driver.settle("idle after the repaint")
+        painted = _painted(app)
+        assert painted.count("✱ thought ·") == 1, f"the repaint lost the thought header:\n{painted}"
+        assert "plan zz-t" not in painted, f"a finished thought shows folded:\n{painted}"
+        # Opened, it stays open with its header through the next repaint.
+        (thought,) = (unit for unit in app._transcript._units if "✱ thought" in _painted_unit(app, unit))
+        assert app._transcript.toggle_fold(thought)
+        app._paint_loaded_history(app._transcript, active=False)
+        await driver.settle("idle after the second repaint")
+        painted = _painted(app)
+        assert painted.count("✱ thought ·") == 1 and painted.count("plan zz-t") == 1, painted
 
 
 def test_a_print_under_a_collapsed_answer_keeps_the_answer() -> None:

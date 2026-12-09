@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +65,11 @@ class TranscriptPresenter:
         self._thinking_live: Live | None = None
         self._thinking_stream: _StreamingText | None = None
         self._thinking_unit: _TranscriptUnit | None = None
+        # The pager row keeps the stream a thought printed; a repaint shows its
+        # finished form again. An entry lives as long as the row does.
+        self._finished_thoughts: weakref.WeakKeyDictionary[
+            _StreamingText, RenderableType
+        ] = weakref.WeakKeyDictionary()
         self._assistant_live: Live | None = None
         self._assistant_stream: _StreamingText | None = None
         self._assistant_unit: _TranscriptUnit | None = None
@@ -245,7 +251,9 @@ class TranscriptPresenter:
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""
 
-        if unit.value is not None and unit.value is self._thinking_stream:
+        if isinstance(unit.value, _StreamingText) and unit.value in self._finished_thoughts:
+            self.transcript.replace(unit, self._finished_thoughts[unit.value])
+        elif unit.value is not None and unit.value is self._thinking_stream:
             self._thinking_unit = unit
             self._assistant_message_region.append(unit)
         elif any(unit.value is printed for printed in self._assistant_message_printed):
@@ -340,8 +348,10 @@ class TranscriptPresenter:
                 Padding(rendered, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
             )
 
-    def finish_thinking(self, rendered: Text) -> None:
+    def finish_thinking(self, rendered: RenderableType) -> None:
         if self._full_screen_active():
+            if self._thinking_stream is not None:
+                self._finished_thoughts[self._thinking_stream] = rendered
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
                 self._thinking_unit = self.print_unit(rendered)
