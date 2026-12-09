@@ -11,8 +11,6 @@ from typing import Any
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.controls import UIContent
 from rich.ansi import re_ansi
 from rich.console import Console
@@ -22,6 +20,7 @@ from rich.text import Text
 from rich.theme import Theme
 
 from .. import theme
+from ..hyperlinks import ansi_lines
 from ..theme import RICH_THEME
 from .streaming_text import StreamingText
 from .transcript_search import (
@@ -761,7 +760,7 @@ class TranscriptVirtualMixin:
             rendered.append_text(line)
         console.print(rendered, soft_wrap=True)
         ansi = "\n".join(line.rstrip(" ") for line in output.getvalue().splitlines())
-        lines = list(split_lines(to_formatted_text(ANSI(ansi)))) if ansi else [[]]
+        lines = ansi_lines(ansi) if ansi else [[]]
         return base_offset, lines
 
     def _tail_lines(self, width: int, height: int) -> list[list[tuple[str, str]]]:

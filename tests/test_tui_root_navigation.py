@@ -38,7 +38,7 @@ from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.registry import AccountId
 from zeta.accounts.session import AccountListSnapshot
@@ -489,7 +489,7 @@ class Driver:
         self, check: Callable[[], bool], *, what: str, seconds: float = 20
     ) -> None:
         try:
-            async with asyncio.timeout(seconds):
+            async with asyncio.timeout(hang_guard(seconds)):
                 while not check():
                     # test-contract: latency real prompt-toolkit input and paint
                     await asyncio.sleep(0.01)
@@ -2972,7 +2972,7 @@ async def test_a_reload_while_the_answer_is_not_stored_shows_it_once_in_place(
             await driver.send("prompt zz-table" + ENTER)
             if isinstance(backend, _PartialThenRetryBackend):
                 # The reset attempt's partial is gone from the screen; the retry waits.
-                await await_or_fail(backend.waiting.wait(), what="the retry wait")
+                await driver.until(backend.waiting.is_set, what="the retry wait")
             else:
                 await driver.until(lambda: answer in driver.screen(), what="the printed answer")
             await driver.until(write.entered.is_set, what="the answer write held")
