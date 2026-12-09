@@ -107,6 +107,27 @@ def _read(directory: int) -> Credential:
     raise CredentialError("invalid relay credential; run `zeta relay enroll --replace` to replace it")
 
 
+def _exists(directory: int) -> bool:
+    try:
+        with _open_safe(directory):
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def require_safe_credential(home: Path) -> None:
+    """Raise when an existing credential or its directory is unsafe; never parse it."""
+    try:
+        with _open_directory(home, create=False) as directory:
+            _exists(directory)
+            return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise CredentialError("cannot read the relay credential")
+
+
 def load_credential(home: Path) -> Credential | None:
     """Return None only when the credential is absent; never follow a symlink."""
     try:
@@ -140,15 +161,9 @@ def save_credential(home: Path, credential: Credential, *, replace: bool = False
         with _open_directory(home, create=True) as directory:
             # Serialize the existence check and rename between concurrent enroll commands.
             fcntl.flock(directory, fcntl.LOCK_EX)
-            try:
-                # Refuse an unsafe file even with replace; a corrupt one may be replaced.
-                with _open_safe(directory):
-                    pass
-            except FileNotFoundError:
-                pass
-            else:
-                if not replace:
-                    raise CredentialError("relay credential already exists; use --replace to replace it")
+            # Refuse an unsafe file even with replace; a corrupt one may be replaced.
+            if _exists(directory) and not replace:
+                raise CredentialError("relay credential already exists; use --replace to replace it")
             _publish(directory, credential)
             return credential_path(home)
     except OSError:

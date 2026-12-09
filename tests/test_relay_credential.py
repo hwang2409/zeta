@@ -184,7 +184,16 @@ def test_enroll_stdin_and_replace(tmp_path, monkeypatch, capsys):
     fake.revoke(updated.machine_id)
     status, output = run(fake.issue_token(), "--replace")
     assert status == 0, output
-    assert load_credential(tmp_path) is not None
+    current = load_credential(tmp_path)
+    assert current is not None
+    credential_path(tmp_path).chmod(0o640)
+    unused_token = fake.issue_token()
+    status, output = run(unused_token, "--replace")
+    assert status == 1 and "0600" in output
+    credential_path(tmp_path).chmod(0o600)
+    fake.revoke(current.machine_id)
+    status, output = run(unused_token, "--replace")
+    assert status == 0, "an unsafe credential must be refused before the token is used: " + output
 
     with pytest.raises(SystemExit) as rejected:
         main([*command, "--token", "-"])

@@ -31,6 +31,7 @@ def _enroll(args: argparse.Namespace) -> int:
     from ..relay.credential import (
         CredentialError,
         load_credential,
+        require_safe_credential,
         save_credential,
         validate_origin,
     )
@@ -38,7 +39,10 @@ def _enroll(args: argparse.Namespace) -> int:
     home = env_home()
     try:
         validate_origin(args.server)
-        if not args.replace and load_credential(home) is not None:
+        # Check before the exchange so an unsafe credential does not use up the token.
+        if args.replace:
+            require_safe_credential(home)
+        elif load_credential(home) is not None:
             raise CredentialError("relay credential already exists; use --replace to replace it")
         if sys.stdin.isatty():
             with warnings.catch_warnings():

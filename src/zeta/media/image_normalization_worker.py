@@ -342,6 +342,9 @@ def _normalize_pillow(
 
 
 def _run(handle: BinaryIO, file_size: int, policy: ImagePolicy) -> dict[str, object]:
+    # The inherited descriptor shares its offset with the parent's dup, which
+    # has already read the header.
+    handle.seek(0)
     header = handle.read(64 * 1024)
     media_type = detect_image_media_type(header)
     dimensions = (
