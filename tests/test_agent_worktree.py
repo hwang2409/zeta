@@ -220,6 +220,7 @@ async def test_failed_child_setup_removes_its_new_worktree(tmp_path: Path, repo:
         parents.append(self)
         original_init(self, *args, **kwargs)
 
+    # test-contract: seam fail the child loop build, the last setup step before the child owns its worktree.
     monkeypatch.setattr(agent_loop_module.AgentLoop, "__init__", fail_child_init)
     result, _ = await spawn(tmp_path, repo, {"worktree": {"name": "w1", "base": "main"}})
 
