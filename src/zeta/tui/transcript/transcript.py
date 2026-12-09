@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
@@ -155,23 +156,16 @@ class _StreamingText(StreamingText):
     """Internal alias retained for presenter and transcript type checks."""
 
 
+@dataclass(eq=False)
 class _TranscriptUnit:
-    def __init__(
-        self,
-        key: int,
-        value: RenderableType | _ToolUnit | None,
-        pager_identity: tuple[str, int] | None = None,
-    ) -> None:
-        self.key = key
-        self.value = value
-        # The pager unit this row shows; a printed row's ``live:`` id changes
-        # to its stored row's id once the store holds it (``relabel``).
-        self.pager_identity = pager_identity
+    key: int
+    value: RenderableType | _ToolUnit | None
+    # The pager unit this row shows: a printed ``live:`` id becomes its stored row's (``relabel``).
+    pager_identity: tuple[str, int] | None = None
 
     @property
     def history_identity(self) -> tuple[str, int] | None:
         """The stored row this unit shows: a provisional ``live:`` row names none."""
-
         identity = self.pager_identity
         return None if identity is None or identity[0].startswith("live:") else identity
 
@@ -327,7 +321,6 @@ class TranscriptWidget(
 
     def relabel(self, printed: set[tuple[str, int]], stored: tuple[str, int]) -> None:
         """The units showing the ``printed`` pager units now show the stored row ``stored``."""
-
         for unit in self._units:
             if unit.pager_identity in printed:
                 unit.pager_identity = stored
