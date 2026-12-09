@@ -3084,6 +3084,13 @@ _LONG_TURN_CASES = {
         # The stored answer paints no thought: the printed thought stays, folded.
         ["✱ thought ·"],
     ),
+    # The second prompt is typed while the first answer streams, after its last
+    # tool boundary: it prints then, and is stored a whole turn later.
+    "late steer": (
+        ["prompt zz-a", "prompt zz-late"],
+        [ScriptedTurn(content=[TextContent("answer zz-a")], delay=1.5), ScriptedTurn(content=[TextContent("answer zz-b")])],
+        [],
+    ),
 }
 
 
@@ -3095,20 +3102,25 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
     # down then reads their stored rows in while those printed copies are resident.
     prompts, turns, extra = _LONG_TURN_CASES[case]
     answers = sorted({block.text for turn in turns for block in turn.content if isinstance(block, TextContent)})
-    # shortcut: prompts are not counted; the first prompt prints as a provisional row
-    # that no stored page replaces (also on main), track it on its own ticket.
-    marks = [*answers, *extra]
+    marks = [*prompts, *answers, *extra, "prompt zz-unstored"]
     backend = FakeBackend(turns)
     async with running_tui(root_home, backend) as driver:
         app = driver.app
         pager = app._agent_navigation.transcript_control.history_pager
         for sent, prompt in enumerate(prompts, 1):
             await driver.send(prompt + ENTER)
+            if case == "late steer" and sent < len(prompts):
+                await driver.until(lambda: len(backend.calls) == 1, what="the first turn streams")
+                continue
             calls = len(turns) if sent == len(prompts) else sent
             await driver.until(
                 lambda calls=calls: len(backend.calls) == calls and app._loop_state == "idle", what="the turn"
             )
         await driver.settle("idle after the turns")
+        # A prompt the store never holds (a retry, a cancelled send) prints after
+        # a stored row no page shows yet: it stays its own row, not that row's copy.
+        app.loop.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("zz-head")]))
+        app._print_user(Message(MessageRole.USER, [TextContent("prompt zz-unstored")]))
         _store_and_print(app, range(pager.max_segment_rows + 2))
         await driver.settle("idle at the live tail")
 
@@ -3248,7 +3260,8 @@ async def _end_past_an_evicted_tail_follows_it(shared_root_home: SharedRootHome)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["back-at-tail", "turns-after-scroll", "mid-transcript", "end-past-evicted-tail"]
+    "case",
+    ["back-at-tail", "turns-after-scroll", "mid-transcript", "collapsed-answer", "end-past-evicted-tail"],
 )
 async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
     tmp_path: Path, shared_root_home: SharedRootHome, case: str
@@ -3277,15 +3290,18 @@ async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
         transcript = driver.app._transcript
         await turn(1)
         await turn(2)
-        # Rows painted from the store name their stored entries, so a rebuild finds them.
-        driver.app._rebuild_transcript()
-        await driver.settle("idle after the first rebuild")
+        scrolled = case in {"mid-transcript", "collapsed-answer"}
+        if case != "collapsed-answer":
+            # Rows painted from the store name their stored entries, so a rebuild finds them.
+            driver.app._rebuild_transcript()
+            await driver.settle("idle after the first rebuild")
+        # Else the view stays on answers printed live and collapsed into their stored rows.
         await turn(3)
         for _press in range(2):
             await driver.send(PAGE_UP)
             await driver.settle("idle after PageUp")
         assert not transcript.follow_tail, "PageUp never left the tail"
-        if case != "mid-transcript":
+        if not scrolled:
             for _press in range(20):
                 if transcript.follow_tail:
                     break
@@ -3299,7 +3315,7 @@ async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
         # A theme change rebuilds the root transcript from stored rows.
         driver.app._rebuild_transcript()
         await driver.settle("idle after the rebuild")
-        if case == "mid-transcript":
+        if scrolled:
             assert not transcript.follow_tail, f"the rebuild left {top!r} for the tail:\n{driver.screen()}"
             assert driver.top().strip() == top, f"the rebuild moved the view off {top!r}:\n{driver.screen()}"
             # The first frame after the rebuild draws the restored line, not line 1.
