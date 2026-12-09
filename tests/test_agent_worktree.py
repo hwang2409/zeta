@@ -14,7 +14,6 @@ import zeta.runtime.loop as agent_loop_module
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
-from zeta.worktrees import child as child_worktree
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -31,6 +30,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.worktrees import child as child_worktree
 
 GUARD = 30
 
