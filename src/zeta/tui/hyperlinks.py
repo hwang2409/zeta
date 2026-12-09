@@ -40,9 +40,15 @@ from rich.text import Text
 
 MAX_URL_LENGTH = 2048
 # RFC 3986 characters only: no space, control, quote, backslash, or non-ASCII.
-_URL_CHARS = re.compile(r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+_URL_CLASS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]"
+_URL_CHARS = re.compile(_URL_CLASS + "+")
 _SCHEME = re.compile(r"(?:https?|file)://", re.IGNORECASE)
-URL_RE = re.compile(r"(?:https?|file)://[^\s<>\"`]+", re.IGNORECASE)
+# A URL ends at the first other character (space, CJK or full-width
+# punctuation, ``|``, an em dash), but a control character right after it
+# drops the whole URL: that is an escape sequence, not prose.
+URL_RE = re.compile(
+    r"(?:https?|file)://" + _URL_CLASS + r"++(?![\x00-\x1f\x7f-\x9f])", re.IGNORECASE
+)
 _TRAILING = ".,;:!?'\"*"
 _CLOSERS = {")": "(", "]": "[", "}": "{"}
 # rich's open and close sequences; the target is re-validated below.
@@ -254,9 +260,6 @@ class HyperlinkOutput(Vt100_Output):
 
     _declared: str | None = None
     _open_link: str | None = None
-    # Count of every open and close sequence written, for tests and probes.
-    opens = 0
-    closes = 0
     _LINKED = ("write", "write_raw", "reset_attributes", "flush")
 
     def track_links(self, linked: bool) -> None:
@@ -274,7 +277,6 @@ class HyperlinkOutput(Vt100_Output):
         self._declared = None
         if self._open_link is not None:
             self._open_link = None
-            self.closes += 1
             self._buffer.append(_CLOSE)
 
     def _linked_write_raw(self, data: str) -> None:
@@ -300,7 +302,6 @@ class HyperlinkOutput(Vt100_Output):
                 self._close_link()
                 if declared is not None:
                     self._open_link = declared
-                    self.opens += 1
                     self._buffer.append(declared)
             self._declared = None
         self._buffer.append(data.replace("\x1b", "?"))

@@ -42,6 +42,11 @@ def _link_targets(text: Text) -> list[str]:
     [
         ("see https://example.com/a_(b)).", ["https://example.com/a_(b)"]),
         ("file:///tmp/report.html", ["file:///tmp/report.html"]),
+        # A character outside the URL ends it; the URL before it still links.
+        ("https://x.com/a\u3002next", ["https://x.com/a"]),
+        ("https://x.com/a|b", ["https://x.com/a"]),
+        ("(https://x.com)\u2014next", ["https://x.com"]),
+        ("https://x.com/a\uff0cnext", ["https://x.com/a"]),
         ("https://example.com/\x1b]8;;https://evil.test\x1b\\x", []),
         # rich drops BEL from text before it is linked, so no BEL reaches OSC 8.
         ("https://example.com/\x07ring", ["https://example.com/ring"]),
@@ -149,8 +154,7 @@ def test_an_open_link_closes_before_any_other_output(operation) -> None:
     output.flush()
     raw = stream.getvalue()
     assert raw.index("\x1b]8;;\x1b\\") == raw.index("x") + 1
-    assert raw.count("\x1b]8;;\x1b\\") == 1
-    assert output.opens == output.closes == 1
+    assert raw.count("\x1b]8;;\x1b\\") == raw.count("\x1b]8;id=") == 1
 
 
 def test_suspend_and_exit_leave_no_open_link() -> None:
@@ -159,5 +163,4 @@ def test_suspend_and_exit_leave_no_open_link() -> None:
         app.renderer.render(app, app.layout)
         # ctrl+z and exit both reset the renderer before the shell is back.
         app.renderer.reset(leave_alternate_screen=True)
-    written_links(stream.getvalue())
-    assert app.output.opens == app.output.closes >= 1
+    assert written_links(stream.getvalue()) == {URL: "link"}
