@@ -103,7 +103,7 @@ from .transcript import (
 )
 from .transcript.finder_runtime import FinderRuntimeMixin
 from .transcript.history_finder import HistoryFinder
-from .transcript.paged_history import PagedTranscriptHistory
+from .transcript.paged_history import PagedTranscriptHistory, TUIHistoryUnit
 from .transcript.pending_answer import UNSTORED_ANSWER, PendingAnswer
 from .transcript.root_history_source import RootTUIHistorySource, owning_entry_id
 from .user import displayed_user_text
@@ -313,7 +313,8 @@ class TUIApp(
         self._live_entry_id: str | None = None
         self._live_unit_ordinal = 0
         self._printing_notice = False
-        self._pending_answer = PendingAnswer(self._root_pager)
+        # The user's message while its prompt prints: ``_pending_answer`` owns the row.
+        self._printing_prompt: Message | None = None
         prompt_history = SessionPromptHistory(self._history_source)
         storage_lease = self.loop.store._storage_lease if draft_path is None else None
         self._draft = DraftPersistence(
@@ -374,6 +375,7 @@ class TUIApp(
         self._restart_idle_buffers: set[int] = set()
         self._prompt_styles: dict[bool, Style] = {}
         self._transcript = TranscriptWidget()
+        self._pending_answer = PendingAnswer(self._root_pager, self._transcript)
         self._init_remote_view()
         self._history_finder = HistoryFinder(
             lambda: app._agent_navigation.transcript_control.prompt_history.snapshot(
@@ -1308,11 +1310,16 @@ class TUIApp(
             unit_ordinal = self._live_unit_ordinal
             self._live_unit_ordinal += 1
             pager.append_live(entry_id, renderable, position=position, unit_ordinal=unit_ordinal)
-        if not self._printing_notice:
+        if self._printing_prompt is not None:
+            pending.prompted(
+                self._printing_prompt,
+                TUIHistoryUnit(entry_id, renderable, unit_ordinal),
+                self.loop.store.active_branch_length(),
+            )
+        elif not self._printing_notice:
             pending.printed(entry_id, unit_ordinal, renderable)
         # The row names its place now, as a repaint would, so a reload restores the view to it.
-        if not entry_id.startswith("live:"):
-            self._transcript.begin_history_entry(entry_id, unit_ordinal)
+        self._transcript.begin_history_entry(entry_id, unit_ordinal)
         self._transcript.append(renderable)
         self._transcript.end_history_entry()
         if front is not None and pager.descriptors[0].key != front:

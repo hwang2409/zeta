@@ -160,11 +160,20 @@ class _TranscriptUnit:
         self,
         key: int,
         value: RenderableType | _ToolUnit | None,
-        history_identity: tuple[str, int] | None = None,
+        pager_identity: tuple[str, int] | None = None,
     ) -> None:
         self.key = key
         self.value = value
-        self.history_identity = history_identity
+        # The pager unit this row shows; a printed row's ``live:`` id changes
+        # to its stored row's id once the store holds it (``relabel``).
+        self.pager_identity = pager_identity
+
+    @property
+    def history_identity(self) -> tuple[str, int] | None:
+        """The stored row this unit shows: a provisional ``live:`` row names none."""
+
+        identity = self.pager_identity
+        return None if identity is None or identity[0].startswith("live:") else identity
 
 
 class TranscriptWidget(
@@ -280,11 +289,11 @@ class TranscriptWidget(
         self._highlight_cache = None
 
     def _append_unit(self, value: RenderableType | _ToolUnit | None) -> _TranscriptUnit:
-        history_identity = None
+        pager_identity = None
         if self._history_entry_id is not None and value is not None:
-            history_identity = (self._history_entry_id, self._history_unit_ordinal)
+            pager_identity = (self._history_entry_id, self._history_unit_ordinal)
             self._history_unit_ordinal += 1
-        unit = _TranscriptUnit(self._next_key, value, history_identity)
+        unit = _TranscriptUnit(self._next_key, value, pager_identity)
         self._units.append(unit)
         self._unit_set.add(unit)
         self._next_key += 1
@@ -315,6 +324,13 @@ class TranscriptWidget(
     def end_history_entry(self) -> None:
         self._history_entry_id = None
         self._history_unit_ordinal = 0
+
+    def relabel(self, printed: set[tuple[str, int]], stored: tuple[str, int]) -> None:
+        """The units showing the ``printed`` pager units now show the stored row ``stored``."""
+
+        for unit in self._units:
+            if unit.pager_identity in printed:
+                unit.pager_identity = stored
 
     def adopt_units(
         self, units: Sequence[RenderableType | _ToolUnit | None]
@@ -632,14 +648,13 @@ class TranscriptWidget(
 
         if not self._follow_tail or self._search_active or self.finder_active:
             return
-        # A collapsed pending answer changes one row's id, so match the whole segment.
         ids = {(unit.entry_id, unit.unit_ordinal) for unit in front_units}
         values = {id(unit.value) for unit in front_units if unit.value is not None}
         start = next(
             (
                 index
                 for index, unit in enumerate(self._units)
-                if unit.history_identity in ids or id(unit.value) in values
+                if unit.pager_identity in ids or id(unit.value) in values
             ),
             0,
         )

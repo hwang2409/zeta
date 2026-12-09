@@ -10,7 +10,9 @@ from .root_history_source import project_entry
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
+    from ...protocol.types import Message
     from .paged_history import PagedTranscriptHistory
+    from .transcript import TranscriptWidget
 
 # Notices printed under an answer that is not stored follow this until it is:
 # no stored row has this id, so a page shows them only in their printed place.
@@ -18,7 +20,7 @@ UNSTORED_ANSWER = "unstored-answer"
 
 
 class PendingAnswer:
-    """Own a printed answer until its stored row takes its place.
+    """Own a printed answer, and the prompt before it, until their stored rows take their place.
 
     Any route that replaces the pages (a reset reload, a reveal) drops printed
     rows. While the answer is not stored, the paint that finds the pages at the
@@ -29,11 +31,16 @@ class PendingAnswer:
     printed, as the stored row does not paint them. From then on the pager's
     own rule (a stored page drops the printed copy it holds) shows it once on
     any page. A stored answer with no printed copy left comes in through the
-    newer edge.
+    newer edge. The prompt prints before the store writes its row: once it
+    does, the printed prompt becomes that row the same way.
     """
 
-    def __init__(self, pager: PagedTranscriptHistory) -> None:
+    def __init__(self, pager: PagedTranscriptHistory, transcript: TranscriptWidget) -> None:
         self._pager = pager
+        self._transcript = transcript
+        # The printed prompt not stored yet: its message, its row, and the branch
+        # length at the print, where ``_stored_prompt`` looks.
+        self._prompt: tuple[dict[str, Any], TUIHistoryUnit, int] | None = None
         # Branch length at the first delta, where ``_stored_answer`` looks.
         self._position: int | None = None
         # The message ended: rows printed from now on are not part of it.
@@ -78,6 +85,11 @@ class PendingAnswer:
         if self.printing:
             self._rows.append(TUIHistoryUnit(entry_id, value, unit_ordinal))
 
+    def prompted(self, message: Message, row: TUIHistoryUnit, position: int) -> None:
+        """The user's ``message`` printed as ``row`` before the store writes it."""
+
+        self._prompt = (message.to_dict(), row, position)
+
     def noticed(self, notice_id: str, value: Any) -> None:
         self._notices.append(notice_id)
         self._rows.append(TUIHistoryUnit(notice_id, value))
@@ -92,6 +104,7 @@ class PendingAnswer:
     def settle(self, store: ConversationStore) -> bool:
         """True when the pager's printed rows changed: a view painted before is stale."""
 
+        self._settle_prompt(store)
         position = self._position
         if position is None:
             return False
@@ -107,7 +120,7 @@ class PendingAnswer:
         changed = False
         if rows and self._pager.prints(rows):
             # The screen already shows the message: only later paints read the stored row.
-            self._pager.collapse_live(rows, TUIHistoryUnit(answer.id, project_entry(store.entry(answer))))
+            self._collapse(rows, TUIHistoryUnit(answer.id, project_entry(store.entry(answer))))
         elif rows:
             # Printed behind the tail or evicted: the stored row replaces any rest.
             self._pager.drop_live(rows)
@@ -117,6 +130,30 @@ class PendingAnswer:
         self._rows.clear()
         self._notices.clear()
         return changed
+
+    def _settle_prompt(self, store: ConversationStore) -> None:
+        if self._prompt is None:
+            return
+        message, row, position = self._prompt
+        stored = _stored_prompt(store, message, position)
+        if stored is None:
+            return
+        self._prompt = None
+        self._collapse(
+            [(row.entry_id, row.unit_ordinal)],
+            TUIHistoryUnit(stored.id, project_entry(store.entry(stored))),
+        )
+
+    def _collapse(self, rows: list[tuple[str, int]], stored: TUIHistoryUnit) -> None:
+        """The printed ``rows`` become the stored row ``stored``: the one owner of that id change.
+
+        The pager pages the stored row in their place, and the rows on screen name
+        it, so a rebuild restores a view on them to it.
+        """
+
+        if self._pager.prints(rows):
+            self._pager.collapse_live(rows, stored)
+        self._transcript.relabel(set(rows), (stored.entry_id, stored.unit_ordinal))
 
     def discard(self) -> None:
         """The attempt was reset for a retry: its printed rows go, notices stay."""
@@ -156,6 +193,19 @@ class PendingAnswer:
             self._rows.clear()
             self._notices.clear()
         return changed
+
+
+def _stored_prompt(store: ConversationStore, message: dict[str, Any], position: int) -> Any:
+    """The prompt's stored row: the row at or after ``position`` holding ``message``."""
+
+    return next(
+        (
+            ref
+            for ref in store.branch_refs()[position:]
+            if ref.type == "message" and store.entry(ref).data["message"] == message
+        ),
+        None,
+    )
 
 
 def _stored_answer(store: ConversationStore, position: int) -> Any:
