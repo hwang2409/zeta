@@ -1491,6 +1491,7 @@ def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None
             presenter=presenter,
             print_unit=presenter.print_unit,
             tool_calls=tool_calls,
+            entry_id=None,
         )
 
     output = Text.from_ansi(transcript.render(120)).plain
