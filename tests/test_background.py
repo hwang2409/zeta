@@ -2094,7 +2094,7 @@ async def test_background_agent_store_closes_before_root_shutdown(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_adopted_background_grandchild_keeps_foreground_ancestor_open(
+async def test_adopted_background_grandchild_releases_foreground_ancestor(
     tmp_path: Path,
 ) -> None:
     foreground = ToolCall(
@@ -2141,7 +2141,11 @@ async def test_adopted_background_grandchild_keeps_foreground_ancestor_open(
             backend.child_started["grandchild"].wait(), timeout=10
         )
         await asyncio.wait_for(tracked_ready.wait(), timeout=10)
-        os.fstat(tracked[0].directory_fd)
+        # Adoption moved the grandchild's edge to the root; the finished child no longer pins its store.
+        await await_or_fail(owner.wait_for_store_closes(), what="close the finished child's store")
+        with pytest.raises(OSError):
+            os.fstat(tracked[0].directory_fd)
+        os.fstat(tracked[1].directory_fd)
 
         backend.release_children.set()
         await asyncio.wait_for(owner.wait(), timeout=10)

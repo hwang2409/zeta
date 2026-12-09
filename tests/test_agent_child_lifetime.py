@@ -260,6 +260,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             assert not owner.project_context_loops
             assert not owner.active_instance_ids
             assert not owner.conversation_channel._wakes
+            assert set(owner.conversation_channel._delivery_targets) <= {None}
             assert not owner._setup_tasks
             assert not owner._stores
             assert not owner._store_close_tasks

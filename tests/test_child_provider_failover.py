@@ -670,7 +670,7 @@ async def test_unknown_account_state_does_not_switch() -> None:
 
     child = SimpleNamespace(backend=SimpleNamespace(model="gpt-6.2-sol", provider="codex"), account_context=None)
     store = SimpleNamespace(agent_lifecycle=lambda: {"model": "gpt-6.2-sol"})
-    failover = ChildFailover(None, child, preset_name="worker", run_id="child", child_store=store, description="worker")
+    failover = ChildFailover(None, child, preset_name="worker", run_id="child", child_store=store)
     # a mapping of pins has no account state to read, like an unknown account state
     wake = HoldWake(Channel(), "child", "/child", "worker", {"codex": "codex:first"}, failover=failover)
     hold = StreamEvent(StreamEventType.RETRY, data={

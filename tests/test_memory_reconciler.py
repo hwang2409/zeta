@@ -19,6 +19,7 @@ from zeta.memory.reconciler import (
     memory_digest,
     parse_proposal,
     prepare_request,
+    project_transcript_row,
 )
 from zeta.protocol.types import MessageOrigin
 from zeta.server import ZetaServer
@@ -415,6 +416,28 @@ async def test_dropped_steer_text_never_reaches_memory_reconciler(
         assert "private dropped steer" not in reconciliation.prompt
     finally:
         await close_serve(server, writer)
+
+
+def test_user_row_with_host_context_renders_without_it() -> None:
+    message = {
+        "role": "user",
+        "content": [{"type": "text", "text": "visible"}],
+        "metadata": {
+            "zeta.origin": "user",
+            "zeta.host_context": {"label": "ticket", "data": {"body": "private host body"}},
+        },
+    }
+    row = {"seq": 1, "type": "message", "data": {"message": message}}
+
+    projected = project_transcript_row(row)
+    request = prepare_request(Transcript(SESSION, (row,)), {}, as_of=TODAY)
+
+    assert projected is not None
+    assert projected["data"]["message"]["metadata"] == {"zeta.origin": "user"}
+    assert "zeta.host_context" in message["metadata"]
+    assert "private host body" not in request.prompt
+    assert "zeta.host_context" not in request.prompt
+    assert "visible" in request.prompt
 
 
 def test_request_excludes_client_delivery_bookkeeping() -> None:
