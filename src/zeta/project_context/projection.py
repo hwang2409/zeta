@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from ..memory.entry_store import EntryMemorySnapshot
-from ..project_errors import ProjectRegistryError
+from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_memory_history import MemoryContextEntry
 from ..project_schema import MAX_PROJECTS, PROJECT_ID_PATTERN
 
@@ -206,13 +206,17 @@ class ProjectContextProjectionMixin:
                 health=finding,
             )
 
-        except (OSError, ProjectRegistryError):
+        except (OSError, ProjectRegistryError) as exc:
+            health = _health("project_registry_unavailable")
+            if isinstance(exc, ProjectNotFoundError):
+                # A new home has no registry yet: "try again later" would not help.
+                health = replace(health, message="no project registry in this zeta home yet")
             return ProjectContextProjection(
                 session_project=None,
                 projects=(),
                 memory=(),
                 entry_memory=None,
-                health=_health("project_registry_unavailable"),
+                health=health,
             )
 
 

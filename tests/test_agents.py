@@ -426,7 +426,7 @@ async def test_cross_provider_child_uses_its_own_image_policy(
     monkeypatch.setattr(
         agent_runner,
         "resolve_child_backend",
-        lambda _loop, _model: (child_backend, None),
+        lambda _loop, _model, **_kwargs: (child_backend, None),
     )
     loop = AgentLoop(
         FakeBackend([ScriptedTurn(tool_calls=[call])]),
@@ -480,7 +480,7 @@ async def test_custom_agent_model_selects_the_child_backend(
     child_backend = FakeBackend([ScriptedTurn([TextContent("done")])])
     selected: list[object] = []
 
-    def select_child(_loop: object, model: object):
+    def select_child(_loop: object, model: object, *, pinned_context: object = None):
         selected.append(model)
         return child_backend, None
 

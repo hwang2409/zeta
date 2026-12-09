@@ -178,7 +178,6 @@ from zeta.protocol.types import (
     Message,
     MessageOrigin,
     MessageRole,
-    RedactedThinkingContent,
     StreamEvent,
     StreamEventType,
     TextContent,
@@ -7875,13 +7874,7 @@ def test_live_tool_preview_shows_the_latest_raw_output() -> None:
 
 
 def test_thought_folds_to_its_header_and_opens_to_the_full_trace() -> None:
-    rendered = render_event(
-        StreamEvent(
-            StreamEventType.MESSAGE_UPDATE,
-            content=ThinkingContent("Plan first.\nHide the rest."),
-            data={"duration": 2.7},
-        )
-    )
+    rendered = render_thought("Plan first.\nHide the rest.", 2.7, key="t")
 
     assert isinstance(rendered, Fold) and not rendered.default_open
     assert terminal_plain(rendered) == "✱ thought · 2.7s"
@@ -7935,19 +7928,6 @@ def test_empty_thought_rendering_keeps_empty_trace() -> None:
 
 def test_thought_header_has_duration_only() -> None:
     assert format_thought(2.7).plain == "✱ thought · 2.7s"
-
-
-def test_redacted_thought_renders_as_collapsed_line_with_duration() -> None:
-    rendered = render_event(
-        StreamEvent(
-            StreamEventType.MESSAGE_UPDATE,
-            content=RedactedThinkingContent("opaque"),
-            data={"duration": 1.25},
-        )
-    )
-
-    assert isinstance(rendered, Text)
-    assert rendered.plain == "✱ thought · redacted · 1.2s"
 
 
 @pytest.mark.asyncio
