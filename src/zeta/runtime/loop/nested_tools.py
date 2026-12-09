@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
-    "recall_history", "run_background", "task_output",
+    "recall_history", "run_background", "task_output", "agent_send",
     "agent_status", "agent_output", "list_attention",
 })
 STALLED_CHILDREN_EXAMPLE: Final = (

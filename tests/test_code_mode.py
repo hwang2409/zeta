@@ -16,7 +16,9 @@ from rich.console import Console
 
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.notification_fixtures import bind_notice_owner
+from tests.support.owned import await_or_fail, hang_guard
+from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import load_settings
 from zeta.core.approval import (
@@ -54,6 +56,7 @@ from zeta.tools import ToolRegistry
 from zeta.tools import registry as registry_module
 from zeta.tools.agent.approval import ChildApprovalPolicy
 from zeta.tools.code._guest import FRAME
+from zeta.tools.registry import ToolOrigin
 from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.transcript.transcript import TranscriptWidget
 from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
@@ -85,8 +88,8 @@ async def run_script(tmp_path, script, *, policy=None, delegated=False, configur
                     await await_or_fail(reply, what="test event handler")
 
     try:
-        if configure is not None:
-            configure(registry)
+        if configure is not None and inspect.isawaitable(reply := configure(registry)):
+            await await_or_fail(reply, what="configure code mode registry")
         await await_or_fail(collect(), what="code mode turn settles")
         outer = store.tool_result(outer_id)
         assert outer is not None
@@ -309,7 +312,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 880, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 890, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     assert full["description"].endswith(nested_tools.STALLED_CHILDREN_EXAMPLE)
 
@@ -433,7 +436,7 @@ async def test_inner_deny_is_catchable(tmp_path, delegated):
 
 
 async def test_unexposed_controls(tmp_path):
-    names = ["finish", "ask_parent", "agent", "agent_send",
+    names = ["finish", "ask_parent", "agent",
              "agent_cancel", "agent_handoff", "request_attention", "resolve_attention",
              "inbox", "session_push", "task_input", "task_kill", "todo",
              "skill", "mcp_discover", "code", "unknown", "read"]
@@ -546,6 +549,81 @@ async def test_read_only_coordination_stays_under_deny_authority(tmp_path):
         output(errors);
         """, policy=ApprovalPolicy(always_deny=["list_attention"]), tool_deny=["agent_status"])
     assert json.loads(result.content) == ["tool 'agent_status' is not exposed to code mode", "ToolDenied"]
+
+
+@pytest.mark.parametrize(("decision", "delegated"), [
+    ("allow", False), ("allow", True), ("deny", False), ("deny", True), ("rule", False),
+], ids=["allow", "allow-delegated", "deny", "deny-delegated", "deny-rule"])
+async def test_nested_agent_send_keeps_top_level_gate(tmp_path, decision, delegated):
+    handle, question_id = "test:1", "q-code"
+    answer = f"Re {question_id}: approved"
+    policy = ApprovalPolicy(always_deny=["agent_send"] if decision == "rule" else ())
+    prompted = []
+    child = channel = None
+
+    async def configure(registry):
+        nonlocal child, channel
+        assert registry.definition_reference("agent_send").origin is ToolOrigin.PACKAGED_BUILTIN
+        registry.enforce_approvals = decision != "rule"
+        parent, owner = registry.session_store, registry._agent_owner
+        child = ConversationStore(parent.session_dir / "agents", session_id="1", cwd=tmp_path)
+        parent.register_agent_child(
+            ToolCall("agent-1", "agent", {"prompt": "work", "description": "worker"}),
+            child_session_path=str(child.session_dir), description="worker", agent_type="worker",
+            background=True, child_instance_id=handle, accepts_follow_ups=True,
+        )
+        watcher = asyncio.create_task(asyncio.wait_for(asyncio.Event().wait(), hang_guard(60)))
+        owner.register(handle, watcher.cancel, watcher, parent_store=parent, active_store=child)
+        bind_notice_owner(owner, child, handle)
+        channel = owner.conversation_channel
+        channel.register_loop(handle)
+        channel.register_delivery_flow(handle, StepDeliveryFlow(child, wake_sink=lambda _: channel.wake(handle)))
+        await channel.publish_question(child_instance_id=handle, question_id=question_id,
+                                       question="Proceed?", options=None)
+        assert channel.has_pending_question(handle)
+
+    def on_event(event):
+        if event.type is not StreamEventType.TOOL_APPROVAL_START:
+            return
+        nested = event.tool_call.id != "outer"
+        if nested:
+            prompted.append((event.tool_call.name, event.data.get("code_parent_id")))
+        verdict = decision if nested else "allow"
+        assert policy.resolve(event.tool_call.id, verdict, child_instance_id="code-child" if delegated else None)
+
+    try:
+        result, _, _ = await run_script(tmp_path, """
+            let value;
+            try { value = (await tools.agent_send({child_instance_id: HANDLE, message: ANSWER})).structuredContent; }
+            catch (error) { value = error.name; }
+            output(value);
+            """.replace("HANDLE", json.dumps(handle)).replace("ANSWER", json.dumps(answer)),
+            policy=policy, delegated=delegated, configure=configure, on_event=on_event)
+        prompts = await await_or_fail(asyncio.to_thread(child.pending_prompts), what="read child prompts")
+        answered = not channel.has_pending_question(handle)
+        parent = ConversationStore(tmp_path / "session", session_id="test")
+        try:
+            history = history_projection(parent, fidelity=True)
+            rows = [row for i in range(len(history.entry_groups)) for row in _history_group(
+                history, i, end=i + 1, include_delivery_id=False, fidelity=True, content_read=False,
+                approval_origin=False, backward=False, validator=None)[0]]
+        finally:
+            parent.close()
+    finally:
+        if child is not None:
+            child.close()
+    assert prompted == ([] if decision == "rule" else [("agent_send", "outer")])
+    if decision == "allow":
+        assert json.loads(result.content) == {"child_instance_id": handle}, result.content
+        assert [entry.data["text"] for entry in prompts] == [answer]
+        assert answered, "the Re answer from code did not resolve the child question"
+        nested = [row for row in rows if row.get("code_parent_id") == "outer"]
+        assert nested and {(row.get("tool_result") or {}).get("tool_call_id") or row.get("request_id")
+                           for row in nested} == {"outer:code:1"}
+    else:
+        assert result.content == '"ToolDenied"'
+        assert prompts == []
+        assert not answered
 
 
 async def test_restart_does_not_resume_inner_call(tmp_path):

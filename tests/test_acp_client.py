@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
+from tests.support.owned import await_or_fail
 from zeta.acp import client
 from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
@@ -35,6 +36,10 @@ class Agent:
             return []
         return [data["frame"] for line in journal.read_text().splitlines()
                 if "frame" in (data := json.loads(line))]
+
+    def saw_eof(self):
+        journal = self.cwd / "wire.jsonl"
+        return journal.exists() and any(json.loads(line).get("eof") for line in journal.read_text().splitlines())
 
     def methods(self):
         return [frame["method"] for frame in self.frames() if "method" in frame]
@@ -174,6 +179,7 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
     if rpc_error:
         assert errors == [{"jsonrpc": "2.0", "id": 19 if scenario == "permission_schema" else None,
                            "error": dict(zip(("code", "message"), rpc_error, strict=True))}]
+        assert fake.saw_eof(), "close signalled the agent before it read zeta's last reply and stdin EOF"
     else:
         assert errors == []
     if scenario in {"version", "version_type"}:
@@ -249,6 +255,66 @@ async def test_stop_signals_owned_group_before_reaping_exited_leader(agent, monk
         await fake.session.close()
     assert observed == [signal.SIGTERM, signal.SIGKILL, "reap"]
     assert not (fake.cwd / "external-process.lock").exists()
+
+
+async def _started_past_eof(fake):
+    """Start an agent that stops reading stdin, so only a signal can end it."""
+    async def commit(_record):
+        pass
+
+    with pytest.raises(ACPError, match="inbound frame"):
+        await fake.start(commit)
+        await fake.session.prompt("world", lambda _tool: None, lambda _text: None)
+    return fake.session.process
+
+
+async def test_close_kills_an_agent_that_ignores_eof(agent, monkeypatch):
+    import signal
+
+    fake = agent("oversize")
+    process = await _started_past_eof(fake)
+    killpg, observed = os.killpg, []
+
+    def signal_group(pgid, sig):
+        if pgid == process.pid and sig != 0:
+            observed.append((sig, process.stdin.transport.is_closing()))
+        killpg(pgid, sig)
+
+    # test-contract: seam observe each signal and whether stdin EOF was already sent
+    monkeypatch.setattr(os, "killpg", signal_group)
+    try:
+        await await_or_fail(fake.session.close(), what="close of an agent that ignores EOF")
+    finally:
+        await fake.session.close()
+    assert observed[0] == (signal.SIGTERM, True), "SIGTERM must follow stdin EOF"
+    assert not fake.saw_eof()
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process.pid, 0)
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
+async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):
+    fake = agent("oversize")
+    process = await _started_past_eof(fake)
+    waiting = asyncio.Event()
+    wait_leader_exit = process.wait_leader_exit
+
+    async def observed_wait():
+        waiting.set()
+        await wait_leader_exit()
+
+    # test-contract: seam cancel close exactly while it waits for the agent to exit on its own
+    monkeypatch.setattr(process, "wait_leader_exit", observed_wait)
+    closing = asyncio.create_task(fake.session.close())
+    try:
+        await await_or_fail(waiting.wait(), what="close reaching its exit wait")
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(closing, what="cancelled close")
+    finally:
+        await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="close cleanup")
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process.pid, 0)
 
 
 @pytest.mark.parametrize(("scenario", "reason"), [

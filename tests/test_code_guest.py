@@ -103,3 +103,32 @@ async def test_missing_extra_does_not_prevent_loading_tool(monkeypatch):
     monkeypatch.setattr(_guest, "import_module", missing)
     with pytest.raises(GuestError, match=r"uv pip install 'zeta\[code\]'"):
         await await_or_fail(run_guest("output(1);", [], None), what="missing optional runtime")
+
+
+async def test_guest_compiles_once_and_keeps_no_state_between_calls(monkeypatch):
+    # ZETA-413: a Cranelift compile per call cost ~200 ms and a native memory burst per call.
+    import wasmtime
+
+    from zeta.tools.code import _guest
+
+    compiles = []
+    compile_module = wasmtime.Module.__init__
+
+    def counting(self, engine, wasm):
+        if isinstance(wasm, bytes):
+            compiles.append(len(wasm))
+        compile_module(self, engine, wasm)
+
+    _guest.load_guest.cache_clear()
+    # test-contract: complexity one Cranelift compile per process, not one per call
+    monkeypatch.setattr(wasmtime.Module, "__init__", counting)
+    seen = []
+    for _ in range(3):
+        result = await await_or_fail(run_guest('''
+            const seen = typeof globalThis.leaked;
+            globalThis.leaked = 1;
+            output(seen);
+            ''', [], None), what="Javy call with cached compile")
+        seen.append(json.loads(result))
+    assert seen == ["undefined"] * 3, "guest state carried over between calls"
+    assert len(compiles) == 1, f"Javy artifact compiled {len(compiles)} times for 3 calls"
