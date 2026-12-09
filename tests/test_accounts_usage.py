@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_ready
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
@@ -751,7 +751,7 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
         home.start_usage_refresh()
         home.start_usage_refresh()
         assert await await_or_fail(
-            asyncio.to_thread(request_started.wait, 10), what="background usage request"
+            asyncio.to_thread(request_started.wait, hang_guard()), what="background usage request"
         )
         home.start_usage_refresh()
         await await_or_fail(homes.close(), what="account homes close")
