@@ -2523,7 +2523,7 @@ On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
 `child_suspended`, which has its own event for clients with `child_recovery`.
 On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
 kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
-`child_question_withdrawn`, `child_idle`, `child_hold`, `child_suspended`, and
+`child_question_withdrawn`, `child_idle`, `child_hold`, `child_stall`, `child_suspended`, and
 `child_recovered` have dedicated event names. Suspension and recovery events
 require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
 the project inbox poller state; its data has `kind` (`project_inbox_health`),
@@ -2573,6 +2573,14 @@ stays `held` and `to_model` is its model from then on. `not_switched` reasons ar
 `target_account_held`, `no_target_account`, `no_fallback_model`,
 `same_provider_headroom`, `already_switched`, `pinned`, and `switch_failed`;
 clients must accept a `state` or `reason` they do not know.
+
+`child_stall` is sent once per stall when a background child is `running`, is
+not in a provider hold, and neither it nor any live descendant made progress
+(a finished turn, a tool call start or end, or a state change) for
+`[agents] stall_notice_minutes` (default 30; `0` turns it off). Its data has
+`status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
+child's subtree), `stalled_seconds` (integer), and `current_step` (string or
+null). The child stays running; progress re-arms the notice.
 `task_exit_notification.data.note` contains the task kill cause when
 the server stopped the task. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
@@ -3526,6 +3534,7 @@ Event routing is:
 | `child_recovered` | `child_recovery` | `read` | session | no | none |
 | `child_suspended` | `child_recovery` | `read` | session | no | none |
 | `child_hold` | none | `read` | session | no | none |
+| `child_stall` | none | `read` | session | no | none |
 | `task_exit_notification` | none | `read` | session | no | none |
 | `project_inbox_notification` | none | `read` | session | no | none |
 | `project_inbox_health` | none | `read` | session | no | none |

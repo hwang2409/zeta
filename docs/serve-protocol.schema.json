@@ -2987,6 +2987,91 @@
         "type": "object"
       }
     },
+    "child_stall": {
+      "access": "read",
+      "destination": "session",
+      "features": [],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "child_instance_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "child_session_path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "current_step": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "description": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "child_stall"
+              },
+              "last_progress_at": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              },
+              "stalled_seconds": {
+                "type": "integer"
+              },
+              "status": {
+                "const": "stalled"
+              },
+              "text": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "child_instance_id",
+              "child_session_path",
+              "current_step",
+              "description",
+              "kind",
+              "last_progress_at",
+              "stalled_seconds",
+              "status",
+              "text"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "child_stall"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "child_started": {
       "access": "read",
       "destination": "session",
@@ -4305,6 +4390,67 @@
                   "status",
                   "text",
                   "until"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "child_instance_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "child_session_path": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "current_step": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "harness": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_stall"
+                  },
+                  "last_progress_at": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  },
+                  "stalled_seconds": {
+                    "type": "integer"
+                  },
+                  "status": {
+                    "const": "stalled"
+                  },
+                  "text": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "child_instance_id",
+                  "child_session_path",
+                  "current_step",
+                  "description",
+                  "kind",
+                  "last_progress_at",
+                  "stalled_seconds",
+                  "status",
+                  "text"
                 ],
                 "type": "object"
               },

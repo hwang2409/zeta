@@ -41,6 +41,7 @@ from ...agent.plan_mode import (
 )
 from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
+from ...agent.stall_wake import DEFAULT_STALL_NOTICE_MINUTES
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
 from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
@@ -255,6 +256,7 @@ class AgentLoop(
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self.explicit_finish = False
+        self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
         self._delivering_prompt_id: str | None = None
         # Preserve provider metadata if the partial assistant stream fails.

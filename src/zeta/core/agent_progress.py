@@ -158,3 +158,14 @@ def remove_live_agent_lifecycle(path: str | Path) -> None:
             remaining = _lifecycles.copy()
             del remaining[key]
             _lifecycles = remaining
+
+
+def live_subtree_progress(session_dir: str | Path) -> list[object]:
+    """``last_progress_at`` of every live descendant of the child at ``session_dir``; no disk."""
+
+    prefix = os.path.join(os.path.abspath(session_dir), "agents") + os.sep
+    return [
+        lifecycle.get("last_progress_at")
+        for key, lifecycle in _lifecycles.items()
+        if key.startswith(prefix)
+    ]

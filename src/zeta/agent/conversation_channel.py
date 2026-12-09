@@ -479,6 +479,37 @@ class ConversationChannel:
             child_instance_id, lambda _s: NotificationInput("child_hold", data)
         )
 
+    async def publish_stall(
+        self,
+        *,
+        child_instance_id: str,
+        child_session_path: str,
+        description: str,
+        last_progress_at: str,
+        stalled_seconds: int,
+        current_step: str | None,
+        text: str,
+    ) -> None:
+        """Wake the parent once per stall: a running child whose subtree made no progress."""
+
+        from .pending_delivery import NotificationInput
+
+        data = self._run_owner(child_instance_id).lifecycle_notice({
+            "origin": "notification",
+            "kind": "child_stall",
+            "child_instance_id": child_instance_id,
+            "child_session_path": child_session_path,
+            "description": description,
+            "status": "stalled",
+            "last_progress_at": last_progress_at,
+            "stalled_seconds": stalled_seconds,
+            "current_step": current_step,
+            "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
+        })
+        await self.produce_to_live_parent(
+            child_instance_id, lambda _s: NotificationInput("child_stall", data)
+        )
+
     async def publish_not_delivered(self, child_loop: AgentLoop, text: str) -> None:
         """Show input a stop held back on the root transcript; it wakes no agent."""
 

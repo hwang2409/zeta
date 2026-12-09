@@ -101,6 +101,7 @@ from .receipt import (
 )
 from .result_payload import _foreground_terminal_stats
 from .resume_descriptor import preset_snapshot
+from .stall_wake import StallWake
 from .tool_results import validated_tool_result
 from .turn_limit import (
     ChildTurnControl,
@@ -566,6 +567,7 @@ async def _build_child_loop(
         )
         child_loop._child_run_owner = run_owner
         child_loop.explicit_finish = explicit_finish
+        child_loop.stall_notice_minutes = loop.stall_notice_minutes
         child_loop.one_shot = getattr(loop, "one_shot", False)
         child_loop.account_context = child_registry.account_context
         if child_loop.explicit_finish:
@@ -1306,6 +1308,13 @@ async def _run_installed_child(
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
+        stall_wake = (
+            loop._create_task(StallWake(
+                loop._background_owner.conversation_channel, child_instance_id,
+                child_store.session_dir, description, loop.stall_notice_minutes * 60,
+            ).run())
+            if background and loop.stall_notice_minutes > 0 else None
+        )
         try:
             async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
@@ -1328,9 +1337,10 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
-            if progress_saver is not None:
-                progress_saver.cancel()
-                await asyncio.gather(progress_saver, return_exceptions=True)
+            for watcher in (progress_saver, stall_wake):
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 
