@@ -53,7 +53,7 @@ from ._attachments import (
     paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
-from .checkpoints import StoredRowEcho
+from .checkpoints import StoredRowEcho, compaction_row_text
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,
@@ -95,6 +95,7 @@ class TurnConsumerMixin:
     _stream_invalidation_handle: asyncio.TimerHandle | None = None
     _stream_invalidation_pending = False
     _background_invalidation_handle: asyncio.TimerHandle | None = None
+    _compaction_markers_seen = 0
 
     def _schedule_stream_invalidation_release(self) -> None:
         try:
@@ -285,7 +286,9 @@ class TurnConsumerMixin:
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue
-                    if event.type is StreamEventType.TURN_START:
+                    if event.type is StreamEventType.AGENT_START:
+                        self._compaction_markers_seen = self.loop.store.compaction_marker_count()
+                    elif event.type is StreamEventType.TURN_START:
                         self._todo_widget.turn_boundary()
                         self._spinner_frame = 0
                         self._spinner_reset.set()
@@ -294,6 +297,7 @@ class TurnConsumerMixin:
                         self._loop_state = "compacting"
                     elif event.type is StreamEventType.COMPACTION_END:
                         self._loop_state = "streaming"
+                        self._echo_new_compaction_marker()
                     elif event.type is StreamEventType.MESSAGE_END:
                         answer_rows = self._presenter.answer_rows
                         self._finish_message(event)
@@ -944,6 +948,17 @@ class SubmissionMixin:
 
     def _record_macro_receipt(self, receipt: str) -> None:
         self._macro_receipts.append(receipt)
+
+    def _echo_new_compaction_marker(self) -> None:
+        # COMPACTION_END repeats on every step after one compaction; print each marker once.
+        count = self.loop.store.compaction_marker_count()
+        if count == self._compaction_markers_seen:
+            return
+        self._compaction_markers_seen = count
+        marker = self.loop.store.latest_compaction_marker()
+        if marker is not None:
+            # An echo of the stored row, so a reload shows that row in its place.
+            self._print_unit(system_row(compaction_row_text(marker)))
 
     def _handle_slash_output(self, output: str) -> None:
         if self._fork_rebuilt:

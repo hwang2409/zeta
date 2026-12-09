@@ -163,6 +163,12 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
+def compaction_row_text(marker: Any) -> str:
+    """The one row a compaction marker shows: live, after /compact, and on reload."""
+
+    return f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
+
+
 class StoredRowEcho(str):
     """A slash result that repeats the row its command just stored.
 
@@ -229,7 +235,7 @@ class CheckpointTranscriptMixin:
             return "compact unavailable while a turn is running"
         before = self.loop.store.compaction_marker_count()
         try:
-            context = await self.loop.context_assembler.assemble_context(
+            await self.loop.context_assembler.assemble_context(
                 backend=self.loop.backend,
                 force=True,
                 bypass_eviction_hysteresis=True,
@@ -241,12 +247,7 @@ class CheckpointTranscriptMixin:
         after = self.loop.store.compaction_marker_count()
         if after == before:
             return "compact: nothing to compact"
-        marker = self.loop.store.latest_compaction_marker()
-        return StoredRowEcho(
-            "compacted entries "
-            f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
-            f"tokens after: {context.token_count}"
-        )
+        return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
         if self.active:
@@ -862,10 +863,7 @@ class HistoryEntryRenderer:
         elif entry.type == "fork":
             self._print_system(_fork_banner(entry))
         elif entry.type == "compaction":
-            self._print_system(
-                "[compaction marker: entries "
-                f"{entry.data['source_seq_start']}–{entry.data['source_seq_end']}]"
-            )
+            self._print_system(compaction_row_text(entry))
         elif entry.type == "turn_end":
             text = {
                 "user_stop": "turn stopped by the user",
