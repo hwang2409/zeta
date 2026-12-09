@@ -18,6 +18,7 @@ from ..checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
+from ..session_files import open_session_file
 from ._client_delivery import (
     CLIENT_DELIVERY_METADATA,
     CLIENT_DELIVERY_PAYLOAD_DIGEST_METADATA,
@@ -654,7 +655,7 @@ class ResidentRows:
     def _open_source(self) -> int:
         if self._source_dir_fd is None:
             raise KeyError("row source is not bound")
-        fd = os.open("conversation.jsonl", os.O_RDONLY, dir_fd=self._source_dir_fd)
+        fd = open_session_file(self._source_dir_fd, "conversation.jsonl", os.O_RDONLY)
         info = os.fstat(fd)
         if self._source_identity is not None and (info.st_dev, info.st_ino) != self._source_identity:
             os.close(fd)
