@@ -116,13 +116,15 @@ class ApprovalPipelineMixin:
                 )
             )
         row = approval_row_text(decision, request.tool_call.name)
+        # The stored row names only the tool; the child or target is display-only.
+        if request.child_instance_id is not None:
+            row += f" · {self._host._agent_label(request.child_instance_id)}"
+        elif request.label:
+            row += f" · {request.label}"
         if stored:
             self._host._print_unit(system_row(row))
         else:
             self._host._print_system(row)
-        if request.label:
-            # The stored row names only the tool; the target is display-only.
-            self._host._print_system(f"approval · target {request.label}")
         if message.decision is ApprovalDecision.ALLOW and message.always:
             self._host._print_system(f"approval · always allowed {rule} for this session")
         self._host._present_pending_approvals()
