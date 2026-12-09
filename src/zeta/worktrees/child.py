@@ -78,7 +78,7 @@ class ChildDirectory:
                 return "agent error: cwd must be a nonempty string", False
             registry = loop.tool_registry
 
-            def resolve() -> str:
+            def resolve_cwd() -> str:
                 if external and not Path(cwd).is_absolute():
                     raise ValueError("cwd must be absolute")
                 candidate = Path(cwd).expanduser()
@@ -90,7 +90,7 @@ class ChildDirectory:
                 return str(resolved)
 
             try:
-                self.cwd_override = await asyncio.to_thread(resolve)
+                self.cwd_override = await asyncio.to_thread(resolve_cwd)
             except (OSError, RuntimeError, ValueError) as exc:
                 return f"agent error: {exc}", False
         return None
