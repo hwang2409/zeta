@@ -78,7 +78,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
                 if (point, read_count) in {("cancel_read", 1), ("cancel_reread", 2)}:
                     await pause()
             if (point, fn.__name__) in {
-                ("lineage", "publish"), ("child_snapshot", "child_snapshot"),
+                ("lineage", "publish"), ("child_snapshot", "snapshot_child_accounts"),
                 ("base_system_prompt", "_child_base_system_prompt"),
             }:
                 await pause()
@@ -94,7 +94,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
             loop._child_lineage_publisher = SimpleNamespace(publish=publish)
         if point in {"child_snapshot", "resolve_child_backend"}:
-            def child_snapshot(provider):
+            def child_snapshot(provider, *, spread=False):
                 return None
 
             loop.account_context = SimpleNamespace(
@@ -290,7 +290,7 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             opened.append(result)
         return result
 
-    def child_snapshot(provider):
+    def child_snapshot(provider, *, spread=False):
         raise AccountError("no codex account")
 
     # test-contract: seam record the setup child store to prove the failed spawn releases it.
@@ -310,8 +310,8 @@ async def test_account_snapshot_failure_fails_spawn_before_marker(tmp_path, monk
             assert not owner.active_instance_ids
             assert not owner._setup_tasks
             assert not owner._stores
-            assert len(opened) == 1
-            assert opened[0].directory_fd == -1
+            # The snapshot is taken before the backend build, so no child store opened.
+            assert not opened
         finally:
             await await_or_fail(loop.close(), what="close root after test")
 

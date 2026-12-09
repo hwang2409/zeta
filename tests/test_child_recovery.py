@@ -257,12 +257,12 @@ async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_th
     calls = []
 
     class Accounts:
-        def spawn_hold_refusal(self, provider):
-            return None
-
-        def child_snapshot(self, provider):
+        def child_snapshot(self, provider, *, spread=False):
             calls.append(("snapshot", provider))
-            return SimpleNamespace(snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {})
+            return SimpleNamespace(
+                snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {},
+                spawn_hold_refusal=lambda provider: None,
+            )
 
         def restore_child_snapshot(self, provider, saved):
             calls.append(("restore", provider, saved))

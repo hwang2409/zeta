@@ -117,6 +117,7 @@ NOTIFICATION_WIRE_EVENTS = {
     "child_recovered": EventDescriptor.CHILD_RECOVERED,
     "child_suspended": EventDescriptor.CHILD_SUSPENDED,
     "child_hold": EventDescriptor.CHILD_HOLD,
+    "child_stall": EventDescriptor.CHILD_STALL,
     "task_exited": EventDescriptor.TASK_EXIT_NOTIFICATION,
     "project_inbox": EventDescriptor.PROJECT_INBOX_NOTIFICATION,
     "project_inbox_health": EventDescriptor.PROJECT_INBOX_HEALTH,

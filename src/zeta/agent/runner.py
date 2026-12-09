@@ -77,10 +77,11 @@ from .child_context import (
     consume_run,
     refuse_held_child_backend,
     resolve_child_backend,
+    snapshot_child_accounts,
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
-from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
+from .conversation_channel import NO_HOLD_WAKE, HoldWake, StallWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
 from .finish_gate import FinishGateControl, FinishGateState, run_finish_gate
@@ -566,6 +567,7 @@ async def _build_child_loop(
         )
         child_loop._child_run_owner = run_owner
         child_loop.explicit_finish = explicit_finish
+        child_loop.stall_notice_minutes = loop.stall_notice_minutes
         child_loop.one_shot = getattr(loop, "one_shot", False)
         child_loop.account_context = child_registry.account_context
         if child_loop.explicit_finish:
@@ -736,6 +738,8 @@ async def _run_child(
         )
     child_backend = None
     external_child = None
+    child_account_pins = None
+    account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:
             external_child = await _ExternalChild.select(loop, preset.harness, background=background, selected_model=effective_model)
@@ -744,15 +748,26 @@ async def _run_child(
             return failure(exc.detail, code=exc.code, public_detail=True)
     else:
         reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
-        if reuses_backend and getattr(loop, "account_context", None) is None:
-            child_backend, backend_error = resolve_child_backend(loop, effective_model)
-        else:
-            child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
+        backend_error = None
+        if account_context is not None:
+            # Pin before the build, so the backend runs on the account the pins name.
+            # A shared backend keeps its account; pin_provider keeps the parent's.
+            child_account_pins, backend_error = await await_joined_offload(
+                snapshot_child_accounts, loop, effective_model,
+                spread=not reuses_backend and arguments.get("pin_provider") is not True,
+            )
+        if backend_error is None:
+            if reuses_backend and account_context is None:
+                child_backend, backend_error = resolve_child_backend(loop, effective_model)
+            else:
+                child_backend, backend_error = await asyncio.to_thread(
+                    resolve_child_backend, loop, effective_model, pinned_context=child_account_pins
+                )
         if external and isinstance(backend_error, ChildControlError):
             raise backend_error
         if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
             return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
-        if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
+        if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
             return failure(hold_error, code="state_unavailable", public_detail=True)
         try:
             await loop._ensure_mcp_servers()
@@ -810,7 +825,6 @@ async def _run_child(
     explicit_finish = explicit_finish_eligible(
         global_enabled=loop.explicit_finish, preset=preset, background=background,
     )
-    account_context = getattr(loop, "account_context", None)
 
     def record_lifecycle(selected_accounts: dict[str, object]) -> None:
         make_record_child_lifecycle(
@@ -859,18 +873,6 @@ async def _run_child(
     assert setup_task is not None
     store_bound = False
 
-    # Pin the child's accounts before its marker, so the one marker write holds them.
-    try:
-        child_account_pins = (
-            await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None)
-            )
-            if account_context is not None and external_child is None
-            else None
-        )
-    except BaseException:
-        await release_setup_store()
-        raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if external_child is not None:
@@ -1301,6 +1303,9 @@ async def _run_installed_child(
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
+        stall_wake = loop._create_task(StallWake(
+            loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+        ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
@@ -1323,9 +1328,9 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
-            if progress_saver is not None:
-                progress_saver.cancel()
-                await asyncio.gather(progress_saver, return_exceptions=True)
+            for watcher in filter(None, (progress_saver, stall_wake)):
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 
