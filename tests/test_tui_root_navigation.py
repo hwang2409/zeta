@@ -3072,8 +3072,8 @@ _LONG_TURN_CASES = {
     "thinking answer": (
         ["prompt zz-a"],
         [ScriptedTurn(content=[ThinkingContent("thought zz-t"), TextContent("answer zz-a")])],
-        # The stored answer paints no thought: the printed thought stays.
-        ["thought zz-t"],
+        # The stored answer paints no thought: the printed thought stays, folded.
+        ["✱ thought ·"],
     ),
 }
 

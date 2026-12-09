@@ -1779,6 +1779,7 @@ def test_child_replay_bounds_thoughts_and_text_before_rendering(tmp_path: Path) 
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered_lines = navigation.transcript_control.transcript.lines(120)
     rendered = "\n".join(rendered_lines)
 
@@ -1804,6 +1805,7 @@ def test_child_replay_caps_rendered_rows_at_multiple_widths(tmp_path: Path) -> N
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
 
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
@@ -1847,6 +1849,7 @@ def test_child_replay_caps_mixed_tool_rows_at_multiple_widths(tmp_path: Path) ->
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
         rendered = "\n".join(rendered_lines)
@@ -1922,6 +1925,7 @@ def test_child_replay_uses_child_provider_metadata(
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered = Text.from_ansi(
         navigation.transcript_control.transcript.render(120)
     ).plain

@@ -1,4 +1,4 @@
-"""Per-card fold state through the real transcript widget and replay paths."""
+"""Per-card and per-thought fold state through the real transcript widget and replay paths."""
 
 from __future__ import annotations
 
@@ -15,14 +15,17 @@ from zeta.protocol.types import (
     MessageRole,
     StreamEvent,
     StreamEventType,
+    TextContent,
+    ThinkingContent,
     ToolCall,
     ToolResult,
     ToolUseContent,
 )
 from zeta.tui import agent_card
 from zeta.tui.checkpoints import HistoryEntryRenderer
+from zeta.tui.render import render_thought
 from zeta.tui.transcript.paged_history import TUIHistoryUnit
-from zeta.tui.transcript.transcript import TranscriptWidget
+from zeta.tui.transcript.transcript import TranscriptWidget, _StreamingText
 from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
 
 WIDTH = 60
@@ -232,3 +235,73 @@ def test_clicks_do_not_fold_while_search_shows_every_card_open() -> None:
     assert _click(widget, header) is NotImplemented
     widget.end_search()
     assert _shown(widget) == [True, True, True]
+
+
+def _thought_presenter(*lines: str) -> TranscriptPresenter:
+    """Stream a thought into the full-screen widget, as the live turn does."""
+
+    presenter = _presenter()
+    for line in lines:
+        presenter.append_thinking(line + "\n")
+    return presenter
+
+
+def test_finished_thought_is_one_line_and_a_click_opens_its_trace() -> None:
+    presenter = _thought_presenter("plan a", "plan b")
+    widget = presenter.transcript
+    (streaming,) = widget._units
+    assert isinstance(streaming.value, _StreamingText), "a streaming thought keeps the fast path"
+    assert _plain(widget).splitlines() == ["plan a", "plan b"], "a streaming thought shows in full"
+
+    presenter.finish_thinking(render_thought("plan a\nplan b", 1.2, key=object()))
+    assert _plain(widget).splitlines() == ["✱ thought · 1.2s"]
+    assert _click(widget, _row(widget, "✱ thought")) is None
+    assert _plain(widget).splitlines()[:3] == ["✱ thought · 1.2s", "plan a", "plan b"]
+    assert _click(widget, _row(widget, "plan b")) is NotImplemented, "a trace click keeps it open"
+    assert _click(widget, _row(widget, "✱ thought")) is None
+    assert _plain(widget).splitlines() == ["✱ thought · 1.2s"]
+    widget.create_content(WIDTH, 10)
+    assert widget.toggle_fold_in_view(), "the chord opens the thought on screen"
+    assert "plan b" in _plain(widget)
+
+
+def test_redacted_thought_stays_one_line_that_does_not_fold() -> None:
+    presenter = _presenter()
+    widget = presenter.transcript
+    presenter.finish_thinking(render_thought("redacted", 1.25, key=object()))
+    assert _plain(widget).splitlines() == ["✱ thought · redacted · 1.2s"]
+    assert _click(widget, 0) is NotImplemented
+    assert not widget.toggle_fold_in_view()
+
+
+def test_child_view_thought_is_one_line_and_stays_open_across_rerender() -> None:
+    control = agent_card.AgentTranscriptControl()
+    control.presenter.console = Console(file=StringIO(), width=WIDTH)
+    message = Message(MessageRole.ASSISTANT, [ThinkingContent("child plan"), TextContent("child answer")])
+    entry = SimpleNamespace(type="message", id="child-a", message=message)
+    pages = (SimpleNamespace(units=(TUIHistoryUnit(entry.id, entry),)),)
+    control.render_pages(pages)
+    widget = control.transcript
+    assert "✱ thought" in _plain(widget).splitlines()
+    assert "child plan" not in _plain(widget)
+
+    _click(widget, _row(widget, "✱ thought"))
+    control.render_pages(pages)
+    assert "child plan" in _plain(widget), "the open thought must stay open after a re-render"
+
+
+def test_opening_a_thought_at_the_tail_keeps_following_new_output() -> None:
+    presenter = _thought_presenter(*(f"step {n}" for n in range(10)))
+    widget = presenter.transcript
+    presenter.finish_thinking(render_thought("\n".join(f"step {n}" for n in range(10)), 1.0, key=object()))
+    height = 4
+    widget.create_content(WIDTH, height)
+    assert _click(widget, _row(widget, "✱ thought", height)) is None
+    widget.create_content(WIDTH, height)
+    assert widget.follow_tail, "opening a thought at the tail must keep following the tail"
+
+    presenter.print_unit(Text("fresh answer"))
+    content = widget.create_content(WIDTH, height)
+    top = widget.vertical_scroll(None)
+    screen = ["".join(fragment[1] for fragment in content.get_line(y)) for y in range(top, top + height)]
+    assert any("fresh answer" in row for row in screen), "new output must show below the opened thought"

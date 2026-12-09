@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Literal
@@ -44,6 +44,7 @@ from .cards.agent_message import (
 from .cards.approval_card import render_approval_card as _render_approval_card
 from .cards.base import (
     MAX_TOOL_LINES,
+    Fold,
     fold_card,
 )
 from .cards.base import (
@@ -395,28 +396,33 @@ def _strip_thought_emphasis(value: str) -> str:
 
 
 def render_thought(
-    value: str, duration: float | None = None, *, provider: str | None = None
-) -> Text:
-    """Render a complete thinking block with its full trace."""
+    value: str,
+    duration: float | None = None,
+    *,
+    provider: str | None = None,
+    key: Hashable,
+) -> Fold | Text:
+    """Render a complete thinking block: one header line that opens to its trace."""
 
     if value == "redacted":
-        return Text(
-            f"✱ thought · redacted"
-            f"{f' · {duration:.1f}s' if duration is not None else ''}",
-            style=theme.THOUGHT,
-        )
-    trace_value = _strip_terminal_controls(value)
-    if provider == "codex":
-        trace_value = _strip_thought_emphasis(trace_value)
-    trace = linkify(Text(trace_value, style=theme.THOUGHT))
-    return Text.assemble(format_thought(duration), "\n", trace)
+        return _redacted_thought(duration)
+    header = format_thought(duration)
+    trace = render_thought_live(value, provider=provider)
+    return Fold(key, header, Text.assemble(header, "\n", trace), default_open=False)
+
+
+def _redacted_thought(duration: float | None = None) -> Text:
+    return Text(
+        f"✱ thought · redacted{f' · {duration:.1f}s' if duration is not None else ''}",
+        style=theme.THOUGHT,
+    )
 
 
 def render_thought_live(value: str, *, provider: str | None = None) -> Text:
     """Render the in-progress thinking trace without its completion header."""
 
     if value == "redacted":
-        return render_thought(value, provider=provider)
+        return _redacted_thought()
     trace_value = _strip_terminal_controls(value)
     if provider == "codex":
         trace_value = _strip_thought_emphasis(trace_value)
@@ -923,9 +929,9 @@ def render_event(
         return _safe_text("turn started by " + "; ".join(labels), style=theme.NOTICE)
     if event.type is StreamEventType.MESSAGE_UPDATE:
         if isinstance(event.content, ThinkingContent):
-            return render_thought(event.content.text, _duration(event.data))
+            return render_thought(event.content.text, _duration(event.data), key=object())
         if isinstance(event.content, RedactedThinkingContent):
-            return render_thought("redacted", _duration(event.data))
+            return _redacted_thought(_duration(event.data))
         if isinstance(event.content, ToolUseContent):
             return None
         if isinstance(event.content, TextContent) or event.delta is not None:

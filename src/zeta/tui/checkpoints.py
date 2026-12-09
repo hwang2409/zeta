@@ -938,6 +938,7 @@ class HistoryEntryRenderer:
             replay_tool_results=self._replay_tool_results,
             replay_tool_starts=self._replay_tool_starts,
             provider=self._provider,
+            entry_id=entry.id,
         )
         if message.role is not MessageRole.ASSISTANT:
             return
@@ -972,8 +973,12 @@ def render_replayed_message(
     replay_tool_results: bool = False,
     replay_tool_starts: bool = False,
     provider: str | None = None,
+    entry_id: str | None = None,
 ) -> None:
-    """Render one persisted message through the live transcript pipeline."""
+    """Render one persisted message through the live transcript pipeline.
+
+    ``entry_id`` keys the fold state of the message's thoughts.
+    """
 
     message = _sanitize_replayed_message(message)
     provider = replay_provider(message, provider=provider)
@@ -984,12 +989,13 @@ def render_replayed_message(
         return
     if message.role is MessageRole.ASSISTANT:
         if include_thoughts:
-            for block in message.content:
+            for index, block in enumerate(message.content):
+                key = ("thought", entry_id, index)
                 if isinstance(block, ThinkingContent):
                     if block.text:
-                        print_unit(render_thought(block.text, provider=provider))
+                        print_unit(render_thought(block.text, provider=provider, key=key))
                 elif isinstance(block, RedactedThinkingContent):
-                    print_unit(render_thought("redacted", provider=provider))
+                    print_unit(render_thought("redacted", provider=provider, key=key))
         text = assistant_text(message)
         if text:
             print_unit(render_markdown(text))

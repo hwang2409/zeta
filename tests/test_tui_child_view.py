@@ -786,7 +786,8 @@ async def _run_root_paint_case(
                     notice(rows[-1])
                     app._invalidate_prompt()
 
-                pattern = r"root-B5R-[a-z]+|\[aborted\]"
+                # A finished thought shows folded: its header line marks its place.
+                pattern = r"root-B5R-[a-z]+|\[aborted\]|✱ thought"
                 if hidden and producer != "approval":
                     assert not re.findall(pattern, await _terminal_text(app))
                     # A fork resumes a new prompt app; the exited set_app above restored the first one.
@@ -795,7 +796,7 @@ async def _run_root_paint_case(
                     assert not app._agent_navigation.transcript_control._child_pager.descriptors
                 drawn = re.findall(pattern, await _terminal_text(app))
                 expected_middle = {
-                    "thought": [rows[1], "root-B5R-answer"],
+                    "thought": ["✱ thought", "root-B5R-answer"],
                     "cancel": ["[aborted]"],
                     "cancel-partial": ["root-B5R-partial", "[aborted]"],
                     "failure": ["root-B5R-partial", rows[1]],
