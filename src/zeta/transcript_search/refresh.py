@@ -115,6 +115,10 @@ async def _refresh_pending(
         failure = TranscriptIndexError(f"could not refresh transcript index: {exc}")
         _settle(waiters, failure)
         return False
+    except Exception as exc:
+        # An unexpected error ends the drain; its waiters raise instead of hanging.
+        _settle(waiters, exc)
+        raise
     for source in pending:
         state.failures.pop(source.session_id, None)
     _settle(waiters, None)
@@ -151,14 +155,13 @@ async def _drain_refreshes(
         state.task = None
         if not state.pending and not state.failures:
             states.pop(key, None)
-        # Only reached with waiters on cancellation or an unexpected error; the
-        # dirty marks stay, so the next refresh retries their sources.
+        # Only reached with waiters on cancellation or an unexpected error; their
+        # sources were never attempted and stay in state.pending, so the next
+        # refresh on this loop drains them.
         _settle(waiters, None)
 
 
-def _settle(
-    waiters: list[asyncio.Future[None]], failure: TranscriptIndexError | None
-) -> None:
+def _settle(waiters: list[asyncio.Future[None]], failure: Exception | None) -> None:
     for waiter in waiters:
         if waiter.done():
             continue
