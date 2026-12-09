@@ -603,11 +603,8 @@ class TUIApp(
             on_search_end=lambda: app._end_history_search(),
             on_previous_user=lambda: app._navigate_history_user("older"),
             on_next_user=lambda: app._navigate_history_user("newer"),
-            on_toggle_agent=lambda: (
-                app._agent_navigation.toggle_latest_agent()
-                if app._agent_navigation.child_view_active
-                else app._transcript.toggle_latest_agent()
-            ),
+            on_toggle_agent=lambda: app._viewed_transcript().toggle_fold_in_view(),
+            on_toggle_all_folds=lambda: app._viewed_transcript().toggle_all_folds(),
             on_retry=lambda: app.retry_failed_turn(),
             retry_available=lambda: app.retry_available(),
             on_undo=lambda: app.undo_sent_turn(),

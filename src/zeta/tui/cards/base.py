@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Hashable
+from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
 from rich import box
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -307,7 +309,7 @@ def tool_card(
             # Generic cards (failed read/write/edit and other tools) have no
             # dedicated status line, so surface the outcome in the header
             # instead of with a red frame. Keeping it in the header means the
-            # marker survives the collapse to a header-only compact card.
+            # marker survives folding to the header-only summary.
             marker = failure_status(event.tool_result)
     header = tool_header(call)
     if marker is not None:
@@ -351,8 +353,8 @@ def failure_status(result: ToolResult) -> Text | None:
 def header_with_status(header: RenderableType, marker: Text) -> RenderableType:
     """Attach a status marker to a tool header so it stays on the header line.
 
-    The compact card keeps only the header, so markers must live here (not in
-    the body) to remain visible in both the expanded and collapsed views.
+    A folded card keeps only the header, so markers must live here (not in
+    the body) to remain visible in both the open and folded views.
     """
 
     if isinstance(header, Text):
@@ -370,21 +372,45 @@ def header_row(*cells: RenderableType) -> Table:
     return row
 
 
-def compact_tool_card(rendered: RenderableType) -> RenderableType:
-    if not isinstance(rendered, Panel):
-        return rendered
-    content = rendered.renderable
+@dataclass(eq=False)
+class Fold:
+    """A finished card that the transcript shows open or folded.
+
+    The transcript widget owns the user's choice per ``key``; outside it the
+    default shows. Search reads ``search_renderable``, so folded text is found.
+    """
+
+    key: Hashable
+    summary: RenderableType
+    full: RenderableType
+    default_open: bool
+
+    @property
+    def search_renderable(self) -> RenderableType:
+        return self.full
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield self.full if self.default_open else self.summary
+
+
+def fold_card(key: Hashable, card: RenderableType, *, default_open: bool) -> RenderableType:
+    """Wrap a bordered card in a Fold whose summary keeps only its header row."""
+
+    if not isinstance(card, Panel):
+        return card
+    content = card.renderable
     if isinstance(content, Group) and content.renderables:
         header = content.renderables[0]
     elif isinstance(content, Text):
         header = content.split("\n")[0]
     else:
-        return rendered
-    return Panel(
+        return card
+    summary = Panel(
         header,
-        box=rendered.box,
-        border_style=rendered.border_style,
-        style=rendered.style,
-        padding=rendered.padding,
-        expand=rendered.expand,
+        box=card.box,
+        border_style=card.border_style,
+        style=card.style,
+        padding=card.padding,
+        expand=card.expand,
     )
+    return Fold(key, summary, card, default_open)

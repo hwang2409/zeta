@@ -28,6 +28,7 @@ from zeta.protocol.types import (
 )
 from zeta.tui import theme
 from zeta.tui.cards.agent import AgentCard
+from zeta.tui.cards.base import Fold
 from zeta.tui.layout import (
     CONTENT_MARGIN,
     QueuedPanel,
@@ -65,7 +66,8 @@ def test_gruvbox_fills_user_and_tool_surfaces() -> None:
             )
         )
         assert rendered is not None
-        assert str(rendered.style) == theme.READ_BG
+        assert isinstance(rendered, Fold)
+        assert str(rendered.full.style) == theme.READ_BG
     finally:
         theme.set_active_palette(previous)
 

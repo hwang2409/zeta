@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
@@ -27,6 +27,7 @@ from ...protocol.types import (
 )
 from .. import theme
 from ..agent_card import AgentCard
+from ..cards.base import Fold
 from ..hyperlinks import ansi_lines
 from ..cards.agent_sync import AgentTranscriptSource, refresh_agent_cards
 from ..render import render_tool_progress
@@ -34,6 +35,7 @@ from ..theme import RICH_THEME
 from ..user import mark_band, mark_bands
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
+from .transcript_fold import TranscriptFoldMixin
 from .transcript_virtual import TranscriptVirtualMixin
 from .transcript_search import (
     HighlightCache,
@@ -99,8 +101,6 @@ class _ToolUnit:
         start_event: StreamEvent | None = None,
     ) -> None:
         self.call = call
-        parent = start_event.data.get("code_parent_id") if start_event is not None else None
-        self.code_parent_id = parent if isinstance(parent, str) else None
         self.output = ""
         self.finished = False
         self.revision = 0
@@ -135,21 +135,11 @@ class _ToolUnit:
             self.revision += 1
 
     def finish(
-        self,
-        rendered: RenderableType,
-        event: StreamEvent | None = None,
-        *,
-        compact: bool = True,
+        self, rendered: RenderableType, event: StreamEvent | None = None
     ) -> None:
-        # Replayed approval cards can learn their code parent only at completion.
-        parent = event.data.get("code_parent_id") if event is not None else None
-        if isinstance(parent, str):
-            self.code_parent_id = parent
         self.finished = True
-        self.search_renderable = rendered
-        self.renderable = (
-            self.card.finish(event, rendered) if compact else self.card.finish(event)
-        ) or rendered
+        self.search_renderable = rendered.full if isinstance(rendered, Fold) else rendered
+        self.renderable = self.card.finish(event) or rendered
         self.revision += 1
 
     def toggle(self) -> bool:
@@ -177,7 +167,9 @@ class _TranscriptUnit:
         self.history_identity = history_identity
 
 
-class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl):
+class TranscriptWidget(
+    TranscriptVirtualMixin, TranscriptFinderMixin, TranscriptFoldMixin, UIControl
+):
     """Render logical transcript units at the current width and stay at the bottom."""
 
     def __init__(
@@ -189,6 +181,9 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._tools: dict[ToolLifecycleKey, _ToolUnit] = {}
         self._background_tools: set[ToolLifecycleKey] = set()
         self._card_units: dict[ToolLifecycleKey, _ToolUnit] = {}
+        # The user's fold choices by card key. View state: nothing clears it, so
+        # a choice survives repaint, paging, and child re-render; one entry per toggle.
+        self._fold_open: dict[Hashable, bool] = {}
         self.invalidate_child_tails: Callable[[], None] | None = None
         self._pending_child_tails: set[Path | None] = set()
         self._child_tail_task: asyncio.Task[None] | None = None
@@ -453,6 +448,10 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         start_event: StreamEvent | None = None,
     ) -> None:
         unit = _ToolUnit(call, renderable, start_event)
+        if unit.card.supported and self._fold_open.get(
+            ("tool", call.id), unit.card.expanded
+        ) != unit.card.expanded:
+            unit.toggle()
         lifecycle_key = _tool_lifecycle_key(call_id, start_event)
         self._append_unit(unit)
         self._tools[lifecycle_key] = unit
@@ -708,20 +707,29 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         }
         self._bump_revision()
 
-    def toggle_latest_agent(self) -> bool:
-        """Toggle the newest card, treating each code cell as one card."""
+    def _fold_state(self, unit: _TranscriptUnit | None) -> tuple[Hashable, bool] | None:
+        """Return a foldable unit's key and whether it shows open now."""
 
-        for (session_id, _), unit in reversed(self._card_units.items()):
-            if unit.code_parent_id is not None:
-                parent = self._card_units.get((session_id, unit.code_parent_id))
-                if parent is not None and parent.call.name == "code":
-                    unit = parent
-            if unit.toggle():
-                self._request_visible_child_tail(unit)
-                self._bump_revision()
-                self._prime_search_value(unit)
-                return True
-        return False
+        value = unit.value if unit is not None else None
+        if isinstance(value, _ToolUnit):
+            if value.card.supported:
+                return ("tool", value.call.id), value.card.expanded
+            value = value.renderable
+        if isinstance(value, Fold):
+            return value.key, self._fold_open.get(value.key, value.default_open)
+        return None
+
+    def _set_fold(self, unit: _TranscriptUnit, key: Hashable, is_open: bool) -> None:
+        self._fold_open[key] = is_open
+        value = unit.value
+        if (
+            isinstance(value, _ToolUnit)
+            and value.card.supported
+            and value.card.expanded != is_open
+        ):
+            value.toggle()
+            self._request_visible_child_tail(value)
+        self._render_cache.pop(unit.key, None)
 
     @property
     def follow_tail(self) -> bool:
@@ -916,6 +924,13 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         self._focus_search_match()
 
     def end_search(self) -> None:
+        # The match the user stopped on stays open when its fold closes the view.
+        if self._search_query and self._search_matches():
+            index = self._search_match_unit_index(self._search_index)
+            unit = self._units[index] if index is not None else None
+            state = self._fold_state(unit)
+            if unit is not None and state is not None and not state[1]:
+                self._set_fold(unit, state[0], True)
         self._transition_search(active=False, query="", anchor_key=None)
         if self._uses_virtual_history():
             return
@@ -1160,6 +1175,13 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
             )
         else:
             renderable = value
+        if isinstance(renderable, Fold):
+            renderable = (
+                renderable.full
+                if self._search_active
+                or self._fold_open.get(renderable.key, renderable.default_open)
+                else renderable.summary
+            )
         console.print(renderable)
         rendered = "\n".join(
             line.rstrip(" ") for line in output.getvalue().splitlines()
@@ -1426,8 +1448,15 @@ class TranscriptWidget(TranscriptVirtualMixin, TranscriptFinderMixin, UIControl)
         return 0 if self._uses_virtual_history() else self._scroll_offset
 
     def mouse_handler(self, mouse_event: MouseEvent):
-        """Scroll on the wheel and leave other mouse events to the terminal."""
+        """Scroll on the wheel, toggle a fold on click, and leave the rest to the terminal."""
 
+        if mouse_event.event_type is MouseEventType.MOUSE_UP:
+            # No button check: X10/urxvt encodings report a release as an
+            # unknown button. (0, 0) is also prompt-toolkit's fallback for a
+            # click on an empty row, so it cannot name a unit.
+            if mouse_event.position != Point(0, 0) and self._click_fold(mouse_event.position):
+                return None
+            return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
             MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN
         ):
