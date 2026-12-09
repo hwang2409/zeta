@@ -594,7 +594,8 @@ async def _run_root_paint_case(
     home: Path, monkeypatch: pytest.MonkeyPatch, producer: str, *, hidden: bool,
 ) -> list[str] | tuple[int, int]:
     rows = ["root-B5R-first", f"root-B5R-{producer}", "root-B5R-last"]
-    call = ToolCall("call", "bash", {"command": "true"})
+    # Finished cards fold to one line, so the command names the row the test looks for.
+    call = ToolCall("call", "bash", {"command": f"echo {rows[1]}"})
     with ConversationStore(home / "sessions", session_id="root") as store:
         with ConversationStore(store.session_dir / "agents", session_id="1") as child:
             child.start_agent_lifecycle(
@@ -727,7 +728,7 @@ async def _run_root_paint_case(
                         monkeypatch.setattr(store, "mark_agent_notifications_presented_to_tui_async", delayed_marker)
                         loop._publish_background_event(event)
                     elif producer == "passthrough":
-                        await app._run_shell_passthrough("printf fixture")
+                        await app._run_shell_passthrough(f"printf {rows[1]}")
                     elif producer == "macro":
                         command = CustomCommand(rows[1], "", "true", home / "fixture.md", "test", kind="exec")
                         await app.slash_exec_macro(command, "")
@@ -738,7 +739,7 @@ async def _run_root_paint_case(
                             store.append_message(Message(MessageRole.TOOL_RESULT, tool_result=running))
                             tool_event(StreamEventType.TOOL_EXECUTION_END, call, tool_result=running)
                         if producer == "nested":
-                            nested = ToolCall("nested", "bash", {"command": "true"})
+                            nested = ToolCall("nested", "bash", {"command": "echo root-B5R-inner"})
                             data = {"code_parent_id": call.id}
                             tool_event(StreamEventType.TOOL_EXECUTION_START, nested, data=data)
                             seed_approval_request(store, nested.id, nested)
@@ -820,6 +821,8 @@ async def _run_root_paint_case(
                     "cancel-partial": ["root-B5R-partial", "[aborted]"],
                     "failure": ["root-B5R-partial", rows[1]],
                     "nested": [rows[1], "root-B5R-inner"],
+                    # The open running start card and the folded result line each name the command.
+                    "background": [rows[1], rows[1]],
                     "overlap": [rows[1]],
                 }.get(producer, [rows[1]])
                 if producer == "notification":
