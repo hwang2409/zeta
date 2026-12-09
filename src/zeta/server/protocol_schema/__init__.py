@@ -67,6 +67,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
     FeatureDescriptor.TURN_CONTEXT: 'adds `set_turn_context` for one-shot context on the next server-started turn',
+    FeatureDescriptor.SEND_HOST_CONTEXT: (
+        '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
+        'model as data; `steer` and `send_images` reject it'
+    ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
         'does too; adds `delivery_status`'

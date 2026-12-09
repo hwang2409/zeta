@@ -16,6 +16,7 @@ from ..core.store._client_delivery import (
     valid_client_delivery_id,
 )
 from ..model_input import ModelInputEnvelope
+from ..protocol import host_context
 from ..protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     Message,
@@ -93,6 +94,7 @@ class DeliveryRequests:
         if runtime.loop is None or runtime.opened is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         delivery_id = self._delivery_id(params, features)
+        context = _host_context(params, features)
         duplicate = self._duplicate(delivery_id)
         if duplicate is not None:
             return duplicate
@@ -107,24 +109,27 @@ class DeliveryRequests:
             params,
             enabled="model_input_ids" in features,
         )
+        message = value.message
+        if context is not None:
+            message = host_context.attach(
+                user_message_for_turn(value.text, origin=value.origin, message=message),
+                context,
+            )
         if delivery_id is None:
             await control.user_message(
-                value.display_text, "send", features, origin=value.origin
+                value.display_text, "send", features, origin=value.origin,
+                host_context=context,
             )
             control.start_turn(
                 value.text,
                 origin=value.origin,
-                user_message=value.message,
+                user_message=message,
                 allow_assistant_reset="assistant_reset" in features,
             )
             return {"accepted": True, "session_id": runtime.session_id}
 
         message = tag_client_delivery(
-            user_message_for_turn(
-                value.text,
-                origin=value.origin,
-                message=value.message,
-            ),
+            user_message_for_turn(value.text, origin=value.origin, message=message),
             delivery_id,
         )
         outcome: dict[str, object] = {
@@ -148,7 +153,8 @@ class DeliveryRequests:
 
         await _deliver_after_commit(
             lambda: control.user_message(
-                value.display_text, "send", features, delivery_id=delivery_id
+                value.display_text, "send", features, delivery_id=delivery_id,
+                host_context=context,
             ),
             lambda: control.start_turn(
                 value.text,
@@ -166,6 +172,7 @@ class DeliveryRequests:
     ) -> dict[str, object]:
         from .handlers import send_images
 
+        _reject_host_context(params)
         control = self._control
         runtime = control.runtime
         if runtime.loop is None or runtime.opened is None:
@@ -278,6 +285,7 @@ class DeliveryRequests:
     async def _steer(
         self, params: dict[str, Any], features: frozenset[str]
     ) -> dict[str, object]:
+        _reject_host_context(params)
         control = self._control
         runtime = control.runtime
         loop = runtime.loop
@@ -642,6 +650,37 @@ async def _deliver_after_commit(
         raise asyncio.CancelledError
     if error is not None:
         raise error
+
+
+def _host_context(
+    params: dict[str, Any], features: frozenset[str]
+) -> dict[str, Any] | None:
+    if "host_context" not in params:
+        return None
+    _require_feature(features, "send_host_context", "host_context")
+    value = params["host_context"]
+    try:
+        return host_context.validate(value)
+    except ValueError as exc:
+        reason = str(exc)
+    if reason == "too_large":
+        raise ProtocolError(
+            ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,
+            f"host_context exceeds {host_context.MAX_BYTES} bytes",
+            {"limit_bytes": host_context.MAX_BYTES, "bytes": host_context.size(value)},
+        )
+    raise ProtocolError(
+        ErrorDescriptor.HOST_CONTEXT_INVALID,
+        "host_context must be an object with data and an optional one-line label",
+        {"reason": reason},
+    )
+
+
+def _reject_host_context(params: dict[str, Any]) -> None:
+    if "host_context" in params:
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS, "host_context is only accepted on send"
+        )
 
 
 def _require_feature(features: frozenset[str], feature: str, param: str) -> None:

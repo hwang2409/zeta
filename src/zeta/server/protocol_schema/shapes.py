@@ -86,6 +86,13 @@ DEFS: dict[str, dict[str, object]] = {
         {"name": STRING, "size": _nullable(INTEGER)},
         {"mime_type": STRING, "type": {"const": "attachment"}, "handle": STRING},
     ),
+    # send host data; its canonical compact JSON is at most 16,384 UTF-8 bytes
+    "HostContext": {
+        **_object({"data": True}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
+        "additionalProperties": False,
+    },
+    # the stored host data of a user message, with its canonical size
+    "HostContextRow": _object({"data": True, "bytes": INTEGER}, {"label": STRING}),
     "SessionMetadata": _object(
         {
             "version": INTEGER, "session_id": STRING, "created_at": STRING, "updated_at": STRING,
@@ -247,7 +254,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "usage": ({"usage": _ref("Usage")}, {}),
     "user_message": (
         {"text": STRING, "mode": STRING, "attachments": {"type": "array", "items": _ref("Attachment")}},
-        {"delivery_id": STRING},
+        {"delivery_id": STRING, "host_context": _ref("HostContextRow")},
     ),
     "session_grants_changed": (
         {"data": _object({
@@ -329,6 +336,8 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         )},
     }, {}),
     "TRANSCRIPT_REPAIR_REQUIRES_UPGRADE": ({"home_epoch": INTEGER, "required_epoch": INTEGER}, {}),
+    "HOST_CONTEXT_INVALID": ({"reason": _enum("keys", "label", "data")}, {}),
+    "HOST_CONTEXT_TOO_LARGE": ({"limit_bytes": INTEGER, "bytes": INTEGER}, {}),
     "ACCOUNT_LOCK_TIMEOUT": _RETRYABLE,
     "PROJECT_REGISTRY_BUSY": _RETRYABLE,
     "STATE_READ_UNAVAILABLE": _RETRYABLE,

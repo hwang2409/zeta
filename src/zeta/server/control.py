@@ -24,6 +24,7 @@ from ..core.permission_grants import (
     session_grant_change,
 )
 from ..core.store import ConversationStore
+from ..protocol.host_context import wire as host_context_wire
 from ..protocol.types import (
     ErrorInfo,
     Message,
@@ -664,6 +665,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         *,
         attachment_row: tuple[int, str] | None = None,
+        host_context: dict[str, Any] | None = None,
     ) -> None:
         """Echo an accepted user message so observers can rebuild the transcript."""
         fields: dict[str, object] = {
@@ -673,6 +675,8 @@ class ServeControl:
         }
         if delivery_id is not None:
             fields["delivery_id"] = delivery_id
+        if host_context is not None:
+            fields["host_context"] = host_context_wire(host_context)
         if attachment_row is not None:
             seq, row_id = attachment_row
             fields["_attachment_row_id"] = row_id
