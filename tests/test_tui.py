@@ -166,6 +166,7 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
 )
+from zeta.protocol import host_context
 from zeta.protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_FAILED,
@@ -11435,6 +11436,37 @@ def test_rebuild_user_attachment_hides_file_content(
     assert "inspect @notes.txt" in rendered
     assert "file · /tmp/notes.txt · 12 bytes" in rendered
     assert "secret contents" not in rendered
+
+
+def test_rebuild_user_message_shows_host_context_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    store = ConversationStore(tmp_path / "sessions")
+    context = host_context.validate({"label": "NM-174 · ticket", "data": {"title": "fix sync"}})
+    store.append_message(
+        host_context.attach(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("what blocks this?")]),
+                MessageOrigin.USER,
+            ),
+            context,
+        )
+    )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    app._active_session = app._make_session()
+
+    app._rebuild_transcript()
+
+    rendered = Text.from_ansi(app._transcript.render(120)).plain
+    assert "what blocks this?" in rendered
+    assert f"context · NM-174 · ticket · {host_context.size(context)} bytes" in rendered
+    assert "fix sync" not in rendered
 
 
 def test_markdown_stream_keeps_model_blank_lines_without_inserting_more(
