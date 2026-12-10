@@ -25,6 +25,7 @@ from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
+from zeta.agent.child_stream import ChildStream
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core import agent_progress
 from zeta.core.agent_progress import remove_live_agent_lifecycle
@@ -1936,28 +1937,28 @@ def test_child_replay_uses_child_provider_metadata(
         assert "**child thought**" not in rendered
 
 
-def test_child_replay_renders_incomplete_tool_start(tmp_path: Path) -> None:
+def test_child_replay_renders_a_tool_start_only_after_the_call_started(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "sessions", session_id="root")
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
-    child_store.append_message(
-        Message(
-            MessageRole.ASSISTANT,
-            [ToolUseContent(ToolCall("pending-1", "read", {"path": "app.py"}))],
-        )
-    )
-
+    call = ToolCall("pending-1", "read", {"path": "app.py"})
+    child_store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    stream = ChildStream(str(child), "root:1")
     navigation = AgentNavigation(store)
-    navigation.open_selected()
-    rendered = Text.from_ansi(
-        navigation.transcript_control.transcript.render(120)
-    ).plain
+    try:
+        navigation.open_selected()
+        control = navigation.transcript_control
+        assert "read app.py" not in Text.from_ansi(control.transcript.render(120)).plain
 
-    assert "read app.py" in rendered
-    assert any(
-        type(unit).__name__ == "_ToolUnit"
-        for unit in navigation.transcript_control.transcript.units
-    )
+        stream.observe(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call))
+        control.render_live_text()
+        assert "read app.py" in Text.from_ansi(control.transcript.render(120)).plain
+        assert any(type(unit).__name__ == "_ToolUnit" for unit in control.transcript.units)
+    finally:
+        stream.close()
+        asyncio.run(navigation.close())
+        child_store.close()
+        store.close()
 
 
 def test_truncated_tool_result_keeps_card_and_sanitizes_output(tmp_path: Path) -> None:
