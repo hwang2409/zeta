@@ -285,7 +285,7 @@ class InferenceObservation:
         self._model: str | None = None
         self._finish_reason: str | None = None
         self._started_ns = 0
-        self._started_at: float | None = None
+        self._started_at: datetime | None = None
         self._ended_ns: int | None = None
         self._ttft_ns: int | None = None
         self._retries = 0
@@ -296,7 +296,7 @@ class InferenceObservation:
     def start(self, span: SpanHandle) -> None:
         span.__enter__()
         self._span = span
-        self._started_at = time.time()
+        self._started_at = datetime.now(UTC)
         self._started_ns = time.monotonic_ns()
 
     def observe(self, event: StreamEvent) -> None:
@@ -340,7 +340,7 @@ class InferenceObservation:
             return None
         ended_ns = self._ended_ns if self._ended_ns is not None else time.monotonic_ns()
         timing: dict[str, object] = {
-            "started_at": datetime.fromtimestamp(self._started_at, UTC).isoformat(timespec="milliseconds"),
+            "started_at": self._started_at.isoformat(timespec="milliseconds"),
             "duration_ms": (ended_ns - self._started_ns) // 1_000_000,
         }
         if self._ttft_ns is not None:
