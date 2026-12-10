@@ -145,6 +145,7 @@ class PlatformClassifier:
         self._files: dict[str, Path | None] = {}
         self._done: dict[tuple[Path, int], str | None] = {}
         self._active: set[tuple[Path, int]] = set()
+        self._cuts = 0
 
     def reason_at(self, path: Path, line: int) -> str | None:
         """Why the function starting at ``line`` of ``path`` is platform, or ``None``."""
@@ -288,13 +289,17 @@ class PlatformClassifier:
         if key in self._done:
             return self._done[key]
         if key in self._active:
+            self._cuts += 1
             return None
         self._active.add(key)
+        cuts = self._cuts
         try:
             reason = self._scan(module, node, owner)
         finally:
             self._active.discard(key)
-        self._done[key] = reason
+        # A "no" that relied on a cycle cut may change once the cut function finishes.
+        if reason is not None or cuts == self._cuts:
+            self._done[key] = reason
         return reason
 
     def _scan(self, module: _Module, node: ast.AST, owner: ast.ClassDef | None) -> str | None:
