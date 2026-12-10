@@ -236,11 +236,13 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "agent": (
             (
                 "agent_type=string background=boolean cwd=string description=string "
-                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string"
+                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string worktree=object "
+                "worktree.base=string worktree.branch=string worktree.name=string"
             ),
-            "description prompt",
+            "description prompt worktree.base worktree.name",
             {
                 "agent_type.enum": ["general", "explore", "plan", "run"],
+                "worktree.additionalProperties": False,
                 "preset.enum": ["general", "explore", "plan", "run"],
                 "max_turns.minimum": 1,
                 "model.minLength": 1,

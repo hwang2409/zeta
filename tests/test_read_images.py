@@ -34,6 +34,7 @@ from zeta.media.image_policy import (
 from zeta.media.images import (
     IMAGE_DEGRADATION_WARNING,
     detect_image_media_type,
+    image_dimensions,
     image_validation_status,
 )
 from zeta.protocol.types import (
@@ -1477,6 +1478,32 @@ async def test_read_corrupt_image_errors_cleanly(tmp_path: Path) -> None:
 
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith("could not decode image:")
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_normalizes_jpeg_over_pillow_bomb_limit(
+    tmp_path: Path,
+) -> None:
+    # 180 MP is over Pillow's default 179 MP limit and far below 1 GP.
+    path = tmp_path / "large.jpg"
+    Image.new("L", (15_000, 12_000)).save(path, "JPEG")
+
+    result = await image_normalization.prepare_image(
+        os.open(path, os.O_RDONLY),
+        file_size=path.stat().st_size,
+        policy=ANTHROPIC_IMAGE_POLICY,
+    )
+
+    assert result.error is None, result.error
+    assert result.image is not None
+    assert result.image.data
+    assert (result.image.original_width, result.image.original_height) == (15_000, 12_000)
+
+
+def test_image_dimensions_skips_jpeg_fill_bytes() -> None:
+    data = b"\xff\xd8\xff\xff\xc0\x00\x0b\x08\x00\xc8\x00\x64\x01\x01\x11\x00\xff\xd9"
+    block = {"type": "image", "data": "", "mimeType": "image/jpeg"}
+    assert image_dimensions(block, data) == (100, 200)
 
 
 def test_worker_jpeg_rescan_reads_only_the_declared_file_size(

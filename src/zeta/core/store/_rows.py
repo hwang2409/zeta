@@ -18,6 +18,7 @@ from ..checkpoints import (
     ConversationIntegrityError,
     load_session_json,
 )
+from ..session_files import open_session_file
 from ._client_delivery import (
     CLIENT_DELIVERY_METADATA,
     CLIENT_DELIVERY_PAYLOAD_DIGEST_METADATA,
@@ -166,6 +167,21 @@ class StartupFactsMixin:
             if isinstance(facts, MessageFacts) and facts.calibration is not None:
                 records.append(facts.calibration)
         return tuple(records)
+
+    def current_request_estimate(self) -> int | None:
+        """Return the newest stored request estimate, unless a newer compaction
+        marker has replaced that request's context."""
+        for ref in reversed(self._resident_rows.branch_refs()):
+            if ref.type == "compaction":
+                return None
+            facts = ref.facts
+            if (
+                isinstance(facts, MessageFacts)
+                and facts.calibration is not None
+                and facts.calibration.estimate is not None
+            ):
+                return facts.calibration.estimate
+        return None
 
 
 def _message_identity_digest(message: Mapping[str, object]) -> str:
@@ -654,7 +670,7 @@ class ResidentRows:
     def _open_source(self) -> int:
         if self._source_dir_fd is None:
             raise KeyError("row source is not bound")
-        fd = os.open("conversation.jsonl", os.O_RDONLY, dir_fd=self._source_dir_fd)
+        fd = open_session_file(self._source_dir_fd, "conversation.jsonl", os.O_RDONLY)
         info = os.fstat(fd)
         if self._source_identity is not None and (info.st_dev, info.st_ino) != self._source_identity:
             os.close(fd)

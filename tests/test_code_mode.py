@@ -8,6 +8,7 @@ import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import httpx
@@ -1198,3 +1199,59 @@ const selected = await tools.read({path: 'selected'});'''
             assert [r.get('code_parent_id') for r in indexed] == ['outer', 'outer']
     finally:
         await close_serve(server, writer)
+
+
+async def _run_bash_script(tmp_path, script):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, _ = await run_script(tmp_path, script, policy=policy, on_event=approve)
+    assert not result.is_error, result.content
+    return json.loads(result.content)
+
+
+async def test_nested_read_and_bash_get_the_frame_budget_while_direct_calls_keep_the_cap(tmp_path):
+    (tmp_path / "big.txt").write_text("r" * 40000)
+    bash_command = "head -c 40000 /dev/zero | tr '\\0' a"
+    seen = await _run_bash_script(tmp_path, r'''
+        const read = await tools.read({path: "big.txt"});
+        const bash = await tools.bash({command: "head -c 40000 /dev/zero | tr '\\0' a"});
+        output({read: read.content === "r".repeat(40000), bash: bash.content.includes("a".repeat(40000)),
+                cut: [read.content, bash.content].some(text => text.includes("output truncated"))});
+    ''')
+    assert seen == {"read": True, "bash": True, "cut": False}, seen
+    skills = SkillCatalog.empty()
+    store = ConversationStore(tmp_path / "direct", session_id="direct", cwd=tmp_path)
+    calls = [ToolCall("direct-read", "read", {"path": "big.txt"}), ToolCall("direct-bash", "bash", {"command": bash_command})]
+    backend = FakeBackend([ScriptedTurn(tool_calls=calls), ScriptedTurn(content=[TextContent("finished")])])
+    loop = AgentLoop(backend, store, registry=ToolRegistry(tmp_path, session_store=store, skill_catalog=skills),
+                     skill_catalog=skills, skip_mcp_mount=True)
+    try:
+        async for _ in loop.run_turn("read directly", origin=MessageOrigin.USER):
+            pass
+        for call in calls:
+            text = store.tool_result(call.id).content
+            assert len(text) < 11000 and re.search(r"\[truncated: 10000 of 400\d\d bytes\]$", text), (call.name, text[-300:])
+        # the tool itself must stop at the direct cap: a leaked budget would make finalize add a spill note
+        assert store.tool_result("direct-read").content == "r" * 10000 + "\n[truncated: 10000 of 40000 bytes]"
+    finally:
+        await await_or_fail(loop.close(), what="close direct loop")
+        store.close()
+
+
+async def test_nested_result_over_frame_degrades_with_spill_path(tmp_path):
+    # JSON escaping doubles each quote, so the framed reply is far over one frame.
+    seen = await _run_bash_script(tmp_path, r'''
+        const r = await tools.bash({command: "head -c 100000 /dev/zero | tr '\\0' '\"'", max_output: 200000});
+        output({spill: /full output saved to (\S+)\. /.exec(r.content)?.[1] ?? null,
+                structured: r.structuredContent});
+    ''')
+    assert seen["spill"] is not None, seen
+    spilled = await asyncio.to_thread(Path(seen["spill"]).read_text)
+    assert spilled.startswith("stdout:\n" + '"' * 100000)
+    assert seen["structured"]["exit_code"] == 0
+    assert "stdout" not in seen["structured"]
+    assert "stdout" in seen["structured"]["omitted_keys"]

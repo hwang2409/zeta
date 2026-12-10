@@ -60,6 +60,7 @@ class ToolExecutionContext:
     host_environment: Mapping[str, str] = field(default_factory=dict)
     path_binding_consumed: bool = False
     nested_tool_executor: NestedToolExecutor | None = None
+    code_frame: bool = False  # an inner call of `code`: its result goes to the script
 
     def consume_path_binding(self, raw_path: str) -> ApprovedPathExecution | None:
         """Consume this call's path binding exactly once through the shared opener."""

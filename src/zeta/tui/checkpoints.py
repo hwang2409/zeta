@@ -770,11 +770,10 @@ class CheckpointTranscriptMixin:
                     next(rendered)
                     continue
                 # A printed row keeps its identity, so the view can be restored to
-                # it after the next repaint; a provisional echo has none, not even
-                # the stored row painted before it.
+                # it after the next repaint, and a provisional echo becomes its
+                # stored row once the store holds it.
                 self._transcript.end_history_entry()
-                if not unit.entry_id.startswith("live:"):
-                    self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
                 (adopted,) = self._transcript.adopt_units((unit.value,))
                 # An answer still streaming writes on into its repainted row.
                 self._presenter.adopt_repainted_unit(adopted)

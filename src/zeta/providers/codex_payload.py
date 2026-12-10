@@ -16,6 +16,7 @@ from ..media.images import (
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
+    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     ContentBlock,
     ImageContent,
     Message,
@@ -28,7 +29,6 @@ from ..protocol.types import (
     flatten_tool_content,
 )
 from .payload_common import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     images_before_prompt,
     is_harness_notification,
     provider_messages,

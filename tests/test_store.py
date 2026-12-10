@@ -325,6 +325,22 @@ def test_warm_message_transcript_opens_from_compact_index(
     assert physical_reads == 2
 
 
+def test_warm_open_folds_only_active_branch_like_cold_open(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path, session_id="warm-branch") as store:
+        first = store.append_message(message(MessageRole.ASSISTANT, "m1"))
+        store.append_message(message(MessageRole.ASSISTANT, "m2"))
+        store.append_compaction_marker("summary", 1, 1, parent_id=first.id)
+
+    with ConversationStore(tmp_path, session_id="warm-branch") as warm:
+        warm_last = warm.delivery_fold.last_message
+    (store.session_dir / "history-index.sqlite3").unlink()
+    with ConversationStore(tmp_path, session_id="warm-branch") as cold:
+        cold_last = cold.delivery_fold.last_message
+
+    assert cold_last is not None and cold_last.content[0].text == "m1"
+    assert warm_last is not None and warm_last.content[0].text == "m1"
+
+
 @pytest.mark.parametrize(
     "mutation, expected_messages",
     [

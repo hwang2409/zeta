@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_ready
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
@@ -146,6 +146,24 @@ def test_rejects_out_of_range_nonfinite_and_unknown_values() -> None:
             normalize_usage("anthropic", value, NOW)
     with pytest.raises(ValueError):
         normalize_usage("other", base, NOW)
+
+
+def test_usage_write_after_logout_does_not_recreate_account_directory(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("codex", "work")
+    _seed(store, account)
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "in_flight")
+
+    store.logout(account, sessions_root=tmp_path / "sessions")
+    # a usage refresh that started before the logout finishes after it
+    with store.usage_guard(account):
+        AccountUsage(store)._write(account, None, NOW, None, "succeeded", finished=NOW)
+
+    assert not (tmp_path / "accounts" / account.provider / account.name).exists()
+    assert store.list() == []
 
 
 @pytest.mark.parametrize(
@@ -677,3 +695,88 @@ def test_token_refresh_failure_says_log_in_again_only_when_the_login_is_rejected
 
     assert _record_failure(store, account, reply) == expected
     assert read_usage(store, account, now=NOW).error == expected
+
+
+def _refresh_at(
+    store: AccountStore, now: datetime, reply: httpx.Response, *, background: bool
+) -> dict[AccountId, object]:
+    usage = AccountUsage(
+        store, clock=lambda: now, transport=httpx.MockTransport(lambda request: reply)
+    )
+    return asyncio.run(usage.refresh_stale(background=background))
+
+
+def test_background_refresh_skips_rejected_login_and_explicit_refresh_retries(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    later = NOW + timedelta(hours=1)
+    good = httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+
+    assert _refresh_at(store, NOW, httpx.Response(401), background=True)[account].error == (
+        "authentication failed; log in again"
+    )
+    assert _refresh_at(store, later, good, background=True) == {}
+    assert read_usage(store, account, now=later).error == "authentication failed; log in again"
+    assert _refresh_at(store, later, good, background=False)[account].error is None
+
+
+def test_background_refresh_backs_off_fifteen_minutes_after_rate_limit(
+    tmp_path: Path,
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    good = httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+    assert _refresh_at(store, NOW, httpx.Response(429), background=True)[account].error == (
+        "rate limited; retry later"
+    )
+
+    assert _refresh_at(store, NOW + timedelta(minutes=14), good, background=True) == {}
+    assert _refresh_at(store, NOW + timedelta(minutes=15), good, background=True)[account].error is None
+    # an explicit refresh keeps the 60 s cooldown after a 429
+    assert _refresh_at(store, NOW + timedelta(minutes=40), httpx.Response(429), background=False)
+    assert _refresh_at(store, NOW + timedelta(minutes=41), good, background=False)[account].error is None
+
+
+@pytest.mark.asyncio
+async def test_root_starts_one_background_refresh_and_close_cancels_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.accounts.home import AccountHomes
+
+    account = AccountId("anthropic", "work")
+    _seed(AccountStore(tmp_path), account)
+    requests: list[str] = []
+    request_started = threading.Event()
+
+    async def blocked(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        del self
+        requests.append(str(request.url))
+        request_started.set()
+        # only the root's stop ends this request
+        await await_or_fail(asyncio.Event().wait(), timeout=60, what="root stop to cancel the request")
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", blocked)
+    monkeypatch.setattr(usage_module, "BACKGROUND_REFRESH_SECONDS", 0)
+    homes = AccountHomes()
+    home = await asyncio.to_thread(homes.open, tmp_path)
+    closed = False
+    try:
+        home.start_usage_refresh()
+        home.start_usage_refresh()
+        assert await await_or_fail(
+            asyncio.to_thread(request_started.wait, hang_guard()), what="background usage request"
+        )
+        home.start_usage_refresh()
+        await await_or_fail(homes.close(), what="account homes close")
+        closed = True
+        assert requests == ["https://api.anthropic.com/api/oauth/usage"]
+        assert read_usage(home.store, account).error == "refresh canceled; retry"
+        assert not [task for task in asyncio.all_tasks() if task.get_name() == "usage refresher"]
+    finally:
+        if not closed:
+            await await_or_fail(homes.close(), what="account homes cleanup")

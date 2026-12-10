@@ -823,7 +823,11 @@ class ComposerAttachmentMixin:
                     f"\n  file · {label} · {block.size or 0} bytes",
                     style="dim",
                 )
-        self._presenter.print_user(user_message(rendered))
+        self._printing_prompt = user
+        try:
+            self._presenter.print_user(user_message(rendered))
+        finally:
+            self._printing_prompt = None
 
     def _consume_macro_receipts(
         self, user_text: str, user_message: Message | None

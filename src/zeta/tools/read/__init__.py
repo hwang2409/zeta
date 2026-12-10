@@ -14,6 +14,7 @@ from ...media.image_normalization import prepare_image
 from ...media.images import detect_image_media_type
 from ...protocol.types import StructuredToolResult
 from .._shared.sandbox import open_target
+from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -156,7 +157,7 @@ async def _read(
     raw_path = arguments["path"]
     offset = arguments.get("offset", 0)
     limit = arguments.get("limit")
-    output = _BoundedText(registry.max_output_chars)
+    output = _BoundedText(output_budget(registry, execution_context))
     digest = hashlib.sha256()
     try:
         with (
