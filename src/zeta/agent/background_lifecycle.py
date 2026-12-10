@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
+from ..core.context_parts.code_audit import nested_call_data
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -57,9 +58,11 @@ if TYPE_CHECKING:
 
 async def _publish_background_start(
     loop: AgentLoop, call: ToolCall, result: ToolResult, child_id: str,
-    child_path: str, depth: int, *, spawned: bool,
+    child_path: str, depth: int, *, spawned: bool, code_frame: bool,
 ) -> None:
     receipt = Message(MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result)
+    if code_frame:
+        return  # the script gets the receipt; the transcript has no tool_use for a call inside `code`
     if not spawned:
         # Parallel agent calls rely on synchronous publication in dispatch order.
         loop.store.append_message(receipt)
@@ -698,7 +701,9 @@ async def finish_background_child(
                 if current is not None:
                     current.uncancel()
         notification = transition.result()
-        event_data: dict[str, object] = {"notification_id": notification.id}
+        event_data: dict[str, object] = {
+            "notification_id": notification.id, **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
+        }
         if agent_instance_id is not None:
             event_data["agent_instance_id"] = agent_instance_id
         publish_event(

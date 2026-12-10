@@ -1428,7 +1428,7 @@ async def _run_installed_child(
         running_tool_result = validate_result(running_result, tool_call.id)
         await _publish_background_start(
             loop, tool_call, running_tool_result, child_instance_id, child_path, child_depth,
-            spawned=external,
+            spawned=external, code_frame=execution_context is not None and execution_context.code_frame,
         )
         if external:
             assert spawn_ready is not None

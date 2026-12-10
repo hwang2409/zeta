@@ -103,6 +103,7 @@ def _nested_error(result: ToolResult, error_class: str) -> dict[str, str | int |
 
 def _finalize_result(
     source: str, content: str, output_bytes: int, summaries: list[dict[str, Any]], *, error: bool,
+    started: list[str],
 ) -> StructuredToolResult:
     calls = sorted(summaries, key=lambda summary: summary["index"])
     if not error:
@@ -120,6 +121,9 @@ def _finalize_result(
     exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
     if failed:
         content += f"\nNested call {failed['index']}: {failed['name']} ({diagnostic['kind']}{exit_suffix})."
+    if error and started:
+        # The children keep running after a failed script; the model must know their handles.
+        content += f"\nStarted background agents: {', '.join(started)}."
     return {"content": [text_block(content)], "isError": error,
             "structuredContent": {"code_mode": projection}}
 
@@ -130,6 +134,7 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
     if execute is None:
         return ToolResult(call.id, "code mode needs an owning AgentLoop", is_error=True)
     summaries = []
+    started: list[str] = []
 
     async def dispatch(name, arguments, index, approval_wait, wall_left):
         inner_id = f"{call.id}:code:{index}"
@@ -137,6 +142,8 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         result = await execute(ToolCall(inner_id, name, arguments), parent)
         structured = result.structured_content or {}
         error = structured.get("error") or {}
+        if name == "agent" and not result.is_error and isinstance(handle := structured.get("child_instance_id"), str):
+            started.append(handle)
         state = "canceled" if result.is_canceled else "error" if result.is_error else "completed"
         error_class = (
             "AbortError" if result.is_canceled else "ToolDenied"
@@ -172,7 +179,7 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
     except (GuestError, TimeoutError, UnicodeError) as exc:
         error = True
         content = str(exc) or "code mode wall deadline exceeded"
-    return _finalize_result(source, content, len(emitted), summaries, error=error)
+    return _finalize_result(source, content, len(emitted), summaries, error=error, started=started)
 
 
 def register(registry: ToolRegistry) -> None:

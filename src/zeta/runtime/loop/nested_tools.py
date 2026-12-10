@@ -32,12 +32,14 @@ CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "task_input", "task_kill",
     "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
-    "resolve_attention", "todo", "skill", "inbox", "wait",
+    "resolve_attention", "todo", "skill", "inbox", "wait", "agent",
 })
 # request_attention stays top-level only: it has no approval and no dedupe, so a
 # script loop could file one user attention item per nested call.
 # Tools whose other actions stay top-level only; the script gets a catchable refusal.
 CODE_MODE_ALLOWED_ACTIONS: Final = MappingProxyType({"inbox": ("list", "sent")})
+# Children one script may start; the 200-call cap alone would allow 200 paid children.
+CODE_MODE_MAX_SPAWNS: Final = 10
 STALLED_CHILDREN_EXAMPLE: Final = (
     " Example, children with no progress for 30 minutes: `let o = 0, r = []; do { const s = "
     "(await tools.agent_status({offset: o})).structuredContent; "
@@ -47,9 +49,13 @@ STALLED_CHILDREN_EXAMPLE: Final = (
 
 
 WAIT_SIGNATURE: Final = (
-    " `wait({task_ids?, handles?, after?, timeout?})` (at most 300 s) returns "
-    "`{events: [{kind, task_id|handle, seq}], cursor, timed_out}` for those tasks or direct children; "
-    "pass `cursor` as `after` to wait again."
+    " `wait({task_ids?, handles?, after?, timeout?})` (max 300 s) returns "
+    "`{events: [{kind, task_id|handle, seq}], cursor, timed_out, interrupted?}`; "
+    "`interrupted` or kind `not_running` also ends it. Pass `cursor` as `after` to wait again."
+)
+SPAWN_SIGNATURE: Final = (
+    f" `agent` needs `background: true` (max {CODE_MODE_MAX_SPAWNS} per script); "
+    "the handle is `structuredContent.child_instance_id`."
 )
 
 
@@ -82,6 +88,7 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
         + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
         + (WAIT_SIGNATURE if "wait" in exposed else "")
+        + (SPAWN_SIGNATURE if "agent" in exposed else "")
     )
 
 
@@ -106,6 +113,7 @@ class LoopNestedToolExecutor:
         self.authority = authority_snapshot(registry, loop._active_tool_schemas())
         self.exposed_names = CODE_MODE_ALLOWED_NAMES.intersection(self.authority)
         self._seen: set[str] = set()
+        self._spawns = 0
         self._coordinator = coordinator
 
     async def __call__(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
@@ -129,9 +137,22 @@ class LoopNestedToolExecutor:
             actions = CODE_MODE_ALLOWED_ACTIONS.get(call.name)
             if actions is not None and call.arguments.get("action") not in actions:
                 return ToolResult(call.id, f"{refusal} for this action; allowed actions: {', '.join(actions)}", True)
+            if call.name == "agent" and (spawn_refusal := self._admit_spawn(call)) is not None:
+                return ToolResult(call.id, spawn_refusal, True)
             if call.name == "wait" and parent.wall_left is not None:
                 call = _clamp_wait(call, parent.wall_left())
             return await self._run(call, parent)
+
+    def _admit_spawn(self, call: ToolCall) -> str | None:
+        # A script cannot hold the turn on a child, and a headless run would turn background into foreground.
+        if call.arguments.get("background") is not True:
+            return "inside code, agent requires background: true"
+        if getattr(self.loop, "one_shot", False):
+            return "inside code, agent is unavailable in a headless run: it cannot start background children"
+        self._spawns += 1
+        if self._spawns > CODE_MODE_MAX_SPAWNS:
+            return f"inside code, a script may start at most {CODE_MODE_MAX_SPAWNS} agents"
+        return None
 
     async def _run(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
         loop = self.loop
