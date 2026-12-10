@@ -1703,8 +1703,9 @@ def test_repeated_compaction_counts_only_new_source_entries(tmp_path: Path) -> N
     assert history[1] == CompactionSummary(3, 4, 36)
 
 
-def test_repeated_evictions_report_each_marker_accounting(tmp_path: Path) -> None:
-    store = ConversationStore(tmp_path / "sessions")
+def _evictable_store(root: Path) -> ConversationStore:
+    """Three answered turns that a forced eviction folds one item at a time."""
+    store = ConversationStore(root)
     rows = "\n".join(f"{k}. row {k}: {k} cubed is {k**3}" for k in range(120))
     for index in range(3):
         store.append_message(
@@ -1721,6 +1722,11 @@ def test_repeated_evictions_report_each_marker_accounting(tmp_path: Path) -> Non
             Message(MessageRole.USER, [TextContent("latest request")]), MessageOrigin.USER
         )
     )
+    return store
+
+
+def test_repeated_evictions_report_each_marker_accounting(tmp_path: Path) -> None:
+    store = _evictable_store(tmp_path / "sessions")
     assembler = ContextAssembler(store, token_budget=200_000, retained_tail=8)
 
     async def compact_three_times() -> None:
@@ -1753,6 +1759,29 @@ def test_repeated_evictions_report_each_marker_accounting(tmp_path: Path) -> Non
         )
     finally:
         asyncio.run(app.close())
+
+
+def test_resume_after_eviction_shows_the_evicted_context_count(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    store = _evictable_store(root)
+    assembler = ContextAssembler(store, token_budget=200_000, retained_tail=8)
+    try:
+        context = asyncio.run(
+            assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        )
+        assert context.compacted
+        shown = assembler.display_context_tokens
+        assert shown == context.token_count
+    finally:
+        store.close()
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    try:
+        resumed = ContextAssembler(resumed_store, token_budget=200_000, retained_tail=8)
+        assert resumed.display_context_tokens == shown, (
+            "resume lost the context count the live session showed"
+        )
+    finally:
+        resumed_store.close()
 
 
 def test_compaction_history_uses_the_active_fork_branch(tmp_path: Path) -> None:
