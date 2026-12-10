@@ -1315,12 +1315,12 @@ class AgentNavigation:
         else:
             self.focus_composer()
         self.refresh(force=True)
+        self.selected_index = min(1, max(0, len(self.entries) - 1))
 
     def list_back(self) -> None:
         self.back_to_parent()
 
-    def exit_navigation(self, *, preselect_path: Path | None = None) -> None:
-        del preselect_path
+    def exit_navigation(self) -> None:
         if self.current_path == self.root_path:
             self.focus_composer()
             return
@@ -1347,11 +1347,11 @@ class AgentNavigation:
         ):
             self._on_return_to_main()
             return None
-        if entry.path == self.root_path:
-            if self.child_view_active:
-                self.exit_navigation(preselect_path=self.current_path)
-            return None
         if entry.path == self.current_path:
+            self.focus_composer()
+            return None
+        if entry.path == self.root_path:
+            self.exit_navigation()
             return None
         task = self.transcript_control.activate(entry.path)
         if task is None:

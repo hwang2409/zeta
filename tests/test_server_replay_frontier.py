@@ -139,7 +139,9 @@ async def _serve(
     observer = await connect_replay(server, transport)
     await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
-    await negotiate(observer, observer=True, extra=("child_runs", "child_recovery", "content_read"), protocol_version="1.2")
+    await negotiate(
+        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id"), protocol_version="1.2",
+    )
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
     original = server.connections._replay_covers

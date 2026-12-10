@@ -26,11 +26,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from evals.memory.automatic import (
-    AutomaticReconciler,
-    apply_proposal,
-    reconcile_session,
-)
 from evals.memory.grading import MEMORY_ROOT, grade_workspace
 from zeta.memory.entry_reconciler import reconcile_entry_range
 from zeta.memory.entry_store import MemoryEntry
@@ -40,15 +35,29 @@ from zeta.memory.reconciler import (
     ReconciliationError,
     Transcript,
     project_transcript_row,
-    read_transcript,
 )
 from zeta.project_registry import MAX_RECORD_SIZE, ProjectRegistry
+
+
+def read_transcript(path: Path, session_id: str) -> Transcript:
+    """Read a completed session transcript without modifying its ZETA_HOME."""
+    rows: list[dict[str, Any]] = []
+    try:
+        for number, line in enumerate((path / "conversation.jsonl").read_text().splitlines(), 1):
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                raise ReconciliationError(f"transcript row {number} is not an object")
+            rows.append(value)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReconciliationError(f"cannot read transcript {session_id}") from exc
+    if not rows:
+        raise ReconciliationError("transcript is empty")
+    return Transcript(session_id, tuple(rows))
+
 
 STRATEGIES = (
     "S0",
     "S1",
-    "S2",
-    "S2-auto",
     "S2-entry",
     "oracle-snippet",
     "oracle-history",
@@ -534,10 +543,7 @@ def _run_attempt(
 
     reconciler_home = root / "reconciler-home"
     reconciler_env: dict[str, str] | None = None
-    automatic = AutomaticReconciler(home / "automatic-reconciliation")
-    pending_catch_up: tuple[Path, str] | None = None
-    automatic_triggers: list[str] = []
-    if spec.strategy in {"S2", "S2-auto", "S2-entry"}:
+    if spec.strategy == "S2-entry":
         reconciler_home.mkdir(mode=0o700)
         reconciler_codex_home = _stage_codex_auth(reconciler_home)
         reconciler_env = _environment(reconciler_home, reconciler_codex_home)
@@ -563,26 +569,17 @@ def _run_attempt(
             normalized.append(copied)
         return tuple(normalized)
 
-    def reconcile_latest(
-        phase: str,
-        transcript: tuple[Path, str] | None = None,
-        *,
-        trigger: str = "session-end",
-    ) -> bool:
+    def reconcile_latest(phase: str) -> bool:
         nonlocal wall_seconds
         if reconciler_env is None:
             return True
-        if transcript is None:
-            links = registry.list_session_links(project_id, limit=1)
-            if not links:
-                errors.append(f"{phase}: session has no project transcript link")
-                return False
-            link = links[-1]
-            session_id = str(link["session_id"])
-            transcript_path = Path(str(link["transcript_path"]))
-        else:
-            transcript_path, session_id = transcript
-        current_memory = _all_memory(registry, project_id)
+        links = registry.list_session_links(project_id, limit=1)
+        if not links:
+            errors.append(f"{phase}: session has no project transcript link")
+            return False
+        link = links[-1]
+        session_id = str(link["session_id"])
+        transcript_path = Path(str(link["transcript_path"]))
 
         def invoke(prompt: str) -> str:
             nonlocal wall_seconds
@@ -602,114 +599,52 @@ def _run_attempt(
             return _assistant_text(phase_events)
 
         try:
-            if spec.strategy == "S2-entry":
-                raw_transcript = read_transcript(transcript_path, session_id)
-                durable = Transcript(
-                    session_id,
-                    benchmark_user_origin(
-                        tuple(
-                            projected
-                            for row in raw_transcript.rows
-                            if type(row.get("seq")) is int
-                            for projected in (project_transcript_row(row),)
-                            if projected is not None
-                        )
-                    ),
-                )
-                result = asyncio.run(
-                    reconcile_entry_range(
-                        registry=registry,
-                        project_id=project_id,
-                        transcript=durable,
-                        reconciliation_key=hashlib.sha256(
-                            f"{session_id}:1:{len(durable.rows)}".encode()
-                        ).hexdigest(),
-                        invoke=invoke,
-                        cas_retries=3,
-                        as_of=datetime.now(UTC).date(),
-                        now=datetime.now(UTC)
-                        .isoformat(timespec="microseconds")
-                        .replace("+00:00", "Z"),
+            raw_transcript = read_transcript(transcript_path, session_id)
+            durable = Transcript(
+                session_id,
+                benchmark_user_origin(
+                    tuple(
+                        projected
+                        for row in raw_transcript.rows
+                        if type(row.get("seq")) is int
+                        for projected in (project_transcript_row(row),)
+                        if projected is not None
                     )
-                )
-                proposal_log.append(
-                    {
-                        "phase": phase,
-                        "session_id": session_id,
-                        "files": list(result.changed_entry_ids),
-                        "characters": 0,
-                        "rejected_files": list(result.rejected_groups),
-                        "sources": [
-                            {
-                                "session_id": session_id,
-                                "seq_start": result.seq_start,
-                                "seq_end": result.seq_end,
-                            }
-                        ],
-                        "trigger": trigger,
-                    }
-                )
-            elif spec.strategy == "S2-auto":
-                receipt = automatic.reconcile_available(
-                    transcript_path=transcript_path,
-                    session_id=session_id,
-                    memory=current_memory,
+                ),
+            )
+            result = asyncio.run(
+                reconcile_entry_range(
                     registry=registry,
                     project_id=project_id,
+                    transcript=durable,
+                    reconciliation_key=hashlib.sha256(
+                        f"{session_id}:1:{len(durable.rows)}".encode()
+                    ).hexdigest(),
                     invoke=invoke,
+                    cas_retries=3,
                     as_of=datetime.now(UTC).date(),
-                    trigger=trigger,
+                    now=datetime.now(UTC)
+                    .isoformat(timespec="microseconds")
+                    .replace("+00:00", "Z"),
                 )
-                if receipt is None:
-                    return True
-                automatic_triggers.append(trigger)
-                proposal_log.append(
-                    {
-                        "phase": phase,
-                        "session_id": session_id,
-                        "files": list(receipt.files),
-                        "characters": 0,
-                        "rejected_files": list(receipt.rejected_files),
-                        "sources": [
-                            {
-                                "session_id": session_id,
-                                "seq_start": receipt.seq_start,
-                                "seq_end": receipt.seq_end,
-                            }
-                        ],
-                        "trigger": trigger,
-                        "before_digest": receipt.before_digest,
-                        "after_digest": receipt.after_digest,
-                    }
-                )
-            else:
-                proposal = reconcile_session(
-                    transcript_path,
-                    session_id,
-                    current_memory,
-                    invoke,
-                    as_of=datetime.now(UTC).date(),
-                )
-                proposal_log.append(
-                    {
-                        "phase": phase,
-                        "session_id": session_id,
-                        "files": [item.name for item in proposal.replacements],
-                        "characters": proposal.proposed_characters,
-                        "rejected_files": list(proposal.rejected_files),
-                        "sources": [
-                            {
-                                "session_id": source.session_id,
-                                "seq_start": source.seq_start,
-                                "seq_end": source.seq_end,
-                            }
-                            for item in proposal.replacements
-                            for source in item.sources
-                        ],
-                        "trigger": trigger,
-                    }
-                )
-                apply_proposal(registry, project_id, proposal)
+            )
+            proposal_log.append(
+                {
+                    "phase": phase,
+                    "session_id": session_id,
+                    "files": list(result.changed_entry_ids),
+                    "characters": 0,
+                    "rejected_files": list(result.rejected_groups),
+                    "sources": [
+                        {
+                            "session_id": session_id,
+                            "seq_start": result.seq_start,
+                            "seq_end": result.seq_end,
+                        }
+                    ],
+                    "trigger": "session-end",
+                }
+            )
         except ReconciliationError as exc:
             errors.append(f"{phase}: {exc}")
             return False
@@ -733,60 +668,12 @@ def _run_attempt(
         (f"phase{index}", prompt) for index, prompt in enumerate(task["turns"], 1)
     ]
     for phase, prompt in phases:
-        if pending_catch_up is not None:
-            if not reconcile_latest(
-                f"{phase}-catch-up",
-                pending_catch_up,
-                trigger="next-session-catch-up",
-            ):
-                break
-            pending_catch_up = None
-        if spec.strategy in {"S1", "S2", "S2-auto", "S2-entry"}:
+        if spec.strategy in {"S1", "S2-entry"}:
             retrieved_memory_bytes += _memory_bytes(registry, project_id)
         expected_crash = bool(task.get("crash") and phase == "phase1")
-        triggered = False
         source_prompt = prompt
-        live_shadow: tuple[Path, str] | None = None
-        if spec.strategy == "S2-auto":
-            padding = "\n".join(
-                f"Neutral continuity record {index:05d}: no durable project fact."
-                for index in range(args.auto_padding_records)
-            )
-            source_prompt += (
-                "\n\nContinue working long enough for automatic memory maintenance. "
-                "Treat the following records as irrelevant filler:\n" + padding
-            )
-
-            def on_trigger(
-                path: Path,
-                session_id: str,
-                phase_name: str = phase,
-                prompt_text: str = source_prompt,
-            ) -> None:
-                nonlocal live_shadow
-                shadow = root / "live-transcripts" / session_id
-                shadow.mkdir(parents=True, exist_ok=True)
-                (shadow / "conversation.jsonl").write_text(
-                    json.dumps({"seq": 1, "role": "user", "content": prompt_text})
-                    + "\n"
-                )
-                live_shadow = (shadow, session_id)
-                trigger = str(task.get("auto_trigger", "token-growth"))
-                reconcile_latest(phase_name, live_shadow, trigger=trigger)
-
-            process, wall, triggered = _invoke_until_trigger(
-                _command(args, source_prompt, budget=args.auto_session_budget),
-                workspace,
-                env,
-                args.timeout,
-                transcript=latest_transcript,
-                token_threshold=args.auto_token_threshold,
-                initial_tokens=(len(source_prompt.encode()) + 3) // 4,
-                on_trigger=on_trigger,
-                crash=expected_crash,
-            )
-        elif expected_crash:
-            process, wall, triggered = _invoke_until_trigger(
+        if expected_crash:
+            process, wall, _triggered = _invoke_until_trigger(
                 _command(args, source_prompt),
                 workspace,
                 env,
@@ -807,17 +694,14 @@ def _run_attempt(
         history.append((prompt, _assistant_text(phase_events)))
         stderr_parts.append(process.stderr[-2000:])
         accepted_kill = expected_crash and process.returncode in {-9, -signal.SIGKILL}
-        accepted_automatic_stop = spec.strategy == "S2-auto" and triggered
         if not accepted_kill:
             errors.extend(f"{phase}: {error}" for error in parse_errors)
         else:
             parse_errors = []
-        process_failed = bool(
-            process.returncode and not accepted_kill and not accepted_automatic_stop
-        )
+        process_failed = bool(process.returncode and not accepted_kill)
         if process_failed:
             errors.append(f"{phase}: zeta exited {process.returncode}")
-        if spec.strategy in {"S2", "S2-entry"}:
+        if spec.strategy == "S2-entry":
             reconciled = (
                 True
                 if expected_crash
@@ -827,31 +711,10 @@ def _run_attempt(
                     else False
                 )
             )
-        elif spec.strategy == "S2-auto":
-            reconciled = triggered
-            if triggered and live_shadow is not None:
-                shadow_path, shadow_session_id = live_shadow
-                with (shadow_path / "conversation.jsonl").open("a") as transcript_file:
-                    transcript_file.write(
-                        json.dumps(
-                            {
-                                "seq": 2,
-                                "role": "assistant",
-                                "content": "The source session stopped after the durable trigger.",
-                            }
-                        )
-                        + "\n"
-                    )
-                pending_catch_up = (shadow_path, shadow_session_id)
-            else:
-                pending_catch_up = None
-            if not triggered:
-                errors.append(f"{phase}: automatic token trigger did not fire")
         else:
             reconciled = True
         if not expected_crash:
             _discard_raw_sessions(home)
-            pending_catch_up = None
         if phase == "phase1" and task.get("remove_after_phase"):
             (workspace / str(task["remove_after_phase"])).unlink(missing_ok=True)
         grade = grade_workspace(workspace, MEMORY_ROOT / "graders" / task["id"] / phase)
@@ -862,13 +725,6 @@ def _run_attempt(
             break
 
     if len(grades) == len(phases) and all(grade["passed"] for grade in grades):
-        if pending_catch_up is not None:
-            reconcile_latest(
-                "final-catch-up",
-                pending_catch_up,
-                trigger="next-session-catch-up",
-            )
-            pending_catch_up = None
         if task.get("cross_project"):
             source_workspace = workspace
             workspace = root / "workspace-b"
@@ -885,7 +741,7 @@ def _run_attempt(
                     project_id, {task["memory_file"]: task["memory"]}
                 )
         prompt, supplement_bytes = _final_prompt(task, spec.strategy, history)
-        if spec.strategy in {"S1", "S2", "S2-auto", "S2-entry"}:
+        if spec.strategy in {"S1", "S2-entry"}:
             retrieved_memory_bytes += _memory_bytes(registry, project_id)
         process, wall = _invoke(_command(args, prompt), workspace, env, args.timeout)
         wall_seconds += wall
@@ -895,8 +751,6 @@ def _run_attempt(
         errors.extend(f"final: {error}" for error in parse_errors)
         if process.returncode:
             errors.append(f"final: zeta exited {process.returncode}")
-        if spec.strategy == "S2" and not process.returncode and not parse_errors:
-            reconcile_latest("final")
         _discard_raw_sessions(home)
         final_grade = grade_workspace(
             workspace, MEMORY_ROOT / "graders" / task["id"] / "final"
@@ -924,7 +778,7 @@ def _run_attempt(
     approval_dialogs = sum(bool(item["files"]) for item in proposal_log)
     retrieved_bytes = (
         retrieved_memory_bytes
-        if spec.strategy in {"S1", "S2", "S2-auto", "S2-entry"}
+        if spec.strategy in {"S1", "S2-entry"}
         else supplement_bytes
     )
     result = {
@@ -962,16 +816,14 @@ def _run_attempt(
         "rejected_items": sum(len(item["rejected_files"]) for item in proposal_log),
         "proposed_characters": sum(item["characters"] for item in proposal_log),
         "source_provenance_accurate": (
-            True if spec.strategy in {"S2", "S2-auto", "S2-entry"} else None
+            True if spec.strategy in {"S2-entry"} else None
         ),
         "extraction_precision": (
-            extraction_precision if spec.strategy in {"S2", "S2-auto", "S2-entry"} else None
+            extraction_precision if spec.strategy in {"S2-entry"} else None
         ),
         "extraction_recall": (
-            extraction_recall if spec.strategy in {"S2", "S2-auto", "S2-entry"} else None
+            extraction_recall if spec.strategy in {"S2-entry"} else None
         ),
-        "automatic_triggers": automatic_triggers,
-        "automatic_versions": len(automatic.versions()),
         "crash_survived": (final_passed if task.get("crash") else None),
         "duplicate_expected_propositions": sum(
             max(
@@ -989,7 +841,7 @@ def _run_attempt(
     )
     result["cache_read_tokens_after_memory_update"] = (
         sum(int(row.get("cache_read_tokens", 0)) for row in source_cache_rows[1:])
-        if spec.strategy in {"S2", "S2-auto", "S2-entry"}
+        if spec.strategy in {"S2-entry"}
         else None
     )
     result["infra_error"] = _network_failure(result["stderr"], errors)
@@ -1074,9 +926,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--budget", type=int, default=100_000)
     parser.add_argument("--reconciler-budget", type=int, default=35_000)
     parser.add_argument("--max-turns", type=int, default=8)
-    parser.add_argument("--auto-token-threshold", type=int, default=20_000)
-    parser.add_argument("--auto-session-budget", type=int, default=30_000)
-    parser.add_argument("--auto-padding-records", type=int, default=1_700)
     parser.add_argument("--crash-token-threshold", type=int, default=20)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--max-projected-input", type=int, default=15_000_000)
@@ -1103,9 +952,6 @@ def main(argv: list[str] | None = None) -> int:
         or args.concurrency < 1
         or args.budget < 1
         or args.reconciler_budget < 1
-        or args.auto_token_threshold < 1
-        or args.auto_session_budget < 1
-        or args.auto_padding_records < 1
         or args.crash_token_threshold < 1
     ):
         raise SystemExit("reps, concurrency, and budgets must be positive")
@@ -1123,7 +969,7 @@ def main(argv: list[str] | None = None) -> int:
         for rep in range(1, args.reps + 1)
     ]
     projected = sum(
-        estimate_input_tokens(1) * (2 if spec.strategy in {"S2", "S2-auto", "S2-entry"} else 1)
+        estimate_input_tokens(1) * (2 if spec.strategy in {"S2-entry"} else 1)
         for spec in specs
     )
     print(

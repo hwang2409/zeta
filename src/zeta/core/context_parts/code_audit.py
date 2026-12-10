@@ -5,7 +5,8 @@ import re
 from collections.abc import Mapping, Sequence
 
 from ...protocol.types import ASSISTANT_RESPONSE_SYNTHETIC
-from ..store import ConversationEntry
+from ..store import ConversationEntry, ConversationStore
+from ..store._rows import MessageFacts
 
 # Nested tool calls one code invocation may make; bounds its audit rows and call ids.
 MAX_NESTED_CALLS = 200
@@ -40,6 +41,17 @@ def nested_approval_anchors(entries: Sequence[ConversationEntry]) -> dict[str, s
                     and any(row.get("request_id") == call_id for row in entry.data.get("approval_requests", ()))):
                 anchors[call_id] = entry.id
     return anchors
+
+
+def branch_nested_approval_anchors(store: ConversationStore) -> dict[str, str]:
+    """The anchors on the store's branch; decodes the branch only when a `:code:` request exists."""
+    refs = store.branch_refs()
+    if not any(
+        isinstance(ref.facts, MessageFacts) and any(":code:" in request for request in ref.facts.approval_request_ids)
+        for ref in refs
+    ):
+        return {}
+    return nested_approval_anchors(tuple(store.entry(ref) for ref in refs))
 
 
 def nested_call_data(call_id: str, parent: str) -> dict[str, object]:
