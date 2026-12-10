@@ -550,7 +550,8 @@ def child_run_directories(directory_fd: int) -> list[str]:
 
 
 def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: str):
-    """Yield child metadata with a nullable background flag from the parent marker."""
+    """Yield every child slot with its lifecycle (None when missing, broken, or not this
+    run's) and a nullable background flag from the parent marker."""
     def descend(parent_fd: int, parent_dir: Path, parent_id: str):
         children = child_run_directories(parent_fd)
         if not children:
@@ -571,12 +572,14 @@ def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: st
                 path = parent_dir / "agents" / name
                 with child_directory(agents_fd, name) as child_fd:
                     loaded = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
+                    lifecycle = None
                     if isinstance(loaded, LoadedAgentLifecycle) and loaded.value.get("handle") == run_id:
                         lifecycle = select_legacy_child_lifecycle(
                             loaded.value, live_agent_lifecycle(path / "agent_lifecycle.json")
                         )
-                        if isinstance(lifecycle, dict) and lifecycle.get("handle") == run_id:
-                            yield run_id, lifecycle, background_by_id.get(run_id)
+                    if not (isinstance(lifecycle, dict) and lifecycle.get("handle") == run_id):
+                        lifecycle = None
+                    yield run_id, lifecycle, background_by_id.get(run_id)
                     yield from descend(child_fd, path, run_id)
 
     yield from descend(directory_fd, session_dir, session_id)

@@ -1068,9 +1068,11 @@ def test_agent_list_selection_highlight_follows_focus(tmp_path: Path) -> None:
         for style, text in line
     )
 
+    # Down from the composer lands on the first row under the root row.
+    assert navigation.selected_index == 1
     navigation.focus_composer()
     unfocused = _list_fragments(navigation)
-    assert navigation.selected_index == 2
+    assert navigation.selected_index == 1
     assert all(
         style == "class:agent-list" and ">" not in text
         for line in unfocused
