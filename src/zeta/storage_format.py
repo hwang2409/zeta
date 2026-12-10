@@ -47,7 +47,7 @@ class StorageFeature(StrEnum):
     CHILD_RECOVERY = "child_recovery"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
-    GOOGLE_ACCOUNT = "google_account"
+    GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -135,6 +135,7 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "acp_config": frozenset({"agents"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
+    # Retired: stored google entries stay readable; no writer.
     "oauth.google": frozenset({
         "version", "access_mode", "project_id", "paid_tier_id", "region",
         "api_endpoint", "account_binding",
@@ -312,6 +313,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
     "account.provider": frozenset({"anthropic", "codex", "google"}),
+    # Retired: stored google entries stay readable; no writer.
     "oauth.google.version": frozenset({1}),
     "oauth.google.access_mode": frozenset({"antigravity"}),
     "account_registry.version": frozenset({1}),

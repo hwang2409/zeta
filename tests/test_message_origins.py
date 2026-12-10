@@ -30,7 +30,10 @@ from zeta.core.commands.slash_registry import SlashLock
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.mcp import MCPPrompt, MCPPromptArgument
-from zeta.memory.reconciler import Transcript, prepare_request
+from zeta.memory.entry_request import _prepare_request
+from zeta.memory.entry_store import empty_state, state_digest
+from zeta.memory.profiles import memory_profile
+from zeta.memory.reconciler import Transcript
 from zeta.model_input import ModelInputEnvelope
 from zeta.project_inbox import InboxMessageSender
 from zeta.protocol.types import (
@@ -56,8 +59,12 @@ SESSION_ID = "a" * 32
 
 
 def _rendered(row: dict[str, object]) -> dict[str, object]:
-    request = prepare_request(
-        Transcript(SESSION_ID, (row,)), {}, as_of=date(2026, 10, 7)
+    state = empty_state("p_" + "a" * 32, memory_profile("zeta"))
+    request = _prepare_request(
+        Transcript(SESSION_ID, (row,)),
+        state,
+        as_of=date(2026, 10, 7),
+        snapshot_digest=state_digest(state),
     )
     rows = json.loads(request.prompt.split("Completed transcript rows:\n", 1)[1])
     return rows[0]
