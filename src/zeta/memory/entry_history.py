@@ -944,6 +944,39 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             finally:
                 os.close(directory_fd)
 
+    def _entry_range_reconciled(self, project_id: str, reconciliation_key: str) -> bool:
+        """Return whether a format-2 version already applied this reconciliation key."""
+        with self._project_lock(project_id, "memory", exclusive=False) as project_fd:
+            directory_fd = os.dup(project_fd)
+            try:
+                return (
+                    self._reconciled_version_locked(directory_fd, reconciliation_key)
+                    is not None
+                )
+            finally:
+                os.close(directory_fd)
+
+    def _reconciled_version_locked(
+        self, directory_fd: int, reconciliation_key: str
+    ) -> Mapping[str, object] | None:
+        pointer = self._pointer(directory_fd)
+        if pointer is None:
+            raise ProjectRegistryError("format-2 memory is not initialized")
+        root, blobs_fd, versions_fd = self._version_handles(directory_fd, create=False)
+        try:
+            for version in reversed(pointer["history"]):
+                record = self._manifest(versions_fd, version)
+                if (
+                    record.get("format") == 2
+                    and record.get("reconciliation_key") == reconciliation_key
+                ):
+                    return record
+            return None
+        finally:
+            os.close(versions_fd)
+            os.close(blobs_fd)
+            os.close(root)
+
     def _compare_and_swap_entries(
         self,
         project_id: str,
@@ -971,30 +1004,9 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         with self._project_lock(project_id, "memory", exclusive=True) as project_fd:
             directory_fd = os.dup(project_fd)
             try:
-                pointer = self._pointer(directory_fd)
-                if pointer is None:
-                    raise ProjectRegistryError("format-2 memory is not initialized")
-                root, blobs_fd, versions_fd = self._version_handles(
-                    directory_fd, create=False
-                )
-                try:
-                    records = [
-                        self._manifest(versions_fd, version)
-                        for version in pointer["history"]
-                    ]
-                finally:
-                    os.close(versions_fd)
-                    os.close(blobs_fd)
-                    os.close(root)
                 if reconciliation_key is not None:
-                    duplicate = next(
-                        (
-                            record
-                            for record in reversed(records)
-                            if record.get("format") == 2
-                            and record.get("reconciliation_key") == reconciliation_key
-                        ),
-                        None,
+                    duplicate = self._reconciled_version_locked(
+                        directory_fd, reconciliation_key
                     )
                     if duplicate is not None:
                         current = self._entry_snapshot_locked(directory_fd)

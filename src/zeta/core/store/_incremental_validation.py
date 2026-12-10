@@ -238,8 +238,9 @@ class IncrementalValidationMixin:
             approvals,
             validated_payload if isinstance(validated_payload, Message) else None,
         )
-        self._resident_rows.append(entry)
-        self._record_entry_prefix(entry)
+        encoded_line = self._encoded_entry_line(entry)
+        self._resident_rows.append(entry, length=len(encoded_line))
+        self._record_entry_prefix(encoded_line)
         self._entry_ids.add(entry.id)
         self._sent_message_receipts.extend(sent_message_receipts(entry))
         self._record_physical_entry(entry)
