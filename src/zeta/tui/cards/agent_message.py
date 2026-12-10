@@ -420,7 +420,20 @@ def _render_agent_status(
         for value in accounts
         if (status := project_account_status(value)) is not None
     ] if isinstance(accounts, list) else []
-    body_rows = ([" · ".join(pagination)] if pagination else []) + account_rows + rows
+    recent = structured.get("recent_terminal")
+    recent_rows = [
+        "  " + " · ".join(
+            value for key in ("handle", "state", "finished_at", "description")
+            if isinstance(value := child.get(key), str) and value
+        )
+        for child in recent
+        if isinstance(child, Mapping)
+    ] if isinstance(recent, list) else []
+    if recent_rows:
+        recent_rows.insert(0, "recent finished (newest first):")
+    body_rows = (
+        ([" · ".join(pagination)] if pagination else []) + account_rows + rows + recent_rows
+    )
     body = "\n".join(body_rows) or "no children"
     return render_agent_message(header, body=body)
 
