@@ -69,26 +69,11 @@ jobs:
           python-version: "3.12"
           shard: ${{ matrix.shard }}
           shard-count: 2
-      - name: Start fresh zeta on old home
-        id: fresh-old-home
+      - name: Check old homes and stored format
+        uses: ./.github/workflows/stored-format
         if: ${{ !cancelled() && matrix.shard == 2 }}
-        run: python scripts/smoke_old_home.py
-      - name: Compare stored-format predecessor
-        id: storage-format
-        if: ${{ !cancelled() && matrix.shard == 2 && steps.fresh-old-home.outcome == 'success' }}
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
-      - name: Archive stored-format selection and probes
-        if: ${{ !cancelled() && matrix.shard == 2 && steps.storage-format.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
         with:
-          name: storage-format-macos-latest-${{ github.sha }}
-          path: |
-            storage-format-artifacts/storage-format-predecessor-sha
-            storage-format-artifacts/storage-format-predecessor.json
-            storage-format-artifacts/storage-format-candidate.json
-            storage-format-artifacts/uv.lock
+          platform: macos-latest
 
   macos:
     name: pytest (macos-latest)
