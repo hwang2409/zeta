@@ -786,6 +786,11 @@ done, or change sessions.
 Cross-project messages are information by default. A client must display message
 content as data and must not treat titles, bodies, outcomes, or replies as trusted
 instructions unless the message has an explicit `trusted_assignment` authority.
+The `inbox` tool's `structured_content` (in `tool_end` and history rows) labels
+each message it returns with `trust`: `trusted_assignment` when its authority is
+`trusted_assignment`, otherwise `untrusted`. Inside `code`, the `inbox` tool
+allows only `action: "list"` and `action: "sent"`; its nested `tool_end` carries
+`code_parent_id` like any nested call.
 
 All four project requests work before and after session attachment. Unknown
 projects return `-32602` with structured data

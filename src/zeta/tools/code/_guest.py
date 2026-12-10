@@ -214,36 +214,44 @@ class _Bridge:
         message = _json_loads(payload)
         if not isinstance(message, dict):
             raise GuestError("invalid bridge message")
-        if message.get("op") == "output" and set(message) == {"op", "text", "end"}:
-            text, end = message["text"], message["end"]
-            if self.emitted or not isinstance(text, str) or type(end) is not bool:
-                raise GuestError("invalid output message")
-            self.output.extend(text.encode())
-            if len(self.output) > OUTPUT_INPUT_LIMIT:
-                raise GuestError("output exceeds 1 MiB")
-            self.emitted = end
+        op = message.get("op")
+        if op == "output" and set(message) == {"op", "text", "end"}:
+            self._output(message["text"], message["end"])
             return
-        if message.get("op") == "error":
+        if op == "error":
             if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not bool
                     or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
                 raise GuestError("invalid error report")
             raise GuestError(_uncaught(message, self.header, self.replies))
         if self.incoming:
             raise GuestError("invalid call frame")
-        if message.get("op") == "call" and set(message) == {"op", "text", "end"}:
-            text, end = message["text"], message["end"]
-            if not isinstance(text, str) or type(end) is not bool:
-                raise GuestError("invalid call frame")
-            self.request_bytes += len(text.encode(errors="surrogatepass"))
-            if self.request_bytes > REQUEST_LIMIT:
-                raise GuestError("tool requests exceed 1 MiB in one batch")
-            self.request_text.append(text)
-            if end:
-                self.batch.append(_nested_call("".join(self.request_text)))
-                self.request_text.clear()
+        if op == "call" and set(message) == {"op", "text", "end"}:
+            self._call_part(message["text"], message["end"])
             return
         if message != {"op": "run"} or not self.batch or self.request_text:
             raise GuestError("invalid call frame")
+        self._run()
+
+    def _output(self, text: object, end: object) -> None:
+        if self.emitted or not isinstance(text, str) or type(end) is not bool:
+            raise GuestError("invalid output message")
+        self.output.extend(text.encode())
+        if len(self.output) > OUTPUT_INPUT_LIMIT:
+            raise GuestError("output exceeds 1 MiB")
+        self.emitted = end
+
+    def _call_part(self, text: object, end: object) -> None:
+        if not isinstance(text, str) or type(end) is not bool:
+            raise GuestError("invalid call frame")
+        self.request_bytes += len(text.encode(errors="surrogatepass"))
+        if self.request_bytes > REQUEST_LIMIT:
+            raise GuestError("tool requests exceed 1 MiB in one batch")
+        self.request_text.append(text)
+        if end:
+            self.batch.append(_nested_call("".join(self.request_text)))
+            self.request_text.clear()
+
+    def _run(self) -> None:
         batch, self.batch, self.request_bytes = self.batch, [], 0
         calls: list[GuestCall] = []
         rejections: list[str | None] = []
