@@ -47,8 +47,6 @@ from .reconciler import (
     ReconciliationResponse,
     RequestTooLargeError,
     Transcript,
-    parse_proposal,
-    prepare_request,
     project_transcript_row,
 )
 from .reconciliation_state import (
@@ -75,9 +73,11 @@ async def _wait_for_idle(wake: asyncio.Event, timeout: float) -> None:
 
 _MAX_TRANSCRIPT_CHUNK_BYTES = 96 * 1024
 _ROW_SEEK_BLOCK_BYTES = 64 * 1024
-_MAX_REQUEST_BYTES = 64 * 1024
-_REPAIR_PROMPT_BYTES = 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
+_LEGACY_MEMORY_STATUS = (
+    "automatic project-memory reconciliation is off: this project uses the legacy "
+    "memory format; run `zeta project memory migrate` to turn it on"
+)
 _LOG = logging.getLogger(__name__)
 # resume catches up only this much recent transcript; older backlog gets a skip receipt
 _CATCH_UP_WINDOW_TOKENS = 200_000
@@ -220,6 +220,7 @@ class AutoMemoryReconciler:
         # (memory state generation, format-2 profile or None) from the last read
         self._profile: tuple[object, str | None] | None = None
         self._closing = False
+        self._legacy_memory = False
         # set while the memory provider needs a login; see _login_gate_closed
         self._login_pause: str | None = None
         self._login_pause_announced = False
@@ -270,6 +271,8 @@ class AutoMemoryReconciler:
         broken = self.state.broken
         if broken is not None:
             return broken.status_line()
+        if self._legacy_memory:
+            return _LEGACY_MEMORY_STATUS
         scanner_failure = self.scanner_failure
         if scanner_failure is not None:
             seq, cause = scanner_failure
@@ -807,6 +810,13 @@ class AutoMemoryReconciler:
         return False
 
     async def _reconcile_range(self, item: _PendingRange) -> None:
+        # a format-1 project keeps its files untouched and its cursor in place until migrated
+        legacy = await asyncio.to_thread(self.registry.memory_format, self.project_id) != 2
+        if legacy and not self._legacy_memory and self.notice is not None:
+            self.notice(_LEGACY_MEMORY_STATUS)
+        self._legacy_memory = legacy
+        if legacy:
+            return
         cursor = item.start
         # the one read position for this item: each chunk resumes where the last ended.
         after = self.state.position_before(cursor)
@@ -854,134 +864,50 @@ class AutoMemoryReconciler:
             failure: Exception | None = None
             terminal_failure = False
             usage: dict[str, int] = {}
-            for attempt in range(self.config.cas_retries):
+            try:
                 try:
-                    today = datetime.now(UTC).date()
-                    try:
-                        snapshot = await asyncio.to_thread(
-                            self.registry.memory_snapshot, self.project_id
-                        )
-                    except UnsupportedMemoryFormatError:
-                        try:
-                            entry_result = await reconcile_entry_range(
-                                registry=self.registry,
-                                project_id=self.project_id,
-                                transcript=raw_transcript,
-                                reconciliation_key=self.state.reconciliation_key,
-                                invoke=self._call_provider,
-                                cas_retries=self.config.cas_retries,
-                                as_of=today,
-                                now=datetime.now(UTC)
-                                .isoformat(timespec="microseconds")
-                                .replace("+00:00", "Z"),
-                            )
-                        except EntryReconciliationConflict as exc:
-                            raise _ConcurrentMemoryUpdate from exc
-                        except EntryReconciliationFailure as exc:
-                            usage = dict(exc.usage)
-                            raise
-                        selected_start = entry_result.seq_start
-                        selected_end = entry_result.seq_end
-                        usage = dict(entry_result.usage)
-                        entries = len(entry_result.changed_entry_ids)
-                        if entry_result.rejected_groups and not entries:
-                            reasons = Counter(
-                                group.split(": ", 1)[1][:240]
-                                if ": " in group
-                                else group[:240]
-                                for group in entry_result.rejected_groups
-                            )
-                            await asyncio.to_thread(
-                                self._append_diagnostic_record,
-                                {
-                                    "kind": "rejected_only",
-                                    "occurred_at": datetime.now(UTC).isoformat(
-                                        timespec="seconds"
-                                    ),
-                                    "seq_start": selected_start,
-                                    "seq_end": selected_end,
-                                    "rejected_groups": len(
-                                        entry_result.rejected_groups
-                                    ),
-                                    "reasons": dict(sorted(reasons.items())),
-                                },
-                            )
-                        break
-                    request = prepare_request(
-                        raw_transcript,
-                        snapshot.contents,
-                        as_of=today,
-                        max_bytes=_MAX_REQUEST_BYTES - _REPAIR_PROMPT_BYTES,
+                    entry_result = await reconcile_entry_range(
+                        registry=self.registry,
+                        project_id=self.project_id,
+                        transcript=raw_transcript,
+                        reconciliation_key=self.state.reconciliation_key,
+                        invoke=self._call_provider,
+                        cas_retries=self.config.cas_retries,
+                        as_of=datetime.now(UTC).date(),
+                        now=datetime.now(UTC)
+                        .isoformat(timespec="microseconds")
+                        .replace("+00:00", "Z"),
                     )
-                    if not request.transcript.rows:
-                        return
-                    selected_start = int(request.transcript.rows[0]["seq"])
-                    selected_end = int(request.transcript.rows[-1]["seq"])
-                    budget = CompletionRetryBudget()
-                    try:
-                        raw_text, first_usage = await self._invoke_request(
-                            request.prompt, budget
-                        )
-                        usage = self._sum_usage(usage, first_usage)
-                        proposal = parse_proposal(
-                            raw_text,
-                            expected_digest=snapshot.digest,
-                            transcript=request.transcript,
-                            as_of=today,
-                        )
-                    except RequestTooLargeError:
-                        raise
-                    except ReconciliationError as first_error:
-                        repair_prompt = self._repair_prompt(request.prompt, first_error)
-                        raw_text, repair_usage = await self._invoke_request(
-                            repair_prompt, budget
-                        )
-                        usage = self._sum_usage(usage, repair_usage)
-                        proposal = parse_proposal(
-                            raw_text,
-                            expected_digest=snapshot.digest,
-                            transcript=request.transcript,
-                            as_of=today,
-                        )
-                    updates = {
-                        replacement.name: replacement.content
-                        for replacement in proposal.replacements
-                    }
-                    if not updates:
-                        break
-                    provenance = {
-                        "session_id": self.session_id,
-                        "seq_start": selected_start,
-                        "seq_end": selected_end,
-                        "model": self.config.model,
-                        "usage": usage,
-                    }
-                    try:
-                        result = await asyncio.to_thread(
-                            self.registry.compare_and_swap_memory,
-                            self.project_id,
-                            expected_digest=proposal.base_digest,
-                            updates=updates,
-                            provenance=provenance,
-                        )
-                        entries = len(updates) if result.changed else 0
-                    except ProjectRegistryError as exc:
-                        if "digest mismatch" in str(exc):
-                            if attempt + 1 < self.config.cas_retries:
-                                continue
-                            raise _ConcurrentMemoryUpdate from exc
-                        raise ReconciliationError(
-                            "project memory update failed"
-                        ) from exc
-                    break
-                except (ProviderLoginRequiredError, _ConcurrentMemoryUpdate):
+                except EntryReconciliationConflict as exc:
+                    raise _ConcurrentMemoryUpdate from exc
+                except EntryReconciliationFailure as exc:
+                    usage = dict(exc.usage)
                     raise
-                except Exception as unit_error:  # noqa: BLE001 - durable failure receipt
-                    failure = unit_error
-                    terminal_failure = isinstance(unit_error, RequestTooLargeError)
-                    break
-            else:
-                raise _ConcurrentMemoryUpdate
+                selected_start = entry_result.seq_start
+                selected_end = entry_result.seq_end
+                usage = dict(entry_result.usage)
+                entries = len(entry_result.changed_entry_ids)
+                if entry_result.rejected_groups and not entries:
+                    reasons = Counter(
+                        group.split(": ", 1)[1][:240] if ": " in group else group[:240]
+                        for group in entry_result.rejected_groups
+                    )
+                    await asyncio.to_thread(
+                        self._append_diagnostic_record,
+                        {
+                            "kind": "rejected_only",
+                            "occurred_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                            "seq_start": selected_start,
+                            "seq_end": selected_end,
+                            "rejected_groups": len(entry_result.rejected_groups),
+                            "reasons": dict(sorted(reasons.items())),
+                        },
+                    )
+            except (ProviderLoginRequiredError, _ConcurrentMemoryUpdate):
+                raise
+            except Exception as unit_error:  # noqa: BLE001 - durable failure receipt
+                failure = unit_error
+                terminal_failure = isinstance(unit_error, RequestTooLargeError)
 
             # outcomes start at `cursor`: rows before `selected_start` were filtered out.
             end_offset, end_tokens = positions[selected_end]
@@ -1068,36 +994,6 @@ class AutoMemoryReconciler:
         except TypeError:
             return self.invoke(prompt)  # type: ignore[call-arg]
         return self.invoke(prompt, budget)
-
-    async def _invoke_request(
-        self, prompt: str, budget: CompletionRetryBudget
-    ) -> tuple[str, dict[str, int]]:
-        if self._closing:
-            raise asyncio.CancelledError
-        raw = self._call_provider(prompt, budget)
-        if inspect.isawaitable(raw):
-            # test-contract: seam provider completion owns its request deadlines
-            raw = await raw
-        if isinstance(raw, ReconciliationResponse):
-            return raw.text, dict(raw.usage)
-        return raw, {}
-
-    @staticmethod
-    def _sum_usage(total: dict[str, int], addition: dict[str, int]) -> dict[str, int]:
-        result = dict(total)
-        for key, value in addition.items():
-            if type(value) is int and value >= 0:
-                result[key] = result.get(key, 0) + value
-        return result
-
-    @staticmethod
-    def _repair_prompt(prompt: str, error: ReconciliationError) -> str:
-        message = str(error).replace("\n", " ")[:240]
-        return (
-            f"Your prior response failed validation: {message}. "
-            "Return a corrected JSON object. Cite only top-level seq values shown "
-            f"in Completed transcript rows.\n{prompt}"
-        )
 
     def _pause_for_login(self) -> None:
         provider = self.config.provider

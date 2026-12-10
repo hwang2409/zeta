@@ -358,16 +358,15 @@ def _proposal(prompt: str, budget=None) -> str:
     assert marker in prompt
     rows = json.loads(prompt.split(marker, 1)[1].strip())
     start, end = rows[0]["seq"], rows[-1]["seq"]
-    session_id = prompt.split("from session\n", 1)[1].split(".", 1)[0].strip()
     return json.dumps(
         {
-            "changes": [
+            "operations": [
                 {
-                    "file": "decisions.md",
-                    "content": f"# Decisions\n\nrange {start}-{end}\n",
-                    "sources": [
-                        {"session_id": session_id, "seq_start": start, "seq_end": end}
-                    ],
+                    "op": "add",
+                    "kind": "decisions",
+                    "text": f"Decision range {start}-{end} is recorded.",
+                    "sources": [{"seq_start": start, "seq_end": end}],
+                    "reason": "durable evidence",
                 }
             ]
         }
@@ -413,7 +412,6 @@ def _runner(
     invoke=_proposal,
     *,
     transcript_count: int = 4,
-    entry_format: bool = False,
     **config: object,
 ):
     home = tmp_path / ".zeta"
@@ -422,8 +420,7 @@ def _runner(
     registry = ProjectRegistry(home / "projects")
     project = registry.create_project("demo", "scope", workspace)
     registry.initialize_memory(project.project_id)
-    if entry_format:
-        registry._create_entry_memory_for_test(project.project_id, memory_profile("zeta"))
+    registry._create_entry_memory_for_test(project.project_id, memory_profile("zeta"))
     session_dir = home / "sessions" / SESSION
     _write_transcript(session_dir, transcript_count)
     notices: list[str] = []
@@ -566,7 +563,7 @@ async def test_rejected_only_entry_update_writes_bounded_diagnostic(tmp_path: Pa
     monkeypatch.setattr(auto_module, "reconcile_entry_range", rejected_only)
     runner, _registry, _project_id, notices = await asyncio.to_thread(
         _runner,
-        tmp_path, entry_format=True, transcript_count=1, minimum_interval=0
+        tmp_path, transcript_count=1, minimum_interval=0
     )
     runner.before_eviction(1, 1)
     await runner.drain()
@@ -594,7 +591,7 @@ async def test_successful_entry_update_writes_no_diagnostic(tmp_path: Path, monk
     monkeypatch.setattr(auto_module, "reconcile_entry_range", successful)
     runner, _registry, _project_id, _notices = await asyncio.to_thread(
         _runner,
-        tmp_path, entry_format=True, transcript_count=1, minimum_interval=0
+        tmp_path, transcript_count=1, minimum_interval=0
     )
     runner.before_eviction(1, 1)
     await runner.drain()
@@ -676,7 +673,7 @@ async def test_rejected_entry_reconciliation_advances_without_publishing_or_retr
 
     runner, registry, project_id, _ = await asyncio.to_thread(
         _runner,
-        tmp_path, rejected_proposal, entry_format=True
+        tmp_path, rejected_proposal
     )
     pointer_path = registry.root / project_id / "memory-current.json"
     before_pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
@@ -710,7 +707,7 @@ async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Pa
         return '{"operations": []}'
 
     runner, _, _, _ = await asyncio.to_thread(
-        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        _runner, tmp_path, invoke, transcript_count=0,
         token_threshold=1, minimum_interval=0,
     )
     path = runner.session_dir / "conversation.jsonl"
@@ -777,7 +774,7 @@ async def test_oversized_non_generated_row_is_terminal_and_cursor_passes_it(
         return '{"operations": []}'
 
     runner, _, _, _ = await asyncio.to_thread(
-        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        _runner, tmp_path, invoke, transcript_count=0,
         token_threshold=1, minimum_interval=0,
     )
     path = runner.session_dir / "conversation.jsonl"
@@ -819,7 +816,7 @@ async def test_before_eviction_of_in_flight_range_does_not_queue_it_again(
         return '{"operations": []}'
 
     runner, _, _, _ = await asyncio.to_thread(
-        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        _runner, tmp_path, invoke, transcript_count=0,
         token_threshold=1, minimum_interval=0,
     )
     path = runner.session_dir / "conversation.jsonl"
@@ -860,7 +857,7 @@ async def test_retry_of_terminal_receipt_held_behind_cursor_settles(
         return '{"operations": []}'
 
     runner, _, _, _ = await asyncio.to_thread(
-        _runner, tmp_path, invoke, entry_format=True, transcript_count=0,
+        _runner, tmp_path, invoke, transcript_count=0,
         token_threshold=1, minimum_interval=0,
     )
     path = runner.session_dir / "conversation.jsonl"
@@ -1890,7 +1887,6 @@ async def test_entry_repair_login_required_pauses_without_retry(tmp_path: Path) 
         _runner,
         tmp_path,
         invoke,
-        entry_format=True,
         transcript_count=1,
         minimum_interval=0,
         retry_backoff_seconds=60,
@@ -1934,7 +1930,6 @@ async def test_entry_repair_request_too_large_is_terminal(tmp_path: Path) -> Non
         _runner,
         tmp_path,
         invoke,
-        entry_format=True,
         transcript_count=2,
         minimum_interval=0,
         retry_backoff_seconds=60,
