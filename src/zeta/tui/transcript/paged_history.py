@@ -299,15 +299,23 @@ class PagedTranscriptHistory:
         self._live_sequence += 1
         entry_id = f"notice:{self._live_sequence}"
         if after is not None:
-            size = _plain_bytes(value)
-            self._notices.append((after, TUIHistoryUnit(entry_id, value), size))
-            self._notice_bytes += size
-            while len(self._notices) > self.max_segment_rows or (
-                self._notice_bytes > self.max_segment_bytes and len(self._notices) > 1
-            ):
-                self._notice_bytes -= self._notices.popleft()[2]
+            self.keep_notice(TUIHistoryUnit(entry_id, value), after=after)
         self.append_live(entry_id, value, position=position)
         return entry_id
+
+    def keep_notice(self, unit: TUIHistoryUnit, *, after: str) -> None:
+        """Keep the printed row ``unit`` as a notice after the stored row ``after``.
+
+        Any page that shows ``after`` shows ``unit`` next; its printed copy shows once.
+        """
+
+        size = _plain_bytes(unit.value)
+        self._notices.append((after, unit, size))
+        self._notice_bytes += size
+        while len(self._notices) > self.max_segment_rows or (
+            self._notice_bytes > self.max_segment_bytes and len(self._notices) > 1
+        ):
+            self._notice_bytes -= self._notices.popleft()[2]
 
     def prints(self, units: list[tuple[str, int]]) -> bool:
         """True when every printed unit in ``units`` is still resident."""
