@@ -409,17 +409,17 @@ class IteratorProviderAttempt:
                 await self._resume.wait()
                 self._resume.clear()
                 event = await self._source.__anext__()
-                self._queue.put_nowait(
+                await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
         except BaseException as error:  # forward control exceptions too
             if isinstance(error, GeneratorExit) and not self._in_producer_task():
                 # the task was destroyed pending because its owner dropped the
-                # attempt unclosed: nobody reads the queue, so forward nothing.
+                # attempt unclosed: nobody reads the queue, and a close never waits.
                 raise
             self._producer_error = error
-            self._queue.put_nowait(error)
-        self._queue.put_nowait(_ATTEMPT_END)
+            await self._queue.put(error)
+        await self._queue.put(_ATTEMPT_END)
 
     def _in_producer_task(self) -> bool:
         try:
