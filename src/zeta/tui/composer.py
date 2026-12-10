@@ -23,6 +23,7 @@ from prompt_toolkit.key_binding.vi_state import InputMode
 from rich.text import Text
 
 from ..core.abort import AbortSignal
+from ..core.slash import compaction_row_text
 from ..media.image_policy import image_policy_for_provider
 from ..protocol.types import (
     FAILED_TURN_ERROR,
@@ -53,7 +54,7 @@ from ._attachments import (
     paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
-from .checkpoints import StoredRowEcho, compaction_row_text
+from .checkpoints import StoredRowEcho
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,

@@ -25,6 +25,7 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
+from ..core.slash import compaction_row_text
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -161,12 +162,6 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     if CODEX_OUTPUT_ITEMS_METADATA in message.metadata:
         return "codex"
     return provider if provider in {"claude", "codex"} else None
-
-
-def compaction_row_text(marker: Any) -> str:
-    """The one row a compaction marker shows: live, after /compact, and on reload."""
-
-    return f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
 
 
 class StoredRowEcho(str):
