@@ -12,6 +12,7 @@ from ...core.child_runs import child_can_suspend
 from ...core.session_files import open_session_file, session_root
 from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
+from ...core.store._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.types import ToolCall
 
@@ -100,11 +101,15 @@ class _Snapshot:
     receipts: tuple[tuple[str, str], ...]
     children: tuple[Any, ...]
     parent_marker: object
+    follow_ups: tuple[tuple[str, bool, bool], ...]
 
 
-# Discovery reads agent calls (message rows) and start rows. Filtering on the
-# row ref skips decoding the rest, mostly notification rows.
-_DISCOVERY_ROW_TYPES = frozenset({"message", "child_run_started"})
+# Discovery reads agent calls (message rows), start rows, and follow-up
+# prompt and ack rows. Filtering on the row ref skips decoding the rest,
+# mostly notification rows.
+_DISCOVERY_ROW_TYPES = frozenset(
+    {"message", "child_run_started", "pending_prompt", "pending_prompt_ack"}
+)
 
 
 def _read_snapshot(store: ConversationStore) -> _Snapshot:
@@ -119,7 +124,71 @@ def _read_snapshot(store: ConversationStore) -> _Snapshot:
         receipts=store.active_agent_receipts(),
         children=tuple(store.agent_children().values()),
         parent_marker=getattr(store, "_agent_parent", None),
+        follow_ups=_follow_up_facts(entries),
     )
+
+
+_FOLLOW_UP_RECENT = 3
+
+
+def _follow_up_facts(
+    entries: tuple[ConversationEntry, ...],
+) -> tuple[tuple[str, bool, bool], ...]:
+    """Each queued follow-up, oldest first: (prompt id, admitted, acknowledged).
+
+    Admitted means its user message row is in the child's conversation;
+    acknowledged means a `pending_prompt_ack` row closed it.
+    """
+    facts: dict[str, list[bool]] = {}
+    for entry in entries:
+        if entry.type == "pending_prompt":
+            facts[entry.id] = [False, False]
+            continue
+        if entry.type == "pending_prompt_ack":
+            prompt_id, slot = entry.data.get("prompt_id"), 1
+        elif entry.type == "message":
+            message = entry.data.get("message")
+            metadata = message.get("metadata") if isinstance(message, dict) else None
+            prompt_id = (
+                metadata.get(PENDING_PROMPT_ID_METADATA)
+                if isinstance(metadata, dict)
+                else None
+            )
+            slot = 0
+        else:
+            continue
+        if type(prompt_id) is str and prompt_id in facts:
+            facts[prompt_id][slot] = True
+    return tuple((key, admitted, acked) for key, (admitted, acked) in facts.items())
+
+
+def _follow_up_state(admitted: bool, acked: bool, *, terminal: bool) -> str:
+    """Name transport facts only; none of these says the model read the text."""
+    if admitted:
+        return "settled" if acked else "admitted"
+    return "terminal_unread" if acked or terminal else "queued"
+
+
+def _project_follow_ups(
+    facts: tuple[tuple[str, bool, bool], ...], *, terminal: bool
+) -> dict[str, object] | None:
+    """Bounded follow-up receipts: counts per state and the newest few ids."""
+    if not facts:
+        return None
+    states = [
+        (prompt_id, _follow_up_state(admitted, acked, terminal=terminal))
+        for prompt_id, admitted, acked in facts
+    ]
+    counts: dict[str, int] = {}
+    for _prompt_id, state in states:
+        counts[state] = counts.get(state, 0) + 1
+    return {
+        "counts": counts,
+        "recent": [
+            {"prompt_id": prompt_id, "state": state}
+            for prompt_id, state in states[-_FOLLOW_UP_RECENT:]
+        ],
+    }
 
 
 def _logical_parent(handle: str) -> str:
@@ -165,6 +234,7 @@ def _started_child_handle(entry: ConversationEntry, *, parent: str) -> str | Non
 class _StatusObservation:
     transcript_error: str | None
     recovery: bool | Exception
+    follow_ups: tuple[tuple[str, bool, bool], ...] = ()
 
     def can_suspend(self) -> bool:
         if isinstance(self.recovery, Exception):
@@ -197,7 +267,11 @@ def _observe_status_child(
                         snapshot = _read_snapshot(store)
                     except (HistoryIndexError, OSError, ValueError) as exc:
                         snapshot = exc.with_traceback(None)
-                    return snapshot, _StatusObservation(None, child_can_suspend(store))
+                    return snapshot, _StatusObservation(
+                        None,
+                        child_can_suspend(store),
+                        snapshot.follow_ups if isinstance(snapshot, _Snapshot) else (),
+                    )
                 finally:
                     store._transcript_observation = None
                     store.close()
@@ -407,6 +481,7 @@ def read_status_result(
 ) -> dict[str, object]:
     from . import (
         _AGENT_STATES_REQUIRING_OWNER,
+        _DURABLE_TERMINAL_AGENT_STATES,
         BrokenAgentLifecycle,
         LoadedAgentLifecycle,
         MissingAgentLifecycle,
@@ -478,6 +553,12 @@ def read_status_result(
                     item = _lost_agent_status(
                         item, requested=requested_handle is not None
                     )
+                follow_ups = _project_follow_ups(
+                    observation.follow_ups,
+                    terminal=item["state"] in _DURABLE_TERMINAL_AGENT_STATES,
+                )
+                if follow_ups is not None:
+                    item["follow_ups"] = follow_ups
             else:
                 raise TypeError("unknown lifecycle read result")
         except Exception as exc:  # noqa: BLE001 - damage is isolated per leaf
