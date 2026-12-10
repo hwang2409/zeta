@@ -50,7 +50,7 @@ class GuestError(ValueError):
 
 RUNTIME_MISSING = (
     "the code tool is off: this zeta install lacks its wasmtime dependency. "
-    "Run `uv tool install --reinstall --editable ~/fun/zeta`, then restart zeta."
+    "Run `uv tool upgrade --reinstall zeta` (it keeps your extras), then restart zeta."
 )
 
 

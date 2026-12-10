@@ -101,7 +101,7 @@ async def test_missing_runtime_does_not_prevent_loading_tool(monkeypatch):
 
     _guest.load_guest.cache_clear()
     monkeypatch.setattr(_guest, "import_module", missing)
-    with pytest.raises(GuestError, match=r"uv tool install --reinstall --editable ~/fun/zeta"):
+    with pytest.raises(GuestError, match=r"uv tool upgrade --reinstall zeta"):
         await await_or_fail(run_guest("output(1);", [], None), what="missing runtime")
 
 

@@ -14,7 +14,7 @@ from zeta.cli.main import build_parser
 from zeta.tools.code import _guest
 from zeta.tui.app import create_app
 
-REINSTALL = "uv tool install --reinstall --editable ~/fun/zeta"
+REINSTALL = "uv tool upgrade --reinstall zeta"
 
 
 @pytest.fixture
