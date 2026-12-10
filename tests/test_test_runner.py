@@ -316,6 +316,16 @@ def test_runner_production_only_change_is_not_success(
     assert json.loads(planned.stdout)["status"] == "no_behavioral_target"
 
 
+def test_runner_test_helper_only_change_is_not_success(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    commit_file(runner_repo, "tests/conftest.py")
+    env = fake_venv(tmp_path, runner_repo, "echo 'unexpected pytest call'; exit 1\n")
+    planned = run_runner(runner_repo, env, tmp_path / "plan.txt", "--plan")
+    assert json.loads(planned.stdout)["status"] == "no_behavioral_target"
+    assert planned.returncode == 3, planned.stdout + planned.stderr
+
+
 def test_runner_plan_records_exact_head_targets(tmp_path: Path, runner_repo: Path) -> None:
     commit_file(runner_repo, "tests/test_changed.py")
     head = commit_file(runner_repo, "src/zeta/__init__.py")
