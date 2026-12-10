@@ -39,7 +39,8 @@ ERROR_NAMES = frozenset({
 _POSITION = re.compile(r"function\.mjs:(\d+):(\d+)")
 _QUOTED = re.compile(r"'([^']{3,})'|\"([^\"]{3,})\"")
 ApprovalWait = Callable[[bool], None]
-Dispatch = Callable[[str, dict[str, Any], int, ApprovalWait], Awaitable[dict[str, object]]]
+WallLeft = Callable[[], float]
+Dispatch = Callable[[str, dict[str, Any], int, ApprovalWait, WallLeft], Awaitable[dict[str, object]]]
 
 
 class GuestError(ValueError):
@@ -449,8 +450,12 @@ async def run_guest(
         elif waiting == 0:
             deadline.reschedule(loop.time() + wall_left)
 
+    def remaining_wall() -> float:
+        when = None if deadline is None else deadline.when()
+        return wall_left if when is None else max(0.0, when - loop.time())
+
     async def run_batch(batch: list[GuestCall]) -> list[bytes]:
-        tasks = [loop.create_task(dispatch(*call, approval_wait)) for call in batch]
+        tasks = [loop.create_task(dispatch(*call, approval_wait, remaining_wall)) for call in batch]
         replies = asyncio.gather(*tasks)
         try:
             results = await asyncio.shield(replies)

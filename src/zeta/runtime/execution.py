@@ -43,6 +43,8 @@ class NestedToolParent:
     call_index: int
     # Told True when the call starts to wait for approval and False when that wait ends.
     approval_wait: Callable[[bool], None] | None = None
+    # Seconds left on the script's wall clock.
+    wall_left: Callable[[], float] | None = None
 
 
 class NestedToolExecutor(Protocol):
