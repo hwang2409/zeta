@@ -199,6 +199,7 @@ from zeta.tui.cards.decisions import DecisionsPanel
 from zeta.tui.cards.shared import MAX_CARD_LINES
 from zeta.tui.cards.tasks_panel import BackgroundTasksPanel
 from zeta.tui.cards.tool import TOOL_CARD_REGISTRY
+from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.layout import (
     QueuedPanel,
     composer_content_width,
@@ -3112,6 +3113,54 @@ def test_edit_card_shows_no_old_string_line_numbers(changed_line: int) -> None:
     plain = renderable_plain(_unfolded(rendered))
     assert f"-line-{changed_line}" in plain and "+changed" in plain
     assert re.search(r"@@ -\d", plain) is None, f"the edit card shows old_string line numbers:\n{plain}"
+
+
+def _edit_line_card_texts(old: str, new: str, start_line: int) -> list[str]:
+    """The live folded, live open, and replayed open edit card, as plain text."""
+    call = ToolCall("edit-line", "edit", {"path": "src/zeta/tui/user.py", "old_string": old, "new_string": new})
+    structured = {"path": "/repo/src/zeta/tui/user.py", "bytes_before": 1, "bytes_after": 1,
+                  "sha256_after": "0" * 64, "start_line": start_line}
+    result = ToolResult(call.id, "edited", structured_content=structured)
+    live = render_event(StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result))
+    units: list[object] = []
+    tool_calls: dict[str, ToolCall] = {}
+    stored = [Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+              Message(MessageRole.TOOL_RESULT, [], tool_result=result)]
+    for message in stored:
+        render_replayed_message(Message.from_dict(message.to_dict()), presenter=SimpleNamespace(render_event=render_event),
+                                print_unit=units.append, tool_calls=tool_calls, entry_id=None)
+    assert live is not None and len(units) == 1
+    return [renderable_plain(live), renderable_plain(_unfolded(live)), renderable_plain(_unfolded(units[0]))]
+
+
+@pytest.mark.parametrize(
+    ("changed", "title"),
+    [
+        ({3: "value_3 = compute(30)"}, "edit src/zeta/tui/user.py:120 · diff"),
+        # Two hunks: the title spans the first through the last changed line.
+        ({3: "value_3 = compute(30)", 11: "value_11 = compute(110)"}, "edit src/zeta/tui/user.py:120-128 · diff"),
+    ],
+)
+def test_edit_card_title_names_the_changed_file_lines(changed: dict[int, str], title: str) -> None:
+    old_lines = [f"value_{index} = compute({index})" for index in range(20)]
+    new_lines = [changed.get(index, line) for index, line in enumerate(old_lines)]
+    texts = _edit_line_card_texts("\n".join(old_lines), "\n".join(new_lines), start_line=117)
+    for text in texts:
+        rows = [row.strip("│ ") for row in text.splitlines()]
+        assert title in rows, f"the edit card title has no file line range:\n{text}"
+        assert not any(row.startswith(("--- ", "+++ ")) for row in rows), f"the edit card repeats the file name:\n{text}"
+    assert texts[1] == texts[2], "replay renders a different edit card than the live run"
+
+
+def test_edit_card_without_a_start_line_keeps_the_bare_path() -> None:
+    texts = _edit_line_card_texts("a\nb", "a\nB", start_line=0)
+    assert all("edit src/zeta/tui/user.py · diff" in text for text in texts)
+
+
+def test_edit_card_names_the_line_before_a_deletion_at_end_of_file() -> None:
+    # Deleting the last line leaves no line 6; the title names line 5, where the deletion is.
+    texts = _edit_line_card_texts("x\na", "x", start_line=5)
+    assert all("edit src/zeta/tui/user.py:5 · diff" in text for text in texts)
 
 
 def test_edit_card_omits_identical_input_diff() -> None:

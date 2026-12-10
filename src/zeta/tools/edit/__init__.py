@@ -42,6 +42,8 @@ class EditStructuredContent(TypedDict):
     bytes_before: int
     bytes_after: int
     sha256_after: str
+    # Single edits only: the 1-based file line where new_string starts.
+    start_line: NotRequired[int]
 
 
 def _count_overlapping(content: str, old_string: str, start: int) -> int:
@@ -147,6 +149,8 @@ def _edit_target(
         "bytes_after": len(updated_bytes),
         "sha256_after": hashlib.sha256(updated_bytes).hexdigest(),
     }
+    if not batch:
+        structured_content["start_line"] = content.count("\n", 0, matches[0][0]) + 1
     message = f"edited {path}: {len(content_bytes)} bytes → {len(updated_bytes)} bytes"
     if batch:
         message += f" ({len(replacements)} replacements)"
