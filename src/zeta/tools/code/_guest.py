@@ -152,12 +152,8 @@ def _holds_tool_text(message: str, replies: list[bytes]) -> bool:
     return any(part in text for part in parts)
 
 
-def _uncaught(report: object, header: int, replies: list[bytes]) -> str:
+def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
     """One bounded line for an uncaught script error; tool text never reaches the model."""
-    if (not isinstance(report, dict) or set(report) != {"op", "name", "message", "stack", "tool"}
-            or not all(isinstance(report[key], str) for key in ("name", "message", "stack"))
-            or type(report["tool"]) is not bool):
-        raise GuestError("invalid error report")
     name = report["name"] if report["name"] in ERROR_NAMES else "Error" if report["name"] else "value"
     where = _script_position(report["stack"], header)
     message = report["message"][:256]
@@ -202,6 +198,9 @@ class _Bridge:
             self.emitted = end
             return
         if message.get("op") == "error":
+            if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not bool
+                    or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
+                raise GuestError("invalid error report")
             raise GuestError(_uncaught(message, self.header, self.replies))
         calls = message.get("calls")
         if (message.get("op") != "call" or set(message) != {"op", "calls"}
