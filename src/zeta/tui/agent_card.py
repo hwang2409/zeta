@@ -721,28 +721,19 @@ class AgentTranscriptControl(UIControl):
 
     def render_approval_cards(self) -> None:
         """Show the viewed child's pending approval cards below its tail."""
-
         for unit in self.approval_units:
             self.transcript.remove(unit, leading_blank=True)
-        self.approval_units = []
         path = self._path
-        if self.approval_cards is None or path is None or not self.shows_child_tail():
-            return
-        for _call_id, card in self.approval_cards(path):
-            unit = self.presenter.print_unit(card)
-            if unit is not None:
-                self.approval_units.append(unit)
+        cards = self.approval_cards(path) if self.approval_cards and path and self.shows_child_tail() else ()
+        self.approval_units = [u for _id, card in cards if (u := self.presenter.print_unit(card)) is not None]
 
     def render_live_text(self) -> None:
         """Update the transient tail; a call that began to run since the last paint replays the pages."""
         path = self._path
-        if (
-            path is not None and self.shows_child_tail()
-            and started_child_calls(path) != self._started_calls
-        ):
-            self.render_pages(self.history_pager.pages)
-            return
-        text = live_child_text(path) if path is not None and self.shows_child_tail() else ""
+        tail = path is not None and self.shows_child_tail()
+        if tail and started_child_calls(path) != self._started_calls:
+            return self.render_pages(self.history_pager.pages)
+        text = live_child_text(path) if tail else ""
         if text == self._live_text:
             return
         self._live_text = text
