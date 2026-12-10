@@ -349,6 +349,16 @@ def compaction_summary(
 ) -> CompactionSummary:
     """Build display data from one durable compaction marker."""
 
+    telemetry = marker.data.get("telemetry") or {}
+    evicted, before, after = (
+        telemetry.get(key) for key in ("items_evicted", "tokens_before", "tokens_after")
+    )
+    if all(type(value) is int for value in (evicted, before, after)):
+        # An eviction marker replaces the whole earlier view, so its source
+        # range says nothing about this step. Its own accounting does.
+        return CompactionSummary(
+            turn=turn, entries_folded=evicted, tokens_saved=max(0, before - after)
+        )
     source_messages, entries_folded = _compaction_source(marker, entries)
     marker_message, summary = _compaction_replacements(marker)
     source_tokens = sum(token_counter(message) for message in source_messages)

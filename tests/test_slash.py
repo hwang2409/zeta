@@ -1703,6 +1703,58 @@ def test_repeated_compaction_counts_only_new_source_entries(tmp_path: Path) -> N
     assert history[1] == CompactionSummary(3, 4, 36)
 
 
+def test_repeated_evictions_report_each_marker_accounting(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    rows = "\n".join(f"{k}. row {k}: {k} cubed is {k**3}" for k in range(120))
+    for index in range(3):
+        store.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent(f"request {index} " + "word " * 300)]),
+                MessageOrigin.USER,
+            )
+        )
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"answer {index}\n{rows}")])
+        )
+    store.append_message(
+        with_message_origin(
+            Message(MessageRole.USER, [TextContent("latest request")]), MessageOrigin.USER
+        )
+    )
+    assembler = ContextAssembler(store, token_budget=200_000, retained_tail=8)
+
+    async def compact_three_times() -> None:
+        for _ in range(3):
+            context = await assembler.assemble_context(
+                force=True, bypass_eviction_hysteresis=True
+            )
+            assert context.compacted
+
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    try:
+        asyncio.run(compact_three_times())
+        markers = [entry for entry in branch_entries(store) if entry.type == "compaction"]
+        expected = tuple(
+            CompactionSummary(
+                4,
+                marker.data["telemetry"]["items_evicted"],
+                marker.data["telemetry"]["tokens_before"]
+                - marker.data["telemetry"]["tokens_after"],
+            )
+            for marker in markers
+        )
+        assert len(expected) == 3 and all(item.tokens_saved > 0 for item in expected)
+        assert app.slash_status().compaction_history == expected, (
+            "/status history disagrees with the eviction markers"
+        )
+    finally:
+        asyncio.run(app.close())
+
+
 def test_compaction_history_uses_the_active_fork_branch(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("original")]), MessageOrigin.USER))
