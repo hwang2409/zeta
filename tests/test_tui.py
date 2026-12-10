@@ -11076,7 +11076,7 @@ def test_rebuild_renders_compaction_marker_as_chrome(tmp_path: Path) -> None:
     app._rebuild_transcript()
 
     rendered = Text.from_ansi(app._transcript.render(120)).plain
-    assert "[compaction marker: entries 1–2]" in rendered
+    assert "compacted entries 1–2" in rendered
     assert "provider summary" not in rendered
 
 
@@ -11301,7 +11301,7 @@ async def test_resume_replays_only_the_forked_branch(
     assert "new branch" in rendered
     assert "abandoned branch" not in rendered
     assert "filtered warning" not in rendered
-    assert "[compaction marker: entries 1–4]" in rendered
+    assert "compacted entries 1–4" in rendered
     assert "checkpoint 'saved'" in rendered
     assert "forked to checkpoint 'saved'" in rendered
     assert "task research · completed · 2 turns" in rendered
@@ -12799,6 +12799,54 @@ async def test_app_surfaces_compacting_state_before_provider_output(
     assert "compacting" in states
     compacting_index = states.index("compacting")
     assert "streaming" in states[compacting_index + 1 :]
+
+
+@pytest.mark.asyncio
+async def test_compaction_row_matches_live_and_rebuild(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    store.append_message(
+        with_message_origin(Message(MessageRole.USER, [TextContent("old user")]), MessageOrigin.USER)
+    )
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("old reply")]))
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("one")]), ScriptedTurn(content=[TextContent("two")])])
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    assembler = app.loop.context_assembler
+    assemble = assembler.assemble
+
+    async def compacted_assemble(*args: object, **kwargs: object) -> list[Message]:
+        messages = await assemble(*args, **kwargs)
+        if store.compaction_marker_count() == 0:
+            store.append_compaction_marker("provider summary", 1, 2)
+        # Every later step reports a compacted context, as the loop does after one compaction.
+        assembler.last_context = replace(assembler.last_context, compacted=True)
+        return messages
+
+    async def prepare_context(**kwargs: object) -> bool:
+        return True
+
+    # test-contract: seam force one compaction marker without a summary model call.
+    assembler.assemble = compacted_assemble  # type: ignore[method-assign]
+    # test-contract: seam skip the warm-up so the turn reaches assemble.
+    assembler.prepare_context = prepare_context  # type: ignore[method-assign]
+    app._active_session = app._make_session()
+
+    def compaction_rows() -> list[str]:
+        plain = Text.from_ansi(app._transcript.render(120)).plain
+        return [line.strip() for line in plain.splitlines() if "compact" in line]
+
+    try:
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        live = compaction_rows()
+        assert await app._rebuild_transcript_async()
+        assert live == compaction_rows() == ["system · compacted entries 1–2"]
+    finally:
+        await close_owned_app(app)
 
 
 @pytest.mark.asyncio

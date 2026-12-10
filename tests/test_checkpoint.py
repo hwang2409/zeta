@@ -746,9 +746,15 @@ async def test_display_only_notice_settles_without_scrollback_across_restart(
             # Each waking card shows once at its presentation marker, as it did
             # before the restart; the display-only card never reaches scrollback.
             restarted = app._transcript.render(120)
-            for description in ("first waking child", "last waking child"):
-                assert restarted.count(description) == rendered.count(description) > 0, restarted
-            assert restarted.index("first waking child") < restarted.index("last waking child")
+            presented = {
+                row.data["notification_id"]: row.id
+                for row in branch_entries(store) if row.type == "notification_tui_presented"
+            }
+            card_entry_ids = [
+                unit.history_identity[0] for unit in app._transcript._units
+                if unit is not None and unit.history_identity is not None
+            ]
+            assert card_entry_ids == [presented[first.id], presented[last.id]], restarted
             assert "hidden grandchild work" not in restarted
             pages = app._agent_navigation.transcript_control.history_pager.pages
             assert not {
