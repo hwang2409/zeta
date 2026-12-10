@@ -409,6 +409,7 @@ def test_approval_shortcut_submits_owner_qualified_handle() -> None:
     app._fork_controller = SimpleNamespace(
         pending_approvals=(OwnedApproval(SimpleNamespace(), request, "approval-7"),)
     )
+    app._active_session = None
     app._submit_input = lambda value, *, internal: submitted.append((value, internal))
 
     TUIApp._answer_first_pending(app, "approve")
@@ -463,6 +464,8 @@ async def test_live_approval_handle_survives_refresh_and_submission(
     submission = asyncio.create_task(app._handle_prompt_value("run the tool"))
     try:
         await asyncio.wait_for(ready.wait(), timeout=5)
+        # One drawn frame: y/n answer only a card that fits on the screen.
+        app._viewed_transcript().create_content(120, 40)
         handle = next(iter(app._approval_units))
         # Real policy reads reconstruct requests; the displayed handle must survive.
         assert app.first_pending_approval_key == handle
@@ -502,6 +505,7 @@ def test_visible_approval_card_is_removed_when_request_ends() -> None:
     )
     app._invalidate_prompt = lambda: None
     app._show_arrived_approval = lambda: None
+    app._approval_cards_changed = lambda: None
     app._approval_policy = None
     owner = SimpleNamespace()
     request = ApprovalRequest("main", ToolCall("main", "read", {"path": "x"}))
@@ -530,7 +534,13 @@ def test_shortcut_card_tracks_first_pending_approval(
             )
             self._invalidate_prompt = lambda: None
             self._show_arrived_approval = lambda: None
+            self._approval_cards_changed = lambda: None
             self._approval_policy = None
+
+        @property
+        def approvals_in_view(self) -> tuple[OwnedApproval, ...]:
+            # Every card is on the screen of this stub view.
+            return self._owned_pending_approvals()
 
         @property
         def local_pending_approvals(self) -> tuple[ApprovalRequest, ...]:
@@ -629,6 +639,7 @@ def test_replaced_approval_handle_renders_new_card(
     )
     app._invalidate_prompt = lambda: None
     app._show_arrived_approval = lambda: None
+    app._approval_cards_changed = lambda: None
     app._approval_policy = None
     owner = SimpleNamespace()
     old_request = ApprovalRequest("same", ToolCall("same", "read", {"path": "x"}))

@@ -462,6 +462,166 @@ async def test_child_view_status_bar_and_undo_leave_the_streaming_parent_alone(
             await await_or_fail(task, what="child bar TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_a_child_view_shows_and_answers_only_its_own_approval(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    # Long enough that a page up moves each view's approval card off the screen.
+    filler = "\n\n".join(f"filler paragraph {index}" for index in range(80))
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "approval task", "description": "asker", "background": True,
+            })]),
+            ScriptedTurn(tool_calls=[ToolCall("spawn-b", "agent", {
+                "prompt": "quiet task", "description": "quiet", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent(f"{filler}\n\ndelegated")]),
+        ],
+        {
+            "approval task": [
+                ScriptedTurn(
+                    content=[TextContent(filler)],
+                    tool_calls=[ToolCall("one", "bash", {"command": "printf child-one"})],
+                ),
+                ScriptedTurn(tool_calls=[ToolCall("two", "bash", {"command": "printf child-two"})]),
+                ScriptedTurn(content=[TextContent("asker done")]),
+            ],
+            "quiet task": [ScriptedTurn(content=[TextContent("quiet done")])],
+        },
+        parent_prompt="start children", parent_waits_for_children=False,
+        gated_child_prompts={"quiet task"},
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    navigation = app._agent_navigation
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start children")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the asker's approval")
+            first = app.pending_approvals[0]
+            assert first.tool_call.id == "one"
+            await _wait_until(
+                lambda: len(navigation.entries) == 3, what="both children in the agent list"
+            )
+            asker = next(e.path.name for e in navigation.entries if "asker" in e.label)
+            quiet = next(e.path.name for e in navigation.entries if "quiet" in e.label)
+
+            # The quiet child's view does not show the asker's card, so y must not answer it.
+            await _enter_child(app, pipe, child_id=quiet)
+            assert "command=printf child-one" not in await _terminal_text(app)
+            await _send(pipe, "y")
+            # Keys run in order: the list focus proves y was handled first.
+            await _send(pipe, "\x1b[B")
+            await _wait_until(navigation.list_focused, what="agent list focus after y")
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "y answered an approval the quiet child's view does not show"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+            # A bare /approve answers only a card this view shows.
+            assert app._submit_input("/approve")
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "a bare /approve answered an approval the quiet child's view does not show"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+
+            await _return_to_root(app, pipe)
+            # Command replies print in the root transcript.
+            await _wait_for_screen(app, "no approval on screen", "the bare /approve refusal")
+            await _enter_child(app, pipe, child_id=asker)
+            await _wait_for_screen(
+                app, "command=printf child-one", "the asker's approval card in its own view"
+            )
+            bar = (await _terminal_text(app)).splitlines()[-1]
+            assert "approval" in bar and "parent: approval" not in bar, bar
+
+            # Scrolled up, the card is off the screen: y must not answer it.
+            await _send(pipe, "\x1b[5~\x1b[5~")
+            await _wait_until(
+                lambda: "printf child-one" not in _drawn_terminal_text(app),
+                what="the asker's card scrolled off the screen",
+            )
+            await _send(pipe, "y")
+            # Keys run in order: back at the tail proves y was handled first.
+            await _send(pipe, "\x1b[F")
+            await _wait_until(
+                lambda: app._viewed_transcript().follow_tail, what="the child view at its tail"
+            )
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "y answered an approval card scrolled off the child view's screen"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+            await _wait_for_screen(app, "command=printf child-one", "the asker's card at the tail")
+
+            # One mouse-wheel notch up cuts the card: its command and y/n hint leave the screen.
+            app._viewed_transcript().scroll_up()
+            session.app.invalidate()
+            await _wait_until(
+                lambda: "y approve" not in _drawn_terminal_text(app),
+                what="the asker's card cut by one wheel notch",
+            )
+            await _send(pipe, "y")
+            await _send(pipe, "\x1b[F")
+            await _wait_until(
+                lambda: app._viewed_transcript().follow_tail, what="the child view at its tail"
+            )
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "y answered an approval card cut off at the bottom of the child view"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+            await _wait_for_screen(app, "y approve", "the asker's whole card at the tail")
+
+            await _send(pipe, "y")
+            await _wait_for_screen(
+                app, "command=printf child-two", "the asker's second approval card in its own view"
+            )
+            assert navigation.child_view_active and navigation.current_path.name == asker
+            assert [request.tool_call.id for request in app.pending_approvals] == ["two"]
+
+            # The root view scrolled up: its card is off the screen, so y must not answer it.
+            await _return_to_root(app, pipe)
+            await _wait_for_screen(app, "command=printf child-two", "the root card at the tail")
+            await _send(pipe, "\x1b[5~\x1b[5~")
+            await _wait_until(
+                lambda: "printf child-two" not in _drawn_terminal_text(app),
+                what="the root card scrolled off the screen",
+            )
+            await _send(pipe, "y")
+            await _send(pipe, "\x1b[F")
+            await _wait_until(
+                lambda: app._viewed_transcript().follow_tail, what="the root view at its tail"
+            )
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["two"], (
+                    "y answered an approval card scrolled off the root view's screen"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="child approval TUI shutdown")
+
+
 def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
     # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
     assert "streaming" in format_status("codex", "offline", "loading").plain

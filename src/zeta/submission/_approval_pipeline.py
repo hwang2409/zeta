@@ -147,12 +147,9 @@ class ApprovalPipelineMixin:
         handle = short_agent_handle(child_instance_id)
         return agent if agent == f"{detail} {handle}" else f"{detail} {handle}"
 
-    def _find_request(self, requested_key: str | None) -> ApprovalRequest | None:
-        requests = self.pending_approvals
-        if requested_key is None:
-            return requests[0] if requests else None
+    def _find_request(self, requested_key: str) -> ApprovalRequest | None:
         return next(
-            (request for request in requests if str(request.key) == requested_key),
+            (request for request in self.pending_approvals if str(request.key) == requested_key),
             None,
         )
 

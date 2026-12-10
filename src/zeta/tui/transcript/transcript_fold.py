@@ -39,6 +39,33 @@ class TranscriptFoldMixin:
         start = self._scroll_offset
         return self._line_locations[start : start + self._viewport_height]
 
+    def shows_unit(self, unit: Any) -> bool:
+        """Whether every row of ``unit`` is on the screen, reading no more than one screen of rows."""
+
+        height = self._viewport_height
+        size = len(self._unit_parsed_lines(unit, self._content_width))
+        if self._follow_tail:
+            # The screen is the last rows: the rows below ``unit`` and ``unit`` itself must fit.
+            rows = 0
+            for shown in reversed(self._units):
+                if shown is unit:
+                    return rows + size <= height
+                rows += 1 if shown is None else len(
+                    self._unit_parsed_lines(shown, self._content_width)
+                )
+                if rows >= height:
+                    return False
+            return False
+        if self._uses_virtual_history():
+            # A scroll not drawn yet moves the last frame: nothing counts as shown until it is.
+            if self._pending_virtual_scroll or self._virtual_start_needs_clamp:
+                return False
+            locations = self._virtual_locations[:height]
+        else:
+            start = self._scroll_offset
+            locations = self._locations(self._content_width)[start : start + height]
+        return sum(shown is unit for shown, _offset in locations) == size
+
     def _code_cell(self, key: object) -> Any:
         """Return the loaded code cell that owns a nested call's card, if any."""
 

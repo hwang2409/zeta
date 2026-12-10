@@ -561,13 +561,18 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         else f"{app.loop.store.session_id}:{app._agent_navigation.current_path.name}"
     ).partition(":")
     cwd = child.get("cwd")
+    own_approvals = len(app.viewed_child_approvals)
+    parent_state = app._loop_state
+    if own_approvals and parent_state == "approval" and own_approvals == len(app.pending_approvals):
+        # The root waits only on this child's requests: they are this view's approval.
+        parent_state = app._turn_loop_state()
     return {
         "provider": provider,
         "model": model,
-        "loop_state": str(child.get("state") or "running"),
+        "loop_state": "approval" if own_approvals else str(child.get("state") or "running"),
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
-        "parent_state": app._loop_state,
+        "parent_state": parent_state,
         "cwd": cwd if type(cwd) is str and cwd else None,
     }
 
