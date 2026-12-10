@@ -458,6 +458,7 @@ class CheckpointTranscriptMixin:
         """
 
         task = asyncio.create_task(operation)
+        previous_state = self._loop_state
         if progress is not None:
             self._loop_state = progress
             self._invalidate_prompt()
@@ -470,7 +471,7 @@ class CheckpointTranscriptMixin:
                         current.uncancel()
         finally:
             if progress is not None and self._loop_state == progress:
-                self._loop_state = "idle"
+                self._loop_state = previous_state
                 self._invalidate_prompt()
         return task.result()
 
