@@ -2568,6 +2568,35 @@ async def test_oversized_message_fallback_uses_original_structured_message() -> 
 
 
 @pytest.mark.asyncio
+async def test_oversized_message_fallback_appears_once_across_its_fragments() -> None:
+    reduce_sources: list[str] = []
+
+    class EmptyMapBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            output = ""
+            if source.startswith('["'):
+                reduce_sources.append(source)
+                output = "reduced"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, output),
+            )
+
+    result = await CompactionPolicy(EmptyMapBackend()).summarize_chunked(
+        [text(MessageRole.USER, "UNIQUE-CONTENT-" + "x" * 6_000)],
+        max_source_tokens=500,
+    )
+
+    assert result == "reduced"
+    assert len(reduce_sources) == 1
+    summaries = json.loads(reduce_sources[0])
+    assert sum("UNIQUE-CONTENT" in summary for summary in summaries) == 1, summaries
+    assert all(summary.strip() for summary in summaries), summaries
+
+
+@pytest.mark.asyncio
 async def test_bounded_fallback_uses_space_left_after_retained_messages(
     context_root: Path,
 ) -> None:

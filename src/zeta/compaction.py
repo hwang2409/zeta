@@ -305,7 +305,10 @@ class CompactionPolicy:
                 sources.extend(fragments)
                 # Keep provider chunking unchanged, but use valid structured
                 # messages if any fragment needs the deterministic fallback.
-                fallback_sources.extend(f"[{row}]" for _ in fragments)
+                # Only the first fragment carries the row, so the fallback
+                # text of one row is not repeated once per fragment.
+                fallback_sources.append(f"[{row}]")
+                fallback_sources.extend("" for _ in fragments[1:])
                 continue
             added = len(row) + int(bool(group))
             if group and group_chars + added > max_chars:
@@ -376,7 +379,9 @@ class CompactionPolicy:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         map_seconds = perf_counter() - map_started
-        combined = json.dumps(summaries, separators=(",", ":"))
+        combined = json.dumps(
+            [summary for summary in summaries if summary], separators=(",", ":")
+        )
         reduce_started = perf_counter()
         if len(combined) >= sum(map(len, sources)):
             if fallback_count == fallbacks_before_map:
@@ -447,6 +452,10 @@ class CompactionPolicy:
                 )
                 for part in parts
             ]
+            summaries = [summary for summary in summaries if summary]
+            if not summaries:
+                # Every part fell back to the empty fallback of a later fragment.
+                return ""
             combined = json.dumps(summaries, separators=(",", ":"))
             if len(combined) >= len(source):
                 if not split_fallbacks:
@@ -454,6 +463,8 @@ class CompactionPolicy:
                         "compaction summaries did not reduce source"
                     )
                 record_split_fallback()
+                if fallback_source == "":
+                    return ""
                 return fallback_summary(
                     fallback_source or source,
                     max_chars=(
@@ -548,6 +559,8 @@ class CompactionPolicy:
                     )
                     if on_fallback is not None:
                         on_fallback()
+                    if fallback_source == "":
+                        return ""
                     return fallback_summary(
                         fallback_source or source,
                         max_chars=(
