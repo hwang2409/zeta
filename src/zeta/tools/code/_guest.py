@@ -15,6 +15,8 @@ from functools import lru_cache
 from importlib import import_module, metadata, resources
 from typing import Any
 
+from ...core.context_parts.code_audit import MAX_NESTED_CALLS
+
 VERSION = "50.0.1"
 SHA256 = "35a481386b3bc7e6725b00e06dddeda4ea4e9e5c86330cd1f666a1d0bc0fde8b"
 WASI = "wasi_snapshot_preview1"
@@ -25,9 +27,10 @@ IMPORTS = {
 }
 FRAME = 64 * 1024
 OUTPUT_INPUT_LIMIT = 1024 * 1024
+# UTF-8 bytes of the call requests the bridge sends in one batch; it splits larger batches.
+REQUEST_LIMIT = 1024 * 1024
 MEMORY = 32 * 1024**2
 FUEL = 60 * 10**9
-MAX_CALLS = 50
 GuestCall = tuple[str, dict[str, Any], int]
 ERROR_NAMES = frozenset({
     "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError",
@@ -171,12 +174,34 @@ def _json_bytes(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode(errors="backslashreplace")
 
 
+def _framed(value: object) -> bytes:
+    data = _json_bytes(value)
+    return struct.pack("<I", len(data)) + data
+
+
+def _nested_call(text: str) -> tuple[str, dict[str, Any]] | str:
+    """One parsed call request, or the rejection only this call gets."""
+    try:
+        call = _json_loads(text)
+    except (ValueError, RecursionError):  # GuestError is a ValueError
+        return "invalid nested call"
+    if (not isinstance(call, dict) or set(call) != {"tool", "args"}
+            or not isinstance(call["tool"], str) or len(call["tool"]) > 128
+            or not isinstance(call["args"], dict)):
+        return "invalid nested call"
+    return call["tool"], call["args"]
+
+
 class _Bridge:
-    def __init__(self, request: Callable[[list[GuestCall]], bytes], header: int) -> None:
+    def __init__(self, request: Callable[[list[GuestCall]], list[bytes]], header: int) -> None:
         self.request = request
         self.header = header
         self.replies: list[bytes] = []
         self.calls = 0
+        self.request_text: list[str] = []
+        self.request_bytes = 0
+        # Parsed calls of the batch being sent; a string is that call's rejection.
+        self.batch: list[tuple[str, dict[str, Any]] | str] = []
         self.incoming = memoryview(b'{"event-loop":true,"simd-json-builtins":false}')
         self.frames = bytearray()
         self.output = bytearray()
@@ -203,23 +228,42 @@ class _Bridge:
                     or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
                 raise GuestError("invalid error report")
             raise GuestError(_uncaught(message, self.header, self.replies))
-        calls = message.get("calls")
-        if (message.get("op") != "call" or set(message) != {"op", "calls"}
-                or not isinstance(calls, list) or not calls or self.incoming):
+        if self.incoming:
             raise GuestError("invalid call frame")
-        if self.calls + len(calls) > MAX_CALLS:
-            raise GuestError("code mode allows at most 50 tool calls")
-        batch: list[GuestCall] = []
-        for index, call in enumerate(calls, self.calls + 1):
-            if (not isinstance(call, dict) or set(call) != {"tool", "args"}
-                    or not isinstance(call["tool"], str) or len(call["tool"]) > 128
-                    or not isinstance(call["args"], dict)):
-                raise GuestError("invalid nested call")
-            batch.append((call["tool"], call["args"], index))
-        self.calls += len(batch)
-        reply = self.request(batch)
-        self.replies.append(reply)
-        self.incoming = memoryview(reply)
+        if message.get("op") == "call" and set(message) == {"op", "text", "end"}:
+            text, end = message["text"], message["end"]
+            if not isinstance(text, str) or type(end) is not bool:
+                raise GuestError("invalid call frame")
+            self.request_bytes += len(text.encode(errors="surrogatepass"))
+            if self.request_bytes > REQUEST_LIMIT:
+                raise GuestError("tool requests exceed 1 MiB in one batch")
+            self.request_text.append(text)
+            if end:
+                self.batch.append(_nested_call("".join(self.request_text)))
+                self.request_text.clear()
+            return
+        if message != {"op": "run"} or not self.batch or self.request_text:
+            raise GuestError("invalid call frame")
+        batch, self.batch, self.request_bytes = self.batch, [], 0
+        calls: list[GuestCall] = []
+        rejections: list[str | None] = []
+        for call in batch:
+            if isinstance(call, str):
+                rejections.append(call)
+            elif self.calls >= MAX_NESTED_CALLS:
+                rejections.append(f"code mode allows at most {MAX_NESTED_CALLS} tool calls")
+            else:
+                self.calls += 1
+                calls.append((*call, self.calls))
+                rejections.append(None)
+        results = self.request(calls) if calls else []
+        # Rejections are host text, so only tool replies count as tool output.
+        self.replies.append(b"".join(results))
+        dispatched = iter(results)
+        self.incoming = memoryview(b"".join(
+            next(dispatched) if rejection is None else _framed({"ok": False, "rejected": rejection})
+            for rejection in rejections
+        ))
 
     def empty_environment(self, caller: Any, count: int, size: int) -> int:
         # Rust checks the environment before it prints a Javy exception to stderr.
@@ -397,7 +441,7 @@ async def run_guest(
         elif waiting == 0:
             deadline.reschedule(loop.time() + wall_left)
 
-    async def run_batch(batch: list[GuestCall]) -> bytes:
+    async def run_batch(batch: list[GuestCall]) -> list[bytes]:
         tasks = [loop.create_task(dispatch(*call, approval_wait)) for call in batch]
         replies = asyncio.gather(*tasks)
         try:
@@ -408,7 +452,7 @@ async def run_guest(
             await asyncio.gather(replies, *tasks, return_exceptions=True)
             raise
 
-        frames = bytearray()
+        frames = []
         for (name, _, index), result in zip(batch, results, strict=True):
             try:
                 data = _json_bytes(result)
@@ -422,11 +466,10 @@ async def run_guest(
                 data = _json_bytes({"ok": False, "error": {"name": "ToolError", "tool": name,
                                    "callId": index, "content": error,
                                    "structuredContent": None, "canceled": False}})
-            frames.extend(struct.pack("<I", len(data)))
-            frames.extend(data)
-        return bytes(frames)
+            frames.append(struct.pack("<I", len(data)) + data)
+        return frames
 
-    def start_batch(batch: list[GuestCall], reply: Future[bytes]) -> None:
+    def start_batch(batch: list[GuestCall], reply: Future[list[bytes]]) -> None:
         nonlocal task, pending, active
         if stop.is_set():
             reply.cancel()
@@ -440,7 +483,7 @@ async def run_guest(
             return
         task = loop.create_task(run_batch(batch))
 
-        def transfer(completed: asyncio.Task[bytes]) -> None:
+        def transfer(completed: asyncio.Task[list[bytes]]) -> None:
             if completed.cancelled():
                 reply.cancel()
                 return
@@ -454,10 +497,10 @@ async def run_guest(
 
         task.add_done_callback(transfer)
 
-    def request(batch: list[GuestCall]) -> bytes:
+    def request(batch: list[GuestCall]) -> list[bytes]:
         if stop.is_set():
             raise GuestError("code mode stopped")
-        reply: Future[bytes] = Future()
+        reply: Future[list[bytes]] = Future()
         loop.call_soon_threadsafe(start_batch, batch, reply)
         return reply.result()
 

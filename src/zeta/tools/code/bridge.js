@@ -7,7 +7,7 @@
   const stringify = JSON.stringify, parse = JSON.parse, assign = Object.assign;
   const Bytes = Uint8Array, Err = Error, P = Promise, then = P.prototype.then, apply = Reflect.apply;
   const enqueue = then.bind(P.resolve());
-  const max = 65536;
+  const max = 65536, limit = 1048576;
   for (const name of ['Javy', 'console', 'Date', 'performance', 'Intl']) {
     if (!Reflect.deleteProperty(globalThis, name)) throw new Err(`cannot remove ${name}`);
   }
@@ -24,6 +24,16 @@
     const bytes = encode(stringify(frame) + '\n');
     if (bytes.length > max) throw new Err('request frame too large');
     if (write(1, bytes) !== bytes.length) throw new Err('short bridge write');
+  }
+  // Split text to keep each escaped transport frame bounded.
+  function stream(op, text) {
+    for (let i = 0; i < text.length;) {
+      let j = Math.min(i + 8192, text.length);
+      // Never end a frame on a high surrogate: the host decodes each frame alone.
+      if (j < text.length && (text.charCodeAt(j - 1) & 0xFC00) === 0xD800) j -= 1;
+      send({op, text: text.slice(i, j), end: j === text.length});
+      i = j;
+    }
   }
   function receive(buffer) {
     function fill(length) {
@@ -42,28 +52,47 @@
 
   let queue = [], emitted = false;
   const fromTool = new WeakSet(), has = fromTool.has.bind(fromTool), add = fromTool.add.bind(fromTool);
+  function settle(item, reply) {
+    if (reply.ok) item.resolve(reply.value);
+    else if (typeof reply.rejected === 'string') item.reject(assign(item.failure, {message: reply.rejected}));
+    else {
+      add(item.failure);
+      item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
+    }
+  }
+  // Sends the queue in batches of at most `limit` request bytes; a bad request fails only its call.
   function flush() {
     const batch = queue;
+    let sent = [], size = 0;
     queue = [];
+    function run() {
+      const items = sent, buffer = new Bytes(max), replies = [];
+      sent = [];
+      size = 0;
+      send({op: 'run'});
+      for (let i = 0; i < items.length; i++) replies[i] = receive(buffer);
+      for (let i = 0; i < items.length; i++) settle(items[i], replies[i]);
+    }
     try {
-      send({op: 'call', calls: batch.map(item => item.request)});
-      const buffer = new Bytes(max), replies = [];
-      for (let i = 0; i < batch.length; i++) replies[i] = receive(buffer);
-      for (let i = 0; i < batch.length; i++) {
-        const item = batch[i], reply = replies[i];
-        if (reply.ok) item.resolve(reply.value);
-        else {
-          add(item.failure);
-          item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
+      for (const item of batch) {
+        const length = encode(item.request).length;
+        if (length > limit) {
+          item.reject(assign(item.failure, {message: 'tool request exceeds 1 MiB'}));
+          continue;
         }
+        if (size + length > limit) run();
+        stream('call', item.request);
+        sent.push(item);
+        size += length;
       }
+      if (sent.length) run();
     } catch (error) {
       for (const item of batch) item.reject(error);
     }
   }
   function call(tool, args) {
     return new P((resolve, reject) => {
-      const request = parse(json({tool, args}));
+      const request = json({tool, args});
       // Created here so its stack names the script line of the call.
       queue.push({request, resolve, reject, failure: new Err()});
       if (queue.length === 1) enqueue(flush);
@@ -78,14 +107,7 @@
       const text = json(value);
       if (encode(text).length > 1048576) throw new Err('output exceeds 1 MiB');
       emitted = true;
-      // Split the serialized value to keep each escaped transport frame bounded.
-      for (let i = 0; i < text.length;) {
-        let j = Math.min(i + 8192, text.length);
-        // Never end a frame on a high surrogate: the host decodes each frame alone.
-        if (j < text.length && (text.charCodeAt(j - 1) & 0xFC00) === 0xD800) j -= 1;
-        send({op: 'output', text: text.slice(i, j), end: j === text.length});
-        i = j;
-      }
+      stream('output', text);
     }},
   });
   // The host formats the report and decides whether the message may reach the model.
