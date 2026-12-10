@@ -93,7 +93,7 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 12
+    SCHEMA_VERSION = 13
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
