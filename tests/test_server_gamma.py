@@ -264,7 +264,7 @@ async def test_resume_rejects_a_session_whose_cwd_was_removed(
     finished = threading.Event()
     original_acquire = MCPManagementService._acquire_locks
 
-    def gated_acquire(self, paths):
+    def gated_acquire(self, paths, *, write):
         if any(path.parent == original / ".zeta" for path in paths):
             entered.set()
             closed = getattr(self, "_closed", None)
@@ -274,10 +274,10 @@ async def test_resume_rejects_a_session_whose_cwd_was_removed(
             elif not release.wait(10):
                 raise AssertionError("MCP writer gate was not released")
             try:
-                return original_acquire(self, paths)
+                return original_acquire(self, paths, write=write)
             finally:
                 finished.set()
-        return original_acquire(self, paths)
+        return original_acquire(self, paths, write=write)
 
     # test-contract: seam MCP transaction worker has no public readiness hook
     monkeypatch.setattr(MCPManagementService, "_acquire_locks", gated_acquire)
