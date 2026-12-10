@@ -75,10 +75,9 @@ def _spans(store: ConversationStore) -> list[tuple[object, ...]]:
     """Every resident row with its absolute byte span and the bytes it reads."""
     rows = store._resident_rows
     data = store.path.read_bytes()
-    header = data.find(b"\n") + 1 if rows.relative_offsets else 0
     out = []
     for ref in rows.rows:
-        start = ref.offset + header
+        start = ref.offset
         raw = data[start : start + ref.length]
         assert raw.endswith(b"\n"), (ref.seq, raw[:60])
         out.append(

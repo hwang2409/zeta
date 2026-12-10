@@ -8,7 +8,7 @@ import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial, wraps
@@ -403,7 +403,6 @@ class IteratorProviderAttempt:
         self._queue.put_nowait(AttemptSignal(activity))
 
     async def _produce(self) -> None:
-        token = _ACTIVITY_REPORTER.set(self._report)
         try:
             while True:
                 # test-contract: seam the owner cancels the attempt producer
@@ -413,16 +412,28 @@ class IteratorProviderAttempt:
                 await self._queue.put(
                     AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
                 )
-        except BaseException as error:  # noqa: BLE001 - forward control exceptions
+        except BaseException as error:  # forward control exceptions too
+            if isinstance(error, GeneratorExit) and not self._in_producer_task():
+                # the task was destroyed pending because its owner dropped the
+                # attempt unclosed: nobody reads the queue, and a close never waits.
+                raise
             self._producer_error = error
             await self._queue.put(error)
-        finally:
-            _ACTIVITY_REPORTER.reset(token)
-            await self._queue.put(_ATTEMPT_END)
+        await self._queue.put(_ATTEMPT_END)
+
+    def _in_producer_task(self) -> bool:
+        try:
+            return asyncio.current_task() is self._producer
+        except RuntimeError:  # a garbage-collected close runs with no loop
+            return False
 
     async def __anext__(self) -> AttemptSignal:
         if self._producer is None:
-            self._producer = asyncio.create_task(self._produce())
+            # the reporter lives only in the producer's own context, so no
+            # exit path (not even a garbage-collected close) has to reset it.
+            context = copy_context()
+            context.run(_ACTIVITY_REPORTER.set, self._report)
+            self._producer = asyncio.create_task(self._produce(), context=context)
         if self._resume_after_event:
             self._resume_after_event = False
             self._resume.set()
