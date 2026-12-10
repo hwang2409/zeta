@@ -937,7 +937,11 @@ def display_state(state: str) -> str:
 
     return (
         state
-        if state in {"streaming", "tool-running", "approval", "idle", "interrupted", "compacting"}
+        if state
+        in {
+            "streaming", "tool-running", "approval", "idle", "interrupted", "compacting",
+            "restoring workspace", "saving snapshot",
+        }
         else "streaming"
     )
 

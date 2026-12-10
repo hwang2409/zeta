@@ -506,7 +506,9 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._host._invalidate_prompt()
 
     async def _settle_slash(self, entry: _Entry, task: asyncio.Task[Any]) -> None:
-        if task.cancelled() or entry.state is SubmissionState.CANCELED:
+        if task.cancelled() or (
+            entry.state is SubmissionState.CANCELED and not _reported_result(task)
+        ):
             self._cancel_or_restore(entry)
             return
         try:
@@ -1185,3 +1187,16 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def _ack_action(message: _ApprovalAction) -> None:
         if message.acknowledged is not None and not message.acknowledged.done():
             message.acknowledged.set_result(None)
+
+
+def _reported_result(task: asyncio.Task[Any]) -> bool:
+    """Return whether a cancelled command still finished with a result to show.
+
+    A command whose work was already committed (a /undo restore, a /fork) finishes
+    it and returns its text; it ran, so it is reported, not put back in the composer.
+    """
+
+    if task.exception() is not None:
+        return False
+    output = task.result()
+    return isinstance(output, str) and not isinstance(output, SlashPromptError)

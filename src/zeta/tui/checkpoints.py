@@ -220,7 +220,7 @@ class CheckpointTranscriptMixin:
         except ValueError as exc:
             return f"checkpoint failed: {exc}"
         return await self._await_committed_branch_operation(
-            self._snapshot_checkpoint(entry)
+            self._snapshot_checkpoint(entry), progress="saving snapshot"
         )
 
     async def _reset_snapshot_state(self) -> str:
@@ -361,7 +361,9 @@ class CheckpointTranscriptMixin:
                 return f"{header} ({restore_note})"
             return f"{header} · conversation-only, no workspace snapshot at this message"
 
-        return await self._await_committed_branch_operation(commit_and_rebuild())
+        return await self._await_committed_branch_operation(
+            commit_and_rebuild(), progress="restoring workspace"
+        )
 
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
@@ -402,7 +404,9 @@ class CheckpointTranscriptMixin:
                 return f"{message} ({restore_note})"
             return message
 
-        return await self._await_committed_branch_operation(commit_and_rebuild())
+        return await self._await_committed_branch_operation(
+            commit_and_rebuild(), progress="restoring workspace"
+        )
 
     def slash_tree(self, args: str) -> str | Awaitable[str]:
         if self.active:
@@ -444,17 +448,30 @@ class CheckpointTranscriptMixin:
         self._fork_rebuilt = True
 
     async def _await_committed_branch_operation(
-        self, operation: Awaitable[str]
+        self, operation: Awaitable[str], *, progress: str | None = None
     ) -> str:
+        """Run ``operation`` to its end, even when the submission is cancelled.
+
+        Its result is returned after a cancel too: the step ran, so the submission
+        pipeline reports it instead of putting the command back in the composer.
+        ``progress`` shows in the status bar while the step runs.
+        """
+
         task = asyncio.create_task(operation)
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+        if progress is not None:
+            self._loop_state = progress
+            self._invalidate_prompt()
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if (current := asyncio.current_task()) is not None:
+                        current.uncancel()
+        finally:
+            if progress is not None and self._loop_state == progress:
+                self._loop_state = "idle"
+                self._invalidate_prompt()
         return task.result()
 
     async def slash_undo(self, args: str) -> str:
@@ -480,7 +497,8 @@ class CheckpointTranscriptMixin:
                 verb=verb,
                 past=past,
                 forced=forced,
-            )
+            ),
+            progress="restoring workspace",
         )
 
     def retry_available(self) -> bool:
