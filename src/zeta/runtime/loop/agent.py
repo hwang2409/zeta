@@ -352,7 +352,7 @@ class AgentLoop(
         self._plan_mode = False
         self._plan_mode_policy = PLAN_MODE_POLICY
         self._plan_mode_prior_prompt: str | Message | None = None
-        if "agent" in self.tool_registry.definitions_by_name:
+        if "agent" in self.tool_registry.registered_names:
             self.tool_registry.set_agent_runner(self._run_agent_tool)
     @property
     def conversation_id(self) -> str:
