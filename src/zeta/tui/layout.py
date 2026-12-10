@@ -606,7 +606,7 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         fragments.insert(0, ("class:status-bar", "restart pending · "))
     status_width = cell_len(status.plain) + (18 if app.restart_pending else 0)
     if status_width < width:
-        fragments.append(("class:status-bar", " " * (width - status_width - 1) + "·"))
+        fragments.append(("class:status-bar", " " * (width - status_width)))
     return fragments
 
 
