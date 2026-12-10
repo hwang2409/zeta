@@ -333,7 +333,10 @@ async def test_dropped_steer_is_published_then_replayed_with_terminal_status(
     # the steer arrives while the provider streams, so it waits for the next
     # tool boundary; the abort ends the turn first and drops it.
     backend = _BlockingBackend()
-    server, reader, writer, session_id = await _open(tmp_path, backend)
+    # the live delivery_status event needs delivery_id as well as fidelity
+    server, reader, writer, session_id = await _open(
+        tmp_path, backend, features=["session_history_fidelity", "delivery_id"]
+    )
     try:
         await request(reader, writer, 3, "send", {"text": "read"})
         await await_or_fail(backend.started.wait(), what="provider start")
