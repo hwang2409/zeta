@@ -29,9 +29,14 @@ if TYPE_CHECKING:
 
 CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
-    "recall_history", "run_background", "task_output", "agent_send",
-    "agent_status", "agent_output", "list_attention",
+    "recall_history", "run_background", "task_output", "task_input", "task_kill",
+    "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
+    "resolve_attention", "todo", "skill", "inbox",
 })
+# request_attention stays top-level only: it has no approval and no dedupe, so a
+# script loop could file one user attention item per nested call.
+# Tools whose other actions stay top-level only; the script gets a catchable refusal.
+CODE_MODE_ALLOWED_ACTIONS: Final = MappingProxyType({"inbox": ("list", "sent")})
 STALLED_CHILDREN_EXAMPLE: Final = (
     " Example, children with no progress for 30 minutes: `let o = 0, r = []; do { const s = "
     "(await tools.agent_status({offset: o})).structuredContent; "
@@ -54,7 +59,10 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
     if code is None:
         return
     exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
-    names = ", ".join(sorted(exposed)) or "none"
+    names = ", ".join(
+        f"{name} ({'/'.join(actions)} only)" if (actions := CODE_MODE_ALLOWED_ACTIONS.get(name)) else name
+        for name in sorted(exposed)
+    ) or "none"
     code["description"] = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
@@ -96,6 +104,9 @@ class LoopNestedToolExecutor:
             if (call.name not in CODE_MODE_ALLOWED_NAMES or definition is None
                     or self.authority.get(call.name) is not definition):
                 return ToolResult(call.id, refusal, True)
+            actions = CODE_MODE_ALLOWED_ACTIONS.get(call.name)
+            if actions is not None and call.arguments.get("action") not in actions:
+                return ToolResult(call.id, f"{refusal} for this action; allowed actions: {', '.join(actions)}", True)
             return await self._run(call, parent)
 
     async def _run(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
