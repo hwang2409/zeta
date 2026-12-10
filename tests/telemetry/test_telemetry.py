@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
 from zeta import telemetry
 from zeta.telemetry.errors import ERROR_CODES
 
@@ -110,8 +111,8 @@ def test_transport_ignores_proxy_and_does_not_follow_redirects(monkeypatch: pyte
         def log_message(self, *_args):
             return
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
-    redirected_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectedHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirected_server = LoopbackHTTPServer(("127.0.0.1", 0), RedirectedHandler)
     server.daemon_threads = True
     redirected_server.daemon_threads = True
     server.block_on_close = False
