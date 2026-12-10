@@ -268,41 +268,60 @@ def unnumbered_hunks(lines: list[str]) -> list[str]:
     return ["@@" if HUNK_RE.match(line) else line for line in lines]
 
 
-def bounded_unified_diff(old: str, new: str, path: str) -> tuple[list[str], int]:
-    if old == new:
-        return [], 0
+def changed_line_bounds(old: str, new: str) -> tuple[int, int, int]:
+    """The shared prefix length and the end of the changed lines in old and in new."""
+
     old_count = card_line_count(old)
     new_count = card_line_count(new)
     prefix = common_line_prefix(old, new, min(old_count, new_count))
     suffix_limit = min(old_count - prefix, new_count - prefix)
     suffix = common_line_suffix(old, new, suffix_limit)
-    old_change_end = old_count - suffix
-    new_change_end = new_count - suffix
+    return prefix, old_count - suffix, new_count - suffix
+
+
+def bounded_unified_diff(old: str, new: str) -> tuple[list[str], int]:
+    """Hunks of the change from old to new, with no ---/+++ file header rows."""
+
+    if old == new:
+        return [], 0
+    prefix, old_change_end, new_change_end = changed_line_bounds(old, new)
     if prefix == old_change_end == new_change_end:
         return [], 0
 
+    old_count = card_line_count(old)
+    new_count = card_line_count(new)
     old_start, old_end = diff_window_bounds(old_count, prefix, old_change_end)
     new_start, new_end = diff_window_bounds(new_count, prefix, new_change_end)
     old_window = card_line_window(old, old_start, old_end)
     new_window = card_line_window(new, new_start, new_end)
-    lines = list(
-        unified_diff(old_window, new_window, fromfile=path, tofile=path, lineterm="")
-    )
+    lines = list(unified_diff(old_window, new_window, lineterm=""))[2:]
     if not lines:
-        return [
-            f"--- {path}",
-            f"+++ {path}",
-            f"  … change past column {MAX_CARD_COLUMNS}",
-        ], 0
+        return [f"  … change past column {MAX_CARD_COLUMNS}"], 0
     lines = [
         offset_hunk_header(line, old_start, new_start) if line.startswith("@@") else line
         for line in lines
     ]
     if old_start or new_start:
-        lines.insert(3, "  … unchanged lines omitted")
+        lines.insert(1, "  … unchanged lines omitted")
     if old_end < old_count or new_end < new_count:
         lines.append("  … unchanged lines omitted")
     return cap_diff_lines(lines)
+
+
+def edit_line_range(call: ToolCall, result: Any) -> str:
+    """`:first-last` new-file lines of a single edit, or "" when the result has no start line."""
+
+    structured = result.structured_content
+    start = structured.get("start_line") if isinstance(structured, dict) else None
+    old = call.arguments.get("old_string")
+    new = call.arguments.get("new_string")
+    if type(start) is not int or start < 1 or not isinstance(old, str) or not isinstance(new, str):
+        return ""
+    # The full span from the first to the last changed line, so a multi-hunk edit stays one title.
+    prefix, _, new_change_end = changed_line_bounds(old, new)
+    first = start + prefix
+    last = start + max(new_change_end, prefix + 1) - 1
+    return f":{first}" if first == last else f":{first}-{last}"
 
 
 def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] | None:
@@ -317,8 +336,9 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
     old = next((structured.get(key) for key in ("old_content", "before", "pre_image")), None)
     new = next((structured.get(key) for key in ("new_content", "after")), None)
     if isinstance(old, str) and isinstance(new, str):
-        visible, omitted = bounded_unified_diff(old, new, path)
-        return visible, "structured pre-image", omitted
+        body, omitted = bounded_unified_diff(old, new)
+        visible, hidden = cap_diff_lines([f"--- {path}", f"+++ {path}", *body])
+        return visible, "structured pre-image", omitted + hidden
     return None
 
 
@@ -330,7 +350,7 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
         old = call.arguments.get("old_string")
         new = call.arguments.get("new_string")
         if isinstance(old, str) and isinstance(new, str):
-            visible, omitted = bounded_unified_diff(old, new, path)
+            visible, omitted = bounded_unified_diff(old, new)
             return unnumbered_hunks(visible), "", omitted
         edits = call.arguments.get("edits")
         if isinstance(edits, list):
@@ -343,9 +363,9 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
                 new = edit.get("new_string")
                 if not isinstance(old, str) or not isinstance(new, str):
                     continue
-                snippet, skipped = bounded_unified_diff(old, new, path)
+                snippet, skipped = bounded_unified_diff(old, new)
                 if snippet:
-                    body = unnumbered_hunks(snippet[2:])
+                    body = unnumbered_hunks(snippet)
                     if body[:1] == ["@@"]:
                         body = body[1:]
                     lines.extend((f"@@ replacement {index} @@", *body))
@@ -431,7 +451,7 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         return tool_card(event)
     header = Text.assemble(
         (call.name, theme.COMMAND),
-        (f" {path}", theme.BODY),
+        (f" {path}{edit_line_range(call, result)}", theme.BODY),
         (" · diff", theme.DIM),
     )
     card = tool_panel(call, render_diff(lines, note, omitted), header=header)
