@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.telemetry.test_serve_propagation import Wire, _serve_spans, _server
 from tests.telemetry.test_serve_propagation import (
@@ -40,6 +40,7 @@ def login_home(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    # test-contract: seam keep the real macOS keychain out of the login under test
     monkeypatch.setattr(anthropic, "_keychain_claude_tokens", lambda: None)
     real_build = server_login.build_login_provider
     monkeypatch.setattr(
@@ -76,7 +77,7 @@ async def _flush_log_worker() -> None:
     target.addHandler(handler)
     try:
         queue_traceback(target, "flush", exc_info=(Exception, Exception("flush"), None))
-        assert await await_or_fail(asyncio.to_thread(flushed.wait, 10), what="flush serve log worker")
+        assert await await_or_fail(asyncio.to_thread(flushed.wait, hang_guard(10)), what="flush serve log worker")
     finally:
         target.removeHandler(handler)
 
