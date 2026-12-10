@@ -73,6 +73,24 @@ REACHED = {
         "from zeta.mcp import StdioMCPClient\n\ndef target(config):\n    StdioMCPClient(config)\n",
         "processes",
     ),
+    "setup_module": (
+        (
+            "import subprocess\n\ndef setup_module():\n    subprocess.run(['true'], check=True)\n\n"
+            "def test_target():\n    pass\n"
+        ),
+        "processes",
+    ),
+    "inherited self method": (
+        (
+            "import os\n\nclass Base:\n    def _pipe(self):\n        return os.pipe()\n\n"
+            "class TestX(Base):\n    def target(self):\n        self._pipe()\n"
+        ),
+        "event-loop",
+    ),
+    "setup inherited from a support module": (
+        "from tests.support.spawner import Spawning\n\nclass TestX(Spawning):\n    def target(self):\n        pass\n",
+        "processes",
+    ),
     "loop method": (
         (
             "import asyncio\n\nasync def target(fd):\n"
@@ -102,13 +120,14 @@ def _reason(root: Path, source: str) -> str | None:
     (root / "tests" / "support").mkdir(parents=True, exist_ok=True)
     (root / "tests" / "support" / "__init__.py").write_text("")
     (root / "tests" / "support" / "spawner.py").write_text(
-        "import subprocess\n\ndef spawn():\n    return subprocess.Popen(['true'])\n"
+        "import subprocess\n\ndef spawn():\n    return subprocess.Popen(['true'])\n\n"
+        "class Spawning:\n    def setup_method(self):\n        spawn()\n"
     )
     path = root / "tests" / "test_sample.py"
     path.write_text(source)
     line = next(
         node.lineno for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "target"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("target", "test_target")
     )
     return PlatformClassifier(root).reason_at(path, line)
 

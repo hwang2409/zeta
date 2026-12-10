@@ -137,6 +137,10 @@ _SETUP_METHODS = (
     "setup_method", "setup_class", "teardown_method", "teardown_class",
     "setUp", "setUpClass", "asyncSetUp", "tearDown", "tearDownClass", "asyncTearDown",
 )
+_MODULE_SETUP = (
+    "setup_module", "teardown_module", "setup_function", "teardown_function",
+    "setUpModule", "tearDownModule",
+)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
@@ -360,9 +364,14 @@ class PlatformClassifier:
     def _scan(self, module: _Module, node: ast.AST, owner: ast.ClassDef | None) -> str | None:
         nodes = list(ast.walk(node))
         constants = _loop_constants(nodes)
+        if isinstance(node, _FUNCTIONS) and node.name.startswith("test"):
+            for name in _MODULE_SETUP:
+                for statement in module.defs.get(name, ()):
+                    if reason := self._reason(module, statement, None):
+                        return f"{name} -> {reason}"
         if isinstance(node, _FUNCTIONS) and owner is not None:
-            for method in _methods(owner, _SETUP_METHODS):
-                if method is not node and (reason := self._reason(module, method, owner)):
+            for found, method, cls in self._methods(module, owner, _SETUP_METHODS):
+                if method is not node and (reason := self._reason(found, method, cls)):
                     return reason
         for child in nodes:
             if isinstance(child, (ast.Import, ast.ImportFrom)):
@@ -378,8 +387,8 @@ class PlatformClassifier:
                 and isinstance(child.value, ast.Name)
                 and child.value.id in ("self", "cls")
             ):
-                for method in _methods(owner, (child.attr,)):
-                    if reason := self._reason(module, method, owner):
+                for found, method, cls in self._methods(module, owner, (child.attr,)):
+                    if reason := self._reason(found, method, cls):
                         return reason
             if _is_call(child, "getattr") and len(child.args) >= 2 and isinstance(child.args[1], ast.Name):
                 base = self._qualname(module, child.args[0])
@@ -402,6 +411,25 @@ class PlatformClassifier:
                     if reason := self._reason(found, statement, None):
                         return f"{found.dotted}.{name} -> {reason}"
         return None
+
+    def _methods(
+        self, module: _Module, owner: ast.ClassDef, names: tuple[str, ...], depth: int = 0
+    ) -> Iterator[tuple[_Module, ast.stmt, ast.ClassDef]]:
+        """Methods called ``names`` on ``owner`` and on its repo base classes, each with the
+        module and class that define it."""
+        for node in owner.body:
+            if isinstance(node, _FUNCTIONS) and node.name in names:
+                yield module, node, owner
+        for base in owner.bases if depth < 8 else ():
+            if isinstance(base, ast.Name) and base.id in module.defs:
+                found, name = module, base.id
+            elif (qualname := self._qualname(module, base)) and (target := self._symbol(qualname)):
+                found, name = target
+            else:
+                continue
+            for statement in found.defs.get(name, ()):
+                if isinstance(statement, ast.ClassDef) and statement is not owner:
+                    yield from self._methods(found, statement, names, depth + 1)
 
     def _qualname(self, module: _Module, node: ast.AST) -> str | None:
         """Dotted name of an imported name, attribute chain, or ``getattr(x, "name")``."""
@@ -531,10 +559,6 @@ def _bindings(imports: list[ast.stmt], dotted: str, package: bool) -> dict[str, 
             for alias in node.names:
                 bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
     return bindings
-
-
-def _methods(owner: ast.ClassDef, names: tuple[str, ...]) -> Iterator[ast.stmt]:
-    return (node for node in owner.body if isinstance(node, _FUNCTIONS) and node.name in names)
 
 
 @contextmanager
