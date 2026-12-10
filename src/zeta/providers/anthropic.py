@@ -26,9 +26,7 @@ from .anthropic_payload import (
     _validate_thinking_parameters,
     build_messages_payload as _build_messages_payload,
 )
-from .payload_common import (
-    is_harness_notification,
-)
+from ..protocol.harness_data import is_harness_notification, marked
 from ..oauth import (
     OAuthRefreshFailure,
     ProviderLoginRequiredError,
@@ -72,7 +70,6 @@ from .transport import (
 )
 from .usage import normalize_usage
 from ..protocol.types import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     Message,
     MessageRole,
@@ -155,7 +152,7 @@ def _first_user_text(messages: Sequence[Message]) -> str:
         if message.role is MessageRole.SYSTEM and is_harness_notification(message):
             text = next((b.text for b in message.content if isinstance(b, TextContent)), "")
             if text:
-                return f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{text}"
+                return marked(text)
     return ""
 
 
