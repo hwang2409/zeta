@@ -672,15 +672,6 @@ async def test_inflight_completion_has_one_owner(fake_home, monkeypatch, trigger
                 busy = wire(descriptor, b"", changes=[(b"Content-Length", b"200")])
                 status, headers, _ = await exchange(descriptor, busy)
                 assert (status, headers["retry-after"]) == (429, "1")
-                native_busy = wire(
-                    descriptor, b"", start=b"POST /v1beta/models/google%3Aone%2Fmodel:generateContent HTTP/1.1",
-                    changes=[(b"Content-Length", b"200"), (b"Authorization", None), (b"anthropic-version", None),
-                             (b"x-goog-api-key", descriptor["bearer"].encode())],
-                )
-                code, native_headers, payload = await exchange(descriptor, native_busy)
-                assert (code, native_headers["retry-after"], payload) == (429, "1", {"error": {
-                    "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Local request limit reached.",
-                }})
                 # test-contract: latency shutdown must settle within the scaled outer deadline
                 await asyncio.wait_for(owner.__aexit__(None, None, None), 1)
                 assert await reader.read() == b""

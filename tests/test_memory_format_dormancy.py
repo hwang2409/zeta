@@ -311,3 +311,96 @@ def test_format_one_manifest_and_pointer_remain_byte_identical(tmp_path: Path) -
         '"state.md": "12c2bd9d512d95436c8fea8880a8648febeb2f2f998972479ad766750190a4c5"}, '
         '"version": "11111111111111111111111111111111"}'
     )
+
+
+_LEGACY_FACTS = {
+    "brief.md": "The service runs on the homelab cluster.",
+    "decisions.md": "Backups are kept for 30 days.",
+    "state.md": "The staging host is offline.",
+}
+
+
+def _format_one_project(tmp_path: Path) -> tuple[Path, ProjectRegistry, str]:
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    registry = ProjectRegistry(home / "projects")
+    project_id = registry.create_project("legacy", "legacy", workspace).project_id
+    registry.initialize_memory(project_id)
+    for name, fact in _LEGACY_FACTS.items():
+        title = name.removesuffix(".md").capitalize()
+        registry.update_memory(project_id, {name: f"# {title}\n\n- {fact}\n"})
+    assert registry.memory_format(project_id) == 1
+    session_dir = home / "sessions" / SESSION_ID
+    session_dir.mkdir(parents=True)
+    (session_dir / "conversation.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 1,
+                "id": "m1",
+                "parent_id": None,
+                "type": "message",
+                "data": {"message": {"role": "user", "content": [{"type": "text", "text": "remember this"}]}},
+            }
+        )
+        + "\n"
+    )
+    return home, registry, project_id
+
+
+def _cli_migrate(home: Path, project_id: str) -> int:
+    parser = argparse.ArgumentParser()
+    project_cli.add_subcommand(parser.add_subparsers(dest="command", required=True))
+    args = parser.parse_args(["project", "memory", project_id, "migrate"])
+    with patch.dict("os.environ", {"ZETA_HOME": str(home)}):
+        return project_cli.run(args, stdout=io.StringIO(), stderr=io.StringIO())
+
+
+@pytest.mark.asyncio
+async def test_format_one_project_skips_auto_memory_until_cli_migrate(
+    tmp_path: Path,
+) -> None:
+    home, registry, project_id = await asyncio.to_thread(_format_one_project, tmp_path)
+    calls = 0
+
+    async def invoke(_prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return '{"operations":[]}'
+
+    project_root = registry.root / project_id
+    before = await asyncio.to_thread(_snapshot, project_root)
+    notices: list[str] = []
+    runner = AutoMemoryReconciler(
+        registry=registry,
+        project_id=project_id,
+        session_id=SESSION_ID,
+        session_dir=home / "sessions" / SESSION_ID,
+        invoke=invoke,
+        config=AutoMemoryConfig(minimum_interval=0),
+        notice=notices.append,
+    )
+    try:
+        runner.before_eviction(1, 1)
+        await runner.drain()
+        migrate_hint = f"run `zeta project memory {project_id} migrate`"
+        assert migrate_hint in runner.automatic_memory_status
+        assert len(notices) == 1 and migrate_hint in notices[0]
+        assert calls == 0, "a format-1 project must make no model call"
+        assert runner.last_reconciled_seq == 0
+        assert await asyncio.to_thread(_snapshot, project_root) == before, (
+            "format-1 memory files must stay byte-identical"
+        )
+
+        assert await asyncio.to_thread(_cli_migrate, home, project_id) == 0
+        assert await asyncio.to_thread(registry.memory_format, project_id) == 2
+        state = await asyncio.to_thread(registry._entry_memory_state, project_id)
+        texts = {entry.text for entry in state.state.entries.values()}
+        assert set(_LEGACY_FACTS.values()) <= texts, texts
+
+        runner.before_eviction(1, 1)
+        await runner.drain()
+        assert calls == 1
+        assert "legacy memory format" not in runner.automatic_memory_status
+    finally:
+        await runner.close()

@@ -68,13 +68,13 @@ class ApprovalPipelineMixin:
                     and parent
                     and nested_call_data(request.request_id, parent)
                 ):
-                    self._host._print_system("approval · cannot always allow delegated approvals")
+                    self._print_answer_row("approval · cannot always allow delegated approvals")
                     self._ack_action(message)
                     return
                 try:
                     rule = policy.remember_allow(request)
                 except ValueError as exc:
-                    self._host._print_system(
+                    self._print_answer_row(
                         f"approval · cannot always allow {_request_label(request)}: {exc}"
                     )
                     self._ack_action(message)
@@ -130,10 +130,15 @@ class ApprovalPipelineMixin:
             self._host._print_system(row)
         self._host._echo_in_child_view(row)
         if message.decision is ApprovalDecision.ALLOW and message.always:
-            self._host._print_system(f"approval · always allowed {rule} for this session")
+            self._print_answer_row(f"approval · always allowed {rule} for this session")
         self._host._present_pending_approvals()
         self._host._invalidate_prompt()
         self._ack_action(message)
+
+    def _print_answer_row(self, row: str) -> None:
+        """Print a reply to an approval answer where the answer was typed, child view included."""
+        self._host._print_system(row)
+        self._host._echo_in_child_view(row)
 
     def _child_row_label(self, request: ApprovalRequest, child_instance_id: str) -> str:
         """Name the child as the agent list does, unless the request label says more.
