@@ -171,7 +171,8 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
 
 
 def cap_diff_lines(lines: list[str]) -> tuple[list[str], int]:
-    visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
+    head = diff_head(lines, MAX_CARD_LINES, free_hunks=False)
+    visible = [line[:MAX_CARD_COLUMNS] for line in head]
     return visible, max(0, len(lines) - len(visible))
 
 
@@ -441,20 +442,17 @@ def _run_length(lines: list[str], start: int, prefix: str) -> int:
     return end - start
 
 
-def short_diff(lines: list[str]) -> list[str]:
-    """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted.
+def diff_head(lines: list[str], budget: int, *, free_hunks: bool) -> list[str]:
+    """Head of a diff in at most ``budget`` rows; ``free_hunks`` rows of '@@' cost none.
 
     A replace too long for the budget keeps the head of its removed rows and of its
-    added rows, so the preview shows what was written as well as what was removed.
+    added rows, so the head shows what was written as well as what was removed.
     """
 
+    preview: list[str] = []
     index = 0
-    while index < len(lines) and lines[index].startswith(("--- ", "+++ ")):
-        index += 1
-    preview = lines[:index]
-    budget = SHORT_DIFF_LINES
     while index < len(lines) and budget > 0:
-        if lines[index].startswith("@@"):
+        if free_hunks and lines[index].startswith("@@"):
             preview.append(lines[index])
             index += 1
             continue
@@ -473,14 +471,28 @@ def short_diff(lines: list[str]) -> list[str]:
     return preview
 
 
-def diff_preview(lines: list[str], note: str, omitted: int) -> tuple[Text, bool]:
-    """The folded view of a diff, and whether it hides any of the diff's rows."""
+def short_diff(lines: list[str]) -> list[str]:
+    """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted."""
+
+    index = 0
+    while index < len(lines) and lines[index].startswith(("--- ", "+++ ")):
+        index += 1
+    return lines[:index] + diff_head(lines[index:], SHORT_DIFF_LINES, free_hunks=True)
+
+
+def diff_preview(
+    lines: list[str], note: str, omitted: int, *, hint_style: str = theme.AFFORDANCE
+) -> tuple[Text, bool]:
+    """The folded view of a diff, and whether it hides any of the diff's rows.
+
+    ``hint_style`` styles the hidden-rows count: a view with no fold to open passes a plain style.
+    """
 
     preview = short_diff(lines)
     hidden = len(lines) + omitted - len(preview)
     short = render_diff(preview, "")
     if hidden > 0:
-        short.append(f"\n… +{hidden} lines", style=theme.AFFORDANCE)
+        short.append(f"\n… +{hidden} lines", style=hint_style)
     if note:
         short.append(f"\n{note}", style=theme.DIM)
     return short, hidden > 0

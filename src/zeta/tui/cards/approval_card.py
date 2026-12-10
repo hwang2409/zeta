@@ -52,15 +52,8 @@ def render_approval_card(
         header.append(f"  [{key}]", style=theme.DIM)
     arguments, before, after = _target_lines(arguments, execution_display, session_cwd)
     change: list[Text] = []
-    edit_diff = edit_argument_diff(arguments) if tool_name.strip().lower() == "edit" else None
-    if edit_diff is not None and edit_diff[0]:
-        # The user approves the change itself, so the card shows it as the edit card's diff.
-        arguments = {
-            name: value
-            for name, value in arguments.items()
-            if name not in {"old_string", "new_string", "edits"}
-        }
-        change.append(diff_preview(*edit_diff)[0])
+    if tool_name.strip().lower() == "edit":
+        arguments, change = _edit_change(arguments)
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember,
@@ -72,6 +65,24 @@ def render_approval_card(
         padding=(0, 1),
         expand=True,
     )
+
+
+def _edit_change(arguments: dict[str, object]) -> tuple[dict[str, object], list[Text]]:
+    """The user approves the change itself, so the card shows it as the edit card's diff.
+
+    Returns the arguments left for the summary (without the ones the diff shows) and the diff.
+    """
+    edit_diff = edit_argument_diff(arguments)
+    if edit_diff is None or not edit_diff[0]:
+        return arguments, []
+    shown = (
+        {"old_string", "new_string"}
+        if isinstance(arguments.get("old_string"), str) and isinstance(arguments.get("new_string"), str)
+        else {"edits"}
+    )
+    rest = {name: value for name, value in arguments.items() if name not in shown}
+    # No fold opens on an approval card, so the hidden-rows count is plain text.
+    return rest, [diff_preview(*edit_diff, hint_style=theme.DIM)[0]]
 
 
 def _target_lines(

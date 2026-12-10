@@ -249,6 +249,19 @@ def test_edit_approval_shows_the_change_as_a_diff_old_before_new() -> None:
     assert not any("old_string=" in line or "new_string=" in line for line in lines)
 
 
+def test_edit_approval_of_a_long_replace_still_shows_the_new_text() -> None:
+    old = "".join(f"def f{n}(): pass\n" for n in range(20))
+    new = "".join(f"import os  # {n}\n" for n in range(20))
+    arguments = {"path": "a.py", "old_string": old, "new_string": new}
+    output = StringIO()
+    Console(file=output, force_terminal=False, width=100).print(
+        render_approval_card("edit", arguments, key="approval-1", execution_display=(None, None))
+    )
+    lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
+    assert "-def f0(): pass" in lines
+    assert "+import os  # 0" in lines, "the user approves text that the card must show"
+
+
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
 def test_shell_approval_display_is_canonical_binding_cwd(
     tmp_path: Path,
