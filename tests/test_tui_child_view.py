@@ -693,6 +693,8 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
 ) -> None:
     store = ConversationStore(tmp_path / "sessions")
     policy = ApprovalPolicy(default="ask", store=store)
+    # Call one runs until the test creates the gate file, so call two waits behind its run.
+    gate = tmp_path / "gate"
     backend = PerActorFakeBackend(
         [
             ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
@@ -702,7 +704,9 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
         ],
         {"two parallel calls": [
             ScriptedTurn(tool_calls=[
-                ToolCall("one", "bash", {"command": "printf par-one"}),
+                ToolCall("one", "bash", {
+                    "command": f"printf par-one; until [ -e {gate} ]; do sleep 0.05; done",
+                }),
                 ToolCall("two", "bash", {"command": "printf par-two"}),
             ]),
             ScriptedTurn(content=[TextContent("caller done")]),
@@ -733,8 +737,16 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
             )
 
             await _send(pipe, "y")
+            await _wait_until(lambda: not app.pending_approvals, what="the first call approved")
+            await _wait_for_screen(app, "running…", "the first call's running row")
+            screen = await _terminal_text(app)
+            assert screen.count("running…") == 1 and "par-two" not in screen, (
+                f"a call queued behind another call's run says running:\n{screen}"
+            )
+
+            gate.touch()
             await _wait_for_screen(app, "command=printf par-two", "the second call's approval card")
-            await _wait_for_screen(app, "bash printf par-one · exit 0", "the first result row")
+            await _wait_for_screen(app, "exit 0", "the first result row")
             screen = await _terminal_text(app)
             assert "running…" not in screen, f"a call waiting for approval says running:\n{screen}"
 
@@ -743,6 +755,7 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
             screen = await _terminal_text(app)
             assert screen.index("bash printf par-one") < screen.index("bash printf par-two"), screen
         finally:
+            gate.touch()
             backend.release_children.set()
             app.request_exit()
             await await_or_fail(task, what="queued child call TUI shutdown")

@@ -905,8 +905,7 @@ class HistoryEntryRenderer:
         provider: str | None,
         offer_retry: bool,
         replay_tool_results: bool = False,
-        replay_tool_starts: bool = False,
-        waiting_calls: frozenset[str] = frozenset(),
+        replay_tool_start: Callable[[str], bool] = lambda _call_id: False,
         checkpoint_snapshot: Callable[[str], WorkspaceSnapshot | None] = lambda _: None,
     ) -> None:
         self._presenter = presenter
@@ -917,8 +916,7 @@ class HistoryEntryRenderer:
         self._provider = provider
         self._offer_retry = offer_retry
         self._replay_tool_results = replay_tool_results
-        self._replay_tool_starts = replay_tool_starts
-        self._waiting_calls = waiting_calls
+        self._replay_tool_start = replay_tool_start
         self._tool_calls: dict[str, ToolCall] = {}
         # A card first shown at its notification row is not shown again at its marker.
         self._shown_notifications: set[str] = set()
@@ -1031,8 +1029,7 @@ class HistoryEntryRenderer:
             tool_calls=self._tool_calls,
             include_thoughts=True,
             replay_tool_results=self._replay_tool_results,
-            replay_tool_starts=self._replay_tool_starts,
-            waiting_calls=self._waiting_calls,
+            replay_tool_start=self._replay_tool_start,
             provider=self._provider,
             entry_id=entry.id,
         )
@@ -1067,8 +1064,7 @@ def render_replayed_message(
     tool_calls: dict[str, ToolCall],
     include_thoughts: bool = False,
     replay_tool_results: bool = False,
-    replay_tool_starts: bool = False,
-    waiting_calls: frozenset[str] = frozenset(),
+    replay_tool_start: Callable[[str], bool] = lambda _call_id: False,
     provider: str | None = None,
     entry_id: str | None,
 ) -> None:
@@ -1099,13 +1095,10 @@ def render_replayed_message(
             print_unit(render_markdown(text))
         if message.metadata.get(ASSISTANT_RESPONSE_STATE) == ASSISTANT_RESPONSE_ABORTED:
             print_unit(Text("[aborted]", style=theme.WARNING))
-        # A call that waits for its approval, and each later call of its message, has not started.
-        waiting = False
         for block in message.content:
             if isinstance(block, ToolUseContent):
                 tool_calls[block.tool_call.id] = block.tool_call
-                waiting = waiting or block.tool_call.id in waiting_calls
-                if replay_tool_starts and not waiting:
+                if replay_tool_start(block.tool_call.id):
                     replay_start = getattr(presenter, "replay_tool_start", None)
                     if callable(replay_start):
                         replay_start(

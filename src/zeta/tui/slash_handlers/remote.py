@@ -155,7 +155,7 @@ class RemoteViewState:
                 print_user=lambda message: self.presenter.print_user(
                     user_message(rendered_user_text(message))
                 ), print_unit=self.presenter.print_unit, tool_calls=self.tool_calls,
-                replay_tool_starts=True, replay_tool_results=True,
+                replay_tool_start=lambda _call_id: True, replay_tool_results=True,
                 # history rows carry no entry id; the viewer does not replay thoughts.
                 entry_id=None,
             )

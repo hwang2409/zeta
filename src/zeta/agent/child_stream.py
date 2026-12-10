@@ -11,12 +11,18 @@ from ..protocol.types import StreamEvent, StreamEventType, TextContent
 # message is read from history after the turn commits.
 _MAX_TEXT = 16_384
 _text: dict[Path, str] = {}
+# Call ids that began to run in the child's current turn; a call without one still waits.
+_started: dict[Path, frozenset[str]] = {}
 _sinks: list[Callable[[str, StreamEvent, str], None]] = []
 _commit_sinks: list[Callable[[str, Path], None]] = []
 
 
 def live_child_text(path: Path) -> str:
     return _text.get(path, "")
+
+
+def started_child_calls(path: Path) -> frozenset[str]:
+    return _started.get(path, frozenset())
 
 
 def subscribe_child_stream(sink: Callable[[str, StreamEvent, str], None]) -> Callable[[], None]:
@@ -64,7 +70,12 @@ class ChildStream:
         elif kind in {StreamEventType.MESSAGE_END, StreamEventType.ASSISTANT_RESET}:
             if _text.pop(self._path, None) is None:
                 return
+        elif kind is StreamEventType.TOOL_EXECUTION_START:
+            if event.tool_call is None:
+                return
+            _started[self._path] = started_child_calls(self._path) | {event.tool_call.id}
         elif kind in {StreamEventType.TURN_START, StreamEventType.TURN_END}:
+            _started.pop(self._path, None)
             # A turn starts after its prompt is durable, so the tail can show it before the reply.
             for committed in tuple(_commit_sinks):
                 committed(run_id, self._path)
@@ -75,5 +86,6 @@ class ChildStream:
             sink(run_id, event, delta)
 
     def close(self) -> None:
+        _started.pop(self._path, None)
         if self._path in _text:
             self.observe(StreamEvent(StreamEventType.ASSISTANT_RESET))
