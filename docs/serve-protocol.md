@@ -4020,7 +4020,9 @@ error code and message. Provider status and origin remain internal.
   it is `false` only when both bash flags are explicitly false and the wire cuts
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
-  These fields describe retained output; spill paths and spill bytes are never
+  Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
+  `sha256_after`; a single `old_string` edit also includes `start_line`, the
+  1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never
   sent. On a `code` failure, retained `code_mode.calls` entries for failed nested
   calls can include `error` with `class`, `kind`, and optional `exit_code`,
   `timed_out`, and opaque `spill_id`. The ID identifies an existing artifact; it
