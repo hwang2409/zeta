@@ -3232,9 +3232,13 @@ async def test_a_thought_keeps_its_folded_row_live_after_a_reload_and_a_resume(
         await driver.until(lambda: len(backend.calls) == len(turns) and app._loop_state == "idle", what="the turn")
         await driver.settle("idle after the turn")
         assert order(app) == expected, f"live:\n{_painted(app)}"
+        # Opened on its live row, the thought stays open when the stored row repaints it.
+        (thought,) = (unit for unit in app._transcript._units if "✱ thought" in _painted_unit(app, unit))
+        assert app._transcript.toggle_fold(thought)
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order(app) == expected, f"the reload moved or lost a row:\n{_painted(app)}"
+        assert "plan zz-t" in _painted(app), f"the reload folded the opened thought:\n{_painted(app)}"
     async with running_tui(root_home, FakeBackend([]), painted=False) as driver:
         app = driver.app
         await driver.until(lambda: "answer zz-a" in driver.screen(), what="the resumed tail")

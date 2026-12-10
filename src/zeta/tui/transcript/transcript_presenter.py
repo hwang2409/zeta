@@ -228,17 +228,7 @@ class TranscriptPresenter:
                     if candidate is not unit:
                         self.transcript.remove(candidate)
             else:
-                # No text: its streamed rows go; a finished thought stays, with the
-                # blank row before it, as its stored row paints it.
-                region = self._assistant_message_region
-                finished = tuple(self._finished_thoughts.values())
-                kept: set[int] = set()
-                for index, candidate in enumerate(region):
-                    if any(candidate.value is thought for thought in finished):
-                        kept.update((index - 1, index) if index and region[index - 1].value is None else (index,))
-                for index, candidate in enumerate(region):
-                    if index not in kept:
-                        self.transcript.remove(candidate)
+                self._drop_textless_message_rows()
         else:
             if self._assistant_live is not None:
                 self._assistant_live.stop()
@@ -251,6 +241,22 @@ class TranscriptPresenter:
         self._assistant_unit = None
         self._assistant_stream = None
 
+    def _drop_textless_message_rows(self) -> None:
+        """Drop the streamed rows of a message with no text.
+
+        A finished thought stays, with the blank row before it: its stored row paints it.
+        """
+
+        region = self._assistant_message_region
+        finished = tuple(self._finished_thoughts.values())
+
+        def thought(unit: _TranscriptUnit | None) -> bool:
+            return unit is not None and any(unit.value is value for value in finished)
+
+        for candidate, after in zip(region, [*region[1:], None], strict=True):
+            if not (thought(candidate) or (candidate.value is None and thought(after))):
+                self.transcript.remove(candidate)
+
     @property
     def answer_rows(self) -> tuple[RenderableType, ...]:
         """What the in-flight assistant message printed: its text, no thought or tool rows."""
@@ -258,10 +264,10 @@ class TranscriptPresenter:
         return tuple(self._assistant_message_printed)
 
     @property
-    def thought_rows(self) -> tuple[RenderableType, ...]:
-        """The finished thoughts whose rows are still printed."""
+    def thought_rows(self) -> dict[_StreamingText, RenderableType]:
+        """The finished thoughts whose rows are still printed, and what each shows."""
 
-        return tuple(self._finished_thoughts.keys())
+        return dict(self._finished_thoughts)
 
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""
