@@ -883,7 +883,7 @@ class HistoryEntryRenderer:
         # A card first shown at its notification row is not shown again at its marker.
         self._shown_notifications: set[str] = set()
         self._last_user: Message | None = None
-        self._rendered_users: set[str] = set()
+        self._rendered_messages: set[str] = set()
         self._settled_notifications = {
             entry.data["notification_id"]
             for entry in branch
@@ -963,10 +963,12 @@ class HistoryEntryRenderer:
         if message.role is MessageRole.USER:
             self.failed_turn = None
             self._last_user = message
-            # A failed row can carry its prompt across a page boundary for retry.
-            if entry.id in self._rendered_users:
-                return
-            self._rendered_users.add(entry.id)
+        # A dependency row repeats a message for a later row on its page: a failed
+        # turn's prompt for retry, a result's tool call. It shows only where the
+        # message is not shown already, so a live tool card is not started twice.
+        if entry.id in self._rendered_messages:
+            return
+        self._rendered_messages.add(entry.id)
         render_replayed_message(
             message,
             presenter=self._presenter,

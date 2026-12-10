@@ -151,7 +151,7 @@ class AgentTranscriptControl(UIControl):
         )
         self._live_text = ""
         self._live_unit = None
-        self.approval_cards: Callable[[Path], tuple[RenderableType, ...]] | None = None
+        self.approval_cards: Callable[[Path], tuple[tuple[str, RenderableType], ...]] | None = None
         self.approval_units: list[Any] = []
         self._path: Path | None = None
         self._source: Any = None
@@ -725,7 +725,9 @@ class AgentTranscriptControl(UIControl):
         path = self._path
         if self.approval_cards is None or path is None or not self.shows_child_tail():
             return
-        for card in self.approval_cards(path):
+        for call_id, card in self.approval_cards(path):
+            # A call waiting for its approval does not run: its approval card is its row.
+            self.transcript.drop_tool(call_id)
             unit = self.presenter.print_unit(card)
             if unit is not None:
                 self.approval_units.append(unit)

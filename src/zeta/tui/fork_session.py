@@ -116,17 +116,19 @@ class ForkRuntimeMixin:
             return None
         return approvals[0].handle or str(approvals[0].request.key)
 
-    def child_approval_cards(self, child_instance_id: str | None) -> tuple[Panel, ...]:
-        """The same cards as the root's, for one child's own requests."""
+    def child_approval_cards(
+        self, child_instance_id: str | None
+    ) -> tuple[tuple[str, Panel], ...]:
+        """The same cards as the root's, for one child's own requests, by tool call id."""
 
         return tuple(
-            _approval_card(
+            (item.request.tool_call.id, _approval_card(
                 item,
                 index == 0,
                 item.request.label
                 or self._approval_labels.get(item.handle or str(item.request.key)),
                 self.loop.store.cwd,
-            )
+            ))
             for index, item in enumerate(
                 own_approvals(self._owned_pending_approvals(), child_instance_id)
             )

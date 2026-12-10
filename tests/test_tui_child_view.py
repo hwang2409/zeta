@@ -622,6 +622,68 @@ async def test_a_child_view_shows_and_answers_only_its_own_approval(
             await await_or_fail(task, what="child approval TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_a_child_view_shows_one_row_per_tool_call(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "two calls", "description": "caller", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+        ],
+        {"two calls": [
+            ScriptedTurn(
+                content=[TextContent("zzprelude")],
+                tool_calls=[ToolCall("one", "bash", {"command": "printf child-one"})],
+            ),
+            ScriptedTurn(tool_calls=[ToolCall("two", "bash", {"command": "printf child-two"})]),
+            ScriptedTurn(content=[TextContent("caller done")]),
+        ]},
+        parent_prompt="start child", parent_waits_for_children=False,
+        gated_child_prompts=(),
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the child's first approval")
+            await _enter_child(app, pipe, child_id="1")
+            await _wait_for_screen(app, "y approve", "the first approval card in the child view")
+            screen = await _terminal_text(app)
+            assert "running…" not in screen, f"a call waiting for approval says running:\n{screen}"
+
+            await _send(pipe, "y")
+            await _wait_for_screen(app, "command=printf child-two", "the second approval card")
+            await _wait_for_screen(app, "bash printf child-one · exit 0", "the first result row")
+            screen = await _terminal_text(app)
+            assert "running…" not in screen, f"a stale running card stays in the child view:\n{screen}"
+            assert screen.count("zzprelude") == 1, f"the child's reply shows twice:\n{screen}"
+
+            await _send(pipe, "y")
+            await _wait_for_screen(app, "caller done", "the child's final reply")
+            await _wait_for_screen(app, "bash printf child-two · exit 0", "the second result row")
+            screen = await _terminal_text(app)
+            assert "running…" not in screen, f"a stale running card stays in the child view:\n{screen}"
+            assert screen.count("bash printf child-one") == 1, screen
+            assert screen.count("bash printf child-two") == 1, screen
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="child tool rows TUI shutdown")
+
+
 def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
     # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
     assert "streaming" in format_status("codex", "offline", "loading").plain
