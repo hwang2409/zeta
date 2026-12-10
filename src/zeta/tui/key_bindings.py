@@ -394,6 +394,8 @@ def build_key_bindings(
     on_child_view_bottom: Callable[[], None] | None = None,
     composer_agent_navigation_ready: Callable[[], bool] | None = None,
     interaction_ready: Callable[[], bool] | None = None,
+    uncancellable_step: Callable[[], bool] | None = None,
+    on_uncancellable_key: Callable[[], None] | None = None,
     key_remap: Mapping[str, str] | None = None,
 ) -> KeyBindings:
     """Build the small key map used by the full-screen composer."""
@@ -838,6 +840,25 @@ def build_key_bindings(
         escape_chord_pending = next_key is not None and next_key.key == Keys.Enter
         if not escape_chord_pending:
             escape_chord_cursor_position = None
+
+    if uncancellable_step is not None and on_uncancellable_key is not None:
+
+        # A workspace restore or snapshot cannot stop: Escape says so instead of
+        # switching the vim mode or dismissing anything under the running step.
+        @bindings.add(
+            Keys.Escape,
+            filter=full_screen_mode
+            & ~panel_mode
+            & composer_focused
+            & ~child_view_mode
+            & ~agent_list_mode
+            & ~transcript_search_mode
+            & Condition(uncancellable_step),
+            eager=True,
+        )
+        def escape_during_uncancellable_step(event: KeyPressEvent) -> None:
+            del event
+            on_uncancellable_key()
 
     if on_agent_list_down is not None:
 

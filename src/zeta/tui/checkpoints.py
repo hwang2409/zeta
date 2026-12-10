@@ -182,6 +182,9 @@ class CheckpointTranscriptMixin:
     _startup_wake_pending: bool
     _workspace_snapshot_store: WorkspaceSnapshotStore | None = None
     _workspace_snapshot_cap: int | None = None
+    # The progress label of a running workspace step that a cancel cannot stop.
+    _uncancellable_step: str | None = None
+    _uncancellable_step_noted: bool = False
 
     def _snapshots(self) -> WorkspaceSnapshotStore:
         if self._closed:
@@ -194,6 +197,14 @@ class CheckpointTranscriptMixin:
                 storage_lease=self.loop.store._storage_lease,
             )
         return self._workspace_snapshot_store
+
+    def _checkpoint_snapshot(self, checkpoint_entry_id: str) -> WorkspaceSnapshot | None:
+        """The workspace snapshot a checkpoint row names, so a rebuilt row keeps its detail."""
+
+        try:
+            return self._snapshots().by_checkpoint(checkpoint_entry_id)
+        except (WorkspaceSnapshotError, OSError):
+            return None
 
     def _branch_busy_refusal(self, verb: str) -> str | None:
         """Return why ``verb`` cannot change the branch or workspace now.
@@ -265,9 +276,14 @@ class CheckpointTranscriptMixin:
         finally:
             self._usage_tracker.record_compaction(self.model)
         after = self.loop.store.compaction_marker_count()
-        if after == before:
+        row = (
+            compaction_row_text(self.loop.store.latest_compaction_marker())
+            if after != before
+            else None
+        )
+        if row is None:
             return "compact: nothing to compact"
-        return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
+        return StoredRowEcho(row)
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
         if refusal := self._branch_busy_refusal("fork"):
@@ -280,7 +296,14 @@ class CheckpointTranscriptMixin:
             return self._render_fork_picker()
         if selector.isdigit():
             return self._fork_from_message_index(int(selector), forced)
-        return self._complete_checkpoint_fork(selector, self._snapshots(), forced)
+        # A missing or off-branch checkpoint is refused before the step shows progress.
+        try:
+            checkpoint = self.loop.store.resolve_checkpoint(selector)
+        except ValueError as exc:
+            return f"fork failed: {exc}"
+        return self._complete_checkpoint_fork(
+            selector, checkpoint, self._snapshots(), forced
+        )
 
     def _render_fork_picker(self) -> str:
         forkpoints = self.loop.store.list_user_message_forkpoints()
@@ -365,7 +388,9 @@ class CheckpointTranscriptMixin:
             commit_and_rebuild(), progress="restoring workspace"
         )
 
-    async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
+    async def _complete_checkpoint_fork(
+        self, selector, checkpoint, snapshots, forced
+    ) -> str:
         async def commit_and_rebuild() -> str:
             # With no snapshots this fork only changes the conversation.
             if snapshots.snapshots:
@@ -374,10 +399,6 @@ class CheckpointTranscriptMixin:
                 )
                 if dirty_warning is not None:
                     return dirty_warning
-            try:
-                checkpoint = self.loop.store.resolve_checkpoint(selector)
-            except ValueError as exc:
-                return f"fork failed: {exc}"
             target_snapshot = snapshots.by_checkpoint(checkpoint.id)
             refusal = await asyncio.to_thread(
                 _restore_refusal, snapshots, target_snapshot, forced
@@ -461,6 +482,7 @@ class CheckpointTranscriptMixin:
         previous_state = self._loop_state
         if progress is not None:
             self._loop_state = progress
+            self._uncancellable_step = progress
             self._invalidate_prompt()
         try:
             while not task.done():
@@ -469,11 +491,24 @@ class CheckpointTranscriptMixin:
                 except asyncio.CancelledError:
                     if (current := asyncio.current_task()) is not None:
                         current.uncancel()
+                    self.note_uncancellable_step()
         finally:
+            self._uncancellable_step = None
+            self._uncancellable_step_noted = False
             if progress is not None and self._loop_state == progress:
                 self._loop_state = previous_state
                 self._invalidate_prompt()
         return task.result()
+
+    def note_uncancellable_step(self) -> None:
+        """Say once per step that ctrl+c or Escape does not stop it; the step still finishes."""
+
+        if self._uncancellable_step is None or self._uncancellable_step_noted:
+            return
+        self._uncancellable_step_noted = True
+        self._print_system(
+            f"{self._uncancellable_step} cannot be cancelled; it finishes on its own"
+        )
 
     async def slash_undo(self, args: str) -> str:
         return await self._navigate_snapshot(args, verb="undo", past="undone")
@@ -840,6 +875,7 @@ class CheckpointTranscriptMixin:
             print_system=self._print_system,
             provider=source.replay_provider if source is not None else None,
             offer_retry=True,
+            checkpoint_snapshot=self._checkpoint_snapshot,
         )
         transcript = getattr(self, "_transcript", None)
         for entry in branch:
@@ -870,8 +906,10 @@ class HistoryEntryRenderer:
         offer_retry: bool,
         replay_tool_results: bool = False,
         replay_tool_starts: bool = False,
+        checkpoint_snapshot: Callable[[str], WorkspaceSnapshot | None] = lambda _: None,
     ) -> None:
         self._presenter = presenter
+        self._checkpoint_snapshot = checkpoint_snapshot
         self._print_unit = print_unit
         self._print_user = print_user
         self._print_system = print_system
@@ -896,11 +934,18 @@ class HistoryEntryRenderer:
         """Render one entry; return a notification id it showed for the first time."""
 
         if entry.type == "checkpoint":
-            self._print_system(f"checkpoint '{entry.data['label']}' at seq {entry.seq}")
+            label = entry.data["label"]
+            snapshot = self._checkpoint_snapshot(entry.id)
+            self._print_system(
+                f"checkpoint '{label}' at seq {entry.seq}"
+                if snapshot is None
+                else _format_checkpoint_result(entry.seq, label, snapshot)
+            )
         elif entry.type == "fork":
             self._print_system(_fork_banner(entry))
         elif entry.type == "compaction":
-            self._print_system(compaction_row_text(entry))
+            if (row := compaction_row_text(entry)) is not None:
+                self._print_system(row)
         elif entry.type == "turn_end":
             text = {
                 "user_stop": "turn stopped by the user",
@@ -1179,9 +1224,15 @@ def _render_branch_tree(branches: list[BranchInfo]) -> str:
             if branch.divergence is not None
             else ""
         )
+        messages = "message" if branch.message_count == 1 else "messages"
+        checkpoints = (
+            f" · checkpoints: {', '.join(branch.checkpoints)}"
+            if branch.checkpoints
+            else ""
+        )
         lines.append(
             f"{marker} {index}. head seq {branch.head.seq}{divergence} · "
-            f"{branch.message_count} user messages · {branch.preview}"
+            f"{branch.message_count} user {messages}{checkpoints} · {branch.preview}"
         )
     lines.append("use /tree <n> to switch branches")
     return "\n".join(lines)
