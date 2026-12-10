@@ -647,6 +647,7 @@ class TUIApp(
                 app.clear_fork_return_arm(),
                 app._agent_navigation.exit_navigation(),
             )[-1],
+            child_view_active=lambda: app._agent_navigation.child_view_active,
             child_view_focused=lambda: app._agent_navigation.child_view_focused(),
             on_child_view_back=lambda: app._agent_navigation.back_to_parent(),
             on_child_view_down=lambda: app._agent_navigation.focus_child_list(),

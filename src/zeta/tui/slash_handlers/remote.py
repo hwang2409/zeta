@@ -189,7 +189,6 @@ class RemoteViewMixin:
         if self._remote_view is not None:
             return "view only · /detach to return"
         if self._agent_navigation.child_view_active:
-            # A child view is read-only: it drops typed keys.
             return "viewing child · esc to return"
         return "type a message..."
 

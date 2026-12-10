@@ -23,6 +23,7 @@ from prompt_toolkit.filters import (
     has_focus,
     to_filter,
     vi_insert_mode,
+    vi_navigation_mode,
 )
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.vi import load_vi_bindings
@@ -583,6 +584,15 @@ def build_key_bindings(
         return child_view_active is not None and child_view_active()
 
     @Condition
+    def composer_in_child_view() -> bool:
+        return (
+            interactions_enabled()
+            and has_focus(DEFAULT_BUFFER)()
+            and child_view_active is not None
+            and child_view_active()
+        )
+
+    @Condition
     def composer_agent_list_down() -> bool:
         return (
             interactions_enabled()
@@ -834,12 +844,33 @@ def build_key_bindings(
             if on_search_end is not None:
                 on_search_end()
             return
+        # Plain NORMAL only: VISUAL or a pending operator first only clears itself.
+        leaves_child_view = (
+            composer_in_child_view() and composer_vi_navigation_mode() and vi_navigation_mode()
+        )
         escape_chord_cursor_position = event.current_buffer.cursor_position
         native_escape.call(event)
         next_key = next(iter(event.key_processor.input_queue), None)
         escape_chord_pending = next_key is not None and next_key.key == Keys.Enter
         if not escape_chord_pending:
             escape_chord_cursor_position = None
+            # Vim NORMAL Escape in a child view's composer returns to root.
+            if leaves_child_view and on_agent_navigation_exit is not None:
+                on_agent_navigation_exit()
+
+    # Not eager, so Emacs meta chords (Escape then a key) still match first.
+    @bindings.add(
+        Keys.Escape,
+        filter=full_screen_mode
+        & ~panel_mode
+        & emacs_mode
+        & composer_in_child_view
+        & ~has_completions,
+    )
+    def escape_child_view_composer(event: KeyPressEvent) -> None:
+        del event
+        if on_agent_navigation_exit is not None:
+            on_agent_navigation_exit()
 
     if uncancellable_step is not None and on_uncancellable_key is not None:
 
@@ -907,6 +938,16 @@ def build_key_bindings(
         def back_from_agent_list(event: KeyPressEvent) -> None:
             del event
             on_agent_list_back()
+
+    # Typing from the child transcript goes to the composer, as in vim.
+    @bindings.add("/", filter=child_view_mode & ~panel_mode, eager=True)
+    @bindings.add("i", filter=child_view_mode & ~panel_mode, eager=True)
+    @bindings.add("a", filter=child_view_mode & ~panel_mode, eager=True)
+    def compose_from_child_view(event: KeyPressEvent) -> None:
+        event.app.layout.focus(DEFAULT_BUFFER)
+        event.app.vi_state.input_mode = InputMode.INSERT
+        if event.data == "/":
+            event.app.current_buffer.insert_text("/")
 
     if on_child_view_back is not None:
 
