@@ -465,26 +465,6 @@ def _discover(
     return _SubtreeDiscovery(store, requested_handle, observations, tree).discover()
 
 
-def read_output_result(
-    store: ConversationStore,
-    *,
-    requested_handle: str,
-    offset: int,
-    limit: int | None,
-    max_bytes: int,
-) -> dict[str, object]:
-    from . import _read_agent_output
-
-    path = _discover(store, requested_handle)[requested_handle]
-    return _read_agent_output(
-        path,
-        requested_handle=requested_handle,
-        offset=offset,
-        limit=limit,
-        max_bytes=max_bytes,
-    )[3]
-
-
 def read_status_result(
     store: ConversationStore,
     *,
