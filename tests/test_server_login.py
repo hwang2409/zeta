@@ -334,9 +334,14 @@ async def test_login_failures_release_listener_and_allow_retry(tmp_path, monkeyp
             if outcome == "state":
                 params["state"] = "wrong"
             if outcome == "denied":
-                params["error"] = "access_denied"
+                params = {"error": "access_denied", "state": captured["state"]}
             assert await callback(captured["redirect"], params) == (400 if outcome in {"state", "denied"} else 200)
-        if outcome == "cancel":
+        if outcome == "state":
+            # A refused callback leaves the login waiting for the right one.
+            assert (await rpc(reader, writer, "login_status", provider="claude"))["result"]["state"] == "pending"
+            result = (await rpc(reader, writer, "login_cancel", provider="claude"))["result"]
+            assert result == {"state": "cancelled"}
+        elif outcome == "cancel":
             result = (await rpc(reader, writer, "login_cancel", provider="claude"))["result"]
             assert result == {"state": "cancelled"}
         elif outcome == "disconnect":
@@ -344,7 +349,7 @@ async def test_login_failures_release_listener_and_allow_retry(tmp_path, monkeyp
             assert not manager.tasks
         else:
             result = await asyncio.wait_for(manager.tasks["claude"], 3)
-            expected = "login_timeout" if "timeout" in outcome else "login_callback_error" if outcome in {"state", "denied"} else "login_failed"
+            expected = "login_timeout" if "timeout" in outcome else "login_callback_error" if outcome == "denied" else "login_failed"
             assert result["error"]["code"] == expected
             assert "SECRET" not in str(result)
             if outcome == "start":
@@ -727,9 +732,10 @@ async def test_cancel_during_success_cleanup_reports_published_login(tmp_path, m
 
         def close(self):
             self._listener.close()
-            entered.set()
 
         async def wait_closed(self):
+            # The listener closes before the exchange; only the final wait follows publication.
+            entered.set()
             await await_or_fail(release.wait(), what="delayed listener close")
             await self._listener.wait_closed()
 

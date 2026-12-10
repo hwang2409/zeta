@@ -60,8 +60,8 @@ async def test_persisted_relay_authority_projects_all_kinds(tmp_path, kind):
         [record] = (await asyncio.to_thread(inbox.list, project_id, session_id=session))["new"]
         assert record["authority"] == "trusted_assignment", kind
         loop = server.controllers.attached().runtime.loop
-        assert "relay authority: trusted_assignment" in _render_status(loop, session)
-        assert "relay authority: trusted_assignment" not in _render_status(loop, "viewed-child")
+        assert "relay_authority: trusted_assignment" in _render_status(loop, session)
+        assert "relay_authority: trusted_assignment" not in _render_status(loop, "viewed-child")
 
 
 @pytest.mark.asyncio
@@ -132,7 +132,7 @@ async def test_controller_relay_authority_persists_and_revokes_without_granting_
         await rpc("resume", {"session_id": target})
         assert (await rpc("session_settings", {"session_id": target}))["relay_authority"] == "trusted_assignment"
         status = await rpc("slash_run", {"session_id": target, "text": "/status"})
-        assert "relay authority: trusted_assignment" in status["text"]
+        assert "relay_authority: trusted_assignment" in status["text"]
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
         claimed = await asyncio.to_thread(inbox.claim, project, message_ids[target], target)
         assert claimed["authority"] == "trusted_assignment"

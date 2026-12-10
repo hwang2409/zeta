@@ -50,6 +50,10 @@ def _commit_all(root: Path, message: str) -> None:
     subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True)
 
 
+def _shadow_git(shadow: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", f"--git-dir={shadow}", *args])
+
+
 def _hash(path: Path) -> str | None:
     if not path.exists():
         return None
@@ -532,7 +536,7 @@ def _make_store(session_dir: Path, cwd: Path) -> ConversationStore:
     )
 
 
-def test_slash_checkpoint_captures_workspace(git_repo: Path, tmp_path: Path) -> None:
+async def test_slash_checkpoint_captures_workspace(git_repo: Path, tmp_path: Path) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     store = _make_store(tmp_path / "session", git_repo)
@@ -540,7 +544,7 @@ def test_slash_checkpoint_captures_workspace(git_repo: Path, tmp_path: Path) -> 
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
 
-    result = app.slash_checkpoint("save")
+    result = await app.slash_checkpoint("save")
     assert "workspace snapshot" in result
     assert "1 files" in result
 
@@ -552,7 +556,7 @@ async def test_slash_fork_restores_tree(git_repo: Path, tmp_path: Path) -> None:
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
-    app.slash_checkpoint("baseline")
+    await app.slash_checkpoint("baseline")
 
     (git_repo / "tracked.txt").write_text("post-checkpoint edit")
     result = await app.slash_fork("baseline --force")
@@ -574,7 +578,7 @@ async def test_refused_fork_restore_writes_no_fork(
     try:
         (git_repo / "x").mkdir()
         (git_repo / "x" / "y").write_text("snapshot\n")
-        app.slash_checkpoint("baseline")
+        await app.slash_checkpoint("baseline")
         app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
         (git_repo / "x" / "y").unlink()
         (git_repo / "x").rmdir()
@@ -601,7 +605,7 @@ async def test_git_error_forks_conversation_only(
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
     try:
-        app.slash_checkpoint("baseline")
+        await app.slash_checkpoint("baseline")
         app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
         (git_repo / "tracked.txt").write_text("post-checkpoint edit")
 
@@ -651,7 +655,7 @@ async def test_notification_wake_waits_for_fork_restore(
 
     fork: asyncio.Task[None] | None = None
     try:
-        app.slash_checkpoint("baseline")
+        await app.slash_checkpoint("baseline")
         app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
         (git_repo / "tracked.txt").write_text("post-checkpoint edit")
         # test-contract: seam holds the restore thread so the test owns the window.
@@ -688,6 +692,61 @@ async def test_notification_wake_waits_for_fork_restore(
         await close_owned_app(app)
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("/checkpoint save", "workspace snapshot"),
+        ("/fork baseline", "forked to checkpoint"),
+        ("/fork 1", "forked to user message 1"),
+        ("/undo", "undone"),
+    ],
+)
+async def test_snapshot_commands_run_git_off_the_event_loop(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, expected: str
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    on_loop: list[str] = []
+    run_git = workspace_module._run_git
+    shadow_workspace = WorkspaceSnapshotStore._shadow_workspace
+
+    def record_if_on_loop(what: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        on_loop.append(what)
+
+    def watched_run_git(args, **kwargs):
+        record_if_on_loop(f"git {args[0]}")
+        return run_git(args, **kwargs)
+
+    def watched_shadow_workspace(self, **kwargs):
+        record_if_on_loop("shadow workspace")
+        return shadow_workspace(self, **kwargs)
+
+    try:
+        await app._slash_commands.dispatch_async(app, "/checkpoint baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        # test-contract: seam every Git call and shadow-repo lock passes these two functions.
+        monkeypatch.setattr(workspace_module, "_run_git", watched_run_git)
+        # test-contract: seam the shadow repo lock wraps every other Git step.
+        monkeypatch.setattr(WorkspaceSnapshotStore, "_shadow_workspace", watched_shadow_workspace)
+        result = await await_or_fail(
+            app._slash_commands.dispatch_async(app, command), what=command
+        )
+
+        assert expected in result
+        # Git work on the loop freezes the TUI for seconds in a large repo.
+        assert on_loop == []
+    finally:
+        await close_owned_app(app)
+
+
 def test_unreadable_path_refuses_restore(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -716,7 +775,7 @@ def test_unreadable_path_refuses_restore(
         store.close()
 
 
-def test_slash_fork_refuses_dirty_workspace_without_force(
+async def test_slash_fork_refuses_dirty_workspace_without_force(
     git_repo: Path, tmp_path: Path
 ) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
@@ -725,47 +784,47 @@ def test_slash_fork_refuses_dirty_workspace_without_force(
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
-    app.slash_checkpoint("baseline")
+    await app.slash_checkpoint("baseline")
 
     (git_repo / "tracked.txt").write_text("drift")
-    result = app.slash_fork("baseline")
+    result = await app.slash_fork("baseline")
     assert "uncommitted edits" in result
     assert "--force" in result
     assert (git_repo / "tracked.txt").read_text() == "drift"
 
 
-def test_slash_undo_and_redo_flow(git_repo: Path, tmp_path: Path) -> None:
+async def test_slash_undo_and_redo_flow(git_repo: Path, tmp_path: Path) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     store = _make_store(tmp_path / "session", git_repo)
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("u1")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("a1")]))
     app = _make_tui(store)
-    app.slash_checkpoint("first")
+    await app.slash_checkpoint("first")
     (git_repo / "tracked.txt").write_text("edit-1\n")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("u2")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("a2")]))
-    app.slash_checkpoint("second")
+    await app.slash_checkpoint("second")
 
-    undo_result = app.slash_undo("")
+    undo_result = await app.slash_undo("")
     assert "undone" in undo_result
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
 
-    redo_result = app.slash_redo("")
+    redo_result = await app.slash_redo("")
     assert "redone" in redo_result
     assert (git_repo / "tracked.txt").read_text() == "edit-1\n"
 
 
-def test_slash_undo_refuses_when_no_earlier_snapshot(
+async def test_slash_undo_refuses_when_no_earlier_snapshot(
     git_repo: Path, tmp_path: Path
 ) -> None:
     store = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(store)
-    result = app.slash_undo("")
+    result = await app.slash_undo("")
     assert "no earlier" in result
 
 
-def test_slash_checkpoint_soft_fails_on_git_error(
+async def test_slash_checkpoint_soft_fails_on_git_error(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
@@ -790,13 +849,13 @@ def test_slash_checkpoint_soft_fails_on_git_error(
         return real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(workspace_module.subprocess, "run", failing_run)
-    result = app.slash_checkpoint("break")
+    result = await app.slash_checkpoint("break")
     assert "workspace snapshot skipped" in result
     assert "forced failure" in result
     assert "Traceback" not in result
 
 
-def test_slash_undo_soft_fails_on_git_error(
+async def test_slash_undo_soft_fails_on_git_error(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
@@ -805,11 +864,11 @@ def test_slash_undo_soft_fails_on_git_error(
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
-    app.slash_checkpoint("first")
+    await app.slash_checkpoint("first")
     (git_repo / "tracked.txt").write_text("edit-1\n")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("u2")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("a2")]))
-    app.slash_checkpoint("second")
+    await app.slash_checkpoint("second")
 
     real_run = subprocess.run
 
@@ -826,14 +885,14 @@ def test_slash_undo_soft_fails_on_git_error(
         return real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(workspace_module.subprocess, "run", failing_run)
-    result = app.slash_undo("--force")
+    result = await app.slash_undo("--force")
     assert "workspace restore failed" in result
     assert "undone" not in result
     assert "read-tree boom" in result
     assert "Traceback" not in result
 
 
-def test_slash_checkpoint_in_non_git_directory(tmp_path: Path) -> None:
+async def test_slash_checkpoint_in_non_git_directory(tmp_path: Path) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     workspace = tmp_path / "plain"
@@ -843,11 +902,11 @@ def test_slash_checkpoint_in_non_git_directory(tmp_path: Path) -> None:
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
-    result = app.slash_checkpoint("noop")
+    result = await app.slash_checkpoint("noop")
     assert "not a git repository" in result
 
 
-def test_snapshot_size_notice_flags_large_working_tree(
+async def test_snapshot_size_notice_flags_large_working_tree(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.protocol.types import Message, MessageRole, TextContent
@@ -859,7 +918,7 @@ def test_snapshot_size_notice_flags_large_working_tree(
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
     app = _make_tui(store)
     (git_repo / "big.bin").write_bytes(b"0" * 128)
-    result = app.slash_checkpoint("big")
+    result = await app.slash_checkpoint("big")
     assert "WARNING: workspace snapshot is large" in result
 
 
@@ -1116,7 +1175,7 @@ def test_dirty_guard_still_confirms_when_current_id_is_stale(
         },
     ],
 )
-def test_corrupt_snapshot_rows_degrade_in_store_and_tui(
+async def test_corrupt_snapshot_rows_degrade_in_store_and_tui(
     tmp_path: Path, row: dict
 ) -> None:
     conversation = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
@@ -1128,13 +1187,13 @@ def test_corrupt_snapshot_rows_degrade_in_store_and_tui(
     assert snapshots.snapshots == ()
     assert snapshots.current_id is None
     app = _make_tui(conversation)
-    result = app.slash_checkpoint("save")
+    result = await app.slash_checkpoint("save")
     assert "checkpoint 'save'" in result
     assert "snapshot skipped" in result and "corrupt" in result
     assert app._snapshots().snapshots == ()
 
 
-def test_checkpoint_reports_snapshot_setup_error(
+async def test_checkpoint_reports_snapshot_setup_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conversation = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
@@ -1148,22 +1207,22 @@ def test_checkpoint_reports_snapshot_setup_error(
     monkeypatch.setattr(app, "_snapshots", fail)
     assert (
         "workspace snapshot skipped: cannot initialize snapshot store"
-        in app.slash_checkpoint("save")
+        in await app.slash_checkpoint("save")
     )
 
 
 @pytest.mark.parametrize("field", ["tree_sha", "commit_sha", "repo_root"])
 @pytest.mark.parametrize("invalid", ["missing", None, ""])
-def test_incomplete_current_snapshot_cannot_overwrite_dirty_files(
+async def test_incomplete_current_snapshot_cannot_overwrite_dirty_files(
     git_repo: Path, tmp_path: Path, field: str, invalid: str | None
 ) -> None:
     from zeta.tui.checkpoints import _dirty_guard
 
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("older")
+    await app.slash_checkpoint("older")
     (git_repo / "tracked.txt").write_text("current snapshot\n")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("current")
     path = conversation.session_dir / "workspace_snapshots.json"
     state = json.loads(path.read_text())
     if invalid == "missing":
@@ -1174,7 +1233,7 @@ def test_incomplete_current_snapshot_cannot_overwrite_dirty_files(
     (git_repo / "tracked.txt").write_text("unsaved work\n")
 
     reopened = _make_tui(conversation)
-    result = reopened.slash_undo("")
+    result = await reopened.slash_undo("")
     assert (git_repo / "tracked.txt").read_text() == "unsaved work\n"
     assert "undone" not in result
     snapshots = reopened._snapshots()
@@ -1209,35 +1268,35 @@ def test_empty_snapshot_store_does_not_report_clean(git_repo: Path, tmp_path: Pa
     assert _dirty_guard(store, str(git_repo), forced=False) is not None
 
 
-def test_failed_dirty_comparison_cannot_overwrite_files(
+async def test_failed_dirty_comparison_cannot_overwrite_files(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("older")
+    await app.slash_checkpoint("older")
     (git_repo / "tracked.txt").write_text("current snapshot\n")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("current")
     (git_repo / "tracked.txt").write_text("unsaved work\n")
 
     def fail(*args):
         raise workspace_module.WorkspaceSnapshotError("cannot compare workspace")
 
     monkeypatch.setattr(workspace_module, "_current_tree_sha", fail)
-    result = app.slash_undo("")
+    result = await app.slash_undo("")
     assert (git_repo / "tracked.txt").read_text() == "unsaved work\n"
     assert "--force" in result
 
 
-def test_corrupt_current_snapshot_allows_only_forced_recovery(
+async def test_corrupt_current_snapshot_allows_only_forced_recovery(
     git_repo: Path, tmp_path: Path
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("oldest")
+    await app.slash_checkpoint("oldest")
     (git_repo / "tracked.txt").write_text("older snapshot\n")
-    app.slash_checkpoint("older")
+    await app.slash_checkpoint("older")
     (git_repo / "tracked.txt").write_text("current snapshot\n")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("current")
     path = app._snapshots().state_path
     state = json.loads(path.read_text())
     del state["snapshots"][-1]["tree_sha"]
@@ -1246,54 +1305,53 @@ def test_corrupt_current_snapshot_allows_only_forced_recovery(
     (git_repo / "tracked.txt").write_text("unsaved work\n")
     reopened = _make_tui(conversation)
 
-    result = reopened.slash_undo("")
+    result = await reopened.slash_undo("")
     assert "corrupt" in result
     assert "--force" in result and "/checkpoint --reset" in result
     assert (git_repo / "tracked.txt").read_text() == "unsaved work\n"
-    assert "workspace restored" in reopened.slash_undo("--force")
+    assert "workspace restored" in await reopened.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "older snapshot\n"
     # Matching a valid tree must not clear the corrupt-state safety guard.
     assert reopened._snapshots().is_dirty(git_repo)
-    assert "corrupt" in reopened.slash_undo("")
-    assert "workspace restored" in reopened.slash_undo("--force")
+    assert "corrupt" in await reopened.slash_undo("")
+    assert "workspace restored" in await reopened.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
     assert path.read_bytes() == original
 
 
-def test_checkpoint_preserves_corrupt_manifest_and_all_shadow_refs(
+async def test_checkpoint_preserves_corrupt_manifest_and_all_shadow_refs(
     git_repo: Path, tmp_path: Path
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
     for label in ("oldest", "older", "current"):
         (git_repo / "tracked.txt").write_text(label)
-        app.slash_checkpoint(label)
+        await app.slash_checkpoint(label)
     path = app._snapshots().state_path
     state = json.loads(path.read_text())
     state["snapshots"][-1]["size_bytes"] = {}
     path.write_text(json.dumps(state))
     original = path.read_bytes()
     shadow = conversation.session_dir / workspace_module.SHADOW_REPO_DIRNAME
-    refs_command = ["git", "--git-dir", str(shadow), "show-ref"]
-    refs_before = subprocess.check_output(refs_command)
+    refs_before = _shadow_git(shadow, "show-ref")
     reopened = _make_tui(conversation)
     reopened._workspace_snapshot_cap = 1
 
-    result = reopened.slash_checkpoint("after-corruption")
+    result = await reopened.slash_checkpoint("after-corruption")
     assert "snapshot skipped" in result and "corrupt" in result
     assert path.read_bytes() == original
-    assert subprocess.check_output(refs_command) == refs_before
+    assert _shadow_git(shadow, "show-ref") == refs_before
     loaded = WorkspaceSnapshotStore(conversation.session_dir, conversation.session_id)
     assert [snap.label for snap in loaded.snapshots] == ["oldest", "older"]
 
 
-def test_corrupt_snapshot_marker_clears_only_through_explicit_reset(
+async def test_corrupt_snapshot_marker_clears_only_through_explicit_reset(
     git_repo: Path, tmp_path: Path
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("older")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("older")
+    await app.slash_checkpoint("current")
     path = app._snapshots().state_path
     state = json.loads(path.read_text())
     del state["snapshots"][-1]["tree_sha"]
@@ -1307,12 +1365,12 @@ def test_corrupt_snapshot_marker_clears_only_through_explicit_reset(
         snapshots.restore(older.id)
     snapshots.restore(older.id, force=True)
     snapshots.set_current(older.id)
-    reopened.slash_checkpoint("blocked-write")
+    await reopened.slash_checkpoint("blocked-write")
     assert snapshots.is_corrupt
     assert path.read_bytes() == original
     assert _make_tui(conversation)._snapshots().is_corrupt
 
-    result = reopened.slash_checkpoint("--reset")
+    result = await reopened.slash_checkpoint("--reset")
     assert "snapshot state reset" in result
     assert not snapshots.is_corrupt
     backups = list(conversation.session_dir.glob("workspace_snapshots.corrupt.*.json"))
@@ -1321,32 +1379,27 @@ def test_corrupt_snapshot_marker_clears_only_through_explicit_reset(
     assert not loaded.is_corrupt
     assert loaded.snapshots == (older,)
     assert not loaded.is_dirty(git_repo)
-    assert "snapshot skipped" not in reopened.slash_checkpoint("after-reset")
+    assert "snapshot skipped" not in await reopened.slash_checkpoint("after-reset")
 
 
 @pytest.mark.parametrize("damage", ["ref", "pruned", "commit", "tree"])
 @pytest.mark.parametrize("malformed_row", [False, True])
-def test_reset_discards_unrestorable_snapshots(
+async def test_reset_discards_unrestorable_snapshots(
     git_repo: Path, tmp_path: Path, damage: str, malformed_row: bool
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("valid")
+    await app.slash_checkpoint("valid")
     (git_repo / "tracked.txt").write_text("damaged snapshot\n")
-    app.slash_checkpoint("damaged")
+    await app.slash_checkpoint("damaged")
     snapshots = app._snapshots()
     valid, damaged = snapshots.snapshots
     shadow = conversation.session_dir / "workspace_shadow.git"
     state = json.loads(snapshots.state_path.read_text())
     if damage in {"ref", "pruned"}:
-        subprocess.run(
-            ["git", f"--git-dir={shadow}", "update-ref", "-d",
-             f"{SNAPSHOT_REF_NAMESPACE}/{damaged.id}"], check=True,
-        )
+        _shadow_git(shadow, "update-ref", "-d", f"{SNAPSHOT_REF_NAMESPACE}/{damaged.id}")
         if damage == "pruned":
-            subprocess.run(
-                ["git", f"--git-dir={shadow}", "prune", "--expire=now"], check=True,
-            )
+            _shadow_git(shadow, "prune", "--expire=now")
     elif damage == "commit":
         state["snapshots"][-1]["commit_sha"] = valid.commit_sha
     else:
@@ -1358,42 +1411,37 @@ def test_reset_discards_unrestorable_snapshots(
     (git_repo / "tracked.txt").write_text("unsaved work\n")
     reopened = _make_tui(conversation)
 
-    assert "snapshot state reset" in reopened.slash_checkpoint("--reset")
+    assert "snapshot state reset" in await reopened.slash_checkpoint("--reset")
     loaded = _make_tui(conversation)
     assert loaded._snapshots().snapshots == (valid,)
     assert loaded._snapshots().current_id is None
     assert not loaded._snapshots().is_corrupt
     backups = list(conversation.session_dir.glob("workspace_snapshots.corrupt.*.json"))
     assert len(backups) == 1 and backups[0].read_bytes() == original
-    assert "undone" in loaded.slash_undo("--force")
+    assert "undone" in await loaded.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
     assert loaded._snapshots().current_id == valid.id
 
 
 @pytest.mark.parametrize("prune", [False, True])
-def test_failed_forced_undo_reports_failure_without_changing_workspace(
+async def test_failed_forced_undo_reports_failure_without_changing_workspace(
     git_repo: Path, tmp_path: Path, prune: bool
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("older")
+    await app.slash_checkpoint("older")
     (git_repo / "tracked.txt").write_text("current snapshot\n")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("current")
     snapshots = app._snapshots()
     older, current = snapshots.snapshots
     shadow = conversation.session_dir / "workspace_shadow.git"
-    subprocess.run(
-        ["git", f"--git-dir={shadow}", "update-ref", "-d",
-         f"{SNAPSHOT_REF_NAMESPACE}/{older.id}"], check=True,
-    )
+    _shadow_git(shadow, "update-ref", "-d", f"{SNAPSHOT_REF_NAMESPACE}/{older.id}")
     if prune:
-        subprocess.run(
-            ["git", f"--git-dir={shadow}", "prune", "--expire=now"], check=True,
-        )
+        _shadow_git(shadow, "prune", "--expire=now")
     (git_repo / "tracked.txt").write_text("unsaved work\n")
     original = snapshots.state_path.read_bytes()
 
-    result = app.slash_undo("--force")
+    result = await app.slash_undo("--force")
 
     assert "restore failed" in result
     assert "undone" not in result and "workspace restored" not in result
@@ -1404,13 +1452,13 @@ def test_failed_forced_undo_reports_failure_without_changing_workspace(
 
 
 @pytest.mark.parametrize("args", ["", "--force"])
-def test_all_invalid_history_points_undo_to_reset(tmp_path: Path, args: str) -> None:
+async def test_all_invalid_history_points_undo_to_reset(tmp_path: Path, args: str) -> None:
     conversation = _make_store(tmp_path / "session", tmp_path)
     path = conversation.session_dir / "workspace_snapshots.json"
     path.write_text(json.dumps({"snapshots": [{"id": "invalid"}], "current_id": "invalid"}))
     original = path.read_bytes()
 
-    result = _make_tui(conversation).slash_undo(args)
+    result = await _make_tui(conversation).slash_undo(args)
 
     assert "no valid" in result and "snapshot" in result
     assert "/checkpoint --reset" in result
@@ -1419,13 +1467,13 @@ def test_all_invalid_history_points_undo_to_reset(tmp_path: Path, args: str) -> 
 
 
 @pytest.mark.parametrize("root_kind", ["missing", "non-git", "file", "nul"])
-def test_reset_discards_invalid_restore_root(
+async def test_reset_discards_invalid_restore_root(
     git_repo: Path, tmp_path: Path, root_kind: str
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("valid")
-    app.slash_checkpoint("bad-root")
+    await app.slash_checkpoint("valid")
+    await app.slash_checkpoint("bad-root")
     snapshots = app._snapshots()
     valid = snapshots.snapshots[0]
     root = tmp_path / "invalid-root"
@@ -1439,7 +1487,7 @@ def test_reset_discards_invalid_restore_root(
     original = snapshots.state_path.read_bytes()
 
     reopened = _make_tui(conversation)
-    assert "snapshot state reset" in reopened.slash_checkpoint("--reset")
+    assert "snapshot state reset" in await reopened.slash_checkpoint("--reset")
     loaded = _make_tui(conversation)._snapshots()
     assert loaded.snapshots == (valid,)
     assert loaded.current_id is None
@@ -1448,11 +1496,11 @@ def test_reset_discards_invalid_restore_root(
 
 
 @pytest.mark.parametrize("malformed_row", [False, True])
-def test_reset_preserves_unavailable_snapshots(tmp_path: Path, malformed_row: bool) -> None:
+async def test_reset_preserves_unavailable_snapshots(tmp_path: Path, malformed_row: bool) -> None:
     conversation = _make_store(tmp_path / "session", tmp_path)
     app = _make_tui(conversation)
-    app.slash_checkpoint("older")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("older")
+    await app.slash_checkpoint("current")
     snapshots = app._snapshots()
     expected = snapshots.snapshots
     if malformed_row:
@@ -1463,7 +1511,7 @@ def test_reset_preserves_unavailable_snapshots(tmp_path: Path, malformed_row: bo
     original_stat = snapshots.state_path.stat()
 
     reopened = _make_tui(conversation)
-    assert "snapshot state reset" in reopened.slash_checkpoint("--reset")
+    assert "snapshot state reset" in await reopened.slash_checkpoint("--reset")
     loaded = _make_tui(conversation)._snapshots()
     assert loaded.snapshots == expected
     assert loaded.current_id == expected[-1].id
@@ -1479,7 +1527,7 @@ def test_reset_preserves_unavailable_snapshots(tmp_path: Path, malformed_row: bo
 
 
 @pytest.mark.parametrize("target_kind", ["unavailable", "non-git-root", "nul"])
-def test_failed_forced_undo_preserves_cursor_and_files(
+async def test_failed_forced_undo_preserves_cursor_and_files(
     git_repo: Path, tmp_path: Path, target_kind: str
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
@@ -1502,7 +1550,7 @@ def test_failed_forced_undo_preserves_cursor_and_files(
     non_git_before = _repo_workspace_files(non_git_root)
     reopened = _make_tui(conversation)
 
-    result = reopened.slash_undo("--force")
+    result = await reopened.slash_undo("--force")
 
     assert "undo failed" in result
     assert "undone" not in result
@@ -1578,10 +1626,10 @@ async def test_corrupt_undo_advice_names_damaged_target_before_healthy_history(
 ) -> None:
     conversation = _make_store(tmp_path / "session", git_repo)
     app = _make_tui(conversation)
-    app.slash_checkpoint("healthy")
+    await app.slash_checkpoint("healthy")
     (git_repo / "tracked.txt").write_text("next snapshot\n")
-    app.slash_checkpoint("damaged-next")
-    app.slash_checkpoint("current")
+    await app.slash_checkpoint("damaged-next")
+    await app.slash_checkpoint("current")
     path = app._snapshots().state_path
     state = json.loads(path.read_text())
     state["snapshots"][1]["repo_root"] = str(tmp_path / "missing")
@@ -1591,12 +1639,12 @@ async def test_corrupt_undo_advice_names_damaged_target_before_healthy_history(
     (git_repo / "tracked.txt").write_text("unsaved work\n")
     reopened = _make_tui(conversation)
 
-    message = reopened.slash_undo("")
+    message = await reopened.slash_undo("")
 
     assert "--force" not in message
     assert state["snapshots"][1]["id"] in message
     assert "damaged" in message and "/checkpoint --reset" in message
-    assert "undo failed" in reopened.slash_undo("--force")
+    assert "undo failed" in await reopened.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "unsaved work\n"
     assert reopened._snapshots().current_id == state["current_id"]
     # /undo accepts no selector; /fork can explicitly select the healthy checkpoint.
