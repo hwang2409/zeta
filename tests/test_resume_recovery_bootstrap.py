@@ -24,7 +24,10 @@ from zeta.protocol.types import (
     ToolUseContent,
     with_message_origin,
 )
+from zeta.runtime.loop.agent import AgentLoop
 from zeta.server.runtime import ServerRuntime
+from zeta.skills import SkillCatalog
+from zeta.tools import ToolRegistry
 
 
 def _runtime(home: Path, cwd: Path) -> ServerRuntime:
@@ -363,3 +366,106 @@ async def test_resume_recovery_cancel_during_setup_is_safe(tmp_path: Path) -> No
         ]
     finally:
         await runtime.close()
+
+
+async def _resume_counting_recovery_reloads(
+    home: Path, cwd: Path, session_id: str, monkeypatch: pytest.MonkeyPatch, *, tail: bool
+) -> tuple[int, list[str], dict[str, object]]:
+    """Activate a resumed root; count full log parses inside child recovery off the loop."""
+    import zeta.agent.background_lifecycle as lifecycle
+    from zeta.agent import recovery_lease
+
+    recovering = threading.Event()
+    reloads = 0
+    worker_texts: list[str] = []
+    original_full = ConversationStore._load_full
+    original_offloop = recovery_lease.recover_agent_children_off_loop
+    original_recover = lifecycle._recover_agent_children
+    original_snapshot = ConversationStore._snapshot_log_state
+
+    def count_full(store: ConversationStore, *args: object, **kwargs: object) -> None:
+        nonlocal reloads
+        reloads += recovering.is_set()
+        original_full(store, *args, **kwargs)
+
+    async def flag_offloop(loop: object) -> None:
+        recovering.set()
+        try:
+            await original_offloop(loop)
+        finally:
+            recovering.clear()
+
+    def snapshot_then_tail(store: ConversationStore) -> object:
+        state = original_snapshot(store)
+        if recovering.is_set():
+            # A tail that lands after the snapshot must reach the worker store.
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("tail after snapshot")]), MessageOrigin.USER))
+        return state
+
+    def capture(loop: object, *args: object, **kwargs: object) -> None:
+        worker_texts.extend(
+            block.text for message in branch_messages(loop.store) for block in message.content
+            if isinstance(block, TextContent)
+        )
+        original_recover(loop, *args, **kwargs)
+
+    # test-contract: seam the claim is "no full parse in recovery", which only the loader call shows
+    monkeypatch.setattr(ConversationStore, "_load_full", count_full)
+    # test-contract: seam bounds the count to the off-loop recovery window
+    monkeypatch.setattr(recovery_lease, "recover_agent_children_off_loop", flag_offloop)
+    # test-contract: seam reads what the worker store loaded, which has no public view
+    monkeypatch.setattr(lifecycle, "_recover_agent_children", capture)
+    if tail:
+        # test-contract: seam lands a tail exactly between the snapshot and the worker open
+        monkeypatch.setattr(ConversationStore, "_snapshot_log_state", snapshot_then_tail)
+    opened = await asyncio.to_thread(SessionManager(home).open, session_id)
+    store = opened.store
+    skills = SkillCatalog.empty()
+    registry = ToolRegistry(cwd, session_store=store, skill_catalog=skills)
+    loop = AgentLoop(FakeBackend([]), store, registry=registry, skill_catalog=skills, skip_mcp_mount=True)
+    try:
+        await await_or_fail(loop.activate(), what="activate with child recovery")
+        outcome = {
+            "children": store.agent_children(),
+            "results": [m.tool_result.tool_call_id for m in branch_messages(store) if m.tool_result is not None],
+            "notifications": [
+                (item.data["child_instance_id"], item.data.get("kind"))
+                for item in store.agent_notifications(pending_only=False)
+            ],
+        }
+    finally:
+        await await_or_fail(loop.close(), what="close recovered owner")
+        await asyncio.to_thread(store.close)
+    return reloads, worker_texts, outcome
+
+
+@pytest.mark.asyncio
+async def test_child_recovery_store_starts_from_the_root_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seeded_home, parsed_home = tmp_path / "seeded", tmp_path / "parsed"
+    seeded_id = await asyncio.to_thread(_seed_session, seeded_home, tmp_path, children=2)
+    parsed_id = await asyncio.to_thread(_seed_session, parsed_home, tmp_path, children=2)
+
+    reloads, texts, seeded = await _resume_counting_recovery_reloads(
+        seeded_home, tmp_path, seeded_id, monkeypatch, tail=True
+    )
+    assert reloads == 0
+    assert "tail after snapshot" in texts
+
+    monkeypatch.undo()
+    with monkeypatch.context() as full_parse:
+        # test-contract: seam the previous behavior: no snapshot, so the worker parses the whole log
+        full_parse.setattr(ConversationStore, "_snapshot_log_state", lambda store: None)
+        reloads, _, parsed = await _resume_counting_recovery_reloads(
+            parsed_home, tmp_path, parsed_id, full_parse, tail=False
+        )
+    assert reloads == 1
+    assert seeded == {
+        **parsed,
+        "notifications": [
+            (child.replace(parsed_id, seeded_id), kind) for child, kind in parsed["notifications"]
+        ],
+    }
+    assert seeded["results"] == ["call-0"]

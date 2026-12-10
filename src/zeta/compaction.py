@@ -125,6 +125,23 @@ _SUMMARY_MAX_PROVIDER_DEPTH = 8
 _logger = logging.getLogger(__name__)
 
 
+def _once_per_owner(summaries: list[str], owners: list[object | None]) -> list[str]:
+    """Keep one copy of each summary text per owner; ``None`` owns nothing.
+
+    Every piece of one oversized source falls back to the same deterministic
+    fallback of the whole source, so repeats carry no new content.
+    """
+    seen: set[tuple[object, str]] = set()
+    kept: list[str] = []
+    for summary, owner in zip(summaries, owners, strict=True):
+        if owner is not None:
+            if (owner, summary) in seen:
+                continue
+            seen.add((owner, summary))
+        kept.append(summary)
+    return kept
+
+
 class SummaryCompletionError(RuntimeError):
     """The no-tools completion did not produce a usable summary."""
 
@@ -288,9 +305,11 @@ class CompactionPolicy:
         ]
         sources: list[str] = []
         fallback_sources: list[str] = []
+        # Source index -> the oversized row it is a fragment of.
+        source_rows: dict[int, int] = {}
         group: list[str] = []
         group_chars = 2
-        for row in rows:
+        for row_index, row in enumerate(rows):
             if len(row) + 2 > max_chars:
                 if group:
                     grouped_source = f"[{','.join(group)}]"
@@ -302,6 +321,9 @@ class CompactionPolicy:
                     row[start : start + max_chars]
                     for start in range(0, len(row), max_chars)
                 ]
+                source_rows.update(
+                    (len(sources) + index, row_index) for index in range(len(fragments))
+                )
                 sources.extend(fragments)
                 # Keep provider chunking unchanged, but use valid structured
                 # messages if any fragment needs the deterministic fallback.
@@ -376,6 +398,9 @@ class CompactionPolicy:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         map_seconds = perf_counter() - map_started
+        summaries = _once_per_owner(
+            summaries, [source_rows.get(index) for index in range(len(sources))]
+        )
         combined = json.dumps(summaries, separators=(",", ":"))
         reduce_started = perf_counter()
         if len(combined) >= sum(map(len, sources)):
@@ -447,6 +472,11 @@ class CompactionPolicy:
                 )
                 for part in parts
             ]
+            summaries = _once_per_owner(summaries, [fallback_source] * len(parts))
+            if len(summaries) == 1:
+                # All parts gave one text (normally the shared fallback of the
+                # whole source); a reduce of one summary adds nothing.
+                return summaries[0]
             combined = json.dumps(summaries, separators=(",", ":"))
             if len(combined) >= len(source):
                 if not split_fallbacks:

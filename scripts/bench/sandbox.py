@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import socketserver
 import stat
 import statistics
 import subprocess
@@ -284,6 +285,16 @@ def pin_stub_provider(session: Path) -> dict[str, Any]:
     return meta
 
 
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    """Skip `server_bind`'s `socket.getfqdn`, which blocks ~35 s on macOS CI
+    runners (ZETA-91); same class as tests/support/http_servers.py."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+
 class StubOllama:
     """A local Ollama-compatible server, so the production client streams over HTTP."""
 
@@ -338,7 +349,7 @@ class StubOllama:
                 self._line("", True)
                 stub.finished.set()
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
