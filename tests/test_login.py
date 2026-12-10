@@ -21,7 +21,7 @@ from urllib.request import urlopen
 import httpx
 import pytest
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.cli.main import build_parser
 from zeta.core import login_flow
 from zeta.core.login_flow import LoginError, LoginProvider, run_login
@@ -554,18 +554,34 @@ async def test_login_publication_commit_is_arbitrated_on_loop_thread(
     assert save_threads and save_threads[0] != loop_thread
 
 
-@pytest.mark.asyncio
-async def test_login_rejects_state_mismatch() -> None:
-    store = _Store()
-    exchanged = False
+def _get_status(redirect_uri: str, query: str) -> tuple[int, str]:
+    try:
+        with urlopen(f"{redirect_uri}?{query}", timeout=2) as response:
+            return response.status, response.read().decode()
+    except HTTPError as exc:
+        return exc.code, exc.read().decode()
+    except OSError:
+        return 0, ""
+
+
+async def _login_with_callbacks(
+    queries: Callable[[str], list[str]],
+    exchange_codes: list[str],
+) -> tuple[str | LoginError, list[tuple[int, str]]]:
+    """Run a login whose browser sends ``queries`` in order; return the result and each answer."""
+
+    answers: list[tuple[int, str]] = []
+    threads: list[threading.Thread] = []
 
     def build_url(state: str, challenge: str, redirect_uri: str) -> str:
         del challenge
-        threading.Thread(
-            target=_post_callback,
-            args=(redirect_uri, {"code": "code", "state": f"{state}-wrong"}, 400),
-            daemon=True,
-        ).start()
+
+        def browse() -> None:
+            for query in queries(state):
+                answers.append(_get_status(redirect_uri, query))
+
+        threads.append(threading.Thread(target=browse, daemon=True))
+        threads[0].start()
         return "https://authorize.invalid/"
 
     async def exchange(
@@ -575,20 +591,207 @@ async def test_login_rejects_state_mismatch() -> None:
         verifier: str,
         redirect_uri: str,
     ) -> OAuthTokens:
-        nonlocal exchanged
-        del client, code, state, verifier, redirect_uri
-        exchanged = True
-        raise AssertionError("state mismatch must stop before exchange")
+        del client, state, verifier, redirect_uri
+        exchange_codes.append(code)
+        return OAuthTokens("fake-access", "fake-refresh", 4_000_000_000)
 
-    with pytest.raises(LoginError, match="state mismatch"):
-        await run_login(
-            _provider(store, build_url, exchange),
-            lambda: ("verifier", "challenge", "state"),
-            timeout_seconds=2,
+    result: str | LoginError
+    try:
+        result = await await_or_fail(
+            run_login(
+                _provider(_Store(), build_url, exchange),
+                lambda: ("verifier", "challenge", "state"),
+                timeout_seconds=5,
+            ),
+            what="login with scripted browser callbacks",
         )
+    except LoginError as exc:
+        result = exc
+    await await_or_fail(
+        asyncio.to_thread(threads[0].join, hang_guard(10)), what="scripted browser finishes"
+    )
+    return result, answers
 
-    assert not exchanged
-    assert store.saved is None
+
+@pytest.mark.asyncio
+async def test_login_ignores_wrong_state_then_completes() -> None:
+    codes: list[str] = []
+    result, answers = await _login_with_callbacks(
+        lambda state: [
+            urlencode({"code": "stale-code", "state": f"{state}-wrong"}),
+            urlencode({"code": "good-code", "state": state}),
+        ],
+        codes,
+    )
+
+    assert [status for status, _ in answers] == [400, 200], answers
+    assert answers[0][1] == "callback not accepted; return to zeta"
+    assert result == "fake-access"
+    assert codes == ["good-code"]
+
+
+@pytest.mark.asyncio
+async def test_login_rejects_unknown_query_field_and_keeps_waiting() -> None:
+    codes: list[str] = []
+    result, answers = await _login_with_callbacks(
+        lambda state: [
+            urlencode({"code": "bad-code", "state": state, "foo": "1"}),
+            urlencode({"code": "good-code", "state": state}),
+        ],
+        codes,
+    )
+
+    assert [status for status, _ in answers] == [400, 200], answers
+    assert result == "fake-access"
+    assert codes == ["good-code"]
+
+
+@pytest.mark.asyncio
+async def test_login_provider_error_text_is_not_in_the_exception() -> None:
+    canary = "PROVIDER-CANARY-7f3a"
+    codes: list[str] = []
+    result, answers = await _login_with_callbacks(
+        lambda state: [
+            urlencode({
+                "error": f"access_denied_{canary}",
+                "error_description": f"denied {canary}",
+                "state": state,
+            }),
+        ],
+        codes,
+    )
+
+    assert isinstance(result, LoginError)
+    chain: list[BaseException] = []
+    error: BaseException | None = result
+    while error is not None and error not in chain:
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    for item in chain:
+        assert canary not in str(item) and canary not in repr(item), item
+    assert str(result) == "OAuth provider declined authorization"
+    assert answers == [(400, "login failed; return to zeta")]
+    assert codes == []
+
+
+@pytest.mark.asyncio
+async def test_run_login_accepts_a_submitted_callback() -> None:
+    from zeta.core.login_callback import CallbackSlot, SubmitOutcome
+
+    slot = CallbackSlot()
+    announced = asyncio.Event()
+    seen: dict[str, str] = {}
+    exchanged: list[tuple[str, str, str]] = []
+
+    def build_url(state: str, challenge: str, redirect_uri: str) -> str:
+        del challenge
+        seen.update(state=state, redirect_uri=redirect_uri)
+        return "https://authorize.invalid/"
+
+    async def exchange(
+        client: httpx.AsyncClient,
+        code: str,
+        state: str,
+        verifier: str,
+        redirect_uri: str,
+    ) -> OAuthTokens:
+        del client, verifier
+        exchanged.append((code, state, redirect_uri))
+        return OAuthTokens("fake-access", "fake-refresh", 4_000_000_000)
+
+    task = asyncio.create_task(
+        run_login(
+            _provider(_Store(), build_url, exchange),
+            lambda: ("verifier", "challenge", "state"),
+            timeout_seconds=5,
+            on_authorization_url=lambda _: announced.set(),
+            callback=slot,
+        )
+    )
+    try:
+        await await_or_fail(announced.wait(), what="login announces its URL")
+        submitted = f"{seen['redirect_uri']}?code=submitted&state={seen['state']}"
+        assert slot.offer(submitted) is SubmitOutcome.ACCEPTED
+        assert await await_or_fail(task, what="submitted login settles") == "fake-access"
+    finally:
+        task.cancel()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="login cleanup")
+
+    assert exchanged == [("submitted", "state", seen["redirect_uri"])]
+    assert slot.offer(submitted) is SubmitOutcome.NOT_OPEN
+
+
+@pytest.mark.asyncio
+async def test_listener_and_submission_race_exchange_once() -> None:
+    from zeta.core.login_callback import CallbackSlot, SubmitOutcome
+
+    slot = CallbackSlot()
+    announced = asyncio.Event()
+    seen: dict[str, str] = {}
+    exchanged: list[str] = []
+
+    def build_url(state: str, challenge: str, redirect_uri: str) -> str:
+        del challenge
+        seen.update(state=state, redirect_uri=redirect_uri)
+        return "https://authorize.invalid/"
+
+    async def exchange(
+        client: httpx.AsyncClient,
+        code: str,
+        state: str,
+        verifier: str,
+        redirect_uri: str,
+    ) -> OAuthTokens:
+        del client, state, verifier, redirect_uri
+        exchanged.append(code)
+        return OAuthTokens("fake-access", "fake-refresh", 4_000_000_000)
+
+    async def listener_get() -> int:
+        parsed = urlsplit(seen["redirect_uri"])
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", parsed.port)
+        except OSError:
+            return 0
+        try:
+            writer.write(
+                f"GET {parsed.path}?code=listener&state={seen['state']} HTTP/1.1\r\n"
+                "Host: localhost\r\n\r\n".encode()
+            )
+            await writer.drain()
+            # test-contract: transport loopback OAuth callback listener, not a serve socket
+            line = await reader.readline()
+            return int(line.split()[1]) if line else 0
+        except OSError:
+            return 0
+        finally:
+            writer.close()
+
+    task = asyncio.create_task(
+        run_login(
+            _provider(_Store(), build_url, exchange),
+            lambda: ("verifier", "challenge", "state"),
+            timeout_seconds=5,
+            on_authorization_url=lambda _: announced.set(),
+            callback=slot,
+        )
+    )
+    try:
+        await await_or_fail(announced.wait(), what="login announces its URL")
+        http = asyncio.create_task(listener_get())
+        await asyncio.sleep(0)
+        submitted = slot.offer(f"{seen['redirect_uri']}?code=submitted&state={seen['state']}")
+        status = await await_or_fail(http, what="listener request settles")
+        assert await await_or_fail(task, what="raced login settles") == "fake-access"
+    finally:
+        task.cancel()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="login cleanup")
+
+    assert len(exchanged) == 1
+    if submitted is SubmitOutcome.ACCEPTED:
+        assert exchanged == ["submitted"] and status != 200
+    else:
+        assert submitted is SubmitOutcome.ALREADY_SUBMITTED
+        assert exchanged == ["listener"] and status == 200
 
 
 @pytest.mark.asyncio

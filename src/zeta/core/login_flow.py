@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import errno
-import hmac
 import ipaddress
-import queue
 import re
 import socket
 import sys
@@ -16,9 +14,16 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Generic, Protocol, TextIO, TypeVar
-from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import httpx
+
+from zeta.core.login_callback import (
+    CallbackContract,
+    CallbackSlot,
+    LoginError,
+    Rejected,
+    SubmitOutcome,
+)
 
 
 TokenT = TypeVar("TokenT")
@@ -179,10 +184,6 @@ class LoginProvider(Generic[TokenT]):
     fixed_callback_host: str | None = None
 
 
-class LoginError(RuntimeError):
-    """Raised for user-facing login failures."""
-
-
 class LoginPublicationError(LoginError):
     """Raised when the event loop cannot authorize credential publication."""
 
@@ -203,70 +204,11 @@ class LoginPortInUseError(LoginError):
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _AuthorizationCode:
-    code: str
-    state: str
-
-
-class _CallbackReceiver:
-    def __init__(
-        self,
-        expected_state: str,
-        expected_path: str,
-        notify: Callable[[], None] | None = None,
-    ) -> None:
-        self.expected_state = expected_state
-        self.expected_path = expected_path
-        self._notify = notify
-        self._result_lock = threading.Lock()
-        self.results: queue.Queue[_AuthorizationCode | LoginError] = queue.Queue(maxsize=1)
-
-    def receive(self, path: str) -> tuple[int, str]:
-        parsed = urlsplit(path)
-        if parsed.path != self.expected_path:
-            return 404, "not found"
-        query = parse_qs(parsed.query, keep_blank_values=True)
-        state = _query_value(query, "state")
-        if state != self.expected_state:
-            self._set_result(LoginError("OAuth state mismatch"))
-            return 400, "login failed: OAuth state mismatch"
-        error = _query_value(query, "error")
-        if error:
-            description = _query_value(query, "error_description")
-            message = f"OAuth provider returned {error}"
-            if description:
-                message += f": {description}"
-            self._set_result(LoginError(message))
-            return 400, "login failed"
-        code = _query_value(query, "code")
-        if not code:
-            self._set_result(LoginError("OAuth callback did not include a code"))
-            return 400, "login failed: callback did not include a code"
-        self._set_result(_AuthorizationCode(code, state))
-        return 200, "login complete; you may close this window"
-
-    def _set_result(self, result: _AuthorizationCode | LoginError) -> None:
-        with self._result_lock:
-            if self.results.full():
-                return
-            self.results.put_nowait(result)
-            if self._notify is not None:
-                self._notify()
-
-
-def _query_value(query: dict[str, list[str]], name: str) -> str:
-    values = query.get(name)
-    if values is None or len(values) != 1:
-        return ""
-    return values[0]
-
-
 _REQUEST_LINE_LIMIT = 4096
 _HEADER_LIMIT = 16 * 1024
-_QUERY_LIMIT = 8192
 _HEADER_DEADLINE = 5
 _CALLBACK_ATTEMPTS = 8
+_SETTLED = frozenset({SubmitOutcome.ACCEPTED, SubmitOutcome.DECLINED})
 _HTTP_FIELD = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
@@ -334,77 +276,54 @@ def _parse_fixed_headers(header_block: bytes) -> dict[bytes, bytes] | None:
     return headers
 
 
-def _parse_fixed_query(query: str) -> dict[str, str] | None:
-    if re.search(r"%(?![0-9a-fA-F]{2})", query):
-        return None
-    try:
-        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict")
-    except ValueError:
-        return None
-    fields = dict(pairs)
-    if len(fields) != len(pairs) or any(
-        not value.isascii() or any(ord(char) < 32 or ord(char) == 127 for char in value)
-        for value in fields.values()
-    ):
-        return None
-    return fields
-
-
-def _validate_fixed_query(target: str, path: str, expected_state: str) -> _AuthorizationCode | LoginError | None:
-    request_path, separator, query = target.partition("?")
-    if request_path != path or not separator or len(query) > _QUERY_LIMIT or "#" in target:
-        return None
-    fields = _parse_fixed_query(query)
-    if fields is None or not hmac.compare_digest(fields.get("state", ""), expected_state):
-        return None
-    if set(fields) == {"state", "code"} and fields["code"].strip():
-        return _AuthorizationCode(fields["code"], expected_state)
-    if fields.get("error") and fields.keys() <= {"state", "error", "error_description", "error_uri"}:
-        return LoginError("OAuth provider declined authorization")
-    return None
-
-
-async def _fixed_request(
-    connection: socket.socket, host: str, path: str, expected_state: str
-) -> _AuthorizationCode | LoginError | None:
+async def _fixed_request(connection: socket.socket, host: str) -> str | None:
     frame = await _read_fixed_frame(connection)
     if frame is None:
         return None
-    target = _parse_fixed_http(*frame, host)
-    if target is None:
-        return None
-    return _validate_fixed_query(target, path, expected_state)
+    return _parse_fixed_http(*frame, host)
 
 
 async def _fixed_callback(
-    listener: socket.socket, host: str, path: str, state: str
-) -> _AuthorizationCode:
+    listener: socket.socket, contract: CallbackContract, slot: CallbackSlot
+) -> None:
+    """Offer loopback requests to the slot; close the listener before answering an accepted one."""
+
     loop = asyncio.get_running_loop()
+    authority = f"{contract.host}:{contract.port}"
     for _ in range(_CALLBACK_ATTEMPTS):
         try:
             connection, peer = await loop.sock_accept(listener)
         except OSError:
-            raise LoginListenerError("the fixed login callback listener could not accept a connection") from None
+            slot.fail(LoginListenerError("the fixed login callback listener could not accept a connection"))
+            return
         with connection:
             connection.setblocking(False)
-            result = None
+            outcome = None
             try:
                 async with asyncio.timeout(_HEADER_DEADLINE):
                     if ipaddress.ip_address(peer[0]).is_loopback:
-                        result = await _fixed_request(connection, host, path, state)
-                    if result is not None:
+                        target = await _fixed_request(connection, authority)
+                        if target is not None and target.startswith("/"):
+                            outcome = slot.offer(f"http://{authority}{target}")
+                    if outcome in _SETTLED:
                         listener.close()
-                    status = b"200 OK" if isinstance(result, _AuthorizationCode) else b"400 Bad Request"
+                    status = b"200 OK" if outcome is SubmitOutcome.ACCEPTED else b"400 Bad Request"
                     await loop.sock_sendall(
                         connection, b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
             except (OSError, TimeoutError):
                 pass
-        if isinstance(result, LoginError):
-            raise result
-        if result is not None:
-            return result
-    raise LoginError("too many invalid OAuth callbacks")
+        if outcome in _SETTLED:
+            return
+    slot.fail(LoginError("too many invalid OAuth callbacks"))
+
+
+async def _stop_fixed_transport(transport: asyncio.Task[None], listener: socket.socket) -> None:
+    # The transport closes the listener only after it settled the slot; let it finish that response.
+    if listener.fileno() >= 0:
+        transport.cancel()
+    await asyncio.wait({transport})
+    listener.close()
 
 
 def _fixed_listener(provider: LoginProvider[TokenT]) -> socket.socket:
@@ -425,29 +344,59 @@ def _fixed_listener(provider: LoginProvider[TokenT]) -> socket.socket:
     return listener
 
 
+def _fail_slot_if_transport_crashed(slot: CallbackSlot) -> Callable[[asyncio.Task[None]], None]:
+    def settle(transport: asyncio.Task[None]) -> None:
+        if not transport.cancelled() and transport.exception() is not None:
+            slot.fail(LoginListenerError("the login callback listener stopped"))
+
+    return settle
+
+
 async def _fixed_login(
     provider: LoginProvider[TokenT],
     pkce: tuple[str, str, str],
+    slot: CallbackSlot,
     announce: Callable[[str], None],
     timeout_seconds: float,
 ) -> TokenT:
     verifier, challenge, state = pkce
     host = provider.fixed_callback_host
     assert host is not None
-    redirect = f"http://{host}:{provider.callback_port}{provider.callback_path}"
     try:
         with _fixed_listener(provider) as listener:
+            contract = CallbackContract(host, listener.getsockname()[1], provider.callback_path, state)
             async with asyncio.timeout(min(timeout_seconds, 300)):
-                announce(provider.build_authorization_url(state, challenge, redirect))
-                result = await _fixed_callback(
-                    listener, f"{host}:{provider.callback_port}", provider.callback_path, state
-                )
+                slot.open(contract)
+                transport = asyncio.create_task(_fixed_callback(listener, contract, slot))
+                transport.add_done_callback(_fail_slot_if_transport_crashed(slot))
+                try:
+                    announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
+                    result = await slot.wait()
+                finally:
+                    try:
+                        await _stop_fixed_transport(transport, listener)
+                    finally:
+                        transport.cancel()
                 async with httpx.AsyncClient(trust_env=False) as client:
                     return await provider.exchange_authorization_code(
-                        client, result.code, result.state, verifier, redirect
+                        client, result.code, result.state, verifier, contract.redirect_uri
                     )
     except TimeoutError:
         raise LoginError("login timed out") from None
+
+
+_ACCEPTED_PAGE = (200, "login complete; you may close this window")
+_DECLINED_PAGE = (400, "login failed; return to zeta")
+# A refused callback leaves the login waiting, so the page must not say it failed.
+_REFUSED_PAGE = (400, "callback not accepted; return to zeta")
+
+
+def _callback_page(outcome: SubmitOutcome | Rejected) -> tuple[int, str]:
+    if outcome is SubmitOutcome.ACCEPTED:
+        return _ACCEPTED_PAGE
+    if outcome is SubmitOutcome.DECLINED:
+        return _DECLINED_PAGE
+    return _REFUSED_PAGE
 
 
 async def run_login(
@@ -460,8 +409,13 @@ async def run_login(
     publication_timeout_seconds: float | None = None,
     on_publication_commit: Callable[[], bool] | None = None,
     publication_owner: Callable[[Callable[[], Awaitable[object]]], Awaitable[object]] | None = None,
+    callback: CallbackSlot | None = None,
 ) -> str | None:
-    """Run one provider login and return its optional account handle."""
+    """Run one provider login and return its optional account handle.
+
+    The loopback listener and any caller holding ``callback`` feed one slot;
+    the first valid redirect completes the login. The slot is closed on exit.
+    """
 
     def announce(url: str) -> None:
         if on_authorization_url is not None:
@@ -482,25 +436,42 @@ async def run_login(
         else:
             await publication_owner(publish)
 
-    pkce = build_pkce()
-    if provider.fixed_callback_host is not None:
-        tokens = await _fixed_login(provider, pkce, announce, timeout_seconds)
-        timeout = publication_timeout_seconds
-        if timeout is None:
-            timeout = _PUBLICATION_DECISION_TIMEOUT_SECONDS
-        await publish_tokens(tokens, timeout)
-        return provider.token_handle(tokens)
+    slot = CallbackSlot() if callback is None else callback
+    try:
+        pkce = build_pkce()
+        if provider.fixed_callback_host is not None:
+            tokens = await _fixed_login(provider, pkce, slot, announce, timeout_seconds)
+            timeout = publication_timeout_seconds
+            if timeout is None:
+                timeout = _PUBLICATION_DECISION_TIMEOUT_SECONDS
+            await publish_tokens(tokens, timeout)
+            return provider.token_handle(tokens)
+        return await _loopback_login(
+            provider, pkce, slot, announce, timeout_seconds,
+            lambda tokens: publish_tokens(tokens, publication_timeout_seconds),
+        )
+    finally:
+        slot.close()
 
+
+async def _loopback_login(
+    provider: LoginProvider[TokenT],
+    pkce: tuple[str, str, str],
+    slot: CallbackSlot,
+    announce: Callable[[str], None],
+    timeout_seconds: float,
+    publish_tokens: Callable[[TokenT], Awaitable[None]],
+) -> str | None:
     verifier, challenge, state = pkce
-    callback_ready = asyncio.Event()
-    receiver = _CallbackReceiver(state, provider.callback_path, callback_ready.set)
     published = False
-    connections: set[asyncio.StreamWriter] = set()
+    callback_port = 0
+    # Connections that have no answer yet; an early close aborts only these.
+    unanswered: set[asyncio.StreamWriter] = set()
 
     async def handle_callback(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        connections.add(writer)
+        unanswered.add(writer)
         try:
             request_line = await reader.readline()
             try:
@@ -514,8 +485,14 @@ async def run_login(
                         break
                 if method.upper() != "GET":
                     status, message = 405, "method not allowed"
+                elif not target.startswith("/"):
+                    status, message = _REFUSED_PAGE
                 else:
-                    status, message = receiver.receive(target)
+                    status, message = _callback_page(
+                        slot.offer(f"http://localhost:{callback_port}{target}")
+                    )
+            # No await between the offer and the write: an early close cannot cut this answer.
+            unanswered.discard(writer)
             body = message.encode("utf-8")
             writer.write(
                 f"HTTP/1.1 {status}\r\n"
@@ -527,12 +504,19 @@ async def run_login(
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
-            connections.discard(writer)
+            unanswered.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()
             except (ConnectionError, RuntimeError):
                 pass
+
+    def stop_listening() -> None:
+        server.close()
+        # wait_closed() waits for every handler; an idle client (browser preconnect) never sends a
+        # request, so drop unanswered connections instead of waiting for the peer to close them.
+        for writer in tuple(unanswered):
+            writer.transport.abort()
 
     try:
         server = await asyncio.start_server(
@@ -548,37 +532,28 @@ async def run_login(
         await server.wait_closed()
         raise LoginError("login callback listener could not start")
     callback_port = sockets[0].getsockname()[1]
-    redirect_uri = f"http://localhost:{callback_port}{provider.callback_path}"
+    contract = CallbackContract("localhost", callback_port, provider.callback_path, state)
     try:
-        authorization_url = provider.build_authorization_url(state, challenge, redirect_uri)
-        announce(authorization_url)
+        slot.open(contract)
+        announce(provider.build_authorization_url(state, challenge, contract.redirect_uri))
         try:
-            await asyncio.wait_for(callback_ready.wait(), timeout_seconds)
+            result = await asyncio.wait_for(slot.wait(), timeout_seconds)
         except asyncio.TimeoutError:
-            raise LoginError("login timed out after 5 minutes")
-        try:
-            result = receiver.results.get_nowait()
-        except queue.Empty:
-            raise LoginError("OAuth callback was not received") from None
-        if isinstance(result, LoginError):
-            raise result
+            raise LoginError("login timed out after 5 minutes") from None
+        stop_listening()
         async with httpx.AsyncClient() as client:
             tokens = await provider.exchange_authorization_code(
                 client,
                 result.code,
                 result.state,
                 verifier,
-                redirect_uri,
+                contract.redirect_uri,
             )
-        await publish_tokens(tokens, publication_timeout_seconds)
+        await publish_tokens(tokens)
         published = True
         return provider.token_handle(tokens)
     finally:
-        server.close()
-        # wait_closed() waits for every handler; an idle client (browser preconnect) never sends a
-        # request, so drop open connections instead of waiting for the peer to close them.
-        for writer in connections:
-            writer.transport.abort()
+        stop_listening()
         try:
             await server.wait_closed()
         except asyncio.CancelledError:
