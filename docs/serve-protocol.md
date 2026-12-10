@@ -2620,6 +2620,14 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+A `child_idle` `data.text` that starts with
+`child <child_instance_id> notes (no reply needed; it keeps working): ` is a
+no-reply note; the child keeps running. One that starts with
+`child <child_instance_id> is idle and owns no running child, task, question, or pending delivery. it will not wake by itself. its last message: `
+is a stalled idle child: it waits for its parent and the rest of the text is
+its last message. Other `child_idle` text is the child's last message. The
+prefix is the same live and in `session_history`.
+
 Failed provider child completions can include `data.terminal_error` on
 `sub_agent_receipt`, live and on replay. `TerminalError` is an object with
 `kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
