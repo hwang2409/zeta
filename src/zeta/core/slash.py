@@ -555,6 +555,7 @@ class SlashStatus:
     max_agent_depth: int = 3
     unavailable_accounts: tuple[str, ...] = ()
     enforce_approvals: bool = False
+    approval_mode: str = "ask"
     otel_status: str = "off"
     otel_receiver: str | None = None
     codex_proxy_configured: bool | None = None
@@ -769,7 +770,8 @@ def _format_status(status: SlashStatus) -> str:
         f"compaction_marker_count: {status.compaction_marker_count}",
         f"checkpoint_count: {status.checkpoint_count}",
         "unavailable_accounts: " + (", ".join(status.unavailable_accounts) or "none"),
-        f"approval enforcement: {'on' if status.enforce_approvals else 'off'}",
+        f"approval_mode: {status.approval_mode}",
+        f"approval_policy_lock: {'on' if status.enforce_approvals else 'off'}",
         f"live_pending_approvals: {len(status.pending_approvals)} ({pending})",
         status.mcp_summary,
         "usage:",
@@ -778,18 +780,15 @@ def _format_status(status: SlashStatus) -> str:
         f"  cache_read_tokens: {cache_read}",
         f"  cache_write_tokens: {cache_write}",
         f"  cache_hit_rate: {cache_hit_rate}",
-        f"  child_cache_read_tokens: {status.child_cache_read_input_tokens}",
-        f"  child_cache_write_tokens: {status.child_cache_creation_input_tokens}",
-        f"  child_uncached_input_tokens: {status.child_uncached_input_tokens}",
-        f"  child_output_tokens: {status.child_output_tokens_this_session}",
-        f"  child_cache_hit_rate: {child_hit_rate}",
+        *(() if not child_tokens else (
+            f"  child_cache_read_tokens: {status.child_cache_read_input_tokens}",
+            f"  child_cache_write_tokens: {status.child_cache_creation_input_tokens}",
+            f"  child_uncached_input_tokens: {status.child_uncached_input_tokens}",
+            f"  child_output_tokens: {status.child_output_tokens_this_session}",
+            f"  child_cache_hit_rate: {child_hit_rate}",
+        )),
         f"  cache_hit_trend: {trend_text}{' (parent turns only)' if child_tokens else ''}",
         f"  estimated_cost_usd: {cost_text}{' (parent only)' if child_tokens else ''}",
-        f"prompt_cache_read: {cache_read}",
-        f"prompt_cache_write: {cache_write}",
-        f"prompt_cache_uncached_input: {uncached}",
-        f"prompt_cache_hit_rate: {cache_hit_rate}",
-        f"output_tokens_this_session: {status.output_tokens_this_session + status.child_output_tokens_this_session}",
         "context:",
         f"  window: {window_text}",
         f"  fill: {context_gauge}",
@@ -902,7 +901,9 @@ def _run_keys(_session: SlashSession, _args: str) -> str:
     return """ctrl+r search prompt history
 ctrl+f find transcript messages
 ctrl+up/down jump between user messages
-pageup/pagedown scroll transcript
+pageup/pagedown scroll transcript · end jump to the bottom
+click a card header to fold or open it · ctrl+x ctrl+o the lowest card on screen
+ctrl+x ctrl+w open all cards, or fold all when all are open
 enter submit · ctrl+j insert newline
 esc cancel popup · tab toggle finder preview"""
 

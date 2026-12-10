@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import math
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -19,12 +21,19 @@ from ..oauth import CredentialReadError
 if TYPE_CHECKING:
     from .store import AccountId, AccountStore
 
+logger = logging.getLogger(__name__)
+
 # the closed set read_usage accepts has no "unreadable"; a new string is a format change
 _UNREADABLE_ERROR = "internal refresh error; retry or restart zeta"
 _AUTH_ERROR = "authentication failed; log in again"
 _NETWORK_ERROR = "network error; check your connection and retry"
 FRESH_FOR = timedelta(minutes=15)
 REFRESH_COOLDOWN = timedelta(seconds=60)
+_RATE_LIMITED_ERROR = "rate limited; retry later"
+# background refresh waits longer after a 429 than an explicit refresh does
+BACKGROUND_RATE_LIMIT_COOLDOWN = timedelta(minutes=15)
+BACKGROUND_REFRESH_SECONDS = 300.0
+BACKGROUND_STOP_WAIT_SECONDS = 5.0
 REQUEST_TIMEOUT_SECONDS = 15.0
 IN_FLIGHT_GRACE_SECONDS = 1.0
 
@@ -50,6 +59,10 @@ class UsageState:
     freshness: str
     error: str | None = None
     last_attempt_at: datetime | None = None
+
+    @property
+    def auth_failed(self) -> bool:
+        return self.error == _AUTH_ERROR
 
     def known_exhausted(self, now: datetime | None = None) -> bool:
         return self.exhausted_until(now) is not None
@@ -184,7 +197,7 @@ def read_usage(store: AccountStore, account: AccountId, *, now: datetime | None 
         error = value.get("last_error")
         if error is not None and error not in {
             _AUTH_ERROR,
-            "rate limited; retry later",
+            _RATE_LIMITED_ERROR,
             "invalid usage response; retry later",
             _NETWORK_ERROR,
             "provider error; retry later",
@@ -231,7 +244,8 @@ class AccountUsage:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._transport = transport
 
-    async def refresh_stale(self) -> dict[AccountId, UsageState]:
+    async def refresh_stale(self, *, background: bool = False) -> dict[AccountId, UsageState]:
+        """Refresh every stale account; ``background`` skips rejected logins and backs off after 429."""
         from .store import AccountCredentialLockTimeoutError
 
         results: dict[AccountId, UsageState] = {}
@@ -253,7 +267,7 @@ class AccountUsage:
                 if state.freshness == "now":
                     continue
                 try:
-                    result = await self._refresh_one(account, state, now, client)
+                    result = await self._refresh_one(account, state, now, client, background)
                 except AccountCredentialLockTimeoutError:
                     result = UsageState(
                         state.snapshot,
@@ -277,14 +291,21 @@ class AccountUsage:
         state: UsageState,
         now: datetime,
         client: httpx.AsyncClient,
+        background: bool,
     ) -> UsageState | None:
         from .store import AccountCredentialLockTimeoutError
 
         async with _refresh_guard(self.store, account):
             state = read_usage(self.store, account, now=now)
-            if state.freshness == "now" or (
-                state.last_attempt_at is not None
-                and now - state.last_attempt_at < REFRESH_COOLDOWN
+            cooldown = (
+                BACKGROUND_RATE_LIMIT_COOLDOWN
+                if background and state.error == _RATE_LIMITED_ERROR
+                else REFRESH_COOLDOWN
+            )
+            if (
+                state.freshness == "now"
+                or (background and state.error == _AUTH_ERROR)
+                or (state.last_attempt_at is not None and now - state.last_attempt_at < cooldown)
             ):
                 return None
             error: str | None = None
@@ -296,7 +317,7 @@ class AccountUsage:
                 if response.status_code in {401, 403}:
                     error = _AUTH_ERROR
                 elif response.status_code == 429:
-                    error = "rate limited; retry later"
+                    error = _RATE_LIMITED_ERROR
                 elif response.status_code != 200:
                     error = "provider error; retry later"
                 else:
@@ -390,6 +411,74 @@ class AccountUsage:
         self.store._write_usage_bytes(account, data)
 
 
+
+class UsageRefresher:
+    """Keep one home's usage cache fresh while a TUI or serve root runs.
+
+    One background run at a time, off the event loop; ``refresh_stale``'s file
+    lock and freshness window bound the request rate across processes.
+    """
+
+    def __init__(self, store: AccountStore) -> None:
+        self._store = store
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._task: asyncio.Task[None] | None = None
+        self._run: asyncio.Future[None] | None = None
+        self._inner: tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None = None
+
+    def start(self) -> None:
+        """Start the periodic refresh once; later calls and calls after stop do nothing."""
+        if self._task is None and not self._stopped:
+            self._task = asyncio.get_running_loop().create_task(self._periodic(), name="usage refresher")
+
+    def stop(self) -> None:
+        """Cancel the periodic task and any refresh in flight without waiting."""
+        with self._lock:
+            self._stopped = True
+            if self._inner is not None:
+                loop, task = self._inner
+                loop.call_soon_threadsafe(task.cancel)
+        if self._task is not None:
+            self._task.cancel()
+
+    async def join(self) -> None:
+        """Wait a bounded time for the refresh thread; a stuck lock wait ends on its own timeout."""
+        pending = {future for future in (self._task, self._run) if future is not None}
+        if pending:
+            await asyncio.wait(pending, timeout=BACKGROUND_STOP_WAIT_SECONDS)
+
+    async def _periodic(self) -> None:
+        while True:
+            # wait first: startup sends no request, and short runs (-p, tests) send none
+            await asyncio.sleep(BACKGROUND_REFRESH_SECONDS)
+            self._run = run = asyncio.ensure_future(asyncio.to_thread(asyncio.run, self._refresh()))
+            run.add_done_callback(_consume_result)
+            try:
+                await asyncio.shield(run)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a failed run must not end the refresher
+                # the type only: an exception message can carry response text
+                logger.warning("background usage refresh failed: %s", type(exc).__name__)
+
+    async def _refresh(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._inner = (asyncio.get_running_loop(), asyncio.current_task())  # type: ignore[assignment]
+        try:
+            await AccountUsage(self._store).refresh_stale(background=True)
+        finally:
+            with self._lock:
+                self._inner = None
+
+
+def _consume_result(future: asyncio.Future[None]) -> None:
+    # the periodic task may be cancelled first; nothing else reads this result
+    if not future.cancelled():
+        future.exception()
+
 def _token_failure_label(exc: RuntimeError) -> str:
     """Name a failed access-token step; only a rejected login says log in again."""
     from ..codex import CodexAuthError, CodexHTTPError
@@ -400,7 +489,7 @@ def _token_failure_label(exc: RuntimeError) -> str:
         # 401 and recognized 400 refresh rejections raise login-required errors instead
         if exc.status_code is None:
             return _NETWORK_ERROR
-        return "rate limited; retry later" if exc.status_code == 429 else "provider error; retry later"
+        return _RATE_LIMITED_ERROR if exc.status_code == 429 else "provider error; retry later"
     if isinstance(exc, (CodexAuthError, AnthropicAuthError)):
         return _AUTH_ERROR
     return "internal refresh error; retry or restart zeta"

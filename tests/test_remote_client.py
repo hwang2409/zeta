@@ -23,7 +23,9 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import owned_app
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import ConversationStore
+from zeta.protocol import host_context
 from zeta.protocol.types import (
+    ImageContent,
     Message,
     MessageOrigin,
     MessageRole,
@@ -236,6 +238,22 @@ async def test_configured_remote_keeps_ssh_user_and_port(tmp_path: Path) -> None
     assert seen == [("henry@laptop", 2222)], f"ssh target lost the URL's user or port: {seen}"
 
 
+@pytest.mark.asyncio
+async def test_two_aliases_of_one_machine_list_each_session_once(tmp_path: Path) -> None:
+    base = _scripted_transport([])
+
+    class SameMachine(base):
+        def start(self, command: str) -> None:
+            # the bridge's list output: the host line names the machine, rows follow.
+            self.callback(TransportItem("stdout", b'{"kind":"host","bridge_version":1,"machine_id":"m1"}\n'))
+            super().start(command)
+
+    rows, errors = await RemoteSessionClient(tmp_path, transport_factory=SameMachine).discover(("alias-a", "alias-b"))
+    assert errors == ()
+    assert [row.session_id for row in rows] == ["abc123", "def456"], rows
+    assert {row.machine_id for row in rows} == {"m1"}
+
+
 def test_attach_history_replays_prompt_text_and_named_tool_card(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     try:
@@ -257,6 +275,47 @@ def test_attach_history_replays_prompt_text_and_named_tool_card(tmp_path: Path) 
     rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
     for expected in ("hello remote", "running a command now.", "bash echo streamed-line-1", "streamed-line-1", "after the tool."):
         assert expected in rendered, f"attach history lost {expected!r}:\n{rendered}"
+
+
+def test_attach_history_keeps_user_rows_with_images(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        image = ImageContent(png, "image/png", str(tmp_path / "attachments" / "a" / "shot.png"), 68)
+        store.append_message(with_message_origin(
+            Message(MessageRole.USER, [TextContent("see this image"), image]), MessageOrigin.USER))
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("nice image.")]))
+        result, _, _ = replay_history(SimpleNamespace(opened=SimpleNamespace(store=store)), include_delivery_id=False,
+                                      fidelity=True, content_read=False, served_turn_end=False)
+    finally:
+        store.close()
+    frame = json.dumps({"jsonrpc": "2.0", "id": 2, "result": result}).encode()
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for event in decode_line(frame):
+        state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    for expected in ("see this image", "nice image."):
+        assert expected in rendered, f"attach history lost {expected!r}:\n{rendered}"
+
+
+def test_attach_history_shows_the_host_context_row(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        context = host_context.validate({"label": "NM-174 · ticket", "data": {"id": "NM-174"}})
+        store.append_message(host_context.attach(with_message_origin(
+            Message(MessageRole.USER, [TextContent("what blocks this?")]), MessageOrigin.USER), context))
+        result, _, _ = replay_history(SimpleNamespace(opened=SimpleNamespace(store=store)), include_delivery_id=False,
+                                      fidelity=True, content_read=False, served_turn_end=False)
+    finally:
+        store.close()
+    frame = json.dumps({"jsonrpc": "2.0", "id": 2, "result": result}).encode()
+    state = RemoteViewState.create(SimpleNamespace(console=Console()), "home", "abc123", "")
+    for event in decode_line(frame):
+        state.render(event)
+    rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
+    assert "what blocks this?" in rendered
+    assert f"context · NM-174 · ticket · {host_context.size(context)} bytes" in rendered
+    assert '"id"' not in rendered
 
 
 def test_attach_history_renders_system_rows_and_notification_cards() -> None:

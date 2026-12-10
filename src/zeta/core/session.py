@@ -1010,16 +1010,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         )
         self._copy_metadata(metadata, current)
 
-    def rename(
-        self,
-        session_id: str,
-        name: str,
-        execution_lease: SessionExecutionLease | None = None,
-    ) -> SessionMetadata:
+    def rename(self, session_id: str, name: str) -> SessionMetadata:
         """Set a display name; whitespace clears it to the derived preview."""
         full_id = self.resolve_id(session_id)
         metadata = self._read(full_id)
-        metadata._execution_lease = execution_lease
         self.record_name(
             metadata, name=normalize_session_name(name) if name.strip() else ""
         )

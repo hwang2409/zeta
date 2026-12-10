@@ -105,7 +105,7 @@ DEFS: dict[str, dict[str, object]] = {
                 {"type": {"const": "attachment"}, "name": STRING, "size": _nullable(INTEGER)},
             )]}),
             "tool_result": _nullable(_ref("ToolResult")),
-        }),
+        }, {"host_context": _ref("HostContextRow")}),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
@@ -350,7 +350,7 @@ _SESSION = {
         **_SESSION_START["properties"], **_SESSION_ID,
     }}, _SESSION_RESULT),
     "rename_session": (_object({**_SESSION_ID, "name": STRING}), _SESSION_RESULT),
-    "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(OBJECT)})),
+    "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(STRING)})),
     "repair_transcript": (
         _object({**_SESSION_ID, "confirm": {"const": True}}, {"child_run_id": _nullable(STRING)}),
         _object({
@@ -373,6 +373,7 @@ _SESSION = {
     "send": (
         {**_object(optional={
             "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
+            "host_context": _ref("HostContext"),
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
         # a duplicate delivery returns the stored outcome, which may lack session_id
         _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
@@ -384,7 +385,7 @@ _SESSION = {
     "send_images": (
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(
             {"name": {"type": "string", "minLength": 1, "maxLength": 128}, "mime_type": STRING, "data": STRING},
-        )}}, {"text": STRING}),
+        )}}, {"text": STRING, "delivery_id": STRING}),
         _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
     ),
     "approve": (

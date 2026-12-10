@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Hashable
+from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
 from rich import box
-from rich.columns import Columns
-from rich.console import Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 
 from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
 from .. import theme
+from ..hyperlinks import linkify
 from .shared import PARTIAL_ESC_RE, BoundedToolOutput, scan_tool_output
 
 MAX_TOOL_LINES = 15
@@ -136,18 +139,22 @@ def safe_text(value: str, *, style: str, wrap: bool = False) -> Text:
         character in value
         for character in "\x1b\x9b\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
     ) and not value.endswith("\n"):
-        return Text(
+        return linkify(
+            Text(
+                clean,
+                style=style,
+                overflow="fold" if wrap else "ellipsis",
+                no_wrap=not wrap,
+                tab_size=8,
+            )
+        )
+    return linkify(
+        Text.from_ansi(
             clean,
             style=style,
             overflow="fold" if wrap else "ellipsis",
             no_wrap=not wrap,
-            tab_size=8,
         )
-    return Text.from_ansi(
-        clean,
-        style=style,
-        overflow="fold" if wrap else "ellipsis",
-        no_wrap=not wrap,
     )
 
 
@@ -157,14 +164,10 @@ def tool_header(call: ToolCall) -> RenderableType:
         lines = value.rstrip("\n").split("\n", MAX_HEADER_COMMAND_LINES)
         shown: RenderableType = shell_syntax("\n".join(lines[:MAX_HEADER_COMMAND_LINES]))
         if len(lines) > MAX_HEADER_COMMAND_LINES:
-            # A heredoc must not fill the header, which is all a collapsed card shows.
+            # A heredoc must not fill the header and push the output down.
             hidden = lines[MAX_HEADER_COMMAND_LINES].count("\n") + 1
             shown = Group(shown, Text(f"… +{hidden} lines", style=theme.AFFORDANCE))
-        return Columns(
-            [Text.assemble((call.name, theme.COMMAND)), shown],
-            padding=(0, 1),
-            expand=False,
-        )
+        return header_row(Text.assemble((call.name, theme.COMMAND)), shown)
     return Text.assemble((call.name, theme.COMMAND), (f" {arguments(call.arguments)}", theme.DIM))
 
 
@@ -305,8 +308,7 @@ def tool_card(
         if event.tool_result is not None:
             # Generic cards (failed read/write/edit and other tools) have no
             # dedicated status line, so surface the outcome in the header
-            # instead of with a red frame. Keeping it in the header means the
-            # marker survives the collapse to a header-only compact card.
+            # instead of with a red frame.
             marker = failure_status(event.tool_result)
     header = tool_header(call)
     if marker is not None:
@@ -350,30 +352,42 @@ def failure_status(result: ToolResult) -> Text | None:
 def header_with_status(header: RenderableType, marker: Text) -> RenderableType:
     """Attach a status marker to a tool header so it stays on the header line.
 
-    The compact card keeps only the header, so markers must live here (not in
-    the body) to remain visible in both the expanded and collapsed views.
+    The header row is the first thing the user reads, so the outcome sits on
+    it rather than at the end of a long body.
     """
 
     if isinstance(header, Text):
         return Text.assemble(header, " ", marker)
-    return Columns([header, marker], padding=(0, 1), expand=False)
+    return header_row(header, marker)
 
 
-def compact_tool_card(rendered: RenderableType) -> RenderableType:
-    if not isinstance(rendered, Panel):
-        return rendered
-    content = rendered.renderable
-    if isinstance(content, Group) and content.renderables:
-        header = content.renderables[0]
-    elif isinstance(content, Text):
-        header = content.split("\n")[0]
-    else:
-        return rendered
-    return Panel(
-        header,
-        box=rendered.box,
-        border_style=rendered.border_style,
-        style=rendered.style,
-        padding=rendered.padding,
-        expand=rendered.expand,
-    )
+def header_row(*cells: RenderableType) -> Table:
+    # A one-row grid keeps every cell on the first line; Columns wrapped the
+    # status onto its own row because a command measures as full width.
+    row = Table.grid(padding=(0, 1))
+    for _ in cells:
+        row.add_column()
+    row.add_row(*cells)
+    return row
+
+
+@dataclass(eq=False)
+class Fold:
+    """A finished card that the transcript shows open or folded.
+
+    The transcript widget owns the user's choice per ``key``; outside it the
+    default shows. Search reads ``search_renderable``, so folded text is found.
+    """
+
+    key: Hashable
+    summary: RenderableType
+    full: RenderableType
+    default_open: bool
+
+    @property
+    def search_renderable(self) -> RenderableType:
+        return self.full
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield self.full if self.default_open else self.summary
+

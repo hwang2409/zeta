@@ -93,7 +93,7 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
@@ -343,9 +343,11 @@ class HistoryIndex:
                 ).fetchone()
                 if unsupported_message is not None:
                     return None
+                # Only active-branch rows reach the delivery fold, as on a cold open.
                 payload_rows = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries "
-                    "WHERE type='compaction' OR seq>? ORDER BY seq",
+                    "WHERE tui_group IS NOT NULL AND (type='compaction' OR seq>?) "
+                    "ORDER BY seq",
                     (max(0, len(rows) - 1024),),
                 ).fetchall()
                 payloads = [
@@ -949,6 +951,7 @@ class HistoryIndex:
     ) -> IndexedHistoryPage:
         start, stop = self._page_bounds(request, total)
         groups, request_ids = self._read_groups(connection, start, stop)
+        groups = _row_history.settle_notifications(connection, groups)
         endpoint_row = connection.execute(
             "SELECT id FROM entries WHERE history_group=? AND type IN "
             "('message','notification','warning') ORDER BY seq DESC LIMIT 1",
@@ -1114,6 +1117,30 @@ class HistoryIndex:
             return _tool_call_entry(
                 seq, entry_id, parent_id, lane, json.loads(call_data)
             )
+
+    def notification_dependency(
+        self, notification_id: str, before_seq: int, g0: object
+    ) -> ConversationEntry | None:
+        with self._tui_read(g0) as (connection, _):
+            row = connection.execute(
+                "SELECT seq,id,parent_id,lane,type,data FROM entries "
+                "WHERE id=? AND type='notification' AND seq<? AND tui_group IS NOT NULL",
+                (notification_id, before_seq),
+            ).fetchone()
+            if row is None:
+                return None
+            seq, entry_id, parent_id, lane, entry_type, data = row
+            return ConversationEntry(
+                seq, entry_id, parent_id, lane, entry_type, json.loads(data)
+            )
+
+    def approval_call(self, request_id: str, g0: object) -> Mapping[str, object] | None:
+        with self._tui_read(g0) as (connection, _):
+            row = connection.execute(
+                "SELECT tool_call FROM active_approval_requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            return None if row is None else json.loads(row[0])
 
     def _approval_query(
         self,

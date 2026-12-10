@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 _ReadResult = TypeVar("_ReadResult")
 
 
+def _plain_bytes(value: Any) -> int:
+    """UTF-8 bytes of the plain text a printed row shows, without a render.
+
+    Text-like rows give ``plain``; Panel, Padding and Align wrap one ``renderable``;
+    a Group holds ``renderables``. Any other renderable counts 0: the row cap bounds it.
+    """
+
+    if isinstance(value, str):
+        return len(value.encode("utf-8", errors="replace"))
+    plain = getattr(value, "plain", None)
+    if isinstance(plain, str):
+        return len(plain.encode("utf-8", errors="replace"))
+    inner = getattr(value, "renderable", None)
+    if inner is not None:
+        return _plain_bytes(inner)
+    return sum(_plain_bytes(child) for child in getattr(value, "renderables", ()))
+
+
 @dataclass(frozen=True, slots=True)
 class HistoryCursor:
     value: str
@@ -245,10 +263,10 @@ class PagedTranscriptHistory:
 
         if direction == "older":
             return self._older, False
-        if self._newer is None and self._unread_tail:
-            newest_durable = next(
-                d for d in reversed(self._segments) if not d.key.startswith("live:")
-            )
+        newest_durable = next(
+            (d for d in reversed(self._segments) if not d.key.startswith("live:")), None
+        )
+        if self._newer is None and self._unread_tail and newest_durable is not None:
             return newest_durable.page.older, True
         return self._newer, False
 
@@ -266,7 +284,7 @@ class PagedTranscriptHistory:
             ),
         )
 
-    def _holds(self, entry_id: str) -> bool:
+    def holds(self, entry_id: str) -> bool:
         """True when a resident page shows the row ``entry_id``."""
 
         return any(unit.entry_id == entry_id for page in self.pages for unit in page.units)
@@ -281,10 +299,7 @@ class PagedTranscriptHistory:
         self._live_sequence += 1
         entry_id = f"notice:{self._live_sequence}"
         if after is not None:
-            # shortcut: str() counts a Text row exactly but a card only by its short
-            # repr, as append_live does; the 128-row bound holds for cards. Measure
-            # the rendered card if a card can grow large.
-            size = len(str(value).encode("utf-8", errors="replace"))
+            size = _plain_bytes(value)
             self._notices.append((after, TUIHistoryUnit(entry_id, value), size))
             self._notice_bytes += size
             while len(self._notices) > self.max_segment_rows or (
@@ -293,6 +308,85 @@ class PagedTranscriptHistory:
                 self._notice_bytes -= self._notices.popleft()[2]
         self.append_live(entry_id, value, position=position)
         return entry_id
+
+    def prints(self, units: list[tuple[str, int]]) -> bool:
+        """True when every printed unit in ``units`` is still resident."""
+
+        return {
+            (unit.entry_id, unit.unit_ordinal)
+            for descriptor in self._segments
+            if descriptor.key.startswith("live:")
+            for unit in descriptor.page.units
+        }.issuperset(units)
+
+    def mark_unread(self) -> None:
+        """A stored row the resident pages miss: the newer edge reads it.
+
+        With no stored page resident and no read in flight, the next page read
+        starts at the tail. A read in flight may have read before the row was
+        stored, so the row counts as unread once its page lands.
+        """
+
+        if self._loads or any(not descriptor.key.startswith("live:") for descriptor in self._segments):
+            self._unread_tail += 1
+
+    def drop_live(self, units: list[tuple[str, int]]) -> None:
+        """Drop printed units that a resident page now shows in stored form."""
+
+        self._segments = self._live_units_removed(set(units))
+        self._refresh_edges()
+
+    def collapse_live(self, units: list[tuple[str, int]], stored: TUIHistoryUnit) -> None:
+        """The printed ``units`` become the stored row ``stored``, in the place of the first.
+
+        A stored page that holds the row then drops it like any printed copy.
+        """
+
+        for index, descriptor in enumerate(self._segments):
+            page_units = list(descriptor.page.units)
+            at = next(
+                (
+                    position
+                    for position, unit in enumerate(page_units)
+                    if descriptor.key.startswith("live:")
+                    and (unit.entry_id, unit.unit_ordinal) == units[0]
+                ),
+                None,
+            )
+            if at is None:
+                continue
+            page_units[at] = stored
+            self._segments[index] = PageDescriptor(
+                descriptor.key,
+                TUIHistoryPage(
+                    (
+                        TUIPaintSegment(
+                            tuple(page_units),
+                            decoded_bytes=descriptor.page.segments[0].decoded_bytes,
+                        ),
+                    ),
+                    older=descriptor.page.older,
+                    newer=descriptor.page.newer,
+                    endpoint_id=descriptor.page.endpoint_id,
+                    repair_generation=descriptor.page.repair_generation,
+                ),
+            )
+            break
+        self.drop_live(units[1:])
+
+    def next_ordinal(self, entry_id: str) -> int:
+        """The first unit ordinal under ``entry_id`` that no printed unit uses."""
+
+        return 1 + max(
+            (
+                unit.unit_ordinal
+                for descriptor in self._segments
+                if descriptor.key.startswith("live:")
+                for unit in descriptor.page.units
+                if unit.entry_id == entry_id
+            ),
+            default=-1,
+        )
 
     def anchor_notice(self, notice_id: str, *, after: str) -> None:
         """Move the printed notice ``notice_id`` to follow the stored row ``after``."""
@@ -312,7 +406,7 @@ class PagedTranscriptHistory:
         the page before the oldest resident row would not touch the view.
         """
 
-        if direction == "older" and edge_row is not None and not self._holds(edge_row):
+        if direction == "older" and edge_row is not None and not self.holds(edge_row):
             page = await self.reveal(edge_row)
             if page.segments:
                 return page
@@ -327,7 +421,7 @@ class PagedTranscriptHistory:
         it is older, so a live segment that starts here pages older from it.
         """
 
-        size = len(str(value).encode("utf-8", errors="replace"))
+        size = _plain_bytes(value)
         unit = TUIHistoryUnit(entry_id, value, unit_ordinal=unit_ordinal)
         for index, descriptor in enumerate(self._segments):
             units = list(descriptor.page.units)
@@ -410,8 +504,9 @@ class PagedTranscriptHistory:
     async def load(self, direction: Literal["older", "newer"] = "older") -> TUIHistoryPage:
         edge = self._edge(direction)
         cursor, reread = edge
-        if cursor is None and not reread and self._segments:
-            # The edge ended after the caller saw it open; a None cursor reads the far end.
+        if cursor is None and not reread and (self._segments or direction == "newer"):
+            # The edge ended after the caller saw it open, or no stored page is
+            # resident yet to read forward from; a None cursor reads the far end.
             return TUIHistoryPage(())
         key = (
             self.generation,
@@ -482,10 +577,7 @@ class PagedTranscriptHistory:
             )
             if not retained:
                 continue
-            decoded_bytes = sum(
-                len(str(unit.value).encode("utf-8", errors="replace"))
-                for unit in retained
-            )
+            decoded_bytes = sum(_plain_bytes(unit.value) for unit in retained)
             reconciled.append(
                 PageDescriptor(
                     descriptor.key,

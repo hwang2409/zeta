@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
@@ -23,6 +22,7 @@ from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
     _ChildActivityCommand,
+    _FinishAgentChildCommand,
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
@@ -56,11 +56,11 @@ from ..providers.rate_limit_hold import (
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
 from ..tools import ToolRegistry, ToolStreamPublisher
-from ..tools._shared.cwd_state import require_bash_cwd
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
+from ..worktrees import child as child_worktree
 from . import budget
 from . import child_context as _child_context
 from .background_lifecycle import (
@@ -76,10 +76,11 @@ from .child_context import (
     consume_run,
     refuse_held_child_backend,
     resolve_child_backend,
+    snapshot_child_accounts,
 )
 from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
-from .conversation_channel import NO_HOLD_WAKE, HoldWake, has_follow_up_loop
+from .conversation_channel import NO_HOLD_WAKE, HoldWake, StallWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
 from .explicit_finish import register_handoff
 from .finish_gate import FinishGateControl, FinishGateState, run_finish_gate
@@ -565,6 +566,7 @@ async def _build_child_loop(
         )
         child_loop._child_run_owner = run_owner
         child_loop.explicit_finish = explicit_finish
+        child_loop.stall_notice_minutes = loop.stall_notice_minutes
         child_loop.one_shot = getattr(loop, "one_shot", False)
         child_loop.account_context = child_registry.account_context
         if child_loop.explicit_finish:
@@ -632,6 +634,7 @@ async def spawn_child(
     return result
 
 
+@child_worktree.owns_child_directory
 async def _run_child(
     loop: AgentLoop,
     tool_call: ToolCall | None,
@@ -641,6 +644,7 @@ async def _run_child(
     validate_result: Callable[[object, str], ToolResult],
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
+    *, directory: child_worktree.ChildDirectory,
 ) -> dict[str, object] | str:
     external = tool_call is None
     if tool_call is None:
@@ -684,33 +688,8 @@ async def _run_child(
         return failure(
             "agent error: max_turns must be a positive integer",
         )
-    raw_cwd = arguments.get("cwd")
-    if raw_cwd is None and preset.requires_cwd:
-        return failure(
-            f"agent error: preset {preset.name!r} requires cwd; pass the intended worktree path",
-            public_detail=True,
-        )
-    child_cwd = str(loop.store.cwd)
-    cwd_override: str | None = None
-    if raw_cwd is not None:
-        if type(raw_cwd) is not str or not raw_cwd.strip():
-            return failure("agent error: cwd must be a nonempty string")
-
-        def resolve_cwd() -> str:
-            if external and not Path(raw_cwd).is_absolute():
-                raise ValueError("cwd must be absolute")
-            candidate = Path(raw_cwd).expanduser()
-            if not candidate.is_absolute():
-                candidate = require_bash_cwd(loop.tool_registry.bash_cwd) / candidate
-            resolved = Path(os.path.abspath(candidate))
-            if not resolved.is_dir():
-                raise ValueError(f"cwd is not an existing directory: {resolved}")
-            return str(resolved)
-
-        try:
-            child_cwd = cwd_override = await asyncio.to_thread(resolve_cwd)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return failure(f"agent error: {exc}")
+    if (refusal := await directory.prepare(arguments, loop, preset, external=external)) is not None:
+        return failure(refusal[0], public_detail=refusal[1])
     # The long kinds default to background -- a run on someone else's model, or
     # one sized for a big task. Waiting on either blocks the orchestrator for
     # the whole thing. An explicit background argument still wins.
@@ -735,6 +714,8 @@ async def _run_child(
         )
     child_backend = None
     external_child = None
+    child_account_pins = None
+    account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:
             external_child = await _ExternalChild.select(loop, preset.harness, background=background, selected_model=effective_model)
@@ -743,15 +724,26 @@ async def _run_child(
             return failure(exc.detail, code=exc.code, public_detail=True)
     else:
         reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
-        if reuses_backend and getattr(loop, "account_context", None) is None:
-            child_backend, backend_error = resolve_child_backend(loop, effective_model)
-        else:
-            child_backend, backend_error = await asyncio.to_thread(resolve_child_backend, loop, effective_model)
+        backend_error = None
+        if account_context is not None:
+            # Pin before the build, so the backend runs on the account the pins name.
+            # A shared backend keeps its account; pin_provider keeps the parent's.
+            child_account_pins, backend_error = await await_joined_offload(
+                snapshot_child_accounts, loop, effective_model,
+                spread=not reuses_backend and arguments.get("pin_provider") is not True,
+            )
+        if backend_error is None:
+            if reuses_backend and account_context is None:
+                child_backend, backend_error = resolve_child_backend(loop, effective_model)
+            else:
+                child_backend, backend_error = await asyncio.to_thread(
+                    resolve_child_backend, loop, effective_model, pinned_context=child_account_pins
+                )
         if external and isinstance(backend_error, ChildControlError):
             raise backend_error
         if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
             return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
-        if (hold_error := await refuse_held_child_backend(loop, child_backend)) is not None:
+        if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
             return failure(hold_error, code="state_unavailable", public_detail=True)
         try:
             await loop._ensure_mcp_servers()
@@ -772,6 +764,9 @@ async def _run_child(
     child_number = await loop.store._commit_storage_command(_AllocateAgentIndexCommand())
     parent_identity = loop.agent_instance_id or loop.store.session_id
     child_instance_id = f"{parent_identity}:{child_number}"
+    if (worktree_error := await directory.create(loop.tool_registry, child_instance_id)) is not None:
+        return failure(f"agent error: worktree: {worktree_error}")
+    child_cwd = directory.cwd_override or str(loop.store.cwd)
     agents_root = loop.store.session_dir / "agents"
     opened: list[ConversationStore] = []
 
@@ -809,7 +804,6 @@ async def _run_child(
     explicit_finish = explicit_finish_eligible(
         global_enabled=loop.explicit_finish, preset=preset, background=background,
     )
-    account_context = getattr(loop, "account_context", None)
 
     def record_lifecycle(selected_accounts: dict[str, object]) -> None:
         make_record_child_lifecycle(
@@ -823,15 +817,15 @@ async def _run_child(
             child_cwd=child_cwd,
             model=effective_model,
             provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
+            worktree=directory.record,
         )()
 
     async def release_setup_store() -> None:
         loop._agent_child_stores.pop(tool_call.id, None)
         loop._agent_child_turns.pop(tool_call.id, None)
         loop._agent_child_types.pop(tool_call.id, None)
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
         loop._background_owner.unregister(child_instance_id)
-        loop._background_owner.finish_store(child_instance_id, child_store)
+        loop._background_owner.finish_store(child_store)
         await loop._background_owner.wait_for_store_closes()
 
     async def prepare_setup_cancel() -> None:
@@ -841,12 +835,17 @@ async def _run_child(
         if not store_bound:
             child_store.bind_owner_thread()
 
-    async def cancel_setup() -> None:
+    async def end_setup(failure: str | None = None) -> None:
         try:
             if run_owner.suspending:
                 await run_owner.persist_suspension("normal_exit")
-            else:
+                return
+            if failure is None:
                 await run_owner.cancel()
+            elif not store_bound:  # a bound store recorded its failure already
+                await prepare_setup_cancel()
+                await run_owner.complete_foreground("failed", failure, 0)
+            await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
         finally:
             await release_setup_store()
 
@@ -854,18 +853,6 @@ async def _run_child(
     assert setup_task is not None
     store_bound = False
 
-    # Pin the child's accounts before its marker, so the one marker write holds them.
-    try:
-        child_account_pins = (
-            await await_joined_offload(
-                account_context.child_snapshot, getattr(child_backend, "provider", None)
-            )
-            if account_context is not None and external_child is None
-            else None
-        )
-    except BaseException:
-        await release_setup_store()
-        raise
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if external_child is not None:
@@ -905,6 +892,7 @@ async def _run_child(
         await release_setup_store()
         raise
     run_owner = registration.result()
+    directory.keep_if_suspended(run_owner)
     child_policy: ChildApprovalPolicy | None = None
     try:
         if setup_interrupted or run_owner.quiescing:
@@ -966,26 +954,28 @@ async def _run_child(
             child_depth=child_depth,
             preset=preset,
             model=effective_model,
-            cwd_override=cwd_override,
+            cwd_override=directory.cwd_override,
             follow_up_loop=follow_up_loop,
             description=description,
             child_account_context=child_account_pins,
             child_turn_control=child_turn_control,
             run_owner=run_owner,
         )
-        loop._background_owner.project_context_loops[child_store.session_id] = (
-            child_loop
-        )
+        loop._background_owner.attach_loop(child_loop)
         child_loop.agent_background = background
     except asyncio.CancelledError:
-        await _complete_despite_cancellation(asyncio.create_task(cancel_setup()))
+        await _complete_despite_cancellation(asyncio.create_task(end_setup()))
         raise
     except Exception as exc:
         if not store_bound:
-            if await _complete_despite_cancellation(asyncio.create_task(release_setup_store())):
+            try:
+                interrupted = await _complete_despite_cancellation(asyncio.create_task(end_setup(f"agent error: {error_message(exc)}")))
+            except Exception:
+                interrupted = False
+                logger.exception("could not record failed child setup %s", child_instance_id)
+            if interrupted:
                 raise asyncio.CancelledError
             raise
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
         failure_text = f"agent error: {error_message(exc)}"
         terminal_stats = _foreground_terminal_stats(child_store, "failed", 0)
         failure_payload = loop._child_result_payload(
@@ -1006,12 +996,12 @@ async def _run_child(
             ))
         finally:
             loop._background_owner.unregister(child_instance_id)
-            loop._background_owner.mark_store_finished(child_store)
         if external:
-            if await _complete_despite_cancellation(asyncio.create_task(release_setup_store())):
+            if await _complete_despite_cancellation(asyncio.create_task(end_setup(failure_text))):
                 raise asyncio.CancelledError
             raise ChildControlError("state_unavailable") from None
         return failure_payload
+    directory.installed()
     return await _run_installed_child(
         loop, child_loop, child_store, run_owner, tool_call,
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
@@ -1105,7 +1095,7 @@ async def _run_installed_child(
         loop._create_task(notify_parent())
 
     if external_child is None and run_owner.provider_recovery_enabled:
-        run_owner.bind_provider_recovery(loop, child_loop.backend, description)
+        run_owner.bind_provider_recovery(child_loop.backend)
     child_loop._set_pre_dispatch_step = set_pre_dispatch_step
     child_loop._report_pre_dispatch_stall = report_pre_dispatch_stall
 
@@ -1290,11 +1280,14 @@ async def _run_installed_child(
             loop._background_owner.conversation_channel if background else None,
             child_instance_id, child_path, description, child_account_pins, child_store,
             None if child_account_pins is None
-            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store, description),
+            else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
+        stall_wake = loop._create_task(StallWake(
+            loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+        ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
@@ -1317,9 +1310,9 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
-            if progress_saver is not None:
-                progress_saver.cancel()
-                await asyncio.gather(progress_saver, return_exceptions=True)
+            for watcher in filter(None, (progress_saver, stall_wake)):
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         await commit_foreground_terminal(result)
         return result
 
@@ -1353,22 +1346,13 @@ async def _run_installed_child(
             await loop._background_owner.wait_for_descendant_watchers(
                 child_instance_id
             )
-            await loop._background_owner.conversation_channel.unregister_delivery_flow(
-                child_instance_id
-            )
             loop._agent_child_stores.pop(tool_call.id, None)
             loop._agent_child_turns.pop(tool_call.id, None)
             loop._agent_child_types.pop(tool_call.id, None)
             loop._background_child_cancellers.pop(tool_call.id, None)
             loop._background_child_watchers.pop(tool_call.id, None)
-            loop._background_owner.conversation_channel.unregister_loop(
-                child_instance_id
-            )
-            loop._background_owner.project_context_loops.pop(
-                child_store.session_id, None
-            )
-            loop._background_owner.finish_store(child_instance_id, child_store)
             loop._background_owner.unregister(child_instance_id)
+            loop._background_owner.finish_store(child_store)
             if child_policy is not None:
                 await child_policy.cleanup()
 
@@ -1468,8 +1452,6 @@ async def _run_installed_child(
         await _complete_despite_cancellation(asyncio.create_task(run_owner.cancel_and_join()))
         raise
     finally:
-        loop._background_owner.conversation_channel.unregister_loop(child_instance_id)
-        loop._background_owner.project_context_loops.pop(child_store.session_id, None)
         loop._background_owner.unregister(child_instance_id)
         try:
             if child_policy is not None:
@@ -1489,4 +1471,11 @@ async def _run_installed_child(
                     )
                 )
                 if await _complete_despite_cancellation(close_task):
+                    raise asyncio.CancelledError()
+                # Foreground: the receipt is already committed, so agent_status carries the worktree result.
+                if not run_owner.suspending and await _complete_despite_cancellation(
+                    asyncio.create_task(
+                        child_worktree.release_finished_worktree(loop._background_owner, child_store, child_instance_id)
+                    )
+                ):
                     raise asyncio.CancelledError()

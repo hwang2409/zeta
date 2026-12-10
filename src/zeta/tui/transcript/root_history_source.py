@@ -52,7 +52,7 @@ def owning_entry_id(unit_id: str) -> str:
     return unit_id.rpartition(_DEPENDENCY)[2]
 
 
-def _project_entry(entry: Any) -> TUIReplayEntry:
+def project_entry(entry: Any) -> TUIReplayEntry:
     message = None
     if entry.type == "message":
         parsed = Message.from_dict(entry.data["message"])
@@ -82,8 +82,8 @@ def _project_entry(entry: Any) -> TUIReplayEntry:
         )
         data: dict[str, Any] = {}
     elif entry.type in {
-        "checkpoint", "fork", "compaction", "notification", "notification_ack",
-        "notification_tui_presented", "turn_end", "warning",
+        "approval_resolution", "checkpoint", "fork", "compaction", "notification",
+        "notification_ack", "notification_tui_presented", "turn_end", "warning",
     }:
         data = copy.deepcopy(entry.data)
     else:
@@ -161,11 +161,27 @@ class RootTUIHistorySource:
                         projected.append(
                             (dependency_unit_id(dependency.id, entry.id), dependency)
                         )
+            elif entry.type in {"notification_tui_presented", "notification_ack"}:
+                # A delivered card shows at the row that settled it: where it printed live.
+                notification_id = entry.data["notification_id"]
+                if (
+                    entry.type == "notification_tui_presented"
+                    or not self._store.is_agent_notification_presented_to_tui(notification_id)
+                ) and (
+                    notification := self._store.tui_notification_dependency(
+                        notification_id, entry.seq
+                    )
+                ) is not None:
+                    entry = replace(entry, data={**entry.data, "notification": notification.data})
+            elif entry.type == "approval_resolution":
+                call = self._store.tui_approval_call(entry.data["request_id"], entry.seq)
+                if call is not None:
+                    entry = replace(entry, data={**entry.data, "tool_name": call["name"]})
             projected.append((entry.id, entry))
             units: list[TUIHistoryUnit] = []
             decoded_bytes = 0
             for entry_id, item in projected:
-                value = _project_entry(item)
+                value = project_entry(item)
                 units.append(TUIHistoryUnit(entry_id, value))
                 decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
             return units, decoded_bytes

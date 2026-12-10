@@ -815,6 +815,7 @@ class AgentStateMixin:
         harness: str | None = None,
         model: str,
         provider_switch: dict[str, str] | None = None,
+        worktree: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
 
@@ -854,6 +855,7 @@ class AgentStateMixin:
                     else {}
                 ),
                 **({"provider_switch": provider_switch} if provider_switch is not None else {}),
+                **({"worktree": dict(worktree)} if worktree is not None else {}),
             }
             self._write_agent_lifecycle()
 
@@ -871,23 +873,39 @@ class AgentStateMixin:
             post_child_progress(self, lifecycle)
 
     def record_agent_provider_switch(
-        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None],
+        self, *, model: str, selected_accounts: dict[str, str], record: dict[str, str | None] | None,
         current_step: str | None = None,
     ) -> None:
-        """Durably record this child's provider switch, then publish its row."""
+        """Durably record this child's provider switch or account move (``record`` None), then publish its row."""
         resolve_recorded_child_model({"model": model})
-        _validate_provider_switch({"provider_switch": record})
+        if record is not None:
+            _validate_provider_switch({"provider_switch": record})
         with self._append_lock():
             self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or lifecycle.get("finished_at") is not None:
                 return
-            lifecycle.update(model=model, selected_accounts=selected_accounts, provider_switch=record)
+            lifecycle.update(model=model, selected_accounts=selected_accounts)
+            if record is not None:
+                lifecycle["provider_switch"] = record
             if current_step is not None:
                 lifecycle["current_step"] = current_step
             self._write_agent_lifecycle()
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
+
+    def record_agent_worktree_state(self, state: str) -> None:
+        """Durably record what became of the child's own worktree (`removed` or `kept: <reason>`)."""
+        if not state:
+            raise ValueError("agent worktree state must be nonempty")
+        with self._append_lock():
+            self._load_session_state_with_live_lifecycle()
+            lifecycle = self._agent_lifecycle
+            if lifecycle is None or type(lifecycle.get("worktree")) is not dict:
+                return
+            lifecycle["worktree"] = {**lifecycle["worktree"], "state": state}
+            self._write_agent_lifecycle()
+            publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
 
     def update_agent_lifecycle(
         self,
@@ -1187,30 +1205,42 @@ class AgentStateMixin:
             _FinishAgentParentCommand,
             _MarkAgentCanceledCommand,
             _RegisterAgentChildCommand,
+            _UpdateAgentLifecycleResultCommand,
         )
 
-        transferred: list[str] = []
         if canceled_tool_call_id is not None:
             await self._commit_storage_command(
                 _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
             )
-        else:
-            for marker_key, marker in self.agent_children().items():
-                tool_call, registration_values = _agent_child_registration_values(
-                    marker
+        transferred: list[str] = []
+        for marker_key, marker in self.agent_children().items():
+            tool_call, registration_values = _agent_child_registration_values(
+                marker
+            )
+            await parent_store._commit_storage_command(
+                _RegisterAgentChildCommand(
+                    tool_call=tool_call, **registration_values
                 )
-                await parent_store._commit_storage_command(
-                    _RegisterAgentChildCommand(
-                        tool_call=tool_call, **registration_values
-                    )
+            )
+            await self._commit_storage_command(
+                _FinishAgentChildCommand(marker_key=marker_key)
+            )
+            child_instance_id = marker.get("child_instance_id")
+            if type(child_instance_id) is str:
+                transferred.append(child_instance_id)
+        if canceled_tool_call_id is not None:
+            # The cancel marker already closed the lifecycle; attach the caller's receipt to it.
+            await self._commit_storage_command(
+                _UpdateAgentLifecycleResultCommand(
+                    final_result=final_result,
+                    turns_used=turns_used,
+                    killed_task_ids=killed_task_ids,
+                    killed_task_count=killed_task_count,
+                    killed_task_ids_truncated=killed_task_ids_truncated,
                 )
-                await self._commit_storage_command(
-                    _FinishAgentChildCommand(marker_key=marker_key)
-                )
-                child_instance_id = marker.get("child_instance_id")
-                if type(child_instance_id) is str:
-                    transferred.append(child_instance_id)
-            await self._commit_storage_command(_FinishAgentParentCommand())
+            )
+            return tuple(transferred)
+        await self._commit_storage_command(_FinishAgentParentCommand())
         await self._commit_storage_command(
             _FinishAgentLifecycleCommand(
                 state=terminal_state,

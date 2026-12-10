@@ -18,13 +18,13 @@ from ..core.checkpoints import BranchInfo, ConversationIntegrityError, load_sess
 from ..core.checkpoints.workspace import (
     SIZE_NOTICE_THRESHOLD_BYTES,
     SNAPSHOT_MODE_GIT,
+    WorkspaceRestoreRefused,
     WorkspaceSnapshot,
     WorkspaceSnapshotError,
     WorkspaceSnapshotStore,
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
-from ..core.store._row_history import wake_turn_start_data
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -51,6 +51,7 @@ from .cards.base import strip_terminal_controls
 from .render import (
     BACKGROUND_EVENTS_RENDERED_IMMEDIATELY,
     NotificationDisposition,
+    approval_row_text,
     is_retryable_error,
     render_error_card,
     render_markdown,
@@ -162,6 +163,12 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
+def compaction_row_text(marker: Any) -> str:
+    """The one row a compaction marker shows: live, after /compact, and on reload."""
+
+    return f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
+
+
 class StoredRowEcho(str):
     """A slash result that repeats the row its command just stored.
 
@@ -228,7 +235,7 @@ class CheckpointTranscriptMixin:
             return "compact unavailable while a turn is running"
         before = self.loop.store.compaction_marker_count()
         try:
-            context = await self.loop.context_assembler.assemble_context(
+            await self.loop.context_assembler.assemble_context(
                 backend=self.loop.backend,
                 force=True,
                 bypass_eviction_hysteresis=True,
@@ -240,12 +247,7 @@ class CheckpointTranscriptMixin:
         after = self.loop.store.compaction_marker_count()
         if after == before:
             return "compact: nothing to compact"
-        marker = self.loop.store.latest_compaction_marker()
-        return StoredRowEcho(
-            "compacted entries "
-            f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
-            f"tokens after: {context.token_count}"
-        )
+        return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
         if self.active:
@@ -314,6 +316,9 @@ class CheckpointTranscriptMixin:
         self, index, source, snapshots, target_snapshot, forced
     ) -> str:
         async def commit_and_rebuild() -> str:
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
             try:
                 entry = await self.loop.store.append_message_fork_async(source.id)
             except (ValueError, ConversationIntegrityError) as exc:
@@ -347,10 +352,17 @@ class CheckpointTranscriptMixin:
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
             try:
+                checkpoint = self.loop.store.resolve_checkpoint(selector)
+            except ValueError as exc:
+                return f"fork failed: {exc}"
+            target_snapshot = snapshots.by_checkpoint(checkpoint.id)
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
+            try:
                 entry = await self.loop.store.append_fork_async(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
-            target_snapshot = _resolve_fork_snapshot(snapshots, entry)
             _, restore_note = _restore_workspace(
                 snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
             )
@@ -611,7 +623,7 @@ class CheckpointTranscriptMixin:
             self._submit_input(value, internal=internal)
         return True
 
-    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[None] | None:
+    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[list[str]] | None:
         if not notification_ids:
             return None
         task = asyncio.create_task(
@@ -661,8 +673,13 @@ class CheckpointTranscriptMixin:
         root: bool = False,
         direction: str = "older",
         then: Callable[[], None] | None = None,
+        keep_view: bool = False,
     ) -> None:
-        """Read one page off-loop, then repaint the bounded resident window."""
+        """Read one page off-loop, then repaint the bounded resident window.
+
+        `keep_view` is for a scroll press that meets the resident tail: the newer
+        page goes under the rows shown now instead of moving the view to its tail.
+        """
 
         control = self._agent_navigation.transcript_control
         pager = self._root_pager if root else control.history_pager
@@ -686,7 +703,13 @@ class CheckpointTranscriptMixin:
         same_view = path == self._viewed_session_path() and pager is control.history_pager
         if not root and not same_view:
             return
+        if keep_view:
+            # Here, not at the press: a frame during the read follows the tail again.
+            transcript.stop_following_tail()
         self._paint_loaded_history(transcript, active=same_view)
+        if root and same_view:
+            # A row stored while this read was in flight counts as unread: read it now.
+            self._request_history_edge("newer")
         if then is not None:
             then()
         if self._history_marker_tasks:
@@ -731,6 +754,8 @@ class CheckpointTranscriptMixin:
             transcript.restore_durable_scroll_anchor(restore_anchor)
 
     def _render_resident_history(self) -> None:
+        # An answer printed before its row was stored shows once: printed or stored.
+        self._pending_answer.settle(self.loop.store)
         settled_notifications: list[str] = []
         self._presenter.clear()
         self._failed_turn = None
@@ -745,12 +770,13 @@ class CheckpointTranscriptMixin:
                     next(rendered)
                     continue
                 # A printed row keeps its identity, so the view can be restored to
-                # it after the next repaint; a provisional echo has none, not even
-                # the stored row painted before it.
+                # it after the next repaint, and a provisional echo becomes its
+                # stored row once the store holds it.
                 self._transcript.end_history_entry()
-                if not unit.entry_id.startswith("live:"):
-                    self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
-                self._transcript.adopt_units((unit.value,))
+                self._transcript.begin_history_entry(unit.entry_id, unit.unit_ordinal)
+                (adopted,) = self._transcript.adopt_units((unit.value,))
+                # An answer still streaming writes on into its repainted row.
+                self._presenter.adopt_repainted_unit(adopted)
                 self._transcript.end_history_entry()
             for _ in rendered:
                 pass
@@ -816,6 +842,8 @@ class HistoryEntryRenderer:
         self._replay_tool_results = replay_tool_results
         self._replay_tool_starts = replay_tool_starts
         self._tool_calls: dict[str, ToolCall] = {}
+        # A card first shown at its notification row is not shown again at its marker.
+        self._shown_notifications: set[str] = set()
         self._last_user: Message | None = None
         self._rendered_users: set[str] = set()
         self._settled_notifications = {
@@ -834,10 +862,7 @@ class HistoryEntryRenderer:
         elif entry.type == "fork":
             self._print_system(_fork_banner(entry))
         elif entry.type == "compaction":
-            self._print_system(
-                "[compaction marker: entries "
-                f"{entry.data['source_seq_start']}–{entry.data['source_seq_end']}]"
-            )
+            self._print_system(compaction_row_text(entry))
         elif entry.type == "turn_end":
             text = {
                 "user_stop": "turn stopped by the user",
@@ -853,27 +878,40 @@ class HistoryEntryRenderer:
         return None
 
     def _render_event_entry(self, entry: Any) -> str | None:
-        if (data := wake_turn_start_data(entry)) is not None:
-            rendered = self._presenter.render_event(
-                StreamEvent(StreamEventType.TURN_START, data=data)
-            )
-            if rendered is not None:
-                self._print_unit(rendered, blank_before=True)
-        elif entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
+        # A wake_start warning row keeps its cause for serve and the model; the TUI hides it.
+        if entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
             self._print_system(
                 "transcript recovered; preserved corrupt bytes in quarantine "
                 f"{entry.data['quarantine_id']}"
             )
         elif entry.type == "notification" and entry.id not in self._settled_notifications:
-            data = {"notification_id": entry.id, **project_notification_data(entry.data)}
-            projected = self._presenter.project_agent_notification(
-                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
-            )
-            if projected is not None:
-                if projected is not NotificationDisposition.SUPPRESSED:
-                    self._print_unit(projected, blank_before=True)
+            self._shown_notifications.add(entry.id)
+            if self._render_notification(entry.id, entry.data):
                 return entry.id
+        elif (
+            entry.type in {"notification_tui_presented", "notification_ack"}
+            and "notification" in entry.data
+            and entry.data["notification_id"] not in self._shown_notifications
+        ):
+            self._shown_notifications.add(entry.data["notification_id"])
+            self._render_notification(entry.data["notification_id"], entry.data["notification"])
+        elif entry.type == "approval_resolution" and "tool_name" in entry.data:
+            text = approval_row_text(entry.data["decision"], entry.data["tool_name"])
+            if text is not None:
+                self._print_system(text)
         return None
+
+    def _render_notification(self, notification_id: str, stored: Any) -> bool:
+        """Print one stored notification card; False when it renders nothing at all."""
+        data = {"notification_id": notification_id, **project_notification_data(stored)}
+        projected = self._presenter.project_agent_notification(
+            StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data)
+        )
+        if projected is None:
+            return False
+        if projected is not NotificationDisposition.SUPPRESSED:
+            self._print_unit(projected, blank_before=True)
+        return True
 
     def _render_message(self, entry: Any) -> None:
         message = entry.message
@@ -901,6 +939,7 @@ class HistoryEntryRenderer:
             replay_tool_results=self._replay_tool_results,
             replay_tool_starts=self._replay_tool_starts,
             provider=self._provider,
+            entry_id=entry.id,
         )
         if message.role is not MessageRole.ASSISTANT:
             return
@@ -935,8 +974,13 @@ def render_replayed_message(
     replay_tool_results: bool = False,
     replay_tool_starts: bool = False,
     provider: str | None = None,
+    entry_id: str | None,
 ) -> None:
-    """Render one persisted message through the live transcript pipeline."""
+    """Render one persisted message through the live transcript pipeline.
+
+    ``entry_id`` keys the fold state of the message's thoughts; it has no default so
+    a caller that replays thoughts cannot drop it and collide fold keys.
+    """
 
     message = _sanitize_replayed_message(message)
     provider = replay_provider(message, provider=provider)
@@ -947,12 +991,13 @@ def render_replayed_message(
         return
     if message.role is MessageRole.ASSISTANT:
         if include_thoughts:
-            for block in message.content:
+            for index, block in enumerate(message.content):
+                key = ("thought", entry_id, index)
                 if isinstance(block, ThinkingContent):
                     if block.text:
-                        print_unit(render_thought(block.text, provider=provider))
+                        print_unit(render_thought(block.text, provider=provider, key=key))
                 elif isinstance(block, RedactedThinkingContent):
-                    print_unit(render_thought("redacted", provider=provider))
+                    print_unit(render_thought("redacted", provider=provider, key=key))
         text = assistant_text(message)
         if text:
             print_unit(render_markdown(text))
@@ -1007,8 +1052,7 @@ def render_replayed_message(
             parent, _, _ = result.tool_call_id.rpartition(":code:")
             if parent in tool_calls and tool_calls[parent].name == "code":
                 event = replace(event, data=nested_call_data(result.tool_call_id, parent))
-        # Code cells need disclosure controls even in normal history replay.
-        if callable(replay) and (replay_tool_results or is_code or event.data.get("code_parent_id")):
+        if callable(replay) and replay_tool_results:
             replay(event)
         else:
             print_unit(presenter.render_event(event))
@@ -1108,13 +1152,20 @@ def _snapshot_note(snapshot: WorkspaceSnapshot | None) -> str:
     return f"workspace: {snapshot.file_count} files"
 
 
-def _resolve_fork_snapshot(
-    snapshots: WorkspaceSnapshotStore, fork_entry: object
-) -> WorkspaceSnapshot | None:
-    from_id = fork_entry.data.get("from_entry_id")  # type: ignore[attr-defined]
-    if not isinstance(from_id, str):
+def _restore_refusal(
+    snapshots: WorkspaceSnapshotStore,
+    target: WorkspaceSnapshot | None,
+    forced: bool,
+) -> str | None:
+    """Return why a fork must not start, checked before anything is written."""
+
+    if target is None:
         return None
-    return snapshots.by_checkpoint(from_id)
+    try:
+        snapshots.check_restore(target)
+    except WorkspaceSnapshotError as exc:
+        return f"fork refused: {exc}, then run the command again{' with --force' if forced else ''}"
+    return None
 
 
 def _dirty_guard(
@@ -1150,6 +1201,9 @@ def _restore_workspace(
         return False, f"workspace restore failed: {resolution.reason}"
     try:
         restored = snapshots.restore(target.id, force=forced)
+    except WorkspaceRestoreRefused as exc:
+        # The dirty guard passed: a forced run needs --force again, a clean one does not.
+        return False, f"{exc}, then run the command again{' with --force' if forced else ''}"
     except WorkspaceSnapshotError as exc:
         return False, f"workspace restore failed: {exc}"
     return True, (

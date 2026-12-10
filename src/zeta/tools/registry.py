@@ -101,6 +101,7 @@ from ._validation import (
 )
 from ._web_clients import SessionWebClients
 from .approval_gate import ApprovalGate
+from .code import inner_text_limit
 from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
@@ -1182,6 +1183,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _host_environment: Mapping[str, str] | None = None,
         _expected_definition: ToolDefinition | None = None,
         _nested_tool_executor: NestedToolExecutor | None = None,
+        _code_frame: bool = False,
         _pending_execution_claimed: bool = False,
         _pending_execution_owner: asyncio.Task[object] | None = None,
         _span: SpanHandle | None = None,
@@ -1196,7 +1198,9 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         check_expected()
 
         async def finalize(result: StructuredToolResult) -> StructuredToolResult:
-            return await self._finalize_result(tool_call, result, nested=_nested_tool_executor is not None)
+            return await self._finalize_result(
+                tool_call, result, nested=_nested_tool_executor is not None, code_frame=_code_frame,
+            )
 
         if self._execution_guard is not None:
             rejection = self._execution_guard(tool_call.name)
@@ -1328,36 +1332,26 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         result = await self._run_tool_handler(
             tool_call, definition, arguments, execution_signal, approved_execution,
             _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
-            _log_path, _background, _capture_output,
+            _log_path, _background, _capture_output, _code_frame,
         )
         return await finalize(result)
 
     async def _finalize_result(
         self, tool_call: ToolCall, result: StructuredToolResult, *, nested: bool = False,
+        code_frame: bool = False,
     ) -> StructuredToolResult:
         structured = result.get("structuredContent")
-        terminal_agent = (
-            tool_call.name.casefold() == "agent"
-            and not (
-                isinstance(structured, Mapping)
-                and structured.get("status") == "running"
-            )
-        )
+        running = isinstance(structured, Mapping) and structured.get("status") == "running"
+        terminal_agent = tool_call.name.casefold() == "agent" and not running
         output_limit = (
             max(self.max_output_chars, MIN_AGENT_RECEIPT_BYTES)
             if terminal_agent
             else max(self.max_output_chars, 65536) if nested
+            else inner_text_limit(result["content"]) if code_frame
             else self.max_output_chars
         )
-        normalized = await _normalize_result_async(
-            result,
-            output_limit,
-            spill=lambda texts: self.spills.awrite_text_group(
-                tool_call.name,
-                tool_call.id,
-                texts,
-            ),
-        )
+        normalized = await _normalize_result_async(result, output_limit, spill=lambda texts: (
+            self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
         return _apply_error_governance(normalized, tool_call.name)
 
     async def _run_tool_handler(
@@ -1374,6 +1368,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _log_path: str | Path | None = None,
         _background: bool = False,
         _capture_output: bool = False,
+        _code_frame: bool = False,
     ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
@@ -1386,7 +1381,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             _lifecycle_sink,
             approved_execution,
             host_environment={} if _host_environment is None else _host_environment,
-            nested_tool_executor=_nested_tool_executor,
+            nested_tool_executor=_nested_tool_executor, code_frame=_code_frame,
         )
         handler = bind_execution_context(definition.handler, execution_context)
         execution_arguments = build_execution_arguments(

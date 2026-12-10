@@ -169,11 +169,14 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         capability = ResolvedCapability(
             "external_operation", None, True, None, None, ApprovalBinding.NONE, None, operation,
         )
-        # Allowed by the session mode exactly like zeta's own tools: no prompt, no approval record.
-        # An explicit deny or ask rule still wins over the mode, as it does for zeta's own tools.
+        # Decided exactly like zeta's own tools: a deny rule denies and allow mode allows, with no
+        # prompt and no approval record; an ask rule still asks, even in allow mode.
+        decision = self.root.decide(capability)
+        if decision is ApprovalDecision.DENY:
+            return ApprovalDecision.DENY
         if (
             self.root.default is ApprovalDecision.ALLOW
-            and self.root.decide(capability) is ApprovalDecision.ALLOW
+            and decision is ApprovalDecision.ALLOW
             and offered_option_id(operation["options"], "allow_once")
         ):
             return ApprovalDecision.ALLOW

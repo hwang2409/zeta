@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_readable
 from zeta import decisions
 from zeta.cli import main as cli
@@ -229,7 +230,7 @@ raise SystemExit(main())
                 remaining = remaining[os.write(fd, remaining):]
             # Keep the producer open: an oversized stream must be rejected without EOF.
             try:
-                status = child.wait(timeout=5)
+                status = child.wait(timeout=hang_guard())
             except subprocess.TimeoutExpired:
                 pytest.fail("oversized input did not fail until EOF")
             stdout, stderr = child.communicate()
@@ -283,7 +284,7 @@ raise SystemExit(main())
                     pytest.fail(f"child did not block in stdin read: {state!r}")
             child.send_signal(signal.SIGINT)
             # Keep stdin open and empty until the child exits, so EOF cannot unblock it.
-            status = child.wait(timeout=10)
+            status = child.wait(timeout=hang_guard())
             stdout, stderr = child.communicate()
         finally:
             if child.poll() is None:

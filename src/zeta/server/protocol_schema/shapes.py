@@ -81,7 +81,18 @@ DEFS: dict[str, dict[str, object]] = {
     # a status pending_approvals item has the live approval_request shape
     "StatusPendingApproval": _ref("Approval"),
     "Usage": {"type": "object", "description": "provider-defined JSON values"},
-    "Attachment": _object({"name": STRING, "mime_type": STRING, "size": _nullable(INTEGER)}),
+    # a content_read handle row (connections.py, history_projection.py) has no mime_type
+    "Attachment": _object(
+        {"name": STRING, "size": _nullable(INTEGER)},
+        {"mime_type": STRING, "type": {"const": "attachment"}, "handle": STRING},
+    ),
+    # send host data; its canonical compact JSON is at most 16,384 UTF-8 bytes
+    "HostContext": {
+        **_object({"data": True}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
+        "additionalProperties": False,
+    },
+    # the stored host data of a user message, with its canonical size
+    "HostContextRow": _object({"data": True, "bytes": INTEGER}, {"label": STRING}),
     "SessionMetadata": _object(
         {
             "version": INTEGER, "session_id": STRING, "created_at": STRING, "updated_at": STRING,
@@ -156,6 +167,10 @@ NOTICES: dict[str, dict[str, object]] = {
         **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum("rate_limit", "subscription_limit"),
         "until": _TEXT, "provider": _TEXT, "account": _nullable(STRING), "retry_after": {"type": "number"},
     }, {"provider_switch": OBJECT}),
+    "child_stall": _notice("child_stall", {
+        **_CHILD_NOTICE, "status": {"const": "stalled"}, "last_progress_at": _TEXT,
+        "stalled_seconds": INTEGER, "current_step": _nullable(STRING),
+    }),
     "task_exit_notification": _notice(
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING},
@@ -243,7 +258,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "usage": ({"usage": _ref("Usage")}, {}),
     "user_message": (
         {"text": STRING, "mode": STRING, "attachments": {"type": "array", "items": _ref("Attachment")}},
-        {"delivery_id": STRING},
+        {"delivery_id": STRING, "host_context": _ref("HostContextRow")},
     ),
     "session_grants_changed": (
         {"data": _object({
@@ -325,6 +340,8 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         )},
     }, {}),
     "TRANSCRIPT_REPAIR_REQUIRES_UPGRADE": ({"home_epoch": INTEGER, "required_epoch": INTEGER}, {}),
+    "HOST_CONTEXT_INVALID": ({"reason": _enum("keys", "label", "data")}, {}),
+    "HOST_CONTEXT_TOO_LARGE": ({"limit_bytes": INTEGER, "bytes": INTEGER}, {}),
     "ACCOUNT_LOCK_TIMEOUT": _RETRYABLE,
     "PROJECT_REGISTRY_BUSY": _RETRYABLE,
     "STATE_READ_UNAVAILABLE": _RETRYABLE,

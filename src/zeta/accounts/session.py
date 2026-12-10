@@ -20,7 +20,12 @@ from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
-from .status import AccountStatus, account_status, spawn_hold_refusal
+from .status import (
+    AccountStatus,
+    account_status,
+    pick_child_account,
+    spawn_hold_refusal,
+)
 from .store import AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
 
@@ -101,7 +106,6 @@ class SessionAccountContext:
         manager: SessionManager,
         metadata: SessionMetadata,
         *,
-        validate: bool = True,
         account_runtime: AccountHome | None = None,
     ) -> SessionAccountContext:
         path = Path(home)
@@ -119,16 +123,9 @@ class SessionAccountContext:
             _active_provider=account_provider(metadata.provider),
             _switch_sequences=dict(metadata.account_switch_sequences),
         )
-        if validate:
-            context._validate_pins()
-        if (
-            validate
-            and context._active_provider is not None
-            and not api_key_mode(metadata.provider)
-        ):
-            context.resolve(metadata.provider)
-        if validate:
-            context._refresh_account_availability()
+        # Pins are checked by resolve() for the provider a caller actually uses, so a
+        # stale pin for another provider (or a forced-away one) never blocks resume.
+        context._refresh_account_availability()
         return context
 
     @property
@@ -170,14 +167,14 @@ class SessionAccountContext:
             return 0
         return self._switch_sequences.get(self._active_provider, 0)
 
-    def _validate_pins(self) -> None:
-        for provider, account in self._pins.items():
-            if api_key_mode(provider):
-                continue
-            if not self.store.contains(account):
-                raise AccountError(
-                    f"session account {account} no longer exists; choose another with /accounts"
-                )
+    def _require_pinned(self, account: AccountId) -> None:
+        if not self.store.contains(account):
+            # The session may not be open (resume), so name a shell command too.
+            raise AccountError(
+                f"session account {account} no longer exists; log in again with "
+                f"`zeta accounts login {account.provider} {account.name}`, "
+                "or choose another with /accounts in an open session"
+            )
 
     def resolve(self, provider: str) -> AccountId:
         canonical = account_provider(provider)
@@ -187,10 +184,8 @@ class SessionAccountContext:
             raise ValueError("API-key authentication does not use a named account")
         selected = self._pins.get(canonical)
         if selected is not None:
-            if not self._frozen and not self.store.contains(selected):
-                raise AccountError(
-                    f"session account {selected} no longer exists; choose another with /accounts"
-                )
+            if not self._frozen:
+                self._require_pinned(selected)
             return selected
         if self._frozen:
             raise AccountError(
@@ -283,7 +278,8 @@ class SessionAccountContext:
 
         return await asyncio.to_thread(load)
 
-    def child_snapshot(self, provider: str | None) -> SessionAccountContext:
+    def child_snapshot(self, provider: str | None, *, spread: bool = False) -> SessionAccountContext:
+        """Freeze a child's pins; ``spread`` moves its provider to the account with most headroom."""
         needed = {"codex"}
         canonical = account_provider(provider or "")
         if canonical is not None:
@@ -293,6 +289,8 @@ class SessionAccountContext:
             source = "claude" if name == "anthropic" else name
             if not api_key_mode(source):
                 child_pins[name] = self.resolve(source)
+        if spread and canonical in child_pins:
+            child_pins[canonical] = self._most_headroom(child_pins[canonical])
         return SessionAccountContext(
             self.home,
             self.store,
@@ -306,6 +304,20 @@ class SessionAccountContext:
             _unavailable_accounts=self._unavailable_accounts,
         )
 
+    def _most_headroom(self, current: AccountId) -> AccountId:
+        """Cached usage only, never the network; unknown usage keeps ``current``."""
+        try:
+            chosen = pick_child_account(
+                current, self.store.list_display(), datetime.now(UTC),
+                default=self.store.default(current.provider),
+            )
+            if chosen is None or chosen == current:
+                return current
+            # the same crash recovery the default gets; a busy or broken pick keeps current
+            return self.store.resolve_account(chosen.provider, chosen)
+        except (AccountError, OSError, ValueError):
+            return current
+
     def restore_child_snapshot(self, provider: str, pins: dict[str, str]) -> SessionAccountContext:
         canonical = account_provider(provider)
         context = SessionAccountContext(
@@ -314,8 +326,10 @@ class SessionAccountContext:
             _frozen=True, _active_provider=canonical,
         )
         if canonical is not None and canonical in pins:
-            context._pins[canonical] = AccountId(*pins[canonical].split(":", 1))
-            context._validate_pins()
+            account = AccountId(*pins[canonical].split(":", 1))
+            context._pins[canonical] = account
+            if not api_key_mode(canonical):
+                context._require_pinned(account)
         # Auxiliary accounts are useful but must not prevent the saved model from running.
         for name, value in pins.items():
             if name == canonical:
@@ -453,11 +467,20 @@ class SessionAccountContext:
                 return metadata, mark_unknown, discard
             return metadata, lambda: discard, discard
 
+        # Guard only the pins this switch writes or runs on; an untouched stale pin
+        # of another provider stays and fails when that provider is resolved.
+        previous_pins = new.previous_metadata.selected_accounts
+        guarded = {
+            provider: account
+            for provider, account in new.pins.items()
+            if provider == new.active_provider
+            or previous_pins.get(provider) != str(account)
+        }
         metadata = await self._run_locked_apply(
             loop,
             build_backend,
             commit,
-            pins=new.pins,
+            pins=guarded,
             discard_backend=discard,
         )
         if metadata is None:
@@ -750,7 +773,12 @@ class SessionAccountContext:
         provider = self._active_provider
         if provider is None or api_key_mode(provider):
             return None
-        account = self.resolve(provider)
+        try:
+            account = self.resolve(provider)
+        except AccountError:
+            # A forced resume runs another provider until its first success; a stale
+            # pin of the stored provider must not replace that provider's own error.
+            return None
         limit = classify_subscription_limit(provider, account, failure)
         if limit is None:
             return None

@@ -11,8 +11,15 @@ import asyncio
 
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.context_parts.code_audit import nested_call_data
+from ..tui.cards.agent_message import short_agent_handle
+from ..tui.render import approval_row_text, system_row
 from .messages import _ApprovalAction, _ApprovalLifecycle, _DurableToolDone
 from .model import SubmissionState, _Entry
+
+
+def _request_label(request: ApprovalRequest) -> str:
+    """Name a request the way its approval card does, never by its raw key."""
+    return request.label or request.tool_call.name
 
 
 class ApprovalPipelineMixin:
@@ -68,24 +75,28 @@ class ApprovalPipelineMixin:
                     rule = policy.remember_allow(request)
                 except ValueError as exc:
                     self._host._print_system(
-                        f"approval · cannot always allow {request.key}: {exc}"
+                        f"approval · cannot always allow {_request_label(request)}: {exc}"
                     )
                     self._ack_action(message)
                     return
             policy.approve(request.key)
-            verb = (
-                f"always allowed {rule} for this session · request" if message.always else "approved"
-            )
+            decision = "allow"
         else:
             policy.deny(request.key)
-            verb = "denied"
+            decision = "deny"
             entry = self._entry_for(owner)
             if entry is not None:
                 entry.denied = True
                 entry.state = SubmissionState.DENIED
-        self._host._print_system(f"approval · {verb} {request.key}")
-        self._host._present_pending_approvals()
-        self._host._invalidate_prompt()
+        # The resolution row just written is the head: its echo prints, and
+        # history shows it again from that row. Ephemeral and delegated
+        # resolutions have no row in this store.
+        stored = self._host.loop.store.approval_state_now(request.request_id) == (
+            request.tool_call,
+            decision,
+        )
+        # Start the resume before any print, so a print failure cannot lose
+        # the tool's outcome.
         batch = (
             self._host.loop.prepare_resume_pending_tool(request.tool_call)
             if durable
@@ -105,7 +116,36 @@ class ApprovalPipelineMixin:
                     _DurableToolDone(request_id, completed)
                 )
             )
+        row = approval_row_text(decision, request.tool_call.name)
+        # The stored row names only the tool; the child or target is display-only.
+        if request.child_instance_id is not None:
+            row += f" · {self._child_row_label(request, request.child_instance_id)}"
+        elif request.label:
+            row += f" · {request.label}"
+        if stored:
+            self._host._print_unit(system_row(row))
+        else:
+            self._host._print_system(row)
+        if message.decision is ApprovalDecision.ALLOW and message.always:
+            self._host._print_system(f"approval · always allowed {rule} for this session")
+        self._host._present_pending_approvals()
+        self._host._invalidate_prompt()
         self._ack_action(message)
+
+    def _child_row_label(self, request: ApprovalRequest, child_instance_id: str) -> str:
+        """Name the child as the agent list does, unless the request label says more.
+
+        A child request label is "<description>: <tool>"; the row names the tool
+        already. An external operation's label carries its title instead, and a
+        child the root store does not know resolves only to "child :N".
+        """
+        agent = self._host._agent_label(child_instance_id)
+        detail = request.label
+        if not detail:
+            return agent
+        detail = detail.removesuffix(f": {request.tool_call.name}")
+        handle = short_agent_handle(child_instance_id)
+        return agent if agent == f"{detail} {handle}" else f"{detail} {handle}"
 
     def _find_request(self, requested_key: str | None) -> ApprovalRequest | None:
         requests = self.pending_approvals

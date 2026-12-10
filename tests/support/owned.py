@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack, asynccontextmanager
@@ -12,6 +13,14 @@ import pytest
 from zeta.tui.app import TUIApp
 
 T = TypeVar("T")
+
+# GitHub macOS runners stall 2-3x longer than ubuntu (ZETA-386); RUNNER_OS is unset locally.
+HANG_SCALE = 3.0 if os.environ.get("RUNNER_OS") == "macOS" else 1.0
+
+
+def hang_guard(seconds: float = 10) -> float:
+    """Scale a hang guard (not a latency contract) for the current runner."""
+    return seconds * HANG_SCALE
 
 
 async def _cancel_and_drain(
@@ -27,6 +36,7 @@ async def _cancel_and_drain(
     if not unique:
         return
 
+    timeout = hang_guard(timeout)
     done, pending = await asyncio.wait(unique, timeout=timeout)
     # test-contract: seam no public task-drain seam exposes only completed tasks
     await asyncio.gather(*done, return_exceptions=True)
@@ -48,6 +58,7 @@ async def await_or_fail[T](
 ) -> T:
     if timeout < 10:
         raise ValueError("timeout must be at least 10 s")
+    timeout = hang_guard(timeout)
 
     future = asyncio.ensure_future(awaitable)
     done, _ = await asyncio.wait([future], timeout=timeout)
@@ -62,7 +73,7 @@ async def await_or_fail[T](
             task.print_stack(file=task_stacks)
     task_dump = task_stacks.getvalue()
     print(task_dump, file=sys.__stderr__, flush=True)
-    timeout_error = TimeoutError(f"{what} did not finish within {timeout} s")
+    timeout_error = TimeoutError(f"{what} did not finish within {timeout:g} s")
     timeout_error.add_note(task_dump)
     try:
         await _cancel_and_drain([future], timeout=10, what=what)
@@ -70,7 +81,7 @@ async def await_or_fail[T](
         timeout_error.add_note(str(cleanup_error))
     try:
         pytest.fail(
-            f"hang: {what} did not finish within {timeout} s",
+            f"hang: {what} did not finish within {timeout:g} s",
             pytrace=False,
         )
     except pytest.fail.Exception as failure:

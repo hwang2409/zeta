@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
+from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import close_owned_app
 from zeta.core.checkpoints import workspace as workspace_module
@@ -123,6 +125,267 @@ def test_restore_never_deletes_ignored_files(git_repo: Path, tmp_path: Path) -> 
 
     assert (git_repo / "build" / "artifact.bin").read_text() == "compiled newer"
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
+
+
+def test_undo_leaves_excluded_files_and_nested_repos_alone(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    (git_repo / ".git" / "info" / "exclude").write_text("local.env\n")
+    (git_repo / "local.env").write_text("TOKEN=v1\n")
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before = store.take(git_repo, label="before")
+        (git_repo / "local.env").write_text("TOKEN=v2\n")
+        assert not store.is_dirty(git_repo)
+        nested = git_repo / "nested"
+        nested.mkdir()
+        _init_repo(nested)
+        (nested / "work.txt").write_text("committed\n")
+        _commit_all(nested, "nested")
+        (nested / "work.txt").write_text("uncommitted\n")
+        store.take(git_repo, label="after")
+
+        store.restore(before.id)
+        assert (git_repo / "local.env").read_text() == "TOKEN=v2\n"
+        assert (nested / "work.txt").read_text() == "uncommitted\n"
+    finally:
+        store.close()
+
+
+def _excluded_file_where_folder_was(repo: Path) -> Iterator[Path | None]:
+    (repo / "x").mkdir()
+    (repo / "x" / "y").write_text("snapshot\n")
+    yield
+    (repo / "x" / "y").unlink()
+    (repo / "x").rmdir()
+    (repo / ".git" / "info" / "exclude").write_text("x\n")
+    (repo / "x").write_text("excluded work\n")
+    yield repo / "x"
+
+
+def _ignored_files_in_folder_at_file_path(repo: Path) -> Iterator[Path | None]:
+    yield
+    (repo / "tracked.txt").unlink()
+    (repo / "tracked.txt").mkdir()
+    (repo / ".git" / "info" / "exclude").write_text("*.log\n")
+    (repo / "tracked.txt" / "run.log").write_text("ignored work\n")
+    yield repo / "tracked.txt" / "run.log"
+
+
+def _nested_repo_at_target_path(repo: Path) -> Iterator[Path | None]:
+    (repo / "n").mkdir()
+    (repo / "n" / "f.txt").write_text("snapshot\n")
+    yield
+    _init_repo(repo / "n")
+    _commit_all(repo / "n", "nested")
+    (repo / "n" / "f.txt").write_text("nested work\n")
+    yield repo / "n" / "f.txt"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param(_excluded_file_where_folder_was, id="excluded-file-at-folder"),
+        pytest.param(_ignored_files_in_folder_at_file_path, id="ignored-in-folder-at-file"),
+        pytest.param(_nested_repo_at_target_path, id="nested-repo-at-target"),
+    ],
+)
+def test_undo_refuses_to_destroy_unsnapshotted_content(
+    git_repo: Path, tmp_path: Path, scenario
+) -> None:
+    steps = scenario(git_repo)
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        next(steps)
+        before = store.take(git_repo, label="before")
+        kept = next(steps)
+        content = kept.read_text()
+        after = store.take(git_repo, label="after")
+        refusal = ""
+        try:
+            store.restore(before.id)
+        except workspace_module.WorkspaceSnapshotError as exc:
+            refusal = str(exc)
+        assert kept.is_file() and kept.read_text() == content, "unsnapshotted work lost"
+        assert "no snapshot holds" in refusal
+        assert str(kept.relative_to(git_repo)) in refusal
+        assert store.current_id == after.id
+        assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []
+    finally:
+        store.close()
+
+
+def _tree_state(root: Path) -> dict[str, object]:
+    # Every path under root without following links: the file set undo must keep.
+    if not root.exists():
+        return {}
+    state: dict[str, object] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        if Path(dirpath) == root and ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            rel = str(path.relative_to(root))
+            if path.is_symlink():
+                state[rel] = ("link", os.readlink(path))
+            elif path.is_dir():
+                state[rel] = ("dir",)
+            else:
+                state[rel] = ("file", path.read_bytes())
+    return state
+
+
+def _replace_dir_with_link(repo: Path, target: Path) -> None:
+    target.mkdir()
+    (target / "b").write_text("link target work\n")
+    (repo / "a" / "b").unlink()
+    (repo / "a").rmdir()
+    (repo / "a").symlink_to(target)
+
+
+def _setup_tracked_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "a").mkdir()
+    (repo / "a" / "b").write_text("tracked\n")
+    _commit_all(repo, "dir")
+
+
+def _setup_dir_link(repo: Path, tmp: Path) -> None:
+    (tmp / "outside").mkdir()
+    (tmp / "outside" / "b").write_text("outside work\n")
+    (repo / "a").symlink_to(tmp / "outside")
+    _commit_all(repo, "link")
+
+
+def _setup_deinited_submodule(repo: Path, tmp: Path) -> None:
+    source = tmp / "sub-source"
+    source.mkdir()
+    _init_repo(source)
+    (source / "lib.txt").write_text("lib\n")
+    _commit_all(source, "lib")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(source), "sub"],
+        cwd=repo,
+        check=True,
+    )
+    _commit_all(repo, "add submodule")
+    subprocess.run(["git", "submodule", "deinit", "-q", "-f", "sub"], cwd=repo, check=True)
+
+
+def _setup_case_file(repo: Path, _tmp: Path) -> None:
+    (repo / "Foo.txt").write_text("user work\n")
+    if not (repo / "foo.txt").exists():
+        pytest.skip("case-sensitive filesystem")
+
+
+def _setup_force_added(repo: Path, _tmp: Path) -> None:
+    (repo / ".gitignore").write_text("secret.cfg\n")
+    (repo / "secret.cfg").write_text("committed\n")
+    subprocess.run(["git", "add", "-f", ".gitignore", "secret.cfg"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "force-add"], cwd=repo, check=True)
+
+
+def _dir_to_real_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "a").unlink()
+    (repo / "a").mkdir()
+    (repo / "a" / "b").write_text("repo work\n")
+
+
+def _file_to_dir(repo: Path, _tmp: Path) -> None:
+    (repo / "tracked.txt").unlink()
+    (repo / "tracked.txt").mkdir()
+    (repo / "tracked.txt" / "inner.txt").write_text("user work\n")
+
+
+@pytest.mark.parametrize(
+    ("setup", "change"),
+    [
+        pytest.param(
+            _setup_tracked_dir,
+            lambda repo, tmp: _replace_dir_with_link(repo, tmp / "outside"),
+            id="tracked-dir-to-outside-link",
+        ),
+        pytest.param(
+            _setup_tracked_dir,
+            lambda repo, _tmp: _replace_dir_with_link(repo, repo / "d"),
+            id="tracked-dir-to-in-repo-link",
+        ),
+        pytest.param(
+            _setup_deinited_submodule,
+            lambda repo, _tmp: (repo / "tracked.txt").write_text("edit\n"),
+            id="deinited-submodule",
+        ),
+        pytest.param(lambda _repo, _tmp: None, _file_to_dir, id="tracked-file-to-dir"),
+        pytest.param(_setup_dir_link, _dir_to_real_dir, id="dir-link-to-real-dir"),
+        pytest.param(
+            _setup_case_file,
+            lambda repo, _tmp: (repo / "Foo.txt").rename(repo / "foo.txt"),
+            id="untracked-case-only-rename",
+        ),
+        pytest.param(
+            _setup_force_added,
+            lambda repo, _tmp: (repo / "secret.cfg").write_text("uncommitted edit\n"),
+            id="force-added-ignored-file",
+        ),
+    ],
+)
+def test_undo_and_redo_keep_every_file(
+    git_repo: Path, tmp_path: Path, setup, change
+) -> None:
+    setup(git_repo, tmp_path)
+    outside = tmp_path / "outside"
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        before_state = _tree_state(git_repo)
+        before = store.take(git_repo, label="before")
+        change(git_repo, tmp_path)
+        assert store.is_dirty(git_repo)
+        after_state = _tree_state(git_repo)
+        outside_state = _tree_state(outside)
+        after = store.take(git_repo, label="after")
+        assert not store.is_dirty(git_repo)
+
+        store.restore(before.id)
+        assert _tree_state(git_repo) == before_state
+        assert _tree_state(outside) == outside_state
+        assert not store.is_dirty(git_repo)
+        store.restore(after.id)
+        assert _tree_state(git_repo) == after_state
+        assert _tree_state(outside) == outside_state
+        assert _shadow_refs(tmp_path / "session", SNAPSHOT_SAFETY_REF_NAMESPACE) == []
+    finally:
+        store.close()
+
+
+def test_failed_take_after_undo_keeps_redo_point(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_dir = tmp_path / "session"
+    store = WorkspaceSnapshotStore(session_dir, "session-1")
+    try:
+        first = store.take(git_repo, label="v1")
+        (git_repo / "tracked.txt").write_text("v2\n")
+        second = store.take(git_repo, label="v2")
+        store.restore(first.id)
+
+        def fail(*_args: object) -> None:
+            raise workspace_module.WorkspaceSnapshotError("git update-index failed")
+
+        with monkeypatch.context() as patch:
+            # test-contract: seam a failed shadow capture is the fault under test
+            patch.setattr(workspace_module, "_write_shadow_commit", fail)
+            with pytest.raises(workspace_module.WorkspaceSnapshotError):
+                store.take(git_repo, label="v3")
+        redo = store.redo_target()
+        assert redo is not None and redo.id == second.id
+    finally:
+        store.close()
+    reopened = WorkspaceSnapshotStore(session_dir, "session-1")
+    try:
+        reopened.restore(second.id)
+        assert (git_repo / "tracked.txt").read_text() == "v2\n"
+    finally:
+        reopened.close()
 
 
 def test_snapshot_and_restore_preserve_user_git_state(
@@ -296,6 +559,63 @@ async def test_slash_fork_restores_tree(git_repo: Path, tmp_path: Path) -> None:
     await close_owned_app(app)
 
 
+@pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
+async def test_refused_fork_restore_writes_no_fork(
+    git_repo: Path, tmp_path: Path, selector: str
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    try:
+        (git_repo / "x").mkdir()
+        (git_repo / "x" / "y").write_text("snapshot\n")
+        app.slash_checkpoint("baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        (git_repo / "x" / "y").unlink()
+        (git_repo / "x").rmdir()
+        (git_repo / ".git" / "info" / "exclude").write_text("x\n")
+        (git_repo / "x").write_text("excluded work\n")
+
+        result = await app.slash_fork(selector)
+
+        assert "no snapshot holds" in result and "run the command again" in result
+        assert [entry for entry in branch_entries(store) if entry.type == "fork"] == []
+        assert (git_repo / "x").read_text() == "excluded work\n"
+    finally:
+        await close_owned_app(app)
+
+
+def test_unreadable_path_refuses_restore(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        (git_repo / "d").mkdir()
+        (git_repo / "d" / "f.txt").write_text("snapshot\n")
+        before = store.take(git_repo, label="before")
+        after = store.take(git_repo, label="after")
+        real_lstat = os.lstat
+        blocked = git_repo / "d"
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == blocked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        # test-contract: seam an unreadable path is hard to make portably (root ignores modes).
+        monkeypatch.setattr(workspace_module.os, "lstat", lstat)
+        with pytest.raises(workspace_module.WorkspaceRestoreRefused, match="Permission denied"):
+            store.restore(before.id)
+        with pytest.raises(workspace_module.WorkspaceRestoreRefused, match="Permission denied"):
+            store.check_restore(before)
+        assert store.current_id == after.id
+    finally:
+        store.close()
+
+
 def test_slash_fork_refuses_dirty_workspace_without_force(
     git_repo: Path, tmp_path: Path
 ) -> None:
@@ -361,7 +681,7 @@ def test_slash_checkpoint_soft_fails_on_git_error(
         if (
             len(cmd) >= 2
             and cmd[0] == "git"
-            and cmd[1] == "add"
+            and cmd[1] == "update-index"
             and kwargs.get("check")
         ):
             raise subprocess.CalledProcessError(

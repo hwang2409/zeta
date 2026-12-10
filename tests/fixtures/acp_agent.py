@@ -39,6 +39,7 @@ def raw(data):
 def receive():
     line = sys.stdin.buffer.readline()
     if not line:
+        record(eof=True)
         return None
     frame = json.loads(line)
     record(frame=frame)
@@ -138,9 +139,6 @@ def select_choice(request_id, result, enabled, *, grouped=False):
 
 def run():
     signal.alarm(25)
-    # zeta sends SIGTERM right after its error reply; outlive it long enough to journal that reply.
-    if SCENARIO in {"utf8", "json", "batch", "envelope", "id", "permission_schema", "controls-unknown"}:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     record(pid=os.getpid(), cwd=os.getcwd(), sid=SID, scrubbed="ZETA_HOME" not in os.environ)
     init = request("initialize")
     assert init["params"]["protocolVersion"] == 1
@@ -262,6 +260,8 @@ def run():
             options = [options[0], options[3]]
         elif scenario == "unknown":
             options[2]["kind"] = "future_kind"
+        if scenario == "announced":
+            update("tool_call", content=[], toolCallId="one", title="Inspect workspace", status="pending")
         permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
                                   "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
         if scenario == "restart":

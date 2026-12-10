@@ -24,7 +24,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import OfflineBackend
-from tests.support.owned import await_or_fail, close_owned_app
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from tests.test_server_child_control import _session
 from zeta.acp import _child
@@ -1001,7 +1001,8 @@ def agy_row(child, run_id, state="running", *, elapsed=0.2, step="turn 1: thinki
         row.update(finished_at="2026-12-06T00:00:00Z", turns_used=1, tool_count=1, final_result=(
             "offline agy result · 1 turns · 0.2s · 1 tool calls · error=false · canceled=false"))
     elif state == "canceled":
-        row.update(finished_at="2026-12-06T00:00:00Z", final_result="tool execution canceled")
+        row.update(finished_at="2026-12-06T00:00:00Z", final_result=(
+            "background child canceled · 0 turns · 0.1s · 0 tool calls · error=false · canceled=true"))
     return row
 
 
@@ -1017,11 +1018,14 @@ def agy_card(child, state):
     description = f"{runner._AGY_PRESET} · {child.description}"
     user = ["user: Run the one-shot offline task.", f"user: {child.task}"]
     if state == "running":
-        lines = [f"{description} (agy) · 0.2s · 0 turns · depth 1 · gemini-4-neon-high · running",
-                 "turn 1: thinking", "last progress 0s ago", *user]
+        lines = [f"{description} (agy) · 0.2s · gemini-4-neon-high · running",
+                 "turn 1: thinking", *user]
     elif state == "completed":
-        lines = [f"{description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high",
-                 *user, "assistant: offline agy result"]
+        # A completed card folds to its header line; its completion box keeps the result.
+        lines = [f"complete ← {child.description} :1 (agy) · completed · 0.1s · 1 turn",
+                 "model: gemini-4-neon-high", "offline agy result"]
+        return (f"  {description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high\n"
+                "  ╭─╮\n" + "".join(f"  │ {line} │\n" for line in lines) + "  ╰─╯\n")
     else:
         lines = [f"{description} :2 (agy) · canceled · 0 turns · 0.2s · 0 tool calls · gemini-4-neon-high",
                  "background child canceled", *user]
@@ -1308,20 +1312,25 @@ def test_agy_rejects_invalid_tui_card(state, old, new):
 
 
 @pytest.mark.asyncio
-async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ended", ["failed", "completed"])
+async def test_agy_running_card_wait_fails_fast_on_terminal_card_and_keeps_frames(tmp_path, monkeypatch, ended):
     # Rehearsal 2: the peer exited at 25 s while the runner waited 1800 s for a running card.
     child = COMPLETE
     evidence = runner._Evidence(tmp_path.resolve() / "proof", SCRIPT.parents[1], "agy-offline")
     runtime = runner._Runtime(SCRIPT.parents[1], tmp_path / "private", evidence, runner.agy_offline_scenario())
     tui = runner.TuiObserver(runtime)
     live = agy_card(child, "running").replace("turn 1: thinking", "child transcript unavailable")
-    failed = agy_card(child, "completed").replace("· completed ·", "· failed ·")
+    # A failed card stays open, so its header is inside the box.
+    failed = (f"  ╭─╮\n  │ {runner._AGY_PRESET} · {child.description} :1 (agy) · failed · 1 turn · 0.2s"
+              " · 1 tool call · gemini-4-neon-high │\n  │ child failed │\n  ╰─╯\n")
+    # A completed card folds to its unboxed header line.
+    failed = failed if ended == "failed" else agy_card(child, "completed")
     frames = iter([live, live, failed])
     # test-contract: seam feed witnessed panes without tmux; the last pane repeats
     monkeypatch.setattr(tui, "capture", lambda: runtime.observe(runner.Source.TUI, next(frames, failed)))
     with pytest.raises(runner._WaitError) as caught:
-        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", None, 2), 10)
-    assert "TUI shows the run terminal: failed" in str(caught.value)
+        await asyncio.wait_for(runner._wait_agy_card(tui, child, "disposable:1", "running", None, 2), hang_guard(10))
+    assert f"TUI shows the run terminal: {ended}" in str(caught.value)
     assert caught.value.last.value == failed
     rows = [json.loads(line) for line in evidence.journal.read_text().splitlines()]
     assert [row["observation"]["value"] for row in rows if row["outcome"] == "observed"] == [live]
@@ -1446,10 +1455,14 @@ def test_agy_real_history_drives_card_text():
     _, persisted = runner._require_agy_history(runner.Observation(runner.Source.CHILD_HISTORY, history),
                                                complete, completed=True)
     assert persisted == "NEONQUAL.\n"
-    card = agy_card(complete, "completed").replace("assistant: offline agy result", "assistant: NEONQUAL.")
+    card = agy_card(complete, "completed").replace("offline agy result", "NEONQUAL.")
     obs = runner.Observation(runner.Source.TUI, card)
     assert runner._agy_card(obs, complete, "disposable:1", "completed", persisted)
     assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
+    # The completion box shows elapsed as 1m15s from 60 s and 1h02m from an hour.
+    for elapsed in ("1m15s", "1h02m"):
+        long_run = runner.Observation(runner.Source.TUI, card.replace("completed · 0.1s", f"completed · {elapsed}"))
+        assert runner._agy_card(long_run, complete, "disposable:1", "completed", persisted), elapsed
 
 
 @pytest.mark.parametrize("unsafe", [None, "relative", "symlink", "not-executable", "group-writable", "other-owner"])

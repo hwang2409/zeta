@@ -74,11 +74,13 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...skills.agent_catalog import AgentCatalog
+from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    register_send,
+    _agent_send,
     send_to_run,
 )
+from ..code import output_budget
 from ..registry import (
     AbortSignal,
     ToolExecutionContext,
@@ -563,6 +565,8 @@ def _project_agent_status(
         item["final_result"] = projection.readable_text
     if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
         item["terminal_error"] = dict(error)
+    if (worktree := read_worktree_record(lifecycle)) is not None:
+        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}"
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -655,13 +659,16 @@ def _status_response(
             "child {handle}: state: {state}; started_at: {started_at}; "
             "finished_at: {finished_at}; elapsed: {elapsed:.2f}s; "
             "turns_used: {turns_used}; step: {current_step}; "
-            "{progress_field}{cwd_field}result: {final_result}{report_status_field}{reason_field}"
+            "{progress_field}{cwd_field}{worktree_field}result: {final_result}{report_status_field}{reason_field}"
         ).format(
             **{
                 **child,
                 "final_result": child.get("final_result", ""),
                 "cwd_field": (
                     f"cwd: {child['cwd']}; " if child.get("cwd") else ""
+                ),
+                "worktree_field": (
+                    f"worktree: {child['worktree']}; " if child.get("worktree") else ""
                 ),
                 "progress_field": _progress_text(child),
                 "report_status_field": (
@@ -951,8 +958,8 @@ async def _agent_output(
     stream_publisher: object = None,
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
-    del abort_signal, stream_publisher, execution_context
-    max_bytes = registry.max_output_chars
+    del abort_signal, stream_publisher
+    max_bytes = output_budget(registry, execution_context)
     handle = arguments.get("handle")
     if type(handle) is not str or not handle:
         return _agent_error("handle must be a nonempty string", max_bytes)
@@ -1180,7 +1187,8 @@ def agent_model_policy(
         "Pass model to run the child on another provider's model and "
         "orchestrate it from here. Pass cwd to start the child in another "
         "directory or git worktree so its bash session and relative file "
-        "paths resolve there instead of your own working directory. The "
+        "paths resolve there instead of your own working directory, or "
+        "worktree to create a new git worktree for the child. The "
         "returned child_instance_id is the "
         "stable handle for agent_status. Background completion is announced "
         "automatically: while you run, after your current tool call and "
@@ -1227,6 +1235,24 @@ def agent_model_policy(
                     "git worktree so the child does not run in your checkout. "
                     "Omit to inherit your starting directory unless the preset requires cwd."
                     + (f" Required for these presets: {cwd_required}." if cwd_required else "")
+                ),
+            },
+            "worktree": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Directory name under <repo>/.worktrees/."},
+                    "base": {"type": "string", "description": "Revision the new branch starts from."},
+                    "branch": {"type": "string", "description": "New branch; defaults to name."},
+                },
+                "required": ["name", "base"],
+                "additionalProperties": False,
+                "description": (
+                    "Create a new git worktree <repo>/.worktrees/<name> on a new branch from base, "
+                    "in the repository of your bash session cwd, and start the child there. "
+                    "Pass cwd or worktree, not both; unavailable in plan mode. When the child ends, "
+                    "the worktree is removed if it is clean and its HEAD is base or pushed; otherwise "
+                    "it stays, and the completion or agent_status says why. The branch always stays. "
+                    "Gitignored files in the worktree are removed with it."
                 ),
             },
             "background": {
@@ -1280,7 +1306,8 @@ def register(registry: ToolRegistry) -> None:
             "list responses; query by handle for their results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
-            "child may switch provider once, and model and provider_switch show it. A zero "
+            "child moves to another account of its provider with cached headroom; "
+            "otherwise it may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Completion is announced automatically. Use this for on-demand "
@@ -1342,4 +1369,26 @@ def register(registry: ToolRegistry) -> None:
         parallel_safe=True,
         requires_approval=False,
     )
-    register_send(registry)
+    registry.register_session_tool(
+        "agent_send",
+        _agent_send,
+        binding="shared",
+        description=(
+            "Send a follow-up to an eligible child you started. A running child "
+            "receives it after its current tool call, before its next model call. "
+            "An idle child receives it at its next turn. When answering ask_parent, "
+            'start the message with the exact prefix "Re <question_id>: ", '
+            "using the question id from the notification."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "child_instance_id": {"type": "string", "minLength": 1},
+                "message": {"type": "string", "minLength": 1},
+            },
+            "required": ["child_instance_id", "message"],
+            "additionalProperties": False,
+        },
+        requires_approval=False,
+        parallel_safe=True,
+    )

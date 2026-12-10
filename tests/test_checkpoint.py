@@ -58,6 +58,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         tool_calls={},
         include_thoughts=True,
         provider=provider,
+        entry_id="a1",
     )
 
     assert len(rendered) == 1
@@ -67,7 +68,7 @@ def test_replay_renders_stored_thoughts_by_session_provider(
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         f"✱ thought\n{expected}"
     )
@@ -107,6 +108,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
             tool_calls={},
             include_thoughts=True,
             provider=session_replay_provider(opened.store.session_dir),
+            entry_id="a1",
         )
 
     output = StringIO()
@@ -117,7 +119,7 @@ def test_replay_uses_codex_message_metadata_after_provider_switch(
         theme=RICH_THEME,
     )
     for unit in rendered:
-        console.print(unit)
+        console.print(unit.full)
     plain = Text.from_ansi(output.getvalue()).plain
     assert "**claude thought**" in plain
     assert "**codex thought**" not in plain
@@ -141,6 +143,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         tool_calls={},
         include_thoughts=True,
         provider=session_replay_provider(opened.store.session_dir),
+        entry_id="a1",
     )
 
     output = StringIO()
@@ -149,7 +152,7 @@ def test_single_provider_codex_replay_uses_session_metadata(tmp_path: Path) -> N
         force_terminal=True,
         color_system="truecolor",
         theme=RICH_THEME,
-    ).print(rendered[0])
+    ).print(rendered[0].full)
     assert Text.from_ansi(output.getvalue()).plain.removesuffix("\n") == (
         "✱ thought\nstored thought"
     )
@@ -493,8 +496,10 @@ async def test_parallel_group_replays_in_the_order_it_rendered_live(
         await await_or_fail(replay._rebuild_transcript_async(), what="replay")
 
         def order(text: str) -> list[str]:
+            # Each finished card folds to its one line, which names its tool.
             return sorted(
-                ("alpha result", "beta result"), key=lambda result: text.index(result)
+                ("alpha result", "beta result"),
+                key=lambda result: text.index(f"⏺ {result.split()[0]}_tool"),
             )
 
         live_text = Text.from_ansi(live_output.getvalue()).plain
@@ -738,7 +743,19 @@ async def test_display_only_notice_settles_without_scrollback_across_restart(
         try:
             assert tui_pending_ids(store) == []
             assert await app._rebuild_transcript_async()
-            assert app._transcript.render(120) == ""
+            # Each waking card shows once at its presentation marker, as it did
+            # before the restart; the display-only card never reaches scrollback.
+            restarted = app._transcript.render(120)
+            presented = {
+                row.data["notification_id"]: row.id
+                for row in branch_entries(store) if row.type == "notification_tui_presented"
+            }
+            card_entry_ids = [
+                unit.history_identity[0] for unit in app._transcript._units
+                if unit is not None and unit.history_identity is not None
+            ]
+            assert card_entry_ids == [presented[first.id], presented[last.id]], restarted
+            assert "hidden grandchild work" not in restarted
             pages = app._agent_navigation.transcript_control.history_pager.pages
             assert not {
                 unit.value.id for page in pages for unit in page.units

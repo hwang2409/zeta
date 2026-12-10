@@ -53,6 +53,9 @@ from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
 
 OUTPUT_BYTES = 10_000
+# After stdin EOF, how long an agent may take to exit on its own before SIGTERM.
+EXIT_GRACE_SECONDS = 1.0
+_STOP_GRACE_SECONDS = 0.1  # SIGTERM to SIGKILL
 
 # agy 1.5.23's ACP config-option shape, confirmed by a no-prompt discovery on 2026-12-06.
 # thought_level is model-dependent, so it is read only after the model is set.
@@ -365,6 +368,9 @@ class ACPSession:
             return cancelled
         kind = {ApprovalDecision.ALLOW: "allow_once", ApprovalDecision.DENY: "reject_once"}.get(decision)
         option_id = offered_option_id(operation["options"], kind)
+        if decision is ApprovalDecision.DENY:
+            # A denied operation the vendor never announced is still shown once, marked denied.
+            self._tool_seen(tool_call.tool_call_id, f"{_title(tool_call.title)} (denied)")
         if option_id is None:
             return cancelled
         if decision is ApprovalDecision.ALLOW:
@@ -395,10 +401,20 @@ class ACPSession:
                 task.cancel()
             await asyncio.gather(*self.tasks, return_exceptions=True)
         finally:
-            await process.stop(0.1)
             try:
-                if self.connection is not None:
-                    await self.connection.close()
+                try:
+                    # Flush zeta's last frames and send stdin EOF, then let the agent exit on its own.
+                    if self.connection is not None:
+                        await self.connection.close()
+                    elif process.stdin is not None:
+                        process.stdin.close()
+                    async with asyncio.timeout(EXIT_GRACE_SECONDS):
+                        await process.wait_leader_exit()
+                except TimeoutError:
+                    pass
+                finally:
+                    # Also reached on cancellation; SIGTERM is sent before stop's first await.
+                    await process.stop(_STOP_GRACE_SECONDS)
             finally:
                 process.close_pipes()
             await await_joined_offload(clear_external_record, self.directory)

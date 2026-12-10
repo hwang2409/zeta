@@ -186,8 +186,10 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_context: AssembledContext | None = None
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
+        calibration_records = self.store.context_calibration_records()
+        self._display_tokens = self.store.current_request_estimate()
         self._request_budget = ContextRequestBudget(
-            self.store.context_calibration_records(),
+            calibration_records,
             provider_limit=self.token_budget,
             safety_margin=self.safety_margin,
             normal_target_ratio=TARGET_RATIO,
@@ -226,8 +228,19 @@ class ContextAssembler(ContextMarkerMixin):
         return self._prompt_generation, self.system_prompt
 
     @property
-    def token_count(self) -> int | None:
-        return self.last_context.token_count if self.last_context is not None else None
+    def display_context_tokens(self) -> int | None:
+        """Return the context size the user sees; no budget decision reads it.
+
+        It is the whole-request estimate (tool schemas included) of the last
+        session request, or the stored one after resume, unless a newer
+        compaction (for example a /compact) has replaced that request's context.
+        Before either exists it is the last assembly's count.
+        """
+        if self._display_tokens is not None:
+            return self._display_tokens
+        if self.last_context is not None:
+            return self.last_context.token_count
+        return None
     @property
     def calibration_ratio(self) -> float:
         return self._request_budget.ratio
@@ -290,9 +303,12 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> Any:
         """Dispatch a request previously admitted for the current session."""
 
-        return self._request_admission.dispatch(
+        completion = self._request_admission.dispatch(
             backend, request, control=control
         )
+        # only session requests set the display; a summary request does not
+        self._display_tokens = request.estimated_tokens
+        return completion
 
     @property
     def provider_attempt_estimate(self) -> int | None:
@@ -679,6 +695,8 @@ class ContextAssembler(ContextMarkerMixin):
             raise StaleBranchError("active branch changed during compaction") from exc
         self._request_budget.reset_provider_total()
         self.last_context = proposed
+        # a committed compaction replaces the last request's context on display
+        self._display_tokens = proposed.token_count
         return proposed
 
     def _prepare_assembly(
@@ -818,6 +836,8 @@ class ContextAssembler(ContextMarkerMixin):
                 else:
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
+                    if plan.context is not None:
+                        self._display_tokens = plan.context.token_count
             if stale:
                 branch = await asyncio.to_thread(
                     lambda: [

@@ -23,6 +23,7 @@ from ..loop_errors import (
     run_prompt_toolkit,
     start_prompt_during_activation,
 )
+from ..render import display_state
 
 
 class PromptRuntimeMixin:
@@ -119,7 +120,8 @@ class PromptRuntimeMixin:
             )
         ]
         self._agent_navigation.bind_layout(
-            session.layout, session.default_buffer, self._invalidate_prompt
+            session.layout, session.default_buffer, self._invalidate_prompt,
+            root_state=lambda: display_state(app._loop_state),
         )
         # A click returns to the composer from the agent list or a child transcript.
         for window in session.layout.find_all_windows():

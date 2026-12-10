@@ -702,7 +702,7 @@ async def test_relocated_session_replays_terminal_child(tmp_path: Path) -> None:
                 status="completed", text="child answer",
             )
             assert appended is True
-            root.acknowledge_agent_notification(receipt.id)
+            root.append_many([("notification_ack", {"notification_id": receipt.id})])
     finally:
         root.close()
 

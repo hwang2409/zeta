@@ -34,6 +34,7 @@ from zeta.media.image_policy import (
 from zeta.media.images import (
     IMAGE_DEGRADATION_WARNING,
     detect_image_media_type,
+    image_dimensions,
     image_validation_status,
 )
 from zeta.protocol.types import (
@@ -53,10 +54,11 @@ from zeta.providers.codex import build_responses_payload
 from zeta.runtime.loop.agent import _validated_tool_result
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
+from zeta.tui.cards.base import Fold
 from zeta.tui.checkpoints import CheckpointTranscriptMixin
 from zeta.tui.render import render_event
 from zeta.tui.session_prompt_history import SessionPromptHistory
-from zeta.tui.transcript.root_history_source import _project_entry
+from zeta.tui.transcript.root_history_source import project_entry
 
 LEGACY_IMAGE_SIZE = 4 * 1024 * 1024
 OPENAI_IMAGE_URL_MAX_LENGTH = 20_971_520
@@ -631,8 +633,10 @@ async def test_tui_renders_compact_image_read_card(tmp_path: Path) -> None:
             tool_result=tool_result,
         )
     )
+    assert isinstance(rendered, Fold)
+    assert rendered.summary.plain == "⏺ read screenshot.png · image 1x1"
     output = io.StringIO()
-    Console(file=output, width=100, force_terminal=False).print(rendered)
+    Console(file=output, width=100, force_terminal=False).print(rendered.full)
 
     assert output.getvalue().count("filename=screenshot.png original=1x1 70B png sent=1x1 70B png") == 1
 
@@ -708,13 +712,14 @@ def test_tui_resume_renders_receipt_for_corrupt_stored_image(tmp_path: Path) -> 
 
     list(
         app._render_history_entries(
-            [_project_entry(entry) for entry in branch_entries(reopened)], []
+            [project_entry(entry) for entry in branch_entries(reopened)], []
         )
     )
 
     assert len(printed) == 1
+    (card,) = printed
     output = io.StringIO()
-    Console(file=output, width=100, force_terminal=False).print(printed[0])
+    Console(file=output, width=100, force_terminal=False).print(card.full if isinstance(card, Fold) else card)
     assert IMAGE_DEGRADATION_WARNING in output.getvalue()
 
 
@@ -1473,6 +1478,32 @@ async def test_read_corrupt_image_errors_cleanly(tmp_path: Path) -> None:
 
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith("could not decode image:")
+
+
+@pytest.mark.asyncio
+async def test_prepare_image_normalizes_jpeg_over_pillow_bomb_limit(
+    tmp_path: Path,
+) -> None:
+    # 180 MP is over Pillow's default 179 MP limit and far below 1 GP.
+    path = tmp_path / "large.jpg"
+    Image.new("L", (15_000, 12_000)).save(path, "JPEG")
+
+    result = await image_normalization.prepare_image(
+        os.open(path, os.O_RDONLY),
+        file_size=path.stat().st_size,
+        policy=ANTHROPIC_IMAGE_POLICY,
+    )
+
+    assert result.error is None, result.error
+    assert result.image is not None
+    assert result.image.data
+    assert (result.image.original_width, result.image.original_height) == (15_000, 12_000)
+
+
+def test_image_dimensions_skips_jpeg_fill_bytes() -> None:
+    data = b"\xff\xd8\xff\xff\xc0\x00\x0b\x08\x00\xc8\x00\x64\x01\x01\x11\x00\xff\xd9"
+    block = {"type": "image", "data": "", "mimeType": "image/jpeg"}
+    assert image_dimensions(block, data) == (100, 200)
 
 
 def test_worker_jpeg_rescan_reads_only_the_declared_file_size(

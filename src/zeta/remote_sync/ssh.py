@@ -71,7 +71,7 @@ root = parent / ident
 if not root.is_dir() or root.is_symlink(): sys.exit(44)
 locks = []
 try:
-    for path in [root / ".lock", *sorted(root.rglob(".lock"))]:
+    for path in [root / ".lock", *(path for path in sorted(root.rglob(".lock")) if path.parent != root)]:
         if path.is_file() and not path.is_symlink():
             handle = path.open("rb"); fcntl.flock(handle.fileno(), fcntl.LOCK_EX); locks.append(handle)
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
@@ -872,34 +872,34 @@ class SshTransport:
         destination: Path,
     ) -> subprocess.CompletedProcess[bytes]:
         try:
-            process = subprocess.Popen(
-                self._command(script, arguments),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=subprocess_env(),
-            )
-            assert process.stdout is not None
-            assert process.stderr is not None
-            total = 0
-            with destination.open("xb") as output:
-                destination.chmod(0o600)
-                while chunk := process.stdout.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > self.max_archive_bytes:
-                        process.kill()
-                        process.wait()
-                        raise RemoteSyncError(
-                            "remote archive exceeds the compressed byte limit"
-                        )
-                    output.write(chunk)
-            stderr = process.stderr.read()
-            return subprocess.CompletedProcess(
-                process.args,
-                process.wait(),
-                b"",
-                stderr,
-            )
+            # stderr goes to a file: a full stderr pipe would block the remote
+            # while this loop waits for stdout EOF
+            with tempfile.TemporaryFile() as errors:
+                process = subprocess.Popen(
+                    self._command(script, arguments),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=errors,
+                    env=subprocess_env(),
+                )
+                assert process.stdout is not None
+                total = 0
+                with destination.open("xb") as output:
+                    destination.chmod(0o600)
+                    while chunk := process.stdout.read(1024 * 1024):
+                        total += len(chunk)
+                        if total > self.max_archive_bytes:
+                            process.kill()
+                            process.wait()
+                            raise RemoteSyncError(
+                                "remote archive exceeds the compressed byte limit"
+                            )
+                        output.write(chunk)
+                returncode = process.wait()
+                errors.seek(0)
+                return subprocess.CompletedProcess(
+                    process.args, returncode, b"", errors.read()
+                )
         except OSError as exc:
             raise RemoteSyncError(f"could not run ssh: {exc}") from exc
 

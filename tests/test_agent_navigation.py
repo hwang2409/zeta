@@ -21,6 +21,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from rich.console import Console
 from rich.text import Text
 
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
@@ -1636,8 +1637,9 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
 
     navigation = AgentNavigation(store)
 
+    # the root records no state; its row takes the live turn state (entry_state)
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Explore", "running"),
     ]
 
@@ -1645,7 +1647,7 @@ def test_list_shows_child_state_and_recursive_breadcrumb(tmp_path: Path) -> None
     navigation.open_selected()
     assert "".join(text for _, text in navigation._breadcrumb_fragments()) == "main > Explore · model: default"
     assert [(entry.label, entry.state) for entry in navigation.entries] == [
-        ("main", "running"),
+        ("main", ""),
         ("Inspect", "running"),
     ]
 
@@ -1777,6 +1779,7 @@ def test_child_replay_bounds_thoughts_and_text_before_rendering(tmp_path: Path) 
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered_lines = navigation.transcript_control.transcript.lines(120)
     rendered = "\n".join(rendered_lines)
 
@@ -1802,6 +1805,7 @@ def test_child_replay_caps_rendered_rows_at_multiple_widths(tmp_path: Path) -> N
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
 
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
@@ -1845,6 +1849,7 @@ def test_child_replay_caps_mixed_tool_rows_at_multiple_widths(tmp_path: Path) ->
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     for width in (40, 80, 120):
         rendered_lines = navigation.transcript_control.transcript.lines(width)
         rendered = "\n".join(rendered_lines)
@@ -1878,6 +1883,7 @@ def test_child_replay_sanitizes_markdown_and_thought_controls() -> None:
         print_unit=presenter.print_unit,
         tool_calls={},
         include_thoughts=True,
+        entry_id="a1",
     )
     rendered = transcript.render(80)
 
@@ -1920,6 +1926,7 @@ def test_child_replay_uses_child_provider_metadata(
 
     navigation = AgentNavigation(store)
     navigation.open_selected()
+    assert navigation.transcript_control.transcript.toggle_all_folds()
     rendered = Text.from_ansi(
         navigation.transcript_control.transcript.render(120)
     ).plain
@@ -2003,12 +2010,14 @@ def test_replay_defaults_keep_main_transcript_presentation() -> None:
         presenter=object(),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
     render_replayed_message(
         result,
         presenter=SimpleNamespace(render_event=render_event),
         print_unit=units.append,
         tool_calls=tool_calls,
+        entry_id=None,
     )
 
     plain = "\n".join(getattr(unit, "plain", "") for unit in units)
@@ -2691,7 +2700,7 @@ async def test_child_approval_surfaces_when_view_is_closed_or_open(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-1", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     child_instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(
@@ -2742,7 +2751,7 @@ async def test_child_approval_exits_navigation_in_full_screen(
     child = _child(store, 1, description="Explore")
     child_store = ConversationStore(child.parent, session_id=child.name)
     call = ToolCall("approval-full-screen", "danger", {})
-    child_store.append_approval_request(call.id, call)
+    seed_approval_request(child_store, call.id, call)
     instance_id = "root:1"
     policy = ApprovalPolicy(default="ask", store=store)
     policy.register_delegated(

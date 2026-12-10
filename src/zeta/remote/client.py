@@ -24,7 +24,7 @@ MAX_DIAGNOSTIC_BYTES = 64 * 1024
 MAX_LIST_BYTES = 1024 * 1024
 MAX_ROW_BYTES = 8192
 MAX_ERROR_CHARS = 200
-_ROW_FIELDS = ("session_id", "name", "state", "machine_id")
+_ROW_FIELDS = ("session_id", "name", "state")
 _EVENT_BACKLOG = 256
 _OVERFLOW = TransportItem("overflow", b"")
 
@@ -40,20 +40,33 @@ def _ssh_failure(status: bytes, diagnostics: bytes, display: str) -> RemoteWireE
     return RemoteWireError(f"ssh to {display} failed: {reason}")
 
 
-def _session_row(line: bytes, display: str) -> RemoteSession | None:
+def _list_row(line: bytes) -> dict[str, object] | None:
     if len(line) > MAX_ROW_BYTES:
         raise RemoteWireError("remote session row is too large")
     try:
         value = json.loads(line)
-        if not isinstance(value, dict) or value.get("kind") != "session":
-            return None
-        session_id, name, state, machine_id = (value.get(key) for key in _ROW_FIELDS)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _session_row(value: dict[str, object], display: str, machine_id: str) -> RemoteSession | None:
+    session_id, name, state = (value.get(key) for key in _ROW_FIELDS)
+    try:
         return RemoteSession(
             display, validate_host(str(session_id)), str(name or ""),
-            state if isinstance(state, str) else None, str(machine_id or ""),
+            state if isinstance(state, str) else None, machine_id,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except ValueError:
         return None
+
+
+def _session_rows(output: bytes, display: str) -> tuple[RemoteSession, ...]:
+    """Session rows of one bridge listing, stamped with its host line's machine id."""
+    values = [value for line in output.splitlines() if (value := _list_row(line)) is not None]
+    machine_id = next((str(value.get("machine_id") or "") for value in values if value.get("kind") == "host"), "")
+    rows = (_session_row(value, display, machine_id) for value in values if value.get("kind") == "session")
+    return tuple(row for row in rows if row is not None)
 
 
 class RemoteSessionClient:
@@ -109,7 +122,7 @@ class RemoteSessionClient:
         try: status = await done
         finally: await transport.close_async()
         _check_compatible(status, bytes(stderr), target.name)
-        rows = tuple(row for line in bytes(stdout).splitlines() if (row := _session_row(line, target.name)) is not None)
+        rows = _session_rows(bytes(stdout), target.name)
         if status != b"0" and not rows:
             raise _ssh_failure(status, bytes(stderr), target.name)
         return rows

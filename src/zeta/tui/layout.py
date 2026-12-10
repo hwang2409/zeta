@@ -33,12 +33,14 @@ import zeta
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
+from ..models.catalog import provider_for_model
 from . import theme
-from .agent_card import AgentNavigation
+from .agent_card import AgentNavigation, child_model_label
 from .cards.picker_card import PickerCardControl
 from .composer import status_formatted_text, vim_state_label
 from .render import format_status
 from .todo import TODO_PAD_BOTTOM, VISIBLE_ROWS, TodoWidget
+from .hyperlinks import without_link
 from .user import USER_BAND_CLASS
 
 
@@ -232,7 +234,9 @@ class TranscriptMargins(VSplit):
         for y in range(write_position.ypos, write_position.ypos + write_position.height):
             row = screen.data_buffer[y]
             if USER_BAND_CLASS in row[left].style and USER_BAND_CLASS in row[right].style:
-                left_margin, right_margin = Char(" ", row[left].style), Char(" ", row[right].style)
+                # A margin copies the edge colour, never its link.
+                left_margin = Char(" ", without_link(row[left].style))
+                right_margin = Char(" ", without_link(row[right].style))
                 for x in range(start, left):
                     row[x] = left_margin
                 for x in range(right + 1, end):
@@ -496,6 +500,67 @@ def finder_float(
     )
 
 
+def viewed_session_status(app: Any) -> dict[str, Any]:
+    """Pick the status bar fields that belong to the session on screen.
+
+    In a child view the bar shows the child's own lifecycle record. Root-only
+    state (plan mode, root tasks, undo) is left out, and the root loop state
+    is labeled as the parent's.
+    """
+    child = app._agent_navigation.child_metadata()
+    if child is None:
+        usage = dict(app._usage)
+        assembler = app.loop.context_assembler
+        usage.setdefault(
+            "cache_read_input_tokens", assembler.cache_read_input_tokens_this_session
+        )
+        usage.setdefault(
+            "cache_creation_input_tokens",
+            assembler.cache_creation_input_tokens_this_session,
+        )
+        return {
+            "provider": app.provider,
+            "model": app.model,
+            "loop_state": app._loop_state,
+            "usage": usage,
+            "session_id": app.loop.store.session_id[:8],
+            "token_count": assembler.display_context_tokens,
+            "retained_tail": assembler.retained_tail,
+            "streaming": app._streaming,
+            "spinner_active": app._spinner_active,
+            "model_window": context_window(app.provider, app.model),
+            "plan_state": "PLAN" if app.loop.plan_mode else None,
+            "background_count": app.loop.tool_registry.background_tasks.running_count,
+            "undo_available": (
+                app._undo_candidate is not None
+                and app.active
+                and app._loop_state
+                in {"streaming", "compacting", "tool-running", "approval"}
+            ),
+            "cwd": app.loop.store.cwd,
+        }
+    model = child_model_label(child)
+    try:
+        provider = provider_for_model(model)
+    except ValueError:
+        provider = ""
+    handle = child.get("handle")
+    root, colon, child_id = (
+        handle if type(handle) is str and handle
+        else f"{app.loop.store.session_id}:{app._agent_navigation.current_path.name}"
+    ).partition(":")
+    cwd = child.get("cwd")
+    return {
+        "provider": provider,
+        "model": model,
+        "loop_state": str(child.get("state") or "running"),
+        "session_id": f"{root[:8]}{colon}{child_id}",
+        "spinner_active": False,
+        "parent_state": app._loop_state,
+        "cwd": cwd if type(cwd) is str and cwd else None,
+    }
+
+
 def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[str, str]]:
     """Build the status footer and pad it to the composer's content width."""
     terminal_width = terminal_width or get_app().output.get_size().columns
@@ -515,44 +580,18 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         return [("class:status-bar", process.ljust(width)[:width])]
     if voice := app.voice_status():
         return [("class:status-bar", voice.ljust(width)[:width])]
-    usage = dict(app._usage)
-    usage.setdefault(
-        "cache_read_input_tokens",
-        app.loop.context_assembler.cache_read_input_tokens_this_session,
-    )
-    usage.setdefault(
-        "cache_creation_input_tokens",
-        app.loop.context_assembler.cache_creation_input_tokens_this_session,
-    )
     transcript = app._viewed_transcript()
     status = format_status(
-        app.provider,
-        app.model,
-        app._loop_state,
-        usage,
-        app._partial,
-        session_id=app.loop.store.session_id[:8],
-        token_count=app.loop.context_assembler.token_count,
-        retained_tail=app.loop.context_assembler.retained_tail,
-        streaming=app._streaming,
+        **viewed_session_status(app),
         width=width,
         spinner_frame=app._spinner_frame,
-        spinner_active=app._spinner_active,
-        model_window=context_window(app.provider, app.model),
         vim_state=vim_state_label(app.vim_mode),
-        plan_state="PLAN" if app.loop.plan_mode else None,
-        background_count=app.loop.tool_registry.background_tasks.running_count,
         decisions_count=app.decisions_count,
         decisions_elsewhere=app.decisions_elsewhere_count,
         decisions_fyi=app.decisions_fyi_count,
         decisions_error=app.decisions_error,
         decisions_staged=app.decisions_staged_count,
         main_active=app.main_activity_pending,
-        undo_available=(
-            app._undo_candidate is not None
-            and app.active
-            and app._loop_state in {"streaming", "compacting", "tool-running", "approval"}
-        ),
         transcript_search=(
             transcript.search_query if transcript.search_active else None
         ),
@@ -561,7 +600,6 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         approval_mode=(
             app._approval_policy.default.value if app._approval_policy is not None else None
         ),
-        cwd=app.loop.store.cwd,
     )
     fragments = status_formatted_text(status)
     if app.restart_pending:

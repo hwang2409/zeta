@@ -60,6 +60,11 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     # a notice stored before origin existed
     ("/events/child_idle/params", {"event": "child_idle", "session_id": "s", "data": {
         **_CHILD, "kind": "child_idle", "status": "child_idle"}}),
+    # core/session.py SessionManager.delete returns its index repair warning as text
+    ("/methods/delete_session/result", {"session_id": "s", "index_repair": "index entry was repaired"}),
+    # connections.py rewrites user_message attachments as handle rows under content_read
+    ("/events/user_message/params", {"event": "user_message", "session_id": "s", "text": "look", "mode": "send", "attachments": [
+        {"type": "attachment", "name": "a.png", "size": 2, "handle": "r1.row.mc.1"}]}),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema

@@ -11,8 +11,6 @@ from typing import Any
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
 from prompt_toolkit.layout.controls import UIContent
 from rich.ansi import re_ansi
 from rich.console import Console
@@ -22,6 +20,7 @@ from rich.text import Text
 from rich.theme import Theme
 
 from .. import theme
+from ..hyperlinks import ansi_lines
 from ..theme import RICH_THEME
 from .streaming_text import StreamingText
 from .transcript_search import (
@@ -538,11 +537,9 @@ class TranscriptVirtualMixin:
             and location_entry[0] is rendered_entry[2]
         ):
             lines = line_entry[1]
-            self._unit_heights[(width, unit.key, revision)] = len(lines)
             self._remember_unit_height(width, index, len(lines))
             return lines, [(unit, offset) for offset in location_entry[2]]
         lines = self._unit_parsed_lines(unit, width)
-        self._unit_heights[(width, unit.key, revision)] = len(lines)
         self._remember_unit_height(width, index, len(lines))
         # ``_unit_parsed_lines`` populated the render cache. Avoid even a
         # cached _render_unit call so count-based work remains viewport-bound.
@@ -605,7 +602,7 @@ class TranscriptVirtualMixin:
         candidate = (index, min(max(0, start[1]), len(lines) - 1))
         if candidate >= tail:
             if not self._search_active:
-                self._follow_tail = True
+                self._set_follow_tail(True)
             return tail
         return candidate
 
@@ -725,7 +722,7 @@ class TranscriptVirtualMixin:
         self._lazy_viewport = True
         self._line_locations = locations
         self._locations_revision = self._revision
-        self._anchor = locations[0] if locations else None
+        self._anchor = locations[0] if locations and not self._follow_tail else None
         base = self._estimated_prefix(width, *start)
         self._scroll_offset = base
 
@@ -763,7 +760,7 @@ class TranscriptVirtualMixin:
             rendered.append_text(line)
         console.print(rendered, soft_wrap=True)
         ansi = "\n".join(line.rstrip(" ") for line in output.getvalue().splitlines())
-        lines = list(split_lines(to_formatted_text(ANSI(ansi)))) if ansi else [[]]
+        lines = ansi_lines(ansi) if ansi else [[]]
         return base_offset, lines
 
     def _tail_lines(self, width: int, height: int) -> list[list[tuple[str, str]]]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,6 @@ from .. import theme
 from ..cards.agent import is_background_agent_start
 from ..cards.agent_message import AgentIdentityIndex
 from ..cards.agent_sync import refresh_agent_cards
-from ..cards.base import compact_tool_card
 from ..layout import CONTENT_MARGIN
 from ..render import NotificationDisposition, project_agent_notification, render_event
 from .transcript import (
@@ -65,10 +65,17 @@ class TranscriptPresenter:
         self._thinking_live: Live | None = None
         self._thinking_stream: _StreamingText | None = None
         self._thinking_unit: _TranscriptUnit | None = None
+        # The pager row keeps the stream a thought printed; a repaint shows its
+        # finished form again. An entry lives as long as the row does.
+        self._finished_thoughts: weakref.WeakKeyDictionary[
+            _StreamingText, RenderableType
+        ] = weakref.WeakKeyDictionary()
         self._assistant_live: Live | None = None
         self._assistant_stream: _StreamingText | None = None
         self._assistant_unit: _TranscriptUnit | None = None
         self._assistant_message_units: list[_TranscriptUnit] = []
+        # What each message unit printed: a repaint shows that again in a new unit.
+        self._assistant_message_printed: list[RenderableType] = []
         self._assistant_message_region: list[_TranscriptUnit] = []
 
     @property
@@ -141,6 +148,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(self._assistant_stream)
             else:
                 self.transcript.touch(self._assistant_unit)
         else:
@@ -156,6 +164,7 @@ class TranscriptPresenter:
                 self._remember_assistant_region(unit_start)
                 if self._assistant_unit is not None:
                     self._assistant_message_units.append(self._assistant_unit)
+                    self._assistant_message_printed.append(rendered)
             else:
                 self._assistant_unit = self.transcript.replace(
                     self._assistant_unit, rendered
@@ -228,9 +237,30 @@ class TranscriptPresenter:
             if rendered is not None:
                 self.print_unit(rendered)
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self._assistant_unit = None
         self._assistant_stream = None
+
+    @property
+    def answer_rows(self) -> tuple[RenderableType, ...]:
+        """What the in-flight assistant message printed: its text, no thought or tool rows."""
+
+        return tuple(self._assistant_message_printed)
+
+    def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
+        """After a repaint, the message still in flight owns the rows showing it again."""
+
+        if isinstance(unit.value, _StreamingText) and unit.value in self._finished_thoughts:
+            self.transcript.replace(unit, self._finished_thoughts[unit.value])
+        elif unit.value is not None and unit.value is self._thinking_stream:
+            self._thinking_unit = unit
+            self._assistant_message_region.append(unit)
+        elif any(unit.value is printed for printed in self._assistant_message_printed):
+            self._assistant_message_units.append(unit)
+            self._assistant_message_region.append(unit)
+            if unit.value is self._assistant_stream:
+                self._assistant_unit = unit
 
     def reset_assistant_unit(self) -> None:
         self._assistant_unit = None
@@ -240,6 +270,7 @@ class TranscriptPresenter:
         """Forget ownership after a completed assistant message."""
 
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
 
@@ -259,6 +290,7 @@ class TranscriptPresenter:
         self._thinking_unit = None
         self._thinking_stream = None
         self._assistant_message_units.clear()
+        self._assistant_message_printed.clear()
         self._assistant_message_region.clear()
         self.reset_assistant_unit()
         self.discard_tool_region()
@@ -316,8 +348,10 @@ class TranscriptPresenter:
                 Padding(rendered, (0, CONTENT_MARGIN, 0, CONTENT_MARGIN))
             )
 
-    def finish_thinking(self, rendered: Text) -> None:
+    def finish_thinking(self, rendered: RenderableType) -> None:
         if self._full_screen_active():
+            if self._thinking_stream is not None:
+                self._finished_thoughts[self._thinking_stream] = rendered
             if self._thinking_unit is None:
                 unit_start = len(self.transcript._units)
                 self._thinking_unit = self.print_unit(rendered)
@@ -375,7 +409,13 @@ class TranscriptPresenter:
         self, event: StreamEvent
     ) -> RenderableType | NotificationDisposition | None:
         self._agent_identities.observe(event)
-        return project_agent_notification(event, self._agent_identities)
+        # Scrollback prints the card only into an erasable live region: keep the box there.
+        cards_for = self.transcript.card_units_for if self._full_screen_active() else None
+        return project_agent_notification(event, self._agent_identities, cards_for=cards_for)
+
+    def agent_label(self, handle: str) -> str:
+        """Name a child as its agent cards do: description and short handle."""
+        return self._agent_identities.resolve(handle).label
 
     def render_event(self, event: StreamEvent) -> RenderableType | None:
         self._agent_identities.observe(event)
@@ -517,11 +557,7 @@ class TranscriptPresenter:
             lifecycle_key = _event_tool_lifecycle_key(event)
             unit = self._tool_region_units.get(lifecycle_key)
             if unit is not None and rendered is not None:
-                unit.finish(
-                    rendered,
-                    event,
-                    compact=event.tool_call.name == "code",
-                )
+                unit.finish(rendered, event)
 
                 def invalidate_region() -> None:
                     if self._tool_region is not None:
@@ -555,13 +591,7 @@ class TranscriptPresenter:
         """Render a persisted tool result with the live card lifecycle."""
 
         call = event.tool_call
-        if not self._full_screen_active():
-            rendered = self.render_event(event)
-            if rendered is not None and call is not None and call.name == "code":
-                rendered = compact_tool_card(rendered)
-            self.print_unit(rendered)
-            return
-        if call is None:
+        if not self._full_screen_active() or call is None:
             self.print_unit(self.render_event(event))
             return
         start_event = StreamEvent(

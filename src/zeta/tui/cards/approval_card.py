@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
@@ -10,6 +12,7 @@ from ...tools._shared.shell import MacroDisplay
 from .. import theme
 from .base import arguments as _arguments
 from .base import command as _command
+from .base import strip_terminal_controls
 
 
 def approval_child_identity(child_instance_id: str, harness: str | None) -> str:
@@ -26,7 +29,8 @@ def render_approval_card(
     shortcut: bool = True,
     trusted_display: MacroDisplay | None = None,
     can_remember: bool = True,
-    execution_display: tuple[str | None, str | None] | None = None,
+    execution_display: tuple[str | None, str | None],
+    session_cwd: str | None = None,
 ) -> Panel:
     """Render an inline permission-request card styled like Claude/Codex.
 
@@ -34,6 +38,8 @@ def render_approval_card(
     named, so they show their key instead of an affordance they do not have.
     Display strings (``trusted_display``) are harness-side only; the arguments
     dict is provider-visible and can never override what the card shows.
+    ``execution_display`` lines are hidden only when they repeat what the user
+    already reads against ``session_cwd``.
     """
 
     header = Text.assemble(
@@ -43,25 +49,57 @@ def render_approval_card(
     )
     if key is not None:
         header.append(f"  [{key}]", style=theme.DIM)
+    arguments, before, after = _target_lines(arguments, execution_display, session_cwd)
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember,
     )
-    for name, value in zip(
-        ("cwd", "resolved_path"),
-        execution_display or (None, None),
-        strict=True,
-    ):
-        if value is not None:
-            details.append(
-                Text(f"{name}={value}", style=theme.DIM, overflow="fold")
-            )
     return Panel(
-        Group(header, *details, *controls),
+        Group(header, *before, *details, *after, *controls),
         border_style=theme.WARNING,
         style=theme.CARD_BG,
         padding=(0, 1),
         expand=True,
+    )
+
+
+def _target_lines(
+    arguments: dict[str, object],
+    execution_display: tuple[str | None, str | None],
+    session_cwd: str | None,
+) -> tuple[dict[str, object], list[Text], list[Text]]:
+    """Own the hide rule: return the arguments left for the summary and the
+    target lines shown before and after it."""
+    effective_cwd, resolved_path = execution_display
+    after: list[Text] = []
+    if effective_cwd is not None and effective_cwd != session_cwd:
+        after.append(_target_line("cwd", effective_cwd))
+    requested = arguments.get("path")
+    if resolved_path is None or not _plain_target(resolved_path, requested, session_cwd):
+        if resolved_path is not None:
+            after.append(_target_line("resolved_path", resolved_path))
+        return arguments, [], after
+    # The cut one-line summary could drop the path, so it gets its own full line.
+    rest = {name: value for name, value in arguments.items() if name != "path"}
+    return rest, [_target_line("path", requested)], after
+
+
+def _target_line(name: str, value: object) -> Text:
+    # A line break in a path must not draw a fake extra line, such as a forged resolved_path=.
+    shown = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return Text(f"{name}={strip_terminal_controls(shown)}", style=theme.DIM, overflow="fold")
+
+
+def _plain_target(resolved: str, requested: object, session_cwd: str | None) -> bool:
+    """True when the resolved path is the requested one, textually, inside the cwd.
+
+    Any symlink, ``..``, ``.`` or outside-cwd target makes the spellings differ,
+    so the card keeps the resolved path for the user to check.
+    """
+    if session_cwd is None or not isinstance(requested, str):
+        return False
+    return resolved == os.path.join(session_cwd, requested) and resolved.startswith(
+        session_cwd.rstrip(os.sep) + os.sep
     )
 
 
@@ -101,15 +139,11 @@ def _capability_presentation(
     if not can_remember:
         affordance = "y approve · n deny" if shortcut else f"/approve {key} · /deny {key}"
         return details, [Text(affordance, style=theme.AFFORDANCE)]
+    always = "(this tool, any arguments, this session)"
     if shortcut:
-        affordance = "y approve · n deny · /always grants tool/action for this session"
+        affordance = f"y approve · n deny · /always {always} · /permissions"
+    elif key:
+        affordance = f"/approve {key} · /always {key} {always} · /deny {key} · /permissions"
     else:
-        affordance = (
-            f"/approve {key} · /always {key} · /deny {key}"
-            if key
-            else "/approve · /always · /deny"
-        )
-    return details, [
-        Text(affordance, style=theme.AFFORDANCE),
-        Text("/always covers any arguments · /permissions shows rules", style=theme.DIM),
-    ]
+        affordance = f"/approve · /always {always} · /deny · /permissions"
+    return details, [Text(affordance, style=theme.AFFORDANCE)]

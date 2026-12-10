@@ -23,6 +23,7 @@ _DURABILITY_CALLBACKS = {
     ("project_registry.py", "_publish", "atomic_publish_file"),
     ("project_registry.py", "publish", "atomic_publish_file"),
     ("project_registry.py", "_backup_session_records", "write_session_file_if_absent"),
+    ("project_inbox.py", "_publish_once", "write_session_file_if_absent"),
     ("core/agent_state.py", "ensure_turn_limit_handoff", "write_session_file_if_absent"),
     ("skills/resource_store.py", "write", "write_session_file_if_absent"),
     ("project_inbox_sent/__init__.py", "publish", "atomic_publish_file"),
@@ -57,6 +58,8 @@ _RAW_PUBLICATION = {
     ("project_inbox.py", "_recover_stale", "os.rename"),
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
+    # worktree receipts live in the repository's git dir, not the zeta home.
+    ("worktrees/__init__.py", "create", "os.replace"),
     ("core/session.py", "_publish_created_session", "os.replace"),
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
@@ -90,12 +93,15 @@ _RAW_PUBLICATION = {
     ("accounts/publication.py", "atomic_publish", "os.replace"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "os.replace"),
     ("transcript_search/index.py", "_replacement_database", "os.replace"),
+    ("transcript_search/index.py", "_rebuild_slice_locked", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
 }
 
 _RAW_DELETION = {
+    # a removed worktree's receipt, in the repository's git dir
+    ("worktrees/__init__.py", "remove", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
@@ -181,7 +187,8 @@ _RAW_DELETION = {
     ("tools/_spill.py", "_unlink_if_safe", "unlink"),
     ("transcript_search/index.py", "_remove_sqlite_sidecars", "unlink"),
     ("transcript_search/index.py", "_replacement_database", "unlink"),
-    ("transcript_search/index.py", "_clear_building_path", "unlink"),
+    ("transcript_search/index.py", "_discard_staging", "unlink"),
+    ("transcript_search/index.py", "_clear_legacy_build_marker", "unlink"),
     ("tui/paste_runtime/__init__.py", "_delete_staged", "unlink"),
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),

@@ -364,7 +364,6 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
     ]
     assert root.agent_notifications() == []
 
-    channel.unregister_loop("root:1")
     owner.unregister("root:1")
     await channel.publish_question(
         child_instance_id="root:1:1",

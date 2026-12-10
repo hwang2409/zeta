@@ -32,6 +32,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
+from . import hyperlinks
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
 
@@ -59,7 +60,12 @@ DEFAULTS: Final[Mapping[str, tuple[str, ...]]] = {
     "history-search": ("c-r",),
     "transcript-previous-user": ("c-up",),
     "transcript-next-user": ("c-down",),
+    # Folds or opens the lowest foldable card on screen (the name predates
+    # folding; renaming it would break remap files). A click toggles any card.
     "toggle-agent": ("c-x", "c-o"),
+    # Opens every loaded card, or folds them all when all are open. c-x c-a
+    # would clash with the common tmux prefix c-a.
+    "toggle-all-folds": ("c-x", "c-w"),
     "plan-mode-toggle": ("s-tab",),
     # Bash-style external-editor chord: opens $EDITOR (fallback vi) on the
     # composer buffer via prompt-toolkit's ``Buffer.open_in_editor``, which
@@ -259,6 +265,7 @@ class FullScreenPromptSession(PromptSession[str]):
             application.renderer.full_screen,
             application.erase_when_done,
         ) = True, True, False
+        hyperlinks.install(application.output, application.layout.container)
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )
@@ -326,6 +333,7 @@ def build_key_bindings(
     on_decisions_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
+    on_history_bottom: Callable[[], None] | None = None,
     on_finder_open: Callable[[], None] | None = None,
     on_history_previous: Callable[[Buffer], None],
     on_history_next: Callable[[Buffer], None],
@@ -345,6 +353,7 @@ def build_key_bindings(
     on_previous_user: Callable[[], None] | None = None,
     on_next_user: Callable[[], None] | None = None,
     on_toggle_agent: Callable[[], None] | None = None,
+    on_toggle_all_folds: Callable[[], None] | None = None,
     on_voice_toggle: Callable[[], None] | None = None,
     on_voice_cancel: Callable[[], None] | None = None,
     voice_active: Callable[[], bool] | None = None,
@@ -1013,6 +1022,16 @@ def build_key_bindings(
             del event
             on_page_down()
 
+    if on_history_bottom is not None:
+        # At the composer's end these keys have nothing to edit, so they go to the transcript tail.
+        composer_at_end = Condition(lambda: get_app().current_buffer.document.is_cursor_at_the_end)
+
+        @bindings.add("end", filter=composer_at_end & ~panel_mode)
+        @bindings.add("c-end", filter=composer_at_end & ~panel_mode)
+        def history_bottom(event: KeyPressEvent) -> None:
+            del event
+            on_history_bottom()
+
     if on_finder_open is not None:
 
         @bindings.add(*resolved_keys["search-start"], filter=full_screen_mode & ~panel_mode, eager=True)
@@ -1123,6 +1142,13 @@ def build_key_bindings(
         def toggle_agent(event: KeyPressEvent) -> None:
             del event
             on_toggle_agent()
+
+    if on_toggle_all_folds is not None:
+
+        @bindings.add(*resolved_keys["toggle-all-folds"], filter=~panel_mode)
+        def toggle_all_folds(event: KeyPressEvent) -> None:
+            del event
+            on_toggle_all_folds()
 
     if on_voice_toggle is not None:
 

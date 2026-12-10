@@ -13,19 +13,17 @@ from ..context_eviction.receipt_constructors import (
     reasoning_marker,
     receipt_tokens,
 )
+from ..protocol import host_context
 from ..protocol.types import (
     MESSAGE_ORIGIN_METADATA,
     ContentBlock,
     ImageContent,
     Message,
     MessageOrigin,
+    MessageRole,
     TextContent,
     ToolUseContent,
     harness_notice,
-)
-
-HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER = (
-    "[harness-injected system message; not written by the user]"
 )
 
 
@@ -33,8 +31,11 @@ def is_harness_notification(message: Message) -> bool:
     """Return whether a system-role message is conversational harness data."""
     return message.metadata.get("zeta_event") == "agent_notifications" or (
         message.role.value == "system"
-        and message.metadata.get(MESSAGE_ORIGIN_METADATA)
-        == MessageOrigin.HARNESS_NUDGE.value
+        and (
+            message.metadata.get(MESSAGE_ORIGIN_METADATA)
+            == MessageOrigin.HARNESS_NUDGE.value
+            or message.metadata.get(host_context.HOST_CONTEXT_METADATA) is True
+        )
     )
 
 
@@ -52,14 +53,33 @@ def images_before_prompt(message: Message) -> list[ContentBlock]:
 
 
 def provider_messages(messages: Sequence[Message]) -> list[Message]:
-    """Keep eviction receipts out of assistant turns on the provider wire.
+    """Shape stored messages for the provider wire.
 
     A receipt sent as an assistant turn reads as something the model said, and
-    models copy it as their next reply. Stored views stay unchanged; this only
-    shapes the request, and returns unchanged messages as the same objects.
+    models copy it as their next reply, so receipts become harness notices.
+    A user message's host context becomes a harness-marked data message right
+    before it. Stored views stay unchanged; this only shapes the request, and
+    returns unchanged messages as the same objects.
     """
-    projected = (_provider_message(message) for message in messages)
-    return [message for message in projected if message is not None]
+    projected: list[Message] = []
+    for message in messages:
+        shaped = _provider_message(message)
+        if shaped is None:
+            continue
+        context = host_context.of(shaped) if shaped.role is MessageRole.USER else None
+        if context is not None:
+            projected.append(
+                Message(
+                    MessageRole.SYSTEM,
+                    [TextContent(host_context.framed_text(context))],
+                    metadata={host_context.HOST_CONTEXT_METADATA: True},
+                )
+            )
+            metadata = dict(shaped.metadata)
+            del metadata[host_context.HOST_CONTEXT_METADATA]
+            shaped = Message(shaped.role, shaped.content, shaped.tool_result, metadata)
+        projected.append(shaped)
+    return projected
 
 
 def _provider_message(message: Message) -> Message | None:

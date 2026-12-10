@@ -28,6 +28,7 @@ from .._shared.process import (
     tool_subprocess_env,
 )
 from .._shared.shell_cwd import bind_shell_cwd_async
+from ..code import output_budget
 from ..registry import (
     ToolExecutionContext,
     ToolRegistry,
@@ -53,12 +54,15 @@ class BashArguments(TypedDict, total=False):
 
 
 class _OutputCapture:
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, save_limit: int) -> None:
         self.limit = limit
+        # Bytes saved for the spill artifact; later bytes are counted but dropped.
+        self.save_limit = save_limit
         self._data = bytearray()
         self._tail = bytearray()
         self._full = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()
         self.full_size = 0
+        self.saved_size = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.truncated = False
 
@@ -71,12 +75,20 @@ class _OutputCapture:
         return self._full
 
     @property
+    def unsaved_note(self) -> bytes:
+        dropped = self.full_size - self.saved_size
+        return f"\n[{dropped} later bytes not saved]".encode() if dropped else b""
+
+    @property
     def tail_text(self) -> str:
         return self._tail.decode("utf-8", errors="replace")
 
     def append(self, chunk: bytes) -> None:
         self.full_size += len(chunk)
-        self._full.write(chunk)
+        if self.saved_size < self.save_limit:
+            kept = chunk[: self.save_limit - self.saved_size]
+            self._full.write(kept)
+            self.saved_size += len(kept)
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
@@ -282,7 +294,7 @@ async def _bash(
         else None
     )
     output_limit = arguments.get(
-        "max_output", min(registry.max_output_chars, MAX_OUTPUT_BYTES)
+        "max_output", min(output_budget(registry, execution_context), MAX_OUTPUT_BYTES)
     )
     if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_BYTES:
         raise ValueError(f"max_output must be an integer from 1 to {MAX_OUTPUT_BYTES}")
@@ -353,8 +365,11 @@ async def _bash(
         ["bash", "-c", script, "zeta-bash", start_cwd, shell_command]
     )
     process: ToolProcess | None = None
-    stdout_capture = _OutputCapture(output_limit)
-    stderr_capture = _OutputCapture(output_limit)
+    # Each stream saves at most a quarter of the spill size target, so one result
+    # cannot fill the session spill budget or evict every older artifact.
+    save_limit = registry.spills.max_bytes // 4
+    stdout_capture = _OutputCapture(output_limit, save_limit)
+    stderr_capture = _OutputCapture(output_limit, save_limit)
     stdout_reader: asyncio.Task[None] | None = None
     stderr_reader: asyncio.Task[None] | None = None
     process_wait: asyncio.Task[int] | None = None
@@ -466,6 +481,8 @@ async def _bash(
                 if execution_context is not None
                 else "bash"
             )
+            stdout_note = stdout_capture.unsaved_note
+            stderr_note = stderr_capture.unsaved_note
             spill_path = await registry.spills.awrite_parts(
                 "bash",
                 call_id,
@@ -474,8 +491,10 @@ async def _bash(
                     marker_prefix.encode(),
                     b"stdout:\n",
                     stdout_capture.full_output,
+                    stdout_note,
                     b"\nstderr:\n",
                     stderr_capture.full_output,
+                    stderr_note,
                 ),
             )
             combined_tail = (
@@ -490,6 +509,11 @@ async def _bash(
                 combined_full_size,
                 output_limit,
                 tail=combined_tail,
+                partial=(
+                    f"partial: first {save_limit} bytes of each stream"
+                    if stdout_note or stderr_note
+                    else None
+                ),
             )
             content = text_block(
                 shown + hint_suffix,

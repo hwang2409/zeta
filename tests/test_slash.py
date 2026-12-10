@@ -48,6 +48,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.providers import PROVIDER_MODELS
 from zeta.providers.usage import normalize_usage
 from zeta.skills import discover_session_skills
+from zeta.tui import layout
 from zeta.tui.app import TUIApp
 from zeta.tui.composer import build_key_bindings
 from zeta.tui.composer import ComposerCompleter, DollarSkillCompleter, SlashCompleter
@@ -399,6 +400,49 @@ async def test_inline_dollar_skill_request_is_sent_and_persisted(tmp_path: Path)
     await app.close()
 
 
+@pytest.mark.asyncio
+async def test_failed_skill_slash_settle_cancels_its_entry_and_close_cancels_switch_wait(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    _write_skill(project / ".zeta" / "skills" / "review.md", "review", "review body")
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    store = ConversationStore(tmp_path / "sessions", cwd=project)
+    app = TUIApp(
+        AgentLoop(
+            backend, store, skill_catalog=discover_session_skills(project_dir=project)
+        ),
+        provider="codex",
+        model="offline",
+        zeta_home=tmp_path / "home",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    prepare = app._prepare_user_message
+
+    async def fail_prepare(*args: object, **kwargs: object) -> object:
+        raise OSError("staged attachment unlink failed")
+
+    try:
+        app._prepare_user_message = fail_prepare
+        failed = asyncio.create_task(app._submissions.submit_text("/review this"))
+        done, _ = await asyncio.wait({failed}, timeout=10)
+        assert failed in done, "a failed skill settle left its submission unacknowledged"
+        app._prepare_user_message = prepare
+        await asyncio.wait_for(app._submissions.submit_text("next prompt"), 10)
+        assert app._active_task is not None
+        await asyncio.wait_for(app._active_task, 10)
+        assert len(backend.calls) == 1
+
+        app._account_switch_pending = True
+        app._account_switch_finished.clear()
+        await asyncio.wait_for(app._submissions.submit_text("after switch"), 10)
+        waiter = app._submissions._account_switch_waiter
+        assert waiter is not None
+    finally:
+        await asyncio.wait_for(app.close(), 10)
+    assert waiter.done()
+
+
 def test_help_documents_both_skill_invocation_forms(tmp_path: Path) -> None:
     project = tmp_path / "project"
     _write_skill(project / ".zeta" / "skills" / "review.md", "review", "review body")
@@ -483,16 +527,18 @@ skill_catalog=SkillCatalog.empty(),
         f"tokens_used_this_session: {loop.context_assembler.tokens_used_this_session}"
     ) in output
     assert (
-        f"tokens_in_current_context: {loop.context_assembler.token_count}"
+        f"tokens_in_current_context: {loop.context_assembler.display_context_tokens}"
     ) in output
     assert f"compaction_marker_count: {store.compaction_marker_count()}" in output
     assert "compaction_marker_count: 2" in output
     assert "live_pending_approvals: 2" in output
-    assert "prompt_cache_read: 50" in output
-    assert "prompt_cache_write: 25" in output
-    assert "prompt_cache_uncached_input: 25" in output
-    assert "prompt_cache_hit_rate: 50.0%" in output
-    assert "output_tokens_this_session: 4" in output
+    assert "  cache_read_tokens: 50" in output
+    assert "  cache_write_tokens: 25" in output
+    assert "  input_tokens: 25" in output
+    assert "  cache_hit_rate: 50.0%" in output
+    assert "  output_tokens: 4" in output
+    assert "prompt_cache_" not in output
+    assert "child_" not in output
 
 
 
@@ -605,6 +651,162 @@ async def test_manual_compact_avoids_summarization_cost(tmp_path: Path) -> None:
     assert snapshot.input_tokens == baseline_input
     assert snapshot.output_tokens == baseline_output
     assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resumed_status_shows_stored_request_estimate_until_compact(
+    tmp_path: Path,
+) -> None:
+    def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
+        return ContextAssembler(
+            store,
+            backend=backend,
+            token_budget=1_000_000,
+            retained_tail=1,
+            token_counter=_compaction_token_count,
+        )
+
+    def toolbar(app: TUIApp) -> str:
+        return "".join(text for _style, text in layout.status_toolbar(app, 160))
+
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
+    root = tmp_path / "sessions"
+    backend = FakeBackend(
+        [ScriptedTurn([TextContent("one")]), ScriptedTurn([TextContent("two")])]
+    )
+    store = ConversationStore(root)
+    loop = AgentLoop(
+        backend, store, context_assembler=assembler(store, backend),
+        skill_catalog=SkillCatalog.empty(),
+    )
+    app = TUIApp(loop, provider="claude", model="claude-haiku-4-5")
+    try:
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        stored = branch_messages(store)[-1].metadata["context_estimate_tokens"]
+        live = await registry.dispatch(app, "/status")
+    finally:
+        await asyncio.wait_for(app.close(), 10)
+        store.close()
+    assert isinstance(stored, int)
+    assert f"tokens_in_current_context: {stored}\n" in live
+
+    resumed_backend = FakeBackend([ScriptedTurn([TextContent("summary")])])
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    resumed_assembler = assembler(resumed_store, resumed_backend)
+    resumed = TUIApp(
+        AgentLoop(
+            resumed_backend, resumed_store, context_assembler=resumed_assembler,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    try:
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {stored}\n" in status
+        assert f" {stored} (0%) " in toolbar(resumed)
+
+        # a /compact after the stored request is newer, so its count wins
+        assert await resumed.slash_compact() != "compact: nothing to compact"
+        compacted = resumed_assembler.last_context
+        assert compacted is not None and compacted.token_count < stored
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {compacted.token_count}\n" in status
+    finally:
+        await asyncio.wait_for(resumed.close(), 10)
+        resumed_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["no-op assembly", "resume after compact", "summary request"]
+)
+async def test_status_context_keeps_the_request_estimate_until_a_compaction(
+    tmp_path: Path, case: str
+) -> None:
+    from tests.support.owned import await_or_fail
+
+    def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
+        return ContextAssembler(
+            store,
+            backend=backend,
+            token_budget=1_000_000,
+            retained_tail=1,
+            token_counter=_compaction_token_count,
+        )
+
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
+    root = tmp_path / "sessions"
+    backend = FakeBackend(
+        [
+            ScriptedTurn([TextContent("one")]),
+            ScriptedTurn([TextContent("two")]),
+            ScriptedTurn([TextContent("summary")]),
+        ]
+    )
+    store = ConversationStore(root)
+    live = assembler(store, backend)
+    app = TUIApp(
+        AgentLoop(
+            backend, store, context_assembler=live, skill_catalog=SkillCatalog.empty()
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    shown_during_summary: list[int | None] = []
+    complete = backend.complete
+
+    def observed_complete(messages, tool_schemas, **kwargs):
+        shown_during_summary.append(live.display_context_tokens)
+        return complete(messages, tool_schemas, **kwargs)
+
+    try:
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        stored = branch_messages(store)[-1].metadata["context_estimate_tokens"]
+        assert isinstance(stored, int)
+        if case == "no-op assembly":
+            # a non-dispatching assembly that compacts nothing replaces no request
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("note")]))
+            context = await live.assemble_context()
+            assert context.token_count != stored
+            status = await registry.dispatch(app, "/status")
+            assert f"tokens_in_current_context: {stored}\n" in status
+        elif case == "summary request":
+            backend.complete = observed_complete
+            assert await app.slash_compact() != "compact: nothing to compact"
+            # the bar never shows the summary prompt size during compaction
+            assert shown_during_summary == [stored]
+        else:
+            assert await app.slash_compact() != "compact: nothing to compact"
+    finally:
+        await await_or_fail(app.close(), what="live app close")
+        store.close()
+    if case != "resume after compact":
+        return
+
+    resumed_backend = FakeBackend([])
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    resumed_assembler = assembler(resumed_store, resumed_backend)
+    resumed = TUIApp(
+        AgentLoop(
+            resumed_backend, resumed_store, context_assembler=resumed_assembler,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    try:
+        # the stored estimate predates the newer compaction marker
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {stored}\n" not in status
+        context = await resumed_assembler.assemble_context()
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {context.token_count}\n" in status
+    finally:
+        await await_or_fail(resumed.close(), what="resumed app close")
+        resumed_store.close()
 
 
 @pytest.mark.asyncio
@@ -1076,7 +1278,7 @@ def test_status_renders_cache_hit_rate_as_na_without_usage() -> None:
     output = create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch(empty_session, "/status")
 
     assert output is not None
-    assert "prompt_cache_hit_rate: n/a" in output
+    assert "  cache_hit_rate: n/a" in output
 
 
 def test_status_includes_child_usage_without_misattributing_cost() -> None:
@@ -1094,12 +1296,12 @@ def test_status_includes_child_usage_without_misattributing_cost() -> None:
     )
 
     assert output is not None
-    assert "prompt_cache_read: 120" in output
-    assert "prompt_cache_write: 35" in output
-    assert "prompt_cache_uncached_input: 55" in output
-    assert "prompt_cache_hit_rate: 57.1%" in output
+    assert "  cache_read_tokens: 120" in output
+    assert "  cache_write_tokens: 35" in output
+    assert "  input_tokens: 55" in output
+    assert "  cache_hit_rate: 57.1%" in output
     assert "tokens_used_this_session: 236" in output
-    assert "output_tokens_this_session: 7" in output
+    assert "  output_tokens: 7" in output
     assert "child_output_tokens: 3" in output
     assert "child_cache_hit_rate: 63.6%" in output
     assert "cache_hit_trend: none (parent turns only)" in output

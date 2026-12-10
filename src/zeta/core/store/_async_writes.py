@@ -25,7 +25,11 @@ from ..checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
-from ._pending_prompts import PendingPromptWriterReloadedError
+from ._pending_prompts import (
+    PendingPromptsClosedError,
+    PendingPromptWriterReloadedError,
+)
+from ._step_delivery import TerminalTargetSealedError
 from ._validation import _ValidatedAgentNotification
 
 if TYPE_CHECKING:
@@ -69,6 +73,8 @@ class _StoreMutationCommand:
     )
     patch_fields: ClassVar[tuple[str, ...]] = _PATCH_FIELDS
     accept_external_generation: bool = False
+    # The caller delivers a deferred cancel itself, after its committed follow-up.
+    return_committed_on_cancel: bool = False
 
     def apply(self, store: Any) -> Any:
         raise NotImplementedError
@@ -112,6 +118,17 @@ class _AppendMessageCommand(_StoreMutationCommand):
     def after_persisted(self) -> None:
         if self.callback is not None:
             self.callback()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AppendMessageWithApprovalsCommand(_StoreMutationCommand):
+    message: Any
+    approval_requests: tuple[Any, ...]
+
+    def apply(self, store: Any) -> Any:
+        return store.append_message_with_approval_requests(
+            self.message, self.approval_requests
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -239,8 +256,8 @@ class _RecordNotificationDeliveryCommand(_StoreMutationCommand):
 class _PresentNotificationsCommand(_StoreMutationCommand):
     notification_ids: list[str]
 
-    def apply(self, store: Any) -> None:
-        store.mark_agent_notifications_presented_to_tui(self.notification_ids)
+    def apply(self, store: Any) -> list[str]:
+        return store.mark_agent_notifications_presented_to_tui(self.notification_ids)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -252,7 +269,6 @@ class _WarmStepDeliveryCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _CommitDeliveryInputCommand(_StoreMutationCommand):
     item: Any
-    return_committed_on_cancel: bool = False
 
     def apply(self, store: Any) -> Any:
         return store._commit_delivery_input(self.item)
@@ -445,7 +461,7 @@ class _SwitchChildModelCommand(_StoreMutationCommand):
 class _RecordProviderSwitchCommand(_StoreMutationCommand):
     model: str
     selected_accounts: dict[str, str]
-    record: dict[str, str | None]
+    record: dict[str, str | None] | None
     current_step: str | None = None
 
     def apply(self, store: Any) -> None:
@@ -453,6 +469,14 @@ class _RecordProviderSwitchCommand(_StoreMutationCommand):
             model=self.model, selected_accounts=self.selected_accounts,
             record=self.record, current_step=self.current_step,
         )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RecordWorktreeStateCommand(_StoreMutationCommand):
+    state: str
+
+    def apply(self, store: Any) -> None:
+        store.record_agent_worktree_state(self.state)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -620,6 +644,25 @@ class _FinishAgentLifecycleCommand(_StoreMutationCommand):
             canonical_receipt=self.canonical_receipt,
             current_step=self.current_step,
             terminal_error=self.terminal_error,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _UpdateAgentLifecycleResultCommand(_StoreMutationCommand):
+    final_result: str
+    turns_used: int
+    killed_task_ids: list[str] | None
+    killed_task_count: int | None
+    killed_task_ids_truncated: bool
+
+    def apply(self, store: Any) -> None:
+        store.update_agent_lifecycle_result(
+            self.final_result,
+            turns_used=self.turns_used,
+            killed_task_ids=self.killed_task_ids,
+            killed_task_count=self.killed_task_count,
+            killed_task_ids_truncated=self.killed_task_ids_truncated,
+            canonical_receipt=True,
         )
 
 
@@ -914,15 +957,15 @@ class AsyncDurableWritesMixin:
 
     def _install_committed_delta(
         self: ConversationStore, delta: CommittedDelta[Any]
-    ) -> tuple[ConversationEntry, ...] | str:
+    ) -> None:
         self._assert_owner_thread()
         if delta.duplicate:
-            return ()
+            return
         entries_to_install = self._rebase_committed_entries(delta)
         if entries_to_install is None:
             # The rows are resident and the owner's cursor is newer; the state fields still install.
             self._install_patch_fields(delta)
-            return ()
+            return
         entries = self._install_delta_entries(entries_to_install, delta)
         self._install_patch_fields(delta)
         cursor = delta.log_cursor
@@ -933,11 +976,6 @@ class AsyncDurableWritesMixin:
         self._log_prefix_fingerprint = cursor.prefix_fingerprint
         if entries or delta._resident_patch.replace_entries:
             self._transcript_generation += 1
-        return (
-            "reset"
-            if delta._resident_patch.replace_entries
-            else tuple(entries_to_install)
-        )
 
     def commit(
         self: ConversationStore,
@@ -947,10 +985,6 @@ class AsyncDurableWritesMixin:
         self._assert_owner_thread()
         with self._mutation_lock:
             delta = execute_mutation(self, command, expected_generation)
-        if delta._resident_patch.replace_entries:
-            self._publish_entries_installed("reset")
-        elif delta.entries_to_install:
-            self._publish_entries_installed(delta.entries_to_install)
         if isinstance(command, _StoreMutationCommand):
             command.after_persisted()
         return delta
@@ -1070,7 +1104,13 @@ class AsyncDurableWritesMixin:
                 writer.take_persisted_appends(),
                 writer._child_markers.take_changes(),
             )
-        except (ConversationGenerationConflict, PendingPromptWriterReloadedError):
+        except (
+            ConversationGenerationConflict,
+            PendingPromptWriterReloadedError,
+            # A seal refusal writes nothing, so the writer stays valid.
+            TerminalTargetSealedError,
+            PendingPromptsClosedError,
+        ):
             raise
         except BaseException:
             if writer is not None:
@@ -1124,27 +1164,15 @@ class AsyncDurableWritesMixin:
         baseline: _ResidentMutationBaseline,
     ) -> CommittedDelta[Any]:
         await self._before_committed_install()
-        installed: list[tuple[ConversationEntry, ...] | str] = []
         with self._durable_write_condition:
             if not self._closing and not self._closed:
                 if outcome.prelude is not None:
-                    installed.append(self._install_committed_delta(outcome.prelude))
+                    self._install_committed_delta(outcome.prelude)
                 if outcome.delta is not None:
-                    installed.append(self._install_committed_delta(outcome.delta))
+                    self._install_committed_delta(outcome.delta)
                 if outcome.child_markers:
                     self._child_markers.install(outcome.child_markers, baseline.child_markers)
             self._accept_persisted_appends(outcome.receipts)
-        if "reset" in installed:
-            self._publish_entries_installed("reset")
-        else:
-            appended = tuple(
-                entry
-                for delta in installed
-                if delta
-                for entry in delta
-            )
-            if appended:
-                self._publish_prepared_entries_installed(appended)
         if outcome.error is not None:
             raise outcome.error
         assert outcome.delta is not None
@@ -1186,7 +1214,7 @@ class AsyncDurableWritesMixin:
             worker_context=baseline,
             submission_failed=self._mutation_submission_failed,
             cancelled=self._submitted_mutation_cancelled,
-            return_committed_on_cancel=isinstance(command, _CommitDeliveryInputCommand)
+            return_committed_on_cancel=isinstance(command, _StoreMutationCommand)
             and command.return_committed_on_cancel,
         )
 

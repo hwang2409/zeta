@@ -73,8 +73,12 @@
       if (encode(text).length > 1048576) throw new Err('output exceeds 1 MiB');
       emitted = true;
       // Split the serialized value to keep each escaped transport frame bounded.
-      for (let i = 0; i < text.length; i += 8192) {
-        send({op: 'output', text: text.slice(i, i + 8192), end: i + 8192 >= text.length});
+      for (let i = 0; i < text.length;) {
+        let j = Math.min(i + 8192, text.length);
+        // Never end a frame on a high surrogate: the host decodes each frame alone.
+        if (j < text.length && (text.charCodeAt(j - 1) & 0xFC00) === 0xD800) j -= 1;
+        send({op: 'output', text: text.slice(i, j), end: j === text.length});
+        i = j;
       }
     }},
   });

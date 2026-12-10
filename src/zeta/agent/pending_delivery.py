@@ -8,10 +8,8 @@ import logging
 import re
 import time
 from collections.abc import (
-    AsyncIterator,
     Awaitable,
     Callable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -43,26 +41,13 @@ from ..core.store._step_delivery import (
     TerminalSettlement,
     validate_delivery_input,
 )
-from ..protocol.types import ErrorInfo, Message, MessageOrigin, StreamEvent
+from ..protocol.types import ErrorInfo, Message, MessageOrigin
 from ._delivery_notifications import (
     _message_notification_ids,
     _notification_digest,
     _select_notification_delivery,
 )
 from .conversation_channel import ConversationChannel, has_follow_up_loop
-
-
-async def complete_delivery(
-    publications: object | None,
-    acknowledge: Callable[[], Awaitable[object]] | None,
-    publication_events: Callable[[object], Iterator[StreamEvent]] | None,
-) -> AsyncIterator[StreamEvent]:
-    if publications is not None and publication_events is not None:
-        for event in publication_events(publications):
-            yield event
-    if acknowledge is not None:
-        await acknowledge()
-
 
 if TYPE_CHECKING:
     from ..core.context import ContextAssembler

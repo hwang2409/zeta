@@ -39,6 +39,7 @@ def capture_slash_status(
     hooks = loop.hooks
     transcript_store = loop.store
     transcript_refs = transcript_store.branch_refs()
+    policy = loop.tool_registry.approval_policy
     relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
     return SlashStatusSnapshot(
         base=SlashStatus(
@@ -47,10 +48,12 @@ def capture_slash_status(
             model=model,
             retained_tail=context_assembler.retained_tail,
             tokens_used_this_session=context_assembler.tokens_used_this_session,
-            tokens_in_current_context=context_assembler.token_count,
+            tokens_in_current_context=context_assembler.display_context_tokens,
             compaction_marker_count=0,
             pending_approvals=pending_approvals,
             enforce_approvals=loop.tool_registry.enforce_approvals,
+            # no policy: every call runs without asking.
+            approval_mode="allow" if policy is None else policy.default.value,
             checkpoint_count=0,
             cache_read_input_tokens=context_assembler.cache_read_input_tokens_this_session,
             cache_creation_input_tokens=(

@@ -52,6 +52,8 @@ from zeta.tui.composer import TurnConsumerMixin
 from zeta.tui.key_bindings import FullScreenPromptSession
 from zeta.tui.render import render_markdown, render_thought_live
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
+from zeta.tui.transcript.paged_history import PagedTranscriptHistory
+from zeta.tui.transcript.pending_answer import PendingAnswer
 from zeta.tui.transcript.streaming_text import StreamingText
 from zeta.tui.transcript.transcript_search import find_matches
 
@@ -72,6 +74,7 @@ def _streaming_app() -> tuple[TUIApp, TranscriptWidget]:
     app = TUIApp.__new__(TUIApp)
     app.provider = "codex"
     app._presenter = presenter
+    app._pending_answer = PendingAnswer(PagedTranscriptHistory(None), transcript)
     app._stream_kind = app._stream_identity = None
     app._assistant_chunks = []
     app._thinking_chunks = []
@@ -340,14 +343,14 @@ async def test_idle_parent_renders_committed_tail_after_reopening_child(
             _attach_background_card(presenter, _start_background_card(presenter, "1"), child)
             await asyncio.wait_for(drained.wait(), 10)
             assert "child transcript unavailable" in Text.from_ansi(transcript.render(100)).plain
-            assert transcript.toggle_latest_agent()
+            assert transcript.toggle_fold_in_view()
             assert "child transcript unavailable" not in Text.from_ansi(transcript.render(100)).plain
 
             drained.clear()
             _commit_child_turn(child, stream, tail)
             # The queued commit is handled while the card is still collapsed.
             await asyncio.wait_for(drained.wait(), 10)
-            assert transcript.toggle_latest_agent()
+            assert transcript.toggle_fold_in_view()
             try:
                 await asyncio.wait_for(ready.wait(), 10)
             except TimeoutError:
@@ -1274,10 +1277,12 @@ def test_virtual_card_collapse_reclamps_near_tail() -> None:
     transcript.start_tool(call.id, call, render_module.render_event(start))
     transcript.finish_tool(call.id, render_module.render_event(end), end)
     transcript.create_content(80, 10)
+    assert transcript.toggle_fold_in_view(), "open the folded card at the tail"
+    transcript.create_content(80, 10)
     transcript.page_up()
     transcript.create_content(80, 10)
 
-    assert transcript.toggle_latest_agent()
+    assert transcript.toggle_fold_in_view()
     content = transcript.create_content(80, 10)
 
     assert transcript._virtual_start == transcript._virtual_tail_start(80, 10)

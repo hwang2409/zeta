@@ -14,7 +14,9 @@ from rich.text import Text
 from ...core.context_parts.code_audit import code_projection
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
+from ..hyperlinks import linked_lines
 from .base import (
+    Fold,
     failure_status,
     header_with_status,
     safe_text,
@@ -35,7 +37,11 @@ from .shared import (
 ToolCardRenderer = Callable[[StreamEvent, bool], RenderableType]
 TOOL_CARD_REGISTRY: dict[str, ToolCardRenderer] = {}
 DIFF_CONTEXT_LINES = 3
+SHORT_DIFF_LINES = 8
 LEADING_EXIT_CODE_RE = re.compile(r"\Aexit_code:[^\n]*\n?")
+# The bash tool appends one `hint:` line for the model after the output (and
+# before any truncation note); the transcript shows the output only.
+BASH_MODEL_HINT_RE = re.compile(r"\nhint: [^\n]*(?=(?:\n\[truncated: [^\n]*)?\Z)")
 
 
 def register_tool_card(*tool_names: str) -> Callable[[ToolCardRenderer], ToolCardRenderer]:
@@ -119,6 +125,15 @@ def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> 
     )
 
 
+def is_image_read(result: Any) -> bool:
+    return bool(
+        result.content_blocks
+        and any(block.get("type") == "image" for block in result.content_blocks)
+        and isinstance(result.structured_content, dict)
+        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
+    )
+
+
 def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
     if call is None:
@@ -131,12 +146,7 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
             no_wrap=True,
         )
     result = event.tool_result
-    image_read = bool(
-        result.content_blocks
-        and any(block.get("type") == "image" for block in result.content_blocks)
-        and isinstance(result.structured_content, dict)
-        and result.structured_content.get("format") in {"png", "jpeg", "gif", "webp"}
-    )
+    image_read = is_image_read(result)
     if result.is_error or (
         any(block.get("type") != "text" for block in result.content_blocks or [])
         and not image_read
@@ -253,6 +263,11 @@ def offset_hunk_header(line: str, old_start: int, new_start: int) -> str:
     )
 
 
+def unnumbered_hunks(lines: list[str]) -> list[str]:
+    # An edit diffs old_string, not the file, so its hunk line numbers are not file lines.
+    return ["@@" if HUNK_RE.match(line) else line for line in lines]
+
+
 def bounded_unified_diff(old: str, new: str, path: str) -> tuple[list[str], int]:
     if old == new:
         return [], 0
@@ -316,7 +331,7 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
         new = call.arguments.get("new_string")
         if isinstance(old, str) and isinstance(new, str):
             visible, omitted = bounded_unified_diff(old, new, path)
-            return visible, "", omitted
+            return unnumbered_hunks(visible), "", omitted
         edits = call.arguments.get("edits")
         if isinstance(edits, list):
             lines: list[str] = []
@@ -330,7 +345,10 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
                     continue
                 snippet, skipped = bounded_unified_diff(old, new, path)
                 if snippet:
-                    lines.extend((f"@@ replacement {index} @@", *snippet[2:]))
+                    body = unnumbered_hunks(snippet[2:])
+                    if body[:1] == ["@@"]:
+                        body = body[1:]
+                    lines.extend((f"@@ replacement {index} @@", *body))
                     omitted += skipped
             visible, hidden = cap_diff_lines(lines)
             return visible, f"{len(edits)} replacements", omitted + hidden
@@ -382,6 +400,21 @@ def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
     return rendered
 
 
+def short_diff(lines: list[str]) -> list[str]:
+    """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted."""
+
+    leading = 0
+    while leading < len(lines) and lines[leading].startswith(("--- ", "+++ ")):
+        leading += 1
+    shown = 0
+    for end in range(leading, len(lines)):
+        if not lines[end].startswith("@@"):
+            shown += 1
+            if shown == SHORT_DIFF_LINES:
+                return lines[: end + 1]
+    return lines
+
+
 @register_tool_card("write", "edit")
 def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -401,7 +434,19 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (f" {path}", theme.BODY),
         (" · diff", theme.DIM),
     )
-    return tool_panel(call, render_diff(lines, note, omitted), header=header)
+    card = tool_panel(call, render_diff(lines, note, omitted), header=header)
+    preview = short_diff(lines)
+    hidden = len(lines) + omitted - len(preview)
+    if hidden <= 0:
+        return card
+    # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
+    short = render_diff(preview, "")
+    short.append(f"\n… +{hidden} lines", style=theme.AFFORDANCE)
+    if note:
+        short.append(f"\n{note}", style=theme.DIM)
+    return Fold(
+        ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
+    )
 
 
 @register_tool_card("read")
@@ -421,7 +466,13 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(structured, dict) or "exit_code" not in structured:
         return tool_card(event)
     # Old exec results open with an `exit_code:` line; the header already states it.
-    body = tool_body(event, content=LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1))
+    content = LEADING_EXIT_CODE_RE.sub("", tool_content(event), count=1)
+    hint = BASH_MODEL_HINT_RE.search(content) if call.name == "bash" else None
+    stderr = structured.get("stderr")
+    # A real stderr that ends in a `hint:` line (git prints them) stays visible.
+    if hint is not None and not (isinstance(stderr, str) and stderr.rstrip("\n").endswith(hint.group()[1:])):
+        content = content[: hint.start()] + content[hint.end() :]
+    body = tool_body(event, content=content)
     exit_code = structured["exit_code"]
     failed = result.is_error or (type(exit_code) is int and exit_code != 0)
     status = (
@@ -441,6 +492,24 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     )
 
 
+def code_label(event: StreamEvent) -> str:
+    """The code cell's size: its calls and output once finished, else its script lines."""
+
+    assert event.tool_call is not None
+    script = event.tool_call.arguments.get("script", "")
+    result = event.tool_result
+    projection = code_projection(result.structured_content if result else None)
+    calls = projection.get("calls")
+    if not isinstance(calls, list) or result is None:
+        return f"{len(script.splitlines()) if isinstance(script, str) else 0} lines"
+    omitted = projection.get("omitted_calls", 0)
+    label = f"{len(calls) + (omitted if type(omitted) is int else 0)} calls"
+    output_bytes = projection.get("output_bytes")
+    if type(output_bytes) is int:
+        label += f" · emitted {output_bytes} bytes"
+    return label
+
+
 @register_tool_card("code")
 def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -450,17 +519,9 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if not isinstance(script, str):
         script = ""
     result = event.tool_result
-    projection = code_projection(result.structured_content if result else None)
-    calls = projection.get("calls")
-    label = f"{len(script.splitlines())} lines"
-    if isinstance(calls, list) and result is not None:
-        omitted = projection.get("omitted_calls", 0)
-        count = len(calls) + (omitted if type(omitted) is int else 0)
-        output_bytes = projection.get("output_bytes")
-        label = f"{count} calls"
-        if type(output_bytes) is int:
-            label += f" · emitted {output_bytes} bytes"
-    header = header_with_status(Text("code", style=theme.COMMAND), Text(f"· {label}", style=theme.DIM))
+    header = header_with_status(
+        Text("code", style=theme.COMMAND), Text(f"· {code_label(event)}", style=theme.DIM)
+    )
     marker = failure_status(result) if result is not None else None
     if marker is not None:
         header = header_with_status(header, marker)
@@ -480,6 +541,16 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     return tool_panel(call, Group(source, output) if output is not None else source, header=header)
 
 
+def todo_label(structured: Any) -> str | None:
+    counts = structured.get("counts") if isinstance(structured, dict) else None
+    if not isinstance(counts, dict):
+        return None
+    active = counts.get("in_progress", 0)
+    pending = counts.get("pending", 0)
+    complete = counts.get("completed", 0)
+    return f"{active} active · {pending} pending · {complete} done"
+
+
 @register_tool_card("todo")
 def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     call = event.tool_call
@@ -488,16 +559,10 @@ def todo_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     if running or event.tool_result is None or event.tool_result.is_error:
         return tool_card(event, running=running)
     structured = event.tool_result.structured_content
-    counts = structured.get("counts") if isinstance(structured, dict) else None
-    if not isinstance(counts, dict):
+    label = todo_label(structured)
+    if label is None:
         return tool_card(event)
-    active = counts.get("in_progress", 0)
-    pending = counts.get("pending", 0)
-    complete = counts.get("completed", 0)
-    header = Text.assemble(
-        ("todo", theme.COMMAND),
-        (f" · {active} active · {pending} pending · {complete} done", theme.DIM),
-    )
+    header = Text.assemble(("todo", theme.COMMAND), (f" · {label}", theme.DIM))
     items = structured.get("items", [])
     current = (
         next(
@@ -525,18 +590,32 @@ class _BoundedDetail:
 
     def __rich_console__(self, _console: Any, options: ConsoleOptions):
         width = max(1, options.max_width)
-        rendered: list[str] = []
+        rendered: list[Text] = []
         for label, value in self.fields:
             prefix = f"{label}: " if label else ""
             lines = hard_wrap_by_cells(value, max(1, width - len(prefix)))
             lines = lines or [""]
             visible = lines[:MAX_CARD_LINES]
-            rendered.append(prefix + visible[0])
-            rendered.extend(" " * len(prefix) + line for line in visible[1:])
+            prefixes = [prefix, *[" " * len(prefix)] * (len(visible) - 1)]
+            if strip_terminal_controls(value) == value:
+                # Link from the unfolded value, so a folded URL stays whole.
+                rendered.extend(
+                    Text(lead, style=theme.BODY) + line
+                    for lead, line in zip(
+                        prefixes, linked_lines(value, visible, theme.BODY)
+                    )
+                )
+            else:
+                rendered.append(
+                    safe_text(
+                        "\n".join(map(str.__add__, prefixes, visible)),
+                        style=theme.BODY,
+                    )
+                )
             omitted = len(lines) - len(visible)
             if omitted:
-                rendered.append(f"… +{omitted} lines")
-        yield safe_text("\n".join(rendered), style=theme.BODY, wrap=False)
+                rendered.append(Text(f"… +{omitted} lines", style=theme.BODY))
+        yield Text("\n", overflow="ellipsis", no_wrap=True).join(rendered)
 
 
 def _wrapped_detail_card(

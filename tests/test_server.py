@@ -37,6 +37,7 @@ import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.core.slash as core_slash
 import zeta.server.handlers.history as history_module
 import zeta.server.protocol as protocol_module
+from tests.support.approval_seed import seed_approval_request
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.completion import completion_control
 from tests.support.credentials import named_account_credentials
@@ -2221,7 +2222,7 @@ async def test_session_history_loads_legacy_approval_abort_without_reason(
     try:
         call = ToolCall("legacy-call", "read", {"path": "legacy.txt"})
         store = server.controllers.attached().runtime.opened.store
-        store.append_approval_request(call.id, call)
+        seed_approval_request(store, call.id, call)
         store.append_approval_resolution(call.id, "abort")
         reopened = (await asyncio.wait_for(_open_session(tmp_path, session_id), 10)).store
         assert "reason" not in resident_entries(reopened)[-1].data
@@ -2751,7 +2752,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
         owner = server.controllers.attached().runtime.loop._background_owner
         child_watcher = owner._watchers[child_id]
         grandchild_watcher = owner._watchers[grandchild_id]
-        grandchild_store = owner._active_stores[grandchild_id][0]
+        grandchild_store = owner._child_stores[grandchild_id]
         resolution_rejected = False
 
         async def reject_resolution(*args: object, **kwargs: object) -> None:
@@ -6312,6 +6313,13 @@ async def test_reconnect_streams_pending_notification_turn(tmp_path: Path) -> No
         receipts = _named_events(frames, "sub_agent_receipt")
         assert receipts[0]["data"]["child_instance_id"] == "child-1"
         assert len(backend.calls) == 1
+        events = [frame.get("params", {}).get("event") for frame in frames]
+        # the receipt comes at acceptance: after the turn starts, before its answer
+        assert (
+            events.index("turn_start")
+            < events.index("sub_agent_receipt")
+            < events.index("message_start")
+        ), events
     finally:
         await close_serve(server, writer)
 

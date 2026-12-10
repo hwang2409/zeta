@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from functools import cache
 
 from ..protocol import MAX_FRAME_BYTES
+from ..protocol.host_context import HOST_CONTEXT_METADATA
 from ..protocol.types import Message, StreamEvent, StreamEventType
 
 MAX_HISTORY_ROWS = 4096
@@ -96,23 +97,43 @@ def _event(params: Mapping[str, object]) -> StreamEvent | None:
         return None
 
 
+def _history_message(row: dict) -> Message | None:
+    try:
+        # the server sends "tool_result": null on every non-tool row; Message rejects a null.
+        fields = {key: row[key] for key in ("role", "content", "tool_result", "metadata") if row.get(key) is not None}
+        if isinstance(fields.get("content"), list):
+            # a stored image arrives as an attachment row, which Message cannot hold;
+            # the viewer shows a user row's text, as the local transcript does.
+            fields["content"] = [
+                block for block in fields["content"]
+                if not (isinstance(block, dict) and block.get("type") == "attachment")
+            ]
+        context = row.get("host_context")
+        if fields.get("role") == "user" and isinstance(context, dict):
+            # the row adds the size; the viewer recomputes it from the stored value.
+            fields["metadata"] = {
+                **(fields.get("metadata") or {}),
+                HOST_CONTEXT_METADATA: {
+                    key: context[key] for key in ("label", "data") if key in context
+                },
+            }
+        return Message.from_dict(fields)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def history_events(result: Mapping[str, object]) -> tuple[StreamEvent, ...]:
     messages = result.get("messages")
     if not isinstance(messages, list) or len(messages) > MAX_HISTORY_ROWS:
         raise RemoteWireError("invalid remote history")
     events: list[StreamEvent] = []
     for row in messages:
-        notification = row.get("notification") if isinstance(row, dict) else None
+        if not isinstance(row, dict):
+            continue
+        notification = row.get("notification")
         if isinstance(notification, dict):
             # a stored notification replays as the same card its live event shows.
             events.append(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notification))
-            continue
-        try:
-            message = Message.from_dict(
-                # the server sends "tool_result": null on every non-tool row; Message rejects a null.
-                {key: row[key] for key in ("role", "content", "tool_result", "metadata") if row.get(key) is not None}
-            )
-        except (KeyError, TypeError, ValueError, AttributeError):
-            continue
-        events.append(StreamEvent(StreamEventType.MESSAGE_END, message=message, data={"remote_history": True}))
+        elif (message := _history_message(row)) is not None:
+            events.append(StreamEvent(StreamEventType.MESSAGE_END, message=message, data={"remote_history": True}))
     return tuple(events)

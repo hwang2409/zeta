@@ -5,7 +5,6 @@
 # isort: skip
 from ._log import (
     SCHEMA,
-    InstalledEntriesDelta,
     PersistedAppend,
 )
 from ..transcript_recovery import ObserverSnapshotChanged, TranscriptLoadError
@@ -108,7 +107,6 @@ __all__ = [
     "ConversationTargetOwned",
     "DeliveredMessage",
     "ExitStack",
-    "InstalledEntriesDelta",
     "Iterable",
     "Iterator",
     "Mapping",

@@ -7,13 +7,59 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from ...protocol.types import StructuredToolResult, ToolCall, ToolResult
+from ...protocol.types import (
+    StructuredToolResult,
+    ToolCall,
+    ToolContentBlock,
+    ToolResult,
+)
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
 from .._results import _ERROR_KINDS, text_block
-from ._guest import FRAME, GuestError, run_guest
+from ._guest import FRAME, GuestError, _json_bytes, run_guest
 
 if TYPE_CHECKING:
     from ..registry import ToolRegistry
+
+
+# Text budget of one inner result; the rest of the frame holds the reply
+# envelope, the spill note, and the structured content that still fits.
+INNER_TEXT_BYTES = FRAME - 8 * 1024
+
+
+def output_budget(registry: ToolRegistry, context: ToolExecutionContext | None) -> int:
+    """Characters a tool may produce: one bridge frame for an inner `code` call."""
+    return INNER_TEXT_BYTES if context is not None and context.code_frame else registry.max_output_chars
+
+
+def inner_text_limit(blocks: list[ToolContentBlock]) -> int:
+    """Characters of an inner result's text that fit the frame after JSON escaping."""
+    text = "".join(block["text"] for block in blocks if block["type"] == "text")
+    limit = INNER_TEXT_BYTES
+    while (size := len(_json_bytes(text[:limit]))) > INNER_TEXT_BYTES:
+        limit = limit * INNER_TEXT_BYTES // size
+    return limit
+
+
+def _fit_frame(reply: dict[str, Any], holder: dict[str, Any]) -> dict[str, Any]:
+    """Drop the largest structured keys until the reply fits one bridge frame."""
+    structured = holder["structuredContent"]
+    if not isinstance(structured, dict):
+        return reply
+    try:
+        if len(_json_bytes(reply)) <= FRAME:
+            return reply
+        sizes = {key: len(_json_bytes({key: value})) for key, value in structured.items()}
+        holder["structuredContent"] = {"omitted_keys": list(structured)}
+        room = FRAME - len(_json_bytes(reply))
+    except (ValueError, TypeError, RecursionError):
+        return reply  # the bridge reports a reply that is not JSON-compatible
+    kept = dict(structured)
+    for key in sorted(sizes, key=sizes.__getitem__, reverse=True):
+        if sum(sizes[name] for name in kept) <= room:
+            break
+        del kept[key]
+    holder["structuredContent"] = {**kept, "omitted_keys": [key for key in structured if key not in kept]}
+    return reply
 
 
 def _bounded_output(data: bytes) -> str:
@@ -104,15 +150,17 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
                 row["error"] = _nested_error(result, error_class)
             summaries.append(row)
         if result.is_error or result.is_canceled:
-            return {"ok": False, "error": {
+            holder = {
                 "name": error_class,
                 "tool": name, "callId": index, "content": result.content,
                 "structuredContent": result.structured_content, "canceled": result.is_canceled,
-            }}
-        return {"ok": True, "value": {
+            }
+            return _fit_frame({"ok": False, "error": holder}, holder)
+        holder = {
             "content": result.content, "structuredContent": result.structured_content,
             "isCanceled": result.is_canceled,
-        }}
+        }
+        return _fit_frame({"ok": True, "value": holder}, holder)
 
     source = arguments["script"]
     error = False

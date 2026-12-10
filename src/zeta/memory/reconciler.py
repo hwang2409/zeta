@@ -16,9 +16,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from zeta.core.store._client_delivery import CLIENT_DELIVERY_METADATA
 from zeta.memory.safety import contains_secret
 from zeta.project_memory_history import PROJECT_MEMORY_FILES
 from zeta.project_schema import MAX_MEMORY_FILE_SIZE
+from zeta.protocol.host_context import HOST_CONTEXT_METADATA
 from zeta.protocol.types import (
     ASSISTANT_RESPONSE_SYNTHETIC,
     MESSAGE_ORIGIN_METADATA,
@@ -391,6 +393,10 @@ def _is_lossy_generated_row(row: Mapping[str, Any]) -> bool:
     )
 
 
+# delivery bookkeeping, and host data that must never become durable memory
+_PRIVATE_METADATA = frozenset({CLIENT_DELIVERY_METADATA, HOST_CONTEXT_METADATA})
+
+
 def project_transcript_row(row: dict[str, Any]) -> dict[str, Any] | None:
     """Remove private protocol bookkeeping and replay-only transcript copies."""
     if row.get("type") == "client_delivery":
@@ -407,13 +413,14 @@ def project_transcript_row(row: dict[str, Any]) -> dict[str, Any] | None:
         return projected
     message = data.get("message")
     metadata = message.get("metadata") if isinstance(message, dict) else None
-    if not isinstance(metadata, dict) or "zeta_client_delivery_id" not in metadata:
+    if not isinstance(metadata, dict) or not _PRIVATE_METADATA & metadata.keys():
         return projected
     projected = dict(projected)
     projected_data = dict(data)
     projected_message = dict(message)
-    projected_metadata = dict(metadata)
-    del projected_metadata["zeta_client_delivery_id"]
+    projected_metadata = {
+        key: value for key, value in metadata.items() if key not in _PRIVATE_METADATA
+    }
     projected_message["metadata"] = projected_metadata
     projected_data["message"] = projected_message
     projected["data"] = projected_data

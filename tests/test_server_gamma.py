@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -43,6 +44,7 @@ from zeta.providers.codex_payload import build_responses_payload
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers import send_images, settings
+from zeta.server.protocol import ProtocolError
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -1047,6 +1049,35 @@ async def test_cancelled_send_images_publishes_nothing(
         assert not (server.controllers.attached().runtime.opened.store.session_dir / "attachments").exists()
     finally:
         release_worker.set()
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_failed_send_images_keeps_its_error_when_another_delivery_shares_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing_normalize(*_args, **_kwargs):
+        # another delivery stages its own image dir while this one is preparing
+        os.mkdir(store.session_dir / "attachments" / "sibling")
+        raise ValueError("bad pixels")
+
+    monkeypatch.setattr(send_images, "normalize_image_bytes", failing_normalize)
+    server = _server(tmp_path, None, _launch(tmp_path))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer)
+        session_id = (await _request(reader, writer, 2, "new_session", {}))[-1][
+            "result"
+        ]["session"]["session_id"]
+        store = server.controllers.attached().runtime.opened.store
+        image = {"name": "shot.png", "mime_type": "image/png", "data": base64.b64encode(PNG).decode()}
+        with pytest.raises(ProtocolError) as raised:
+            await _send_images(
+                server, {"session_id": session_id, "text": "look", "images": [image]}, frozenset()
+            )
+        assert raised.value.message == "image cannot be prepared: bad pixels"
+        assert (store.session_dir / "attachments" / "sibling").is_dir()
+    finally:
         await close_serve(server, writer)
 
 

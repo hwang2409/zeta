@@ -387,12 +387,16 @@ class NotificationStateMixin:
 
     def mark_agent_notifications_presented_to_tui(
         self: ConversationStore, notification_ids: list[str]
-    ) -> None:
-        """Persist presentation markers in one append batch without acknowledging."""
+    ) -> list[str]:
+        """Persist presentation markers in one append batch without acknowledging.
+
+        Returns the marker row ids this call wrote; an id another caller marked
+        first gets no row.
+        """
 
         ordered_ids = list(dict.fromkeys(notification_ids))
         if not ordered_ids:
-            return
+            return []
         with self._append_lock():
             fold = self._delivery_fold
             unknown = next(
@@ -401,20 +405,25 @@ class NotificationStateMixin:
             )
             if unknown is not None:
                 raise ValueError(f"unknown agent notification: {unknown}")
-            rows = [
-                ("notification_tui_presented", {"notification_id": notification_id})
-                for notification_id in ordered_ids
-                if notification_id not in fold.presented
+            marked = [item for item in ordered_ids if item not in fold.presented]
+            if not marked:
+                return []
+            return [
+                entry.id
+                for entry in self._append_many_unlocked(
+                    [
+                        ("notification_tui_presented", {"notification_id": notification_id})
+                        for notification_id in marked
+                    ]
+                )
             ]
-            if rows:
-                self._append_many_unlocked(rows)
 
     async def mark_agent_notifications_presented_to_tui_async(
         self: ConversationStore, notification_ids: list[str]
-    ) -> None:
+    ) -> list[str]:
         """Persist a presentation batch off the event loop."""
 
-        await self._commit_storage_command(
+        return await self._commit_storage_command(
             _PresentNotificationsCommand(notification_ids=notification_ids)
         )
 
@@ -424,38 +433,3 @@ class NotificationStateMixin:
         """Durably record successful TUI output without consuming the notification."""
 
         self.mark_agent_notifications_presented_to_tui([notification_id])
-
-    def acknowledge_agent_notifications(
-        self: ConversationStore, notification_ids: list[str]
-    ) -> None:
-        """Durably consume one claimed notification batch atomically."""
-
-        ordered_ids = list(dict.fromkeys(notification_ids))
-        if not ordered_ids:
-            return
-        with self._append_lock():
-            fold = self._delivery_fold
-            unknown = next(
-                (item for item in ordered_ids if item not in fold.notification_ids),
-                None,
-            )
-            if unknown is not None:
-                raise ValueError(f"unknown agent notification: {unknown}")
-            rows = [
-                ("notification_ack", {"notification_id": notification_id})
-                for notification_id in ordered_ids
-                if notification_id in fold.active_notifications
-            ]
-            if rows:
-                self._append_many_unlocked(rows)
-                writer = self._durable_writer
-                if writer is not None and writer is not self:
-                    writer.close()
-                    self._durable_writer = None
-
-    def acknowledge_agent_notification(
-        self: ConversationStore, notification_id: str
-    ) -> None:
-        """Durably mark one notification as consumed by the parent agent."""
-
-        self.acknowledge_agent_notifications([notification_id])

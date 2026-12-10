@@ -26,8 +26,10 @@ from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
 from zeta.tui.checkpoints import render_replayed_message
-from zeta.tui.render import render_event
+from zeta.tui.render import NotificationDisposition, render_event
 from zeta.tui.transcript import TranscriptPresenter, TranscriptWidget
+from zeta.tui.transcript.paged_history import TUIHistoryUnit
+from zeta.tui.transcript.transcript import _ToolUnit
 
 HANDLE = "86e3d775a40b42ceaa76ca571e27ff1b:159"
 DESCRIPTION = "durable-write planner"
@@ -194,7 +196,8 @@ def test_ask_parent_round_trip_is_readable_in_parent_and_child_views(
     assert ":159" in parent_output
     assert question in parent_output
     assert all(option in parent_output for option in options)
-    assert f'"Re {QUESTION_ID}: "' in parent_output
+    # The reply-prefix instruction is for the model, not the user.
+    assert f'"Re {QUESTION_ID}: "' not in parent_output
     assert "answer to" in answer_output
     assert QUESTION_ID in answer_output
     assert "answer to" in delivered_output
@@ -346,6 +349,241 @@ def test_waking_hold_and_non_subagent_notices_still_render(
     })
 
     assert expected in _render(notice, 100)
+
+
+CHILD_PATH = Path("/sessions/root/agents/159")
+
+
+def _agent_card(
+    child_messages: list[dict[str, object]] | None, *, full_screen: bool = True
+) -> tuple[TranscriptWidget, TranscriptPresenter, StringIO]:
+    """A background agent card as the live TUI shows it.
+
+    ``child_messages`` None is a card replayed from history, which has no tail.
+    """
+    transcript = TranscriptWidget()
+    scrollback = StringIO()
+    console = Console(
+        file=scrollback, width=120, force_terminal=True, color_system="truecolor",
+        theme=theme.RICH_THEME,
+    )
+    presenter = TranscriptPresenter(
+        transcript, console, lambda: full_screen,
+        transcript.append if full_screen else console.print, _markers,
+    )
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    if child_messages is None:
+        presenter.replay_tool_start(start)
+    else:
+        presenter.handle_tool_event(start, aborted=False)
+        presenter.handle_tool_event(StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+            tool_result=ToolResult(call.id, "running", structured_content={
+                "status": "running", "child_session_path": str(CHILD_PATH),
+            }),
+        ), aborted=False)
+        _show_child_tail(presenter, child_messages)
+    return transcript, presenter, scrollback
+
+
+def _card_unit(presenter: TranscriptPresenter) -> _ToolUnit:
+    return presenter.transcript._tools.get((None, "spawn-1")) or presenter._tool_region_units[(None, "spawn-1")]
+
+
+def _show_child_tail(presenter: TranscriptPresenter, child_messages: list[dict[str, object]]) -> None:
+    from zeta.tui.cards.agent_sync import AgentTailSnapshot, AgentTranscriptTreeSnapshot
+
+    unit = _card_unit(presenter)
+    ids = tuple(f"m{index}" for index in range(len(child_messages)))
+    unit.card.apply_transcript_snapshot(AgentTranscriptTreeSnapshot(
+        CHILD_PATH, ((CHILD_PATH, AgentTailSnapshot(ids, tuple(zip(ids, child_messages)))),)
+    ))
+    unit.refresh()
+    presenter.transcript._bump_revision()
+
+
+def _print_completion(presenter: TranscriptPresenter, completion: dict[str, object]) -> None:
+    event = StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "kind": "agent_completion", "child_instance_id": HANDLE, "description": DESCRIPTION,
+            "child_session_path": str(CHILD_PATH), "stats": {"elapsed": 0.8, "turns_used": 1},
+            **completion,
+        },
+    )
+    projected = presenter.project_agent_notification(event)
+    assert projected is not None and not isinstance(projected, NotificationDisposition)
+    presenter.print_unit(projected, blank_before=True)
+
+
+def _completion_below_card(
+    completion: dict[str, object],
+    child_messages: list[dict[str, object]] | None,
+    width: int = 120,
+) -> str:
+    transcript, presenter, _ = _agent_card(child_messages)
+    _print_completion(presenter, completion)
+    return Text.from_ansi(transcript.render(width)).plain
+
+
+def _said(role: str, text: str) -> dict[str, object]:
+    return {"role": role, "content": [{"type": "text", "text": text}]}
+
+
+def test_completion_is_one_line_when_its_agent_card_shows_the_reply() -> None:
+    output = _completion_below_card(
+        {"status": "completed", "text": "the sky is blue today."},
+        [_said("user", "Reply with exactly: the sky is blue today."),
+         _said("assistant", "the sky is blue today.")],
+    )
+
+    assert output.count("the sky is blue today.") == 2  # the prompt and the card's reply
+    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn" in output
+
+
+def test_completion_keeps_a_reply_the_agent_card_clips() -> None:
+    reply = "the sky is blue today " * 8
+    output = _completion_below_card(
+        {"status": "completed", "text": reply.strip()},
+        [_said("assistant", reply.strip())],
+        width=80,
+    )
+
+    assert "│ complete ←" in output
+    assert all(word in output.split("complete ←")[1] for word in reply.split())
+
+
+def test_explicit_finish_completion_shows_its_summary() -> None:
+    summary = "checks passed on head abc123; " + "no blocking findings " * 10
+    finish = ToolCall("finish-1", "finish", {"status": "done", "summary": summary, "verdict": "pass"})
+    output = _completion_below_card(
+        {"status": "completed", "text": "done", "report_status": "done",
+         "summary": summary, "verdict": "pass"},
+        [_said("assistant", "done"),
+         {"role": "assistant", "content": [{"type": "tool_use", "tool_call": finish.to_dict()}]}],
+    )
+
+    completion = output.split("complete ←")[1]
+    assert "verdict: pass" in completion
+    assert all(word in completion for word in summary.split())
+
+
+def test_completion_after_a_resume_while_running_shows_the_reply() -> None:
+    output = _completion_below_card(
+        {"status": "completed", "text": "the sky is blue today."}, None
+    )
+
+    assert "the sky is blue today." in output.split("complete ←")[1]
+
+
+REPLY = "the sky is blue today."
+ONE_LINE = f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn"
+
+
+def test_completion_shows_the_reply_again_when_a_follow_up_pushes_it_off_the_card() -> None:
+    transcript, presenter, _ = _agent_card([_said("user", "go"), _said("assistant", REPLY)])
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    assert ONE_LINE in Text.from_ansi(transcript.render(120)).plain
+
+    # an agent_send follow-up: the card's tail now ends with the second reply
+    _show_child_tail(presenter, [
+        _said("user", "go"), _said("assistant", REPLY), _said("user", "list 25 items"),
+        _said("assistant", "\n".join(f"item {index}" for index in range(25))),
+    ])
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert REPLY in output.split("complete ←")[1]
+
+
+def test_completion_shows_the_reply_again_when_a_narrower_card_clips_it() -> None:
+    reply = "RESULT " + "x" * 90 + " END"
+    transcript, presenter, _ = _agent_card([_said("assistant", reply)])
+    transcript.create_content(120, 40)  # the screen is 120 cells wide when the completion arrives
+    _print_completion(presenter, {"status": "completed", "text": reply})
+    assert "│ complete ←" not in Text.from_ansi(transcript.render(120)).plain
+
+    output = Text.from_ansi(transcript.render(80)).plain
+
+    assert "END" in output.split("complete ←")[1]
+
+
+def test_completion_follows_the_fold_of_its_agent_card() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    unit = _card_unit(presenter)
+
+    assert unit.toggle()
+    transcript._bump_revision()
+    folded = Text.from_ansi(transcript.render(120)).plain
+    assert unit.toggle()
+    transcript._bump_revision()
+    unfolded = Text.from_ansi(transcript.render(120)).plain
+
+    assert REPLY in folded.split("complete ←")[1]
+    assert ONE_LINE in unfolded and unfolded.count(REPLY) == 1
+
+
+def test_scrollback_completion_keeps_its_box() -> None:
+    _, presenter, scrollback = _agent_card([_said("assistant", REPLY)], full_screen=False)
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+
+    output = Text.from_ansi(scrollback.getvalue()).plain
+
+    assert REPLY in output.split("complete ←")[1]
+
+
+def test_scrollback_completion_keeps_its_box_while_the_transcript_holds_the_card() -> None:
+    # A full-screen prompt that ended leaves its cards in the transcript; scrollback prints once.
+    transcript, presenter, scrollback = _agent_card([_said("assistant", REPLY)])
+    presenter._full_screen_active = lambda: False
+    presenter._print_callback = presenter.console.print
+    assert transcript.card_units_for(str(CHILD_PATH))
+
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+
+    assert REPLY in Text.from_ansi(scrollback.getvalue()).plain.split("complete ←")[1]
+
+
+def test_completion_shows_the_reply_again_when_its_history_card_is_dropped() -> None:
+    transcript, presenter, _ = _agent_card(None)
+    transcript.set_tool_child_session_path((None, "spawn-1"), str(CHILD_PATH))
+    _show_child_tail(presenter, [_said("assistant", REPLY)])
+    transcript.finish_tool((None, "spawn-1"), Text("done"))  # a history card is finished, so it can drop
+    for index in range(3):
+        transcript.append(Text(f"parent work {index}"))
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    assert ONE_LINE in Text.from_ansi(transcript.render(120)).plain
+
+    transcript.drop_older_than([TUIHistoryUnit("parent-work-2", transcript._units[-3].value)])
+
+    assert REPLY in Text.from_ansi(transcript.render(120)).plain.split("complete ←")[1]
+    assert not transcript.card_units_for(str(CHILD_PATH))
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        pytest.param(
+            {"status": "error", "text": "the sky is blue today.",
+             "stats": {"elapsed": 0.8, "turns_used": 1, "error": True, "canceled": False}},
+            ["reason: the sky is blue today."], id="failed",
+        ),
+        pytest.param(
+            {"status": "turn_limit", "text": "the sky is blue today.", "verdict": "inconclusive",
+             "handoff_path": "/tmp/turn-limit-handoff.md"},
+            ["verdict: inconclusive", "the sky is blue today.", "handoff: /tmp/turn-limit-handoff.md"],
+            id="turn-limit",
+        ),
+    ],
+)
+def test_unfinished_completions_keep_their_box(
+    completion: dict[str, object], expected: list[str]
+) -> None:
+    output = _completion_below_card(completion, [_said("assistant", "the sky is blue today.")])
+
+    box = output.split("complete ←")[1]
+    assert all(value in box for value in expected)
 
 
 @pytest.mark.parametrize("width", [80, 160])
@@ -1253,8 +1491,70 @@ def test_root_replay_names_agent_send_target_from_earlier_agent_result() -> None
             presenter=presenter,
             print_unit=presenter.print_unit,
             tool_calls=tool_calls,
+            entry_id=None,
         )
 
     output = Text.from_ansi(transcript.render(120)).plain
 
     assert "send → retry worker :3 · queued" in output
+
+
+def _finish_agent_card(presenter: TranscriptPresenter, *, failed: bool) -> None:
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    presenter.handle_tool_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+        tool_result=ToolResult(call.id, "child failed" if failed else REPLY, is_error=failed, structured_content={
+            "status": "error" if failed else "completed", "child_session_path": str(CHILD_PATH), "turns_used": 1,
+        }),
+        data={"notification_id": "note-1"},  # a background agent's terminal event
+    ), aborted=False)
+
+
+def test_finished_agent_card_folds_and_its_completion_keeps_the_reply_once() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
+    _finish_agent_card(presenter, failed=False)
+    _print_completion(presenter, {"status": "completed", "text": REPLY})
+    folded = Text.from_ansi(transcript.render(120)).plain
+
+    card_line, completion = folded.split("\n", 1)
+    assert DESCRIPTION in card_line and " · completed" in card_line, "the card folds to its header line"
+    assert REPLY not in card_line
+    assert folded.count(REPLY) == 1 and REPLY in completion.split("complete ←")[1], "the completion box keeps it"
+
+    assert transcript.toggle_all_folds()
+    opened = Text.from_ansi(transcript.render(120)).plain
+    assert ONE_LINE in opened and opened.count(REPLY) == 1, "the open card shows it; the completion is one line"
+
+
+def test_finished_agent_row_and_its_completion_show_one_duration() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
+    call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
+    # The receipt carries the stats the completion notification gets; the lifecycle is
+    # written later at finalize, so its elapsed runs a little longer.
+    receipt = f"{REPLY} · 1 turns · 0.6s · 0 tool calls · error=false · canceled=false"
+    presenter.handle_tool_event(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call,
+        tool_result=ToolResult(call.id, receipt, structured_content={
+            "status": "completed", "child_session_path": str(CHILD_PATH), "turns_used": 1,
+        }, lifecycle_projection={"state": "completed", "elapsed": 0.74, "tool_calls": 0}),
+        data={"notification_id": "note-1"},
+    ), aborted=False)
+    _print_completion(presenter, {"status": "completed", "text": REPLY, "stats": {"elapsed": 0.6, "turns_used": 1}})
+    card_line, completion = Text.from_ansi(transcript.render(120)).plain.split("\n", 1)
+
+    assert " · 0.6s" in completion.split("complete ←")[1]
+    assert " · 0.6s" in card_line and "0.7s" not in card_line, card_line
+
+
+def test_failed_agent_card_stays_open_and_its_completion_keeps_the_reason() -> None:
+    transcript, presenter, _ = _agent_card([_said("assistant", "partial work")])
+    _finish_agent_card(presenter, failed=True)
+    _print_completion(presenter, {
+        "status": "error", "text": "child failed",
+        "stats": {"elapsed": 0.8, "turns_used": 1, "error": True, "canceled": False},
+    })
+    output = Text.from_ansi(transcript.render(120)).plain
+
+    assert "assistant: partial work" in output, "a failed agent card stays open"
+    assert "reason: child failed" in output.split("complete ←")[1]
+    assert not transcript.toggle_all_folds(), "a failed agent card does not fold"

@@ -53,7 +53,7 @@ from ._attachments import (
     paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
-from .checkpoints import StoredRowEcho
+from .checkpoints import StoredRowEcho, compaction_row_text
 from .completion import (
     ComposerCompleter,
     DollarSkillCompleter,
@@ -72,7 +72,7 @@ from .render import (
     render_event,
     system_row,
 )
-from .user import displayed_user_text, user_message
+from .user import rendered_user_text, user_message
 
 SPINNER_INTERVAL = 0.2
 AGENT_TRANSCRIPT_REFRESH_INTERVAL = 1.0
@@ -95,6 +95,7 @@ class TurnConsumerMixin:
     _stream_invalidation_handle: asyncio.TimerHandle | None = None
     _stream_invalidation_pending = False
     _background_invalidation_handle: asyncio.TimerHandle | None = None
+    _compaction_markers_seen = 0
 
     def _schedule_stream_invalidation_release(self) -> None:
         try:
@@ -278,15 +279,16 @@ class TurnConsumerMixin:
                             )
                         )
                     if event.type is StreamEventType.MESSAGE_START:
-                        self._end_answer_anchoring()
+                        self._settle_pending_answer(end=True)
                     if event.type is StreamEventType.MESSAGE_UPDATE:
-                        if self._answer_position is None:
-                            # Streamed output belongs to the next assistant row stored.
-                            self._answer_position = self.loop.store.active_branch_length()
+                        # Streamed output belongs to the next assistant row stored.
+                        self._pending_answer.begin(self.loop.store.active_branch_length())
                         self._consume_text(event)
                         self._invalidate_stream_prompt()
                         continue
-                    if event.type is StreamEventType.TURN_START:
+                    if event.type is StreamEventType.AGENT_START:
+                        self._compaction_markers_seen = self.loop.store.compaction_marker_count()
+                    elif event.type is StreamEventType.TURN_START:
                         self._todo_widget.turn_boundary()
                         self._spinner_frame = 0
                         self._spinner_reset.set()
@@ -295,8 +297,11 @@ class TurnConsumerMixin:
                         self._loop_state = "compacting"
                     elif event.type is StreamEventType.COMPACTION_END:
                         self._loop_state = "streaming"
+                        self._echo_new_compaction_marker()
                     elif event.type is StreamEventType.MESSAGE_END:
+                        answer_rows = self._presenter.answer_rows
                         self._finish_message(event)
+                        self._pending_answer.ended(answer_rows)
                         self._streaming = False
                         self._finish_stream_invalidation()
                     elif event.type is StreamEventType.AGENT_END:
@@ -308,9 +313,7 @@ class TurnConsumerMixin:
                             self._print_notice(Text("no response", style=theme.CHROME))
                             self._turn_had_visible_output = True
                     if event.type is StreamEventType.AGENT_NOTIFICATION:
-                        _, marker = self._present_agent_notification(event, blank_before=True)
-                        if marker is not None:
-                            await self._await_notification_presentation(marker)
+                        await self._present_agent_notification(event, blank_before=True)
                     elif event.type not in {
                         StreamEventType.TOOL_APPROVAL_START,
                         StreamEventType.TOOL_APPROVAL_END,
@@ -358,7 +361,7 @@ class TurnConsumerMixin:
             self._loop_state = "idle"
             self._print_ui_error(exc, suppress=suppress_errors)
         finally:
-            self._end_answer_anchoring()
+            self._settle_pending_answer(end=True)
             self._usage_tracker.record_compaction(self.model)
             self._presenter.clear_active_tool_calls()
             self._discard_tool_region()
@@ -374,36 +377,62 @@ class TurnConsumerMixin:
             self._finish_stream_invalidation()
         return notification_failure
 
-    def _present_agent_notification(
+    async def _present_agent_notification(
         self, event: StreamEvent, *, blank_before: bool
-    ) -> tuple[bool, asyncio.Task[None] | None]:
-        notification_id = event.data.get("notification_id")
-        store = self.loop.store
-        durable = (
-            isinstance(notification_id, str)
-            and notification_id in store.delivery_fold.notification_ids
-        )
-        if durable and store.is_agent_notification_presented_to_tui(notification_id):
-            return False, None
+    ) -> bool:
+        """Show a notification card once; return whether it printed a visible row.
+
+        A durable card writes its presentation marker first and prints as an echo
+        of that row, where history shows it again. A failed write prints a notice.
+        """
+        notification_id = self._stored_notification_id(event)
+        if notification_id is None:
+            return self._present_unstored_notification(event, blank_before=blank_before)
+        if self.loop.store.is_agent_notification_presented_to_tui(notification_id):
+            return False
         projected = self._presenter.project_agent_notification(event)
         if projected is None:
-            return False, None
+            return False
         visible = projected is not NotificationDisposition.SUPPRESSED
-        if visible:
-            self._print_event_row(event, projected, blank_before=blank_before)
-        marker = self._settle_tui_notifications([notification_id]) if durable else None
-        return visible, marker
-
-    async def _await_notification_presentation(self, marker: asyncio.Task[None]) -> None:
+        marker = self._settle_tui_notifications([notification_id])
         cancelled = False
+        # Off the loop; a cancel waits for the write, so the card is never lost.
         while not marker.done():
             try:
-                await asyncio.shield(marker)
+                # wait, unlike await, never raises the write's own error here.
+                await asyncio.wait((marker,))
             except asyncio.CancelledError:
                 cancelled = True
+        stored = not marker.cancelled() and marker.exception() is None
+        if stored and (
+            not marker.result()
+            or any(self._root_pager.holds(row) for row in (notification_id, *marker.result()))
+        ):
+            # Another presentation printed the card first, or a repaint during the
+            # write showed it at its own row or at its marker row.
+            visible = False
+        if visible:
+            self._print_event_row(event, projected, blank_before=blank_before, stored=stored)
         marker.result()
         if cancelled:
             raise asyncio.CancelledError
+        return visible
+
+    def _stored_notification_id(self, event: StreamEvent) -> str | None:
+        notification_id = event.data.get("notification_id")
+        if isinstance(notification_id, str) and (
+            notification_id in self.loop.store.delivery_fold.notification_ids
+        ):
+            return notification_id
+        return None
+
+    def _present_unstored_notification(self, event: StreamEvent, *, blank_before: bool) -> bool:
+        """Print a card the store does not hold, as a notice; return whether it showed."""
+        projected = self._presenter.project_agent_notification(event)
+        if projected is None or projected is NotificationDisposition.SUPPRESSED:
+            return False
+        self._print_event_row(event, projected, blank_before=blank_before)
+        return True
 
     async def _print_special_event(
         self,
@@ -517,7 +546,7 @@ class ComposerAttachmentMixin:
                 if self._approval_policy is not None:
                     self._approval_policy.abort(request.key)
                 self.loop.finalize_canceled(request.tool_call)
-            if self._loop_state == "tool-running" and not self._resuming_tool:
+            if self._loop_state == "tool-running":
                 self._abort_requested = True
             else:
                 task.cancel()
@@ -741,6 +770,14 @@ class ComposerAttachmentMixin:
 
         if self._reject_during_startup_replay("undo"):
             return
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # Undo acts on the root's turn; a child view must not abort it unseen.
+            # The hint goes to the viewed child transcript (a root notice is hidden there); a page reload clears it.
+            navigation.viewed_transcript.append(
+                system_row("undo applies to the main session; return to it first")
+            )
+            return
         if not self._submissions.has_pending:
             candidate = self._undo_candidate
             if (
@@ -778,7 +815,7 @@ class ComposerAttachmentMixin:
         if isinstance(user, str):
             self._presenter.print_user(user_message(Text(user, style=theme.BODY)))
             return
-        rendered = Text(displayed_user_text(user), style=theme.BODY)
+        rendered = rendered_user_text(user)
         for block in user.content:
             if isinstance(block, TextContent) and block.path is not None:
                 label = self._display_attachment_path(Path(block.path))
@@ -786,7 +823,11 @@ class ComposerAttachmentMixin:
                     f"\n  file · {label} · {block.size or 0} bytes",
                     style="dim",
                 )
-        self._presenter.print_user(user_message(rendered))
+        self._printing_prompt = user
+        try:
+            self._presenter.print_user(user_message(rendered))
+        finally:
+            self._printing_prompt = None
 
     def _consume_macro_receipts(
         self, user_text: str, user_message: Message | None
@@ -911,6 +952,17 @@ class SubmissionMixin:
 
     def _record_macro_receipt(self, receipt: str) -> None:
         self._macro_receipts.append(receipt)
+
+    def _echo_new_compaction_marker(self) -> None:
+        # COMPACTION_END repeats on every step after one compaction; print each marker once.
+        count = self.loop.store.compaction_marker_count()
+        if count == self._compaction_markers_seen:
+            return
+        self._compaction_markers_seen = count
+        marker = self.loop.store.latest_compaction_marker()
+        if marker is not None:
+            # An echo of the stored row, so a reload shows that row in its place.
+            self._print_unit(system_row(compaction_row_text(marker)))
 
     def _handle_slash_output(self, output: str) -> None:
         if self._fork_rebuilt:

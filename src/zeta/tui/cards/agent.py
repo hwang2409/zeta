@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.segment import Segment
@@ -38,11 +39,12 @@ from ...protocol.types import (
 )
 from ...tools.agent import send_to_run
 from .. import theme
+from ..hyperlinks import linked_lines
 from .agent_sync import (
     AgentTranscriptSource,
     AgentTranscriptTreeSnapshot,
 )
-from .base import compact_tool_card, strip_terminal_controls
+from .base import strip_terminal_controls
 from .markdown import render_markdown
 from .shared import hard_wrap_by_cells
 from .tasks_panel import format_runtime
@@ -56,6 +58,7 @@ MAX_RESULT = 180
 MAX_TAIL_LINES = 20
 MAX_RECEIPT_LINES = 8
 MAX_RECEIPT_DESCRIPTION = 60
+STALE_PROGRESS_SECONDS = 15.0
 
 
 class _Receipt:
@@ -84,8 +87,9 @@ class _Receipt:
             yield from line
             yield Segment.line()
         if self._note:
+            # The note's agent_output pointer is for the model; the user sees the child view.
             yield Text()
-            yield Text(self._note, style=theme.NOTICE)
+            yield Text("[truncated]", style=theme.NOTICE)
         if self._footer:
             yield Text(self._footer, style=theme.RECEIPT)
 
@@ -111,11 +115,11 @@ class _BoundedTail:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         del console
-        projected: list[str] = []
+        projected: list[Text] = []
         for line in self._lines:
-            projected.extend(
-                hard_wrap_by_cells(str(line), options.max_width) if line.wrap else (str(line),)
-            )
+            value = str(line)
+            folded = hard_wrap_by_cells(value, options.max_width) if line.wrap else (value,)
+            projected.extend(linked_lines(value, folded, theme.BODY))
         omitted = (
             len(projected) - MAX_TAIL_LINES + 1
             if len(projected) > MAX_TAIL_LINES
@@ -123,11 +127,10 @@ class _BoundedTail:
         )
         if omitted:
             projected = [
-                f"… +{omitted} lines",
+                Text(f"… +{omitted} lines", style=theme.BODY, overflow="ellipsis", no_wrap=True),
                 *projected[-(MAX_TAIL_LINES - 1) :],
             ]
-        for line in projected:
-            yield Text(line, style=theme.BODY, overflow="ellipsis", no_wrap=True)
+        yield from projected
 
 
 def _trim_tail(lines: list[_TailLine], limit: int) -> list[_TailLine]:
@@ -193,8 +196,9 @@ def _receipt_status(
     canceled: bool,
 ) -> str:
     if structured_status == "running":
+        # Without the live lifecycle, the stored start result only proves the child started.
         lifecycle_state = lifecycle.get("state") if lifecycle else None
-        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "running"
+        return lifecycle_state if type(lifecycle_state) is str and lifecycle_state else "started"
     return terminal_state(
         error=error,
         canceled=canceled,
@@ -251,14 +255,14 @@ class AgentCard:
     def __init__(self, call: ToolCall) -> None:
         self.call = call
         self._supported = call.name.casefold() == "agent"
-        self._disclosure_supported = not self._supported
         self._output: list[str] = []
         self._finished = False
         self._started_at = time.monotonic()
         self._turns = 0
         self._child_session_path = ""
-        self._expanded = call.name.casefold() != "code"
-        self._receipt: Text | _Receipt | Panel | None = None
+        self._expanded = True
+        self._failed = False
+        self._receipt: Text | _Receipt | None = None
         self._depth = 1
         self._tail: tuple[_TailLine, ...] = ()
         self._tail_loaded = False
@@ -269,6 +273,15 @@ class AgentCard:
     @property
     def supported(self) -> bool:
         return self._supported
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def foldable(self) -> bool:
+        """A failed or canceled agent stays open: its reason is the result."""
+        return self._supported and not self._failed
 
     @property
     def active(self) -> bool:
@@ -332,9 +345,11 @@ class AgentCard:
         fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
-        fields.extend(
-            (f"{elapsed_seconds:.1f}s", _count(turns_used, "turn"), f"depth {depth}")
-        )
+        fields.append(f"{elapsed_seconds:.1f}s")
+        if turns_used > 0:
+            fields.append(_count(turns_used, "turn"))
+        if depth > 1:
+            fields.append(f"depth {depth}")
         model = cls._model(call)
         if model:
             fields.append(model)
@@ -558,7 +573,15 @@ class AgentCard:
         lifecycle = lifecycle or result.lifecycle_projection or _read_lifecycle(
             child_path if type(child_path) is str else ""
         )
-        if lifecycle:
+        canonical_receipt = has_agent_receipt_suffix(result.content)
+        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
+        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
+        # The receipt's stats are the ones the completion notification carries, so the
+        # row and the completion card show one duration; the later lifecycle write differs.
+        receipt_elapsed = receipt_parts[2].removesuffix("s") if canonical_receipt else ""
+        if re.fullmatch(r"\d+(?:\.\d+)?", receipt_elapsed) and float(receipt_elapsed) > 0:
+            elapsed_seconds = float(receipt_elapsed)
+        elif lifecycle:
             lifecycle_elapsed = lifecycle.get("elapsed")
             if type(lifecycle_elapsed) in {int, float} and lifecycle_elapsed > 0:
                 elapsed_seconds = float(lifecycle_elapsed)
@@ -600,13 +623,6 @@ class AgentCard:
             error=result.is_error,
             canceled=result.is_canceled,
         )
-        canonical_receipt = has_agent_receipt_suffix(result.content)
-        receipt_parts = result.content.rsplit(" · ", 5) if canonical_receipt else []
-        receipt_answer = receipt_parts[0] if canonical_receipt else result.content
-        if canonical_receipt and elapsed_seconds is None:
-            elapsed_text = receipt_parts[2].removesuffix("s")
-            if re.fullmatch(r"\d+(?:\.\d+)?", elapsed_text):
-                elapsed = float(elapsed_text)
         tool_calls = lifecycle.get("tool_calls") if lifecycle else None
         if type(tool_calls) is not int or tool_calls < 0:
             tool_calls_text = receipt_parts[3] if canonical_receipt else ""
@@ -627,7 +643,7 @@ class AgentCard:
         if harness := bounded_child_harness(lifecycle.get("harness") if lifecycle else None):
             lead[-1] += f" ({harness})"
         lead.append(receipt_status)
-        details = [_count(turns, "turn")]
+        details = [] if receipt_status == "started" else [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
             details.append(f"{elapsed:.1f}s")
         if display_depth > 1:
@@ -641,10 +657,13 @@ class AgentCard:
             details.append(switched)
         header = Text.assemble(
             (" · ".join(lead), theme.ERROR if receipt_status == "failed" else theme.BODY),
-            (" · " + " · ".join(details), theme.RECEIPT),
+            ("".join(f" · {detail}" for detail in details), theme.RECEIPT),
             no_wrap=True,
             overflow="ellipsis",
         )
+        if structured_status == "running":
+            # The start text is the model's handoff; the live card shows the child instead.
+            return header
         receipt_answer, stopped = split_killed_task_notice(receipt_answer)
         if receipt_status == "canceled":
             # The child view keeps the full text; the parent shows one line.
@@ -731,6 +750,22 @@ class AgentCard:
         return self._transcript_source
 
     @property
+    def child_session_path(self) -> str:
+        return self._child_session_path
+
+    def shows_in_full(self, text: str, width: int) -> bool:
+        """Whether this card is unfolded and its tail ends with every line of
+        ``text``, none clipped in a ``width``-cell panel."""
+        lines = [f"assistant: {line}" for line in text.splitlines() if line.strip()]
+        return (
+            bool(lines)
+            and self._expanded
+            and list(self._tail[-len(lines):]) == lines
+            # border and padding take four cells; a longer tail line ends in an ellipsis
+            and all(cell_len(line) <= width - 4 for line in lines)
+        )
+
+    @property
     def final_tail_pending(self) -> bool:
         return self._final_tail_pending
 
@@ -797,15 +832,20 @@ class AgentCard:
             status_lines.append(
                 _TailLine(f"idle · waiting for follow-up · {idle_seconds:.1f}s")
             )
-        if root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES:
+        live = root_lifecycle.get("state") in NONTERMINAL_AGENT_STATES
+        if live:
             seconds = progress_age(root_lifecycle)["seconds_since_progress"]
-            age = f"{format_runtime(seconds)} ago" if isinstance(seconds, float) else "unknown"
-            status_lines.append(_TailLine(f"last progress {age}"))
+            # Fresh progress is visible in the tail; the age matters only once the child stalls.
+            if not isinstance(seconds, float):
+                status_lines.append(_TailLine("last progress unknown"))
+            elif seconds >= STALE_PROGRESS_SECONDS:
+                status_lines.append(_TailLine(f"last progress {format_runtime(seconds)} ago"))
         if usage["idle_child_count"]:
             status_lines.append(_TailLine(format_idle_resource_usage(usage)))
         if status_lines:
             tail = (*status_lines, *tail)
-        changed = not self._tail_loaded or tail != self._tail
+        # A live card repaints on every refresh so its elapsed time keeps ticking.
+        changed = live or not self._tail_loaded or tail != self._tail
         self._tail = tail
         self._tail_loaded = True
         return changed
@@ -874,22 +914,9 @@ class AgentCard:
             return None
         return self._active_render()
 
-    def finish(
-        self,
-        event: StreamEvent | None,
-        rendered: RenderableType | None = None,
-    ) -> RenderableType | None:
-        if event is None:
+    def finish(self, event: StreamEvent | None) -> RenderableType | None:
+        if event is None or not self._supported:
             return None
-        if not self._supported and not self._disclosure_supported:
-            return None
-        if not self._supported:
-            if rendered is None or not isinstance(rendered, Panel):
-                return None
-            self._receipt = rendered
-            return (
-                self._receipt if self._expanded else compact_tool_card(rendered)
-            )
         self._finished = True
         elapsed = self._elapsed()
         result = event.tool_result
@@ -909,6 +936,9 @@ class AgentCard:
             can_refresh_final_tail = False
         else:
             can_refresh_final_tail = True
+        self._failed = result is not None and (result.is_error or result.is_canceled)
+        # A failed or canceled agent shows open and cannot fold.
+        self._expanded = self._expanded or self._failed
         self._final_tail_pending = bool(
             can_refresh_final_tail
             and self._expanded
@@ -916,6 +946,10 @@ class AgentCard:
         )
         if not self._final_tail_pending:
             self.release_transcript_source()
+        if not self._failed and isinstance(event.data.get("notification_id"), str):
+            # A finished background agent folds to one line: its completion box
+            # carries the reply. A foreground agent's card is its only answer.
+            self._expanded = False
         self._lifecycle_projection = (
             result.lifecycle_projection if result is not None else None
         ) or _read_lifecycle(path if isinstance(path, str) else "")
@@ -933,6 +967,8 @@ class AgentCard:
         if self._expanded and self._child_session_path and isinstance(receipt, (Text, _Receipt)):
             header = receipt.header if isinstance(receipt, _Receipt) else receipt
             return self._expanded_panel(header, self._tail)
+        if not self._expanded and isinstance(receipt, _Receipt):
+            return receipt.header
         return receipt
 
     def _active_render(self) -> Panel | None:
@@ -960,13 +996,8 @@ class AgentCard:
         )
 
     def toggle(self) -> RenderableType | None:
-        if not self._supported and not self._disclosure_supported:
-            return None
         if not self._supported:
-            if self._receipt is None:
-                return None
-            self._expanded = not self._expanded
-            return self._receipt if self._expanded else compact_tool_card(self._receipt)
+            return None
         self._expanded = not self._expanded
         if self._finished:
             return self.terminal_render()

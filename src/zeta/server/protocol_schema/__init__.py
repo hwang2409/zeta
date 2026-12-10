@@ -67,6 +67,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
     FeatureDescriptor.TURN_CONTEXT: 'adds `set_turn_context` for one-shot context on the next server-started turn',
+    FeatureDescriptor.SEND_HOST_CONTEXT: (
+        '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
+        'model as data; `steer` and `send_images` reject it'
+    ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
         'does too; adds `delivery_status`'
@@ -202,8 +206,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
     FeatureDescriptor.MULTI_CONTROLLER: (
-        'enables up to sixteen session-holding controllers with exclusive ownership of attached and parked '
-        'sessions, sessionless controllers that do not count toward that cap, connection-local parking, and '
+        'enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and '
+        'parked sessions, connection-local parking, and '
         'exact-id reclaim of independent per-session reconnect grace; see '
         '[`multi_controller`](#multi_controller) for limits and refusals'
     ),

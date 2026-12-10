@@ -158,9 +158,7 @@ class MCPSession:
         self._mcp_bindings = {name: dict(headers) for name, headers in bindings.items()}
         self._mcp_binding_configs = dict(configs or {})
         if self._mcp_mount is not None:
-            for name in bindings:
-                self._mcp_mount.set_primary_registry_only(name, True)
-            await self._replace_mcp_binding_configs(bindings, self._mcp_binding_configs)
+            await self._replace_mcp_binding_configs()
 
     async def clear_mcp_bindings(
         self, *, hold: asyncio.Future[None] | None = None
@@ -172,32 +170,45 @@ class MCPSession:
             await asyncio.gather(self._mcp_mount_task, return_exceptions=True)
             self._mcp_mount_task = None
             self._mcp_mount_attempted = self._mcp_mount is not None
-        if self._mcp_mount is not None and self._mcp_bindings:
-            names = tuple(self._mcp_bindings)
-            await asyncio.gather(*(
-                self._mcp_mount.suspend_server(
-                    self._mcp_binding_configs[name],
-                    source=self._mcp_mount.sources[name],
-                    hold=hold,
-                )
-                for name in names
-            ))
-            for name in names:
-                self._mcp_mount.set_primary_registry_only(name, False)
-        self._mcp_bindings = {}
-        self._mcp_binding_configs = {}
+        try:
+            if self._mcp_mount is not None:
+                names = self._mounted_binding_names()
+                await asyncio.gather(*(
+                    self._mcp_mount.suspend_server(
+                        self._mcp_binding_configs[name],
+                        source=self._mcp_mount.sources[name],
+                        hold=hold,
+                    )
+                    for name in names
+                ))
+                for name in names:
+                    self._mcp_mount.set_primary_registry_only(name, False)
+        finally:
+            self._mcp_bindings = {}
+            self._mcp_binding_configs = {}
 
-    async def _replace_mcp_binding_configs(
-        self,
-        bindings: dict[str, dict[str, str]],
-        configs: dict[str, MCPServerConfig],
-    ) -> None:
+    def _mounted_binding_names(self) -> tuple[str, ...]:
+        # The mount can lack a bound server: its config failed or changed after the attach resolved it.
         mount = self._mcp_mount
         assert mount is not None
-        for name, headers in bindings.items():
-            config = configs[name]
+        return tuple(
+            name for name in self._mcp_bindings
+            if name in mount.sources and name in self._mcp_binding_configs
+        )
+
+    async def _replace_mcp_binding_configs(self) -> None:
+        mount = self._mcp_mount
+        assert mount is not None
+        names = self._mounted_binding_names()
+        skipped = [name for name in self._mcp_bindings if name not in names]
+        if skipped and self._mcp_notice_sink is not None:
+            self._mcp_notice_sink("MCP bindings skipped for unmounted servers: " + ", ".join(skipped))
+        for name in names:
+            mount.set_primary_registry_only(name, True)
+        for name in names:
+            config = self._mcp_binding_configs[name]
             await mount.replace_server(
-                replace(config, headers={**config.headers, **headers}),
+                replace(config, headers={**config.headers, **self._mcp_bindings[name]}),
                 source=mount.sources[name],
             )
 
