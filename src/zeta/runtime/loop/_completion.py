@@ -329,6 +329,7 @@ class InferenceObservation:
                 self._finished_usage = failed if self._finished_usage is None else _add_usage(self._finished_usage, failed)
             self._attempt_usage = None
             self._finish_reason = None
+            self._ended_ns = None
 
     def request_timing(self) -> dict[str, object] | None:
         """Wall start, time to first token, and duration; None before dispatch.

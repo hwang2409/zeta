@@ -36,6 +36,13 @@ class TurnPersistenceMixin:
 
     _turn_inference: InferenceObservation | None = None
 
+    def _reset_turn_annotations(self: AgentLoop) -> None:
+        """Clear the provider facts of the previous model step before a new one starts."""
+        self._turn_stop_reason = None
+        self._turn_output_tokens = None
+        self._turn_provider_retry_records = []
+        self._turn_inference = None
+
     def _observe_inference(self: AgentLoop) -> InferenceObservation:
         """Open this step's model-call observation; its timing annotates the step's rows."""
         self._turn_inference = InferenceObservation()

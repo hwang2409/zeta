@@ -8,18 +8,20 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.credentials import anthropic_credentials, codex_credentials
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin
+from zeta.protocol.types import MessageOrigin, StreamEvent, StreamEventType, TextContent
 from zeta.providers.anthropic import AnthropicBackend, OAuthTokens
 from zeta.providers.codex import CodexBackend
 from zeta.providers.ollama import OllamaBackend
-from zeta.runtime.loop import AgentLoop
+from zeta.runtime.loop import AgentLoop, _completion
 from zeta.runtime.loop._completion import InferenceObservation
 from zeta.skills import SkillCatalog
 
@@ -146,3 +148,55 @@ async def test_request_timing_never_reaches_the_request(
     # the second request replays the first assistant row; its bytes must not change
     assert b"hello" not in timed_bodies[0] and b"hello" in timed_bodies[1]
     assert timed_bodies == plain_bodies
+
+
+def test_a_failed_retry_after_a_salvaged_end_times_the_whole_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Span:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def retry(self, **_: object) -> None:
+            return None
+
+    now = [0]
+    monkeypatch.setattr(_completion, "time", SimpleNamespace(monotonic_ns=lambda: now[0]))
+    inference = InferenceObservation()
+    inference.start(Span())
+    now[0] = 100_000_000
+    inference.observe(StreamEvent(StreamEventType.MESSAGE_END, data={"truncated": True}))
+    now[0] = 200_000_000
+    inference.observe(StreamEvent(StreamEventType.RETRY, data={"reason": "stream_error", "attempt": 1}))
+    now[0] = 900_000_000  # the retry fails without a MESSAGE_END; the row is written now
+
+    timing = inference.request_timing()
+    assert timing is not None and timing["duration_ms"] == 900
+
+
+@pytest.mark.asyncio
+async def test_a_setup_failure_row_carries_no_timing_from_the_previous_turn(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(FakeBackend([ScriptedTurn([TextContent("first")])]), store, skill_catalog=SkillCatalog.empty())
+    try:
+        async for _ in loop.run_turn("first", origin=MessageOrigin.USER):
+            pass
+
+        async def failing_setup() -> None:
+            raise RuntimeError("mcp setup failed")
+
+        loop._ensure_mcp_servers = failing_setup
+        async for _ in loop.run_turn("second", origin=MessageOrigin.USER):
+            pass
+        rows = [
+            entry.data["message"]
+            for entry in branch_entries(store)
+            if entry.type == "message" and entry.data["message"]["role"] == "assistant"
+        ]
+    finally:
+        await loop.close()
+        store.close()
+    assert "request_timing" in rows[0]["metadata"]
+    assert len(rows) == 2 and "request_timing" not in rows[1]["metadata"], rows[1]["metadata"]
+    assert "stop_reason" not in rows[1]["metadata"]
