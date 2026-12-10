@@ -235,6 +235,20 @@ def test_approval_card_hides_execution_lines_only_when_they_repeat_the_request(
     assert "y approve · n deny · /always (this tool, any arguments, this session) · /permissions" in lines
 
 
+def test_edit_approval_shows_the_change_as_a_diff_old_before_new() -> None:
+    arguments = {"path": "notes.txt", "old_string": "line 1\nline 2\n", "new_string": "LINE 1\nLINE 2\n"}
+    output = StringIO()
+    Console(file=output, force_terminal=False, width=100).print(
+        render_approval_card(
+            "edit", arguments, key="approval-1", execution_display=(None, None), session_cwd="/work"
+        )
+    )
+    lines = [line.strip("│ ") for line in output.getvalue().splitlines()]
+    change = ["-line 1", "-line 2", "+LINE 1", "+LINE 2"]
+    assert [line for line in lines if line in change] == change, "the user approves the change: old, then new"
+    assert not any("old_string=" in line or "new_string=" in line for line in lines)
+
+
 @pytest.mark.parametrize("tool_name", ["bash", "run_background"])
 def test_shell_approval_display_is_canonical_binding_cwd(
     tmp_path: Path,

@@ -439,7 +439,7 @@ def test_completion_is_one_line_when_its_agent_card_shows_the_reply() -> None:
     )
 
     assert output.count("the sky is blue today.") == 2  # the prompt and the card's reply
-    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn" in output
+    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 1 turn · 0.8s" in output
 
 
 def test_completion_keeps_a_reply_the_agent_card_clips() -> None:
@@ -478,7 +478,7 @@ def test_completion_after_a_resume_while_running_shows_the_reply() -> None:
 
 
 REPLY = "the sky is blue today."
-ONE_LINE = f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn"
+ONE_LINE = f"⏺ complete ← {DESCRIPTION} :159 · completed · 1 turn · 0.8s"
 
 
 def test_completion_shows_the_reply_again_when_a_follow_up_pushes_it_off_the_card() -> None:
@@ -637,7 +637,7 @@ def test_completion_stats_match_scrollback_and_agent_card(elapsed: float, expect
     )
 
     assert scrollback is not None
-    expected_text = f"{expected_elapsed} · 1 turn"
+    expected_text = f"1 turn · {expected_elapsed}"
     assert scrollback.plain.count(expected_text) == 1
     assert card.count(expected_text) == 1
     assert "1 turns" not in scrollback.plain + card

@@ -1332,9 +1332,8 @@ class AgentNavigation:
         self.refresh(force=True)
 
     def move_selection(self, amount: int) -> None:
-        if not self.entries:
-            return
-        self.selected_index = (self.selected_index + amount) % len(self.entries)
+        if self.entries:  # The ends stop the selection; it does not wrap around.
+            self.selected_index = max(0, min(self.selected_index + amount, len(self.entries) - 1))
 
     def open_selected(self) -> asyncio.Task[None] | None:
         if not self.entries:

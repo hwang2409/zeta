@@ -13,6 +13,7 @@ from .. import theme
 from .base import arguments as _arguments
 from .base import command as _command
 from .base import strip_terminal_controls
+from .tool import diff_preview, edit_argument_diff
 
 
 def approval_child_identity(child_instance_id: str, harness: str | None) -> str:
@@ -50,12 +51,22 @@ def render_approval_card(
     if key is not None:
         header.append(f"  [{key}]", style=theme.DIM)
     arguments, before, after = _target_lines(arguments, execution_display, session_cwd)
+    change: list[Text] = []
+    edit_diff = edit_argument_diff(arguments) if tool_name.strip().lower() == "edit" else None
+    if edit_diff is not None and edit_diff[0]:
+        # The user approves the change itself, so the card shows it as the edit card's diff.
+        arguments = {
+            name: value
+            for name, value in arguments.items()
+            if name not in {"old_string", "new_string", "edits"}
+        }
+        change.append(diff_preview(*edit_diff)[0])
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember,
     )
     return Panel(
-        Group(header, *before, *details, *after, *controls),
+        Group(header, *before, *details, *change, *after, *controls),
         border_style=theme.WARNING,
         style=theme.CARD_BG,
         padding=(0, 1),
