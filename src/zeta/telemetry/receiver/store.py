@@ -616,7 +616,10 @@ class Writer:
         c = self._connection; c.execute("BEGIN IMMEDIATE")
         try:
             inserted = 0
+            # a span older than the fingerprint window may be a duplicate whose fingerprint already expired
+            fingerprint_cutoff = self._clock_ns() - RAW_DAYS * DAY_NS
             for row in rows:
+                if row["start_ns"] < fingerprint_cutoff: continue
                 c.execute(_FINGERPRINT_INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
                 c.execute(_SPAN_INSERT, row)
@@ -709,8 +712,9 @@ class Writer:
 
     def _age_step(self, now_ns: int) -> tuple[str | None, int]:
         """Delete one chunk from the oldest family with rows past its age."""
-        fingerprint_cutoff = now_ns - ROLLUP_DAYS * DAY_NS
-        cutoffs = {"raw": now_ns - RAW_DAYS * DAY_NS, "fingerprints": fingerprint_cutoff, "rollups": fingerprint_cutoff // HOUR_NS * HOUR_NS}
+        # fingerprints dedup ingest; they live as long as raw spans, and ingest refuses spans older than that
+        raw_cutoff = now_ns - RAW_DAYS * DAY_NS
+        cutoffs = {"raw": raw_cutoff, "fingerprints": raw_cutoff, "rollups": (now_ns - ROLLUP_DAYS * DAY_NS) // HOUR_NS * HOUR_NS}
         for family, table, column, order in _RETENTION_ORDER:
             if rows := self._delete_chunk(table, f"{column} < ?", (cutoffs[family],), order):
                 return family, rows
