@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import subprocess
+import threading
 from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
@@ -13,7 +15,7 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import close_owned_app
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard
 from zeta.core.checkpoints import workspace as workspace_module
 from zeta.core.checkpoints.workspace import (
     DEFAULT_SNAPSHOT_CAP,
@@ -585,6 +587,104 @@ async def test_refused_fork_restore_writes_no_fork(
         assert [entry for entry in branch_entries(store) if entry.type == "fork"] == []
         assert (git_repo / "x").read_text() == "excluded work\n"
     finally:
+        await close_owned_app(app)
+
+
+@pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
+async def test_git_error_forks_conversation_only(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    try:
+        app.slash_checkpoint("baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        (git_repo / "tracked.txt").write_text("post-checkpoint edit")
+
+        def ls_files_fails(repo_root: str) -> list[str]:
+            raise workspace_module.WorkspaceSnapshotError("git ls-files failed: broken index")
+
+        # test-contract: seam a git failure is hard to cause portably.
+        monkeypatch.setattr(workspace_module, "_tracked_and_untracked", ls_files_fails)
+        result = await app.slash_fork(selector)
+
+        # A git error is no refusal: the fork goes on conversation-only and says why.
+        assert "forked to" in result
+        assert "workspace restore failed: git ls-files failed" in result
+        assert "run the command again" not in result
+        assert [entry.type for entry in branch_entries(store)].count("fork") == 1
+        assert (git_repo / "tracked.txt").read_text() == "post-checkpoint edit"
+    finally:
+        await close_owned_app(app)
+
+
+@pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
+async def test_notification_wake_waits_for_fork_restore(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    from tests.support.notification_fixtures import seed_completion
+    from tests.test_steering import _NotificationBackend
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    backend = _NotificationBackend()
+    app = TUIApp(
+        AgentLoop(backend, store, max_turns=3, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    in_restore = threading.Event()
+    release = threading.Event()
+    original_restore = WorkspaceSnapshotStore.restore
+
+    def held_restore(self, *args, **kwargs):
+        in_restore.set()
+        release.wait(hang_guard(10))
+        return original_restore(self, *args, **kwargs)
+
+    fork: asyncio.Task[None] | None = None
+    try:
+        app.slash_checkpoint("baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        (git_repo / "tracked.txt").write_text("post-checkpoint edit")
+        # test-contract: seam holds the restore thread so the test owns the window.
+        monkeypatch.setattr(WorkspaceSnapshotStore, "restore", held_restore)
+        fork = asyncio.create_task(app._submissions.submit_text(f"/fork {selector}"))
+        assert await await_or_fail(
+            asyncio.to_thread(in_restore.wait, hang_guard(10)), what="fork restore thread"
+        )
+
+        seed_completion(
+            store, "child-1", child_session_path="/tmp/child-1",
+            description="child", status="completed", text="done",
+        )
+        app._submissions.wake()
+        # test-contract: seam the wake's consumer settles once it has dispatched or deferred.
+        await await_or_fail(app._submissions._consumer, what="wake dispatch")
+
+        # A model turn in the restore window could edit files under the restore.
+        assert app._submissions.provider_task is None
+        assert backend.calls == []
+
+        release.set()
+        await await_or_fail(fork, what="fork")
+        await await_or_fail(backend.call_started[0].wait(), what="delayed wake turn")
+
+        # The wake ran after the fork, on the forked branch, with the notification.
+        assert [entry.type for entry in branch_entries(store)].count("fork") == 1
+        assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
+        assert "child-1" in str(backend.calls[0])
+    finally:
+        release.set()
+        if fork is not None and not fork.done():
+            fork.cancel()
         await close_owned_app(app)
 
 

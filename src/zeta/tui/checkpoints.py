@@ -316,15 +316,21 @@ class CheckpointTranscriptMixin:
         self, index, source, snapshots, target_snapshot, forced
     ) -> str:
         async def commit_and_rebuild() -> str:
-            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            refusal = await asyncio.to_thread(
+                _restore_refusal, snapshots, target_snapshot, forced
+            )
             if refusal is not None:
                 return refusal
             try:
                 entry = await self.loop.store.append_message_fork_async(source.id)
             except (ValueError, ConversationIntegrityError) as exc:
                 return f"fork failed: {exc}"
-            _, restore_note = _restore_workspace(
-                snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
+            _, restore_note = await asyncio.to_thread(
+                _restore_workspace,
+                snapshots,
+                target_snapshot,
+                self.loop.store.bash_cwd,
+                forced=forced,
             )
             await self._rebuild_transcript_async()
             self._fork_rebuilt = True
@@ -356,15 +362,21 @@ class CheckpointTranscriptMixin:
             except ValueError as exc:
                 return f"fork failed: {exc}"
             target_snapshot = snapshots.by_checkpoint(checkpoint.id)
-            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            refusal = await asyncio.to_thread(
+                _restore_refusal, snapshots, target_snapshot, forced
+            )
             if refusal is not None:
                 return refusal
             try:
                 entry = await self.loop.store.append_fork_async(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
-            _, restore_note = _restore_workspace(
-                snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
+            _, restore_note = await asyncio.to_thread(
+                _restore_workspace,
+                snapshots,
+                target_snapshot,
+                self.loop.store.bash_cwd,
+                forced=forced,
             )
             await self._rebuild_transcript_async()
             self._fork_rebuilt = True
@@ -1157,14 +1169,20 @@ def _restore_refusal(
     target: WorkspaceSnapshot | None,
     forced: bool,
 ) -> str | None:
-    """Return why a fork must not start, checked before anything is written."""
+    """Return why a fork must not start, checked before anything is written.
+
+    Only a refusal stops the fork. Any other snapshot error lets the fork go
+    on conversation-only; the restore after it reports the failure.
+    """
 
     if target is None:
         return None
     try:
         snapshots.check_restore(target)
-    except WorkspaceSnapshotError as exc:
+    except WorkspaceRestoreRefused as exc:
         return f"fork refused: {exc}, then run the command again{' with --force' if forced else ''}"
+    except WorkspaceSnapshotError:
+        return None
     return None
 
 
