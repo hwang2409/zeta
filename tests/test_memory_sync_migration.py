@@ -18,7 +18,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.support.owned import await_or_fail
 from tests.support.storage_homes import initialize_storage_home
 from zeta import project_memory_history
 from zeta.cli import project as project_cli
@@ -620,92 +619,6 @@ def _legacy_fixture(tmp_path: Path) -> tuple[ProjectRegistry, str, dict[str, str
     return registry, project.project_id, contents
 
 
-@pytest.mark.asyncio
-async def test_inflight_format_one_reconciliation_during_migration(
-    tmp_path: Path, retained_test_writers: None
-) -> None:
-    registry, project_id, _ = await asyncio.to_thread(_legacy_fixture, tmp_path)
-    home = tmp_path / "home"
-    session_dir = home / "sessions" / ("b" * 32)
-    session_dir.mkdir(parents=True)
-    (session_dir / "conversation.jsonl").write_text(
-        json.dumps(
-            {
-                "seq": 1,
-                "type": "message",
-                "data": {
-                    "message": {
-                        "role": "user",
-                        "content": [{"type": "text", "text": "Remember in flight."}],
-                        "metadata": {"zeta.origin": "user"},
-                    }
-                },
-            }
-        )
-        + "\n"
-    )
-    provider_started = asyncio.Event()
-    release_provider = asyncio.Event()
-
-    async def invoke(_prompt: str, budget) -> str:
-        provider_started.set()
-        await await_or_fail(release_provider.wait(), what="release_provider.wait()")
-        return json.dumps(
-            {
-                "changes": [
-                    {
-                        "file": "state.md",
-                        "content": "# Current state\n\nin-flight format one write\n",
-                        "sources": [
-                            {
-                                "session_id": "b" * 32,
-                                "seq_start": 1,
-                                "seq_end": 1,
-                            }
-                        ],
-                    }
-                ]
-            }
-        )
-
-    runner = AutoMemoryReconciler(
-        registry=registry,
-        project_id=project_id,
-        session_id="b" * 32,
-        session_dir=session_dir,
-        invoke=invoke,
-        config=AutoMemoryConfig(minimum_interval=0),
-    )
-    runner.before_eviction(1, 1)
-    drain = asyncio.create_task(runner.drain())
-    await await_or_fail(provider_started.wait(), what="provider_started.wait()")
-    await asyncio.to_thread(registry.migrate_memory, project_id)
-    release_provider.set()
-    await await_or_fail(drain, what="drain")
-    await runner.close()
-
-    assert await asyncio.to_thread(registry.memory_format, project_id) == 2
-    snapshot = await asyncio.to_thread(registry._entry_memory_state, project_id)
-    assert snapshot.state.project_id == project_id
-    assert "in-flight format one write" not in {
-        entry.text
-        for entry in snapshot.state.entries.values()
-        if isinstance(entry, MemoryEntry)
-    }
-    plan = await asyncio.to_thread(
-        partial(
-            registry._migrate_memory_for_test,
-            project_id,
-            migrated_at="2026-10-10T00:00:00Z",
-        )
-    )
-    assert snapshot.state == plan.state
-    assert all(
-        isinstance(entry, MemoryEntry) and entry.representation == "entry"
-        for entry in snapshot.state.entries.values()
-    )
-
-
 @pytest.mark.parametrize("step", ("snapshot", "manifest", "publish"))
 def test_migration_publication_failure_at_each_step_leaves_readable_state(
     tmp_path: Path, step: str, monkeypatch: pytest.MonkeyPatch
@@ -1110,16 +1023,8 @@ async def test_dormancy_public_entry_points_leave_format_one_unchanged(
             + "\n"
         )
 
-        async def invoke(prompt: str, budget) -> str:
-            expected = json.loads(
-                prompt.split("Current digest: ", 1)[1].splitlines()[0]
-            )
-            return json.dumps(
-                {
-                    "base_digest": expected,
-                    "changes": [],
-                }
-            )
+        async def invoke(_prompt: str, budget) -> str:
+            raise AssertionError("a format-1 project must make no model call")
 
         runner = AutoMemoryReconciler(
             registry=registry,

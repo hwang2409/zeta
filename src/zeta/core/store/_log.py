@@ -284,7 +284,7 @@ class _FullLoadValidator:
         self.by_id[entry.id] = self.state._resident_rows.rows[-1]
         self.rows_by_id[entry.id] = replace(row, value=None)
         self.state._entry_ids.add(entry.id)
-        self.state._record_entry_prefix(entry)
+        self.state._record_entry_prefix(self.state._encoded_entry_line(entry))
         if len(self.state._resident_rows.rows) == self.baseline[0]:
             self._digest_at_baseline = self.state._entry_prefix_digest
         self.state._sent_message_receipts.extend(sent_message_receipts(entry))
@@ -481,9 +481,10 @@ class ConversationLogMixin:
         digest.update(encoded_line)
         return digest.digest()
 
-    def _record_entry_prefix(self: ConversationStore, entry: ConversationEntry) -> None:
+    def _record_entry_prefix(self: ConversationStore, encoded_line: bytes) -> None:
+        """Advance the prefix digest by one row's `_encoded_entry_line` bytes."""
         self._entry_prefix_digest = self._next_entry_prefix_digest(
-            self._entry_prefix_digest, self._encoded_entry_line(entry)
+            self._entry_prefix_digest, encoded_line
         )
 
     def _start_append_unlock_work(self: ConversationStore) -> None:
@@ -671,7 +672,7 @@ class ConversationLogMixin:
                 "cwd": self.cwd,
                 "created_at": _now(),
             }
-            self._write_line({"type": "header", "data": header})
+            self._write_line(encode_json({"type": "header", "data": header}) + b"\n")
             return
 
         try:
@@ -1186,8 +1187,7 @@ class ConversationLogMixin:
             stacklevel=2,
         )
 
-    def _write_line(self: ConversationStore, row: dict[str, Any]) -> None:
-        encoded = encode_json(row) + b"\n"
+    def _write_line(self: ConversationStore, encoded: bytes) -> None:
         if (
             self._write_deadline is not None
             and time.monotonic() >= self._write_deadline

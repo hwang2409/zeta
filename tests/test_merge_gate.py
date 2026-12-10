@@ -21,14 +21,41 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts/merge_gate.py"
 GUARD = 20
-# verify --deadline-min: WAITS ends a verify that must stop waiting; SETTLES leaves a loaded runner's slow gh calls
-# time to finish a verify that settles by itself (the gate's 1 s floor per call outlasts a 1.2 s deadline)
-WAITS, SETTLES = "0.02", "0.25"
+# verify --deadline-min on the fake clock (FAKE_CLOCK), which verify polls in 20 s steps: WAITS stops a verify that
+# must stop waiting after 2 polls, SETTLES leaves 30; every gh call keeps at least 10 s of its timeout either way
+WAITS, SETTLES = "0.5", "10"
 REQUIRED = ["pytest (ubuntu-latest, py3.14)", "ruff"]
 MAC = "pytest (macos-latest)"
 PY312 = "pytest (ubuntu-latest)"  # main only, not required
 GH_AUTH_ENV = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO",
                "https_proxy", "http_proxy", "all_proxy", "no_proxy"}
+
+# verify runs the gate on a fake clock that moves only while the gate sleeps, and a gate second of sleep takes 1 ms:
+# its deadline counts polls, so how fast a loaded runner answers the fake gh cannot change a verify's outcome
+FAKE_CLOCK = """\
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("merge_gate", sys.argv[1])
+gate = sys.modules["merge_gate"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+
+class Clock:
+    now = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        time.sleep(seconds / 1000)
+
+
+gate.time = Clock()
+sys.exit(gate.main(sys.argv[2:]))
+"""
 
 FAKE_GH = """\
 import fcntl, fnmatch, json, os, re, sys, time
@@ -252,9 +279,11 @@ class Harness:
         tmp = self.scenario_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.scenario))
         os.replace(tmp, self.scenario_path)
-        flags = {"poll_seconds": 0.02, "github_poll_seconds": 0.02, "rate_limit_seconds": 0.02,
+        github = 20 if args[0] == "verify" else 0.02  # fake-clock seconds for verify: 20 ms of real time
+        flags = {"poll_seconds": 0.02, "github_poll_seconds": github, "rate_limit_seconds": github,
                  "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
-        command = [sys.executable, str(SCRIPT), "--state-dir", str(self.state), *args]
+        clock = ["-c", FAKE_CLOCK] if args[0] == "verify" else []
+        command = [sys.executable, *clock, str(SCRIPT), "--state-dir", str(self.state), *args]
         if args[0] in ("run", "verify"):
             command += [f"--{k.replace('_', '-')}={v}" for k, v in flags.items()
                         if args[0] == "run" or k in ("github_poll_seconds", "rate_limit_seconds")]
@@ -1161,7 +1190,7 @@ def test_github_errors_while_verifying_keep_the_receipt_pending(gate: Harness) -
     code, output = gate.run("verify")
     assert code == 5 and "HTTP 403" in output, output
     assert gate.receipt(main)["state"] == "verifying"
-    code, output = gate.run("verify", rate_limit_seconds=0.5)
+    code, output = gate.run("verify", rate_limit_seconds=500)  # 0.5 s of real time on the fake clock
     assert code == 0 and "github rate limit" in output, output
     polls = [c["t"] for c in gate.calls() if c["key"] == f"GET commits/{main}/check-runs"]
     # test-contract: latency the rate-limit interval itself is the contract
@@ -1204,7 +1233,7 @@ def test_red_wins_over_a_stop_while_another_receipt_is_pending(gate: Harness) ->
     gate.set(f"GET commits/{red}/check-runs", runs_reply(("ruff", "completed", "failure")))
     code, output = gate.run("verify", "--deadline-min", WAITS)
     assert code == 6, output
-    # the stop is the deadline, or a gh call it cut short on a loaded runner
+    # the stop is the deadline
     assert "; main red, 1 receipt(s) not verified yet" in output and "queue place" not in output, output
     assert gate.receipt(red)["state"] == "red" and gate.receipt(pending)["state"] == "verifying"
 

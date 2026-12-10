@@ -7595,11 +7595,15 @@ def test_agent_card_binding_preserves_native_ctrl_o_in_both_edit_modes() -> None
         on_exit=lambda: None,
         on_toggle_agent=lambda: None,
     )
-    assert not bindings.get_bindings_for_keys((Keys.ControlO,))
+    # The navigation Keys.Any binding takes printable keys only, never ctrl+o.
+    def own(found: list) -> list:
+        return [binding for binding in found if binding.keys != (Keys.Any,)]
+
+    assert not own(bindings.get_bindings_for_keys((Keys.ControlO,)))
     assert bindings.get_bindings_for_keys((Keys.ControlX, Keys.ControlO))
     for mode in (EditingMode.EMACS, EditingMode.VI):
         session = PromptSession(key_bindings=bindings, editing_mode=mode)
-        assert not session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,))
+        assert not own(session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,)))
 
 
 def test_transcript_navigation_bindings_are_full_screen_only() -> None:
@@ -12198,9 +12202,9 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     app, session = _agent_list_session(tmp_path, 2)
     navigation = app._agent_navigation
     navigation.bind_layout(session.layout, session.default_buffer)
-    navigation.selected_index = 2
 
     navigation.focus_list()
+    navigation.move_selection(1)
     focused = render_full_screen(session, 80, 12)
     focused_list_styles = [
         focused.data_buffer[row][column].style
@@ -12239,6 +12243,7 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     assert all("agent-list.selected" not in style for style in unfocused_list_styles)
     assert "> Agent 2" not in unfocused_text
 
+    # Down from the composer lands on the first child again.
     navigation.focus_list()
     refocused = render_full_screen(session, 80, 12)
     refocused_text = "\n".join(
@@ -12249,7 +12254,7 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
             for column in range(80)
         )
     )
-    assert "> Agent 2" in refocused_text
+    assert "> Agent 1" in refocused_text
 
 
 @pytest.mark.asyncio
