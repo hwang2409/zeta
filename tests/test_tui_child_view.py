@@ -20,6 +20,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
+import zeta
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
@@ -53,6 +54,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.runtime.update_notice import process_update_monitor
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui import agent_card, theme
@@ -665,6 +667,10 @@ async def test_a_bare_approve_refusal_shows_in_the_scrolled_up_view(tmp_path: Pa
             lambda: "printf root-one" not in _drawn_terminal_text(app),
             what="the root card scrolled off the screen",
         )
+        # The update notice holds the status bar on most long-running TUIs.
+        process_update_monitor(zeta.__file__ or "")._notice = ("old", "new")
+        app._invalidate_prompt()
+        await _wait_for_screen(app, "zeta updated · /restart", "the update notice")
         assert app._submit_input("/approve")
         await _wait_for_screen(
             app, "no approval on screen", "the bare /approve refusal in the scrolled-up view"
