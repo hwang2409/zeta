@@ -596,6 +596,8 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         return [("class:status-bar", process.ljust(width)[:width])]
     if voice := app.voice_status():
         return [("class:status-bar", voice.ljust(width)[:width])]
+    if notice := app.status_notice:
+        return [("class:status-bar", notice.ljust(width)[:width])]
     transcript = app._viewed_transcript()
     status = format_status(
         **viewed_session_status(app),

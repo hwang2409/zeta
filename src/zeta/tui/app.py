@@ -130,6 +130,7 @@ def _wrap_status_line(line: str, width: int) -> list[overlay.FragmentLine]:
 
 # Bare commands that open a picker; the other panel commands only show information.
 _PICKER_COMMANDS = frozenset({"/model", "/accounts", "/remote"})
+_STATUS_NOTICE_SECONDS = 5.0
 
 
 def _status_card_lines(
@@ -398,6 +399,8 @@ class TUIApp(
         self._mcp_wizard_task: asyncio.Task[None] | None = None
         self._mcp_manager = MCPManager(self.loop._mcp_management)
         self._status_restore_text = ""
+        self.status_notice: str | None = None
+        self._status_notice_handle: asyncio.TimerHandle | None = None
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
         self._agent_navigation._main_transcript_widget = self._transcript
@@ -1253,6 +1256,24 @@ class TUIApp(
             return self._status_card_open
 
         self._open_overlay(show, load)
+
+    def show_status_notice(self, text: str) -> None:
+        """Show a short reply in the status bar for a few seconds: it is in view wherever the user scrolled."""
+
+        self.clear_status_notice()
+        self.status_notice = text
+        self._status_notice_handle = asyncio.get_running_loop().call_later(
+            _STATUS_NOTICE_SECONDS, self.clear_status_notice
+        )
+        self._invalidate_prompt()
+
+    def clear_status_notice(self) -> None:
+        if self._status_notice_handle is not None:
+            self._status_notice_handle.cancel()
+            self._status_notice_handle = None
+        if self.status_notice is not None:
+            self.status_notice = None
+            self._invalidate_prompt()
 
     def _status_toolbar(self) -> list[tuple[str, str]]:
         return status_toolbar(self, get_app().output.get_size().columns)
