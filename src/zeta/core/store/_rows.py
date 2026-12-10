@@ -160,11 +160,14 @@ class StartupFactsMixin:
         return tuple(records)
 
     def current_request_estimate(self) -> int | None:
-        """Return the newest stored request estimate, unless a newer compaction
-        marker has replaced that request's context."""
+        """Return the newest stored request estimate. A newer compaction marker
+        replaced that request's context: then return the eviction's own
+        after-count, which is what the live session showed, or None."""
         for ref in reversed(self._resident_rows.branch_refs()):
             if ref.type == "compaction":
-                return None
+                telemetry = self._resident_rows.entry(ref).data.get("telemetry") or {}
+                after = telemetry.get("tokens_after")
+                return after if type(after) is int else None
             facts = ref.facts
             if (
                 isinstance(facts, MessageFacts)
