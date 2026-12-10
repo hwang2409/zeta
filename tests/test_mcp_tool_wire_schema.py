@@ -11,7 +11,6 @@ from zeta.mcp import MCPConfig, MCPServerConfig, mount_mcp_servers
 from zeta.mcp.client import tools_from_result
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.providers.anthropic_payload import build_messages_payload
-from zeta.providers.google import _prepare as google_request
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 
@@ -88,11 +87,7 @@ async def test_mcp_top_level_combinator_is_lifted_off_every_provider_wire(
             tool["name"]: tool["input_schema"]
             for tool in build_messages_payload(messages, registry.schemas, model="claude-opus-5-5", max_tokens=4096, thinking_budget=0)["tools"]
         }
-        google = {
-            tool["name"]: tool["parameters"]
-            for tool in json.loads(google_request(messages, registry.schemas))["tools"][0]["functionDeclarations"]
-        }
-        for provider, wire in {"anthropic": anthropic, "google": google}.items():
+        for provider, wire in {"anthropic": anthropic}.items():
             assert "wiki__ping" in wire, provider
             assert "wiki__scalar" not in wire, provider
             if required is None:

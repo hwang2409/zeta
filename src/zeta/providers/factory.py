@@ -56,9 +56,6 @@ def credential_store(
 ) -> AccountCredentials | None:
     """Return the account credential adapter, or None for credential-free providers."""
 
-    from .google_unavailable import require_login_available
-
-    require_login_available(provider)
     if provider not in {"claude", "codex"}:
         return None
     if account_runtime is None:
@@ -126,9 +123,6 @@ def build_backend(
 ) -> tuple[CompletionBackend, str]:
     """Build a network provider backend and report the model it settled on."""
 
-    from .google_unavailable import require_login_available
-
-    require_login_available(provider)
     if provider != "claude" and (
         max_output_tokens is not None or thinking_budget is not None or registered_account_only
         or oauth_compat_setting is not None

@@ -13,19 +13,12 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
-from ..providers.google_unavailable import (
-    GOOGLE_LOGIN_HELP,
-    GOOGLE_LOGIN_LABEL,
-    GoogleIntegrationUnavailable,
-    require_login_available,
-)
 from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
@@ -328,11 +321,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     login_parser = commands.add_parser(
         "login", help="log in to an OAuth provider",
-        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
     )
     login_parser.add_argument(
         "provider",
-        choices=("anthropic", "codex", "google"),
+        choices=("anthropic", "codex"),
         nargs="?",
         default="anthropic",
     )
@@ -340,7 +332,6 @@ def build_parser() -> argparse.ArgumentParser:
     login_parser.add_argument("--replace", action="store_true")
     accounts_parser = commands.add_parser(
         "accounts", help="manage subscription accounts",
-        epilog=f"{GOOGLE_LOGIN_LABEL}. {GOOGLE_LOGIN_HELP}",
     )
     accounts_parser.add_argument(
         "action",
@@ -546,16 +537,12 @@ def _handle_login(args: argparse.Namespace) -> int:
     from ..accounts.login import login_failure_message
 
     try:
-        require_login_available(args.provider)
         handle = _run_login(args.provider, _login_label(args), args.replace)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
     except StorageFormatError:
         raise
-    except GoogleIntegrationUnavailable as exc:
-        print(GOOGLE_LOGIN_LABEL, str(exc), sep="\n", file=sys.stderr)
-        return 1
     except Exception as exc:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
@@ -688,20 +675,6 @@ async def _account_status(
 ) -> tuple[dict[str, object], bool]:
     from ..providers.factory import credential_store as default_credential_store
 
-    if account.provider == "google":
-        status = {"provider": "google", "account": label, "is_default": default == account}
-        try:
-            if refresh:
-                require_login_available(account.provider)
-        except GoogleIntegrationUnavailable as exc:
-            return {
-                **status, "logged_in": None, "access_token_expires_at": None,
-                "error": str(exc), "retryable": False,
-                "refresh": {"ok": False, "code": "google_integration_unavailable", "retryable": False},
-            }, False
-        tokens, safe = await _read_safe_account_status(partial(store.read_credentials, account))
-        return {**status, **safe}, tokens is not None
-
     credentials = (globals().get("credential_store") or default_credential_store)(
         "claude" if account.provider == "anthropic" else account.provider,
         home=store.home,
@@ -804,7 +777,7 @@ async def _account_statuses(
 
     async with AsyncExitStack() as stack:
         client = None
-        if refresh and any(item.account.provider != "google" for item in accounts):
+        if refresh and accounts:
             client = await stack.enter_async_context(
                 (globals().get("httpx") or httpx_module).AsyncClient()
             )
@@ -882,8 +855,8 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
         return 0
     if args.action == "status":
         provider = args.account
-        if provider not in {None, "anthropic", "codex", "google"}:
-            raise AccountError("status provider must be anthropic, codex, or google")
+        if provider not in {None, "anthropic", "codex"}:
+            raise AccountError("status provider must be anthropic or codex")
         statuses, all_ok = asyncio.run(
             _account_statuses(store, provider, refresh=args.status_refresh)
         )
@@ -897,8 +870,8 @@ def _handle_accounts(args: argparse.Namespace) -> int:
     from ..accounts import AccountError, AccountStore
 
     if args.action == "login":
-        if args.account not in {"anthropic", "codex", "google"}:
-            print("login requires anthropic, codex, or google", file=sys.stderr)
+        if args.account not in {"anthropic", "codex"}:
+            print("login requires anthropic or codex", file=sys.stderr)
             return 1
         return _handle_login(
             argparse.Namespace(
@@ -908,13 +881,11 @@ def _handle_accounts(args: argparse.Namespace) -> int:
             )
         )
     try:
-        if args.action == "status" and args.status_refresh:
-            require_login_available(args.account)
         store = AccountStore(account_home(env_home()))
         if args.action != "status":
             store.migrate()
         return _run_accounts_action(store, args)
-    except (AccountError, GoogleIntegrationUnavailable, ValueError) as exc:
+    except (AccountError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

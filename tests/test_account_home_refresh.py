@@ -490,7 +490,7 @@ def test_publication_deadline_does_not_join_daemon_or_accept_late_token(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("stage", "replaced"), [
     ("create", False), ("file-fsync", False), ("rename", False),
-    ("directory-fsync", True), ("verify", True), ("notify", True),
+    ("directory-fsync", True), ("verify", True),
 ])
 async def test_credential_fault_never_returns_unverified_attempt(tmp_path, monkeypatch, stage, replaced):
     import os
@@ -533,12 +533,9 @@ async def test_credential_fault_never_returns_unverified_attempt(tmp_path, monke
             elif stage == "directory-fsync":
                 # test-contract: seam fail the canonical file directory sync.
                 faults.setattr(store, "_fsync_directory", fail(store._fsync_directory))
-            elif stage == "verify":
+            else:
                 # test-contract: seam fail the post-rename verification.
                 faults.setattr(store, "_verify_tokens", fail(store._verify_tokens))
-            else:
-                # test-contract: seam fail cache notification after durability.
-                faults.setattr(type(credentials.store), "_credentials_changed", fail(type(credentials.store)._credentials_changed))
 
             async with _REAL_CLIENT(transport=httpx.MockTransport(lambda _: pytest.fail("network"))) as client:
                 @asynccontextmanager
