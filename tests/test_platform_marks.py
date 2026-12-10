@@ -13,7 +13,7 @@ from tests.support.owned import hang_guard
 from tests.support.platform_marks import (
     CATEGORIES,
     PlatformClassifier,
-    has_explicit_mark,
+    gc_paused,
 )
 
 ROOT = Path(__file__).parents[1]
@@ -189,25 +189,34 @@ def _test_files() -> list[Path]:
     return sorted({*ROOT.joinpath("tests").glob("test_*.py"), *ROOT.joinpath("src").rglob("test_*.py")})
 
 
-def test_every_file_that_uses_the_platform_has_a_selected_test() -> None:
-    classifier = PlatformClassifier(ROOT)
-    candidates = {
-        path.relative_to(ROOT).as_posix(): reason
-        for path in _test_files()
-        if (reason := classifier.module_reason(path))
-    }
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-         "--platform-subset", *candidates],
-        cwd=ROOT,
-        env=os.environ | {"PYTEST_ADDOPTS": ""},
-        capture_output=True,
-        text=True,
-        timeout=hang_guard(600),
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-    selected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
+@pytest.fixture(scope="module")
+def repo() -> PlatformClassifier:
+    # One classifier for both repo lints: each parses every test file once.
+    return PlatformClassifier(ROOT)
+
+
+def test_every_file_that_uses_the_platform_has_a_selected_test(repo: PlatformClassifier) -> None:
+    with gc_paused():
+        candidates = {
+            path.relative_to(ROOT).as_posix(): reason
+            for path in _test_files()
+            if (reason := repo.module_reason(path)) and not repo.selected_by_source(path)
+        }
+    # The rest may be selected only through a fixture: collect them to find out.
+    selected: set[str] = set()
+    if candidates:
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+             "--platform-subset", *candidates],
+            cwd=ROOT,
+            env=os.environ | {"PYTEST_ADDOPTS": ""},
+            capture_output=True,
+            text=True,
+            timeout=hang_guard(600),
+            check=False,
+        )
+        assert result.returncode in (0, 5), result.stdout[-4000:] + result.stderr[-4000:]
+        selected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
     blind = [f"{path}: {reason}" for path, reason in candidates.items() if path not in selected]
     assert not blind, (
         "these test files use the platform but no test in them is selected for the macOS "
@@ -215,15 +224,12 @@ def test_every_file_that_uses_the_platform_has_a_selected_test() -> None:
     )
 
 
-def test_no_platform_lookup_is_hidden_from_the_classifier() -> None:
-    classifier = PlatformClassifier(ROOT)
+def test_no_platform_lookup_is_hidden_from_the_classifier(repo: PlatformClassifier) -> None:
     paths = {*_test_files(), *ROOT.joinpath("tests").rglob("*.py"), ROOT / "conftest.py"}
-    hidden = []
-    for path in sorted(paths):
-        module_marked = any(has_explicit_mark(statement) for statement in ast.parse(path.read_text()).body)
-        hidden += [
+    with gc_paused():
+        hidden = [
             f"{found.path.relative_to(ROOT)}:{found.line}: {found.form}"
-            for found in classifier.unreadable(path)
-            if not module_marked and not (found.owner is not None and has_explicit_mark(found.owner))
+            for path in sorted(paths)
+            for found in repo.unreadable(path)
         ]
     assert not hidden, f"the classifier cannot tell which function these call; {FIX}:\n" + "\n".join(hidden)

@@ -16,8 +16,10 @@ and writes are not platform, and importing ``zeta`` alone is not.
 from __future__ import annotations
 
 import ast
+import gc
 import inspect
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -165,7 +167,6 @@ class Unreadable:
     path: Path
     line: int
     form: str
-    owner: ast.stmt | None  # top-level statement holding the form
 
 
 class PlatformClassifier:
@@ -213,13 +214,40 @@ class PlatformClassifier:
         module = self._module(path)
         return None if module is None else self._reason(module, module.tree, None)
 
-    def unreadable(self, path: Path) -> list[Unreadable]:
-        """Calls whose target the classifier cannot name: computed getattr or import."""
+    def selected_by_source(self, path: Path) -> bool:
+        """Whether a test in ``path`` is platform by an explicit mark or by its own source and
+        helpers, without collecting it. Fixtures need collection: the blind-spot check
+        collects only the files where this is False."""
         module = self._module(path)
         if module is None:
+            return False
+        if any(_is_pytestmark(statement) for statement in module.tree.body):
+            return True
+        tests: list[tuple[ast.stmt, ast.ClassDef | None]] = []
+        for statement in module.tree.body:
+            if isinstance(statement, _FUNCTIONS) and statement.name.startswith("test"):
+                tests.append((statement, None))
+            elif isinstance(statement, ast.ClassDef) and statement.name.startswith("Test"):
+                tests += [
+                    (method, statement) for method in statement.body
+                    if isinstance(method, _FUNCTIONS) and method.name.startswith("test")
+                ]
+        return any(
+            has_explicit_mark(node) or (owner is not None and has_explicit_mark(owner))
+            or self._reason(module, node, owner)
+            for node, owner in tests
+        )
+
+    def unreadable(self, path: Path) -> list[Unreadable]:
+        """Calls whose target the classifier cannot name (computed getattr or import), outside
+        a statement that carries an explicit ``platform`` mark."""
+        module = self._module(path)
+        if module is None or any(_is_pytestmark(statement) for statement in module.tree.body):
             return []
         found = []
         for statement in module.tree.body:
+            if has_explicit_mark(statement):
+                continue
             nodes = list(ast.walk(statement))
             constants, forwarded = _loop_constants(nodes), _forwarded_calls(nodes)
             for node in nodes:
@@ -227,7 +255,7 @@ class PlatformClassifier:
                     continue
                 form = self._opaque_call(module, node, constants)
                 if form is not None:
-                    found.append(Unreadable(path, node.lineno, form, statement))
+                    found.append(Unreadable(path, node.lineno, form))
         return found
 
     # -- module index ------------------------------------------------------------------
@@ -274,33 +302,16 @@ class PlatformClassifier:
         except (OSError, SyntaxError, UnicodeDecodeError):
             return None
         dotted = self._dotted(path)
-        module = _Module(path, dotted, tree, self._bindings(tree, dotted, path.name == "__init__.py"))
+        functions, imports = _index(tree)
+        module = _Module(path, dotted, tree, _bindings(imports, dotted, path.name == "__init__.py"))
         for statement in tree.body:
             for name in _bound_names(statement):
                 module.defs.setdefault(name, []).append(statement)
-        for node, owner in _functions(tree):
+        for node, owner in functions:
             module.starts[node.lineno] = (node, owner)
             for decorator in node.decorator_list:
                 module.starts.setdefault(decorator.lineno, (node, owner))
         return module
-
-    @staticmethod
-    def _bindings(tree: ast.Module, dotted: str, package: bool) -> dict[str, str]:
-        # Imports at any depth: one inside a function resolves file-wide, a small superset.
-        bindings = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".")[0]
-                    bindings[alias.asname or top] = alias.name if alias.asname else top
-            elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    anchor = dotted.split(".")[: len(dotted.split(".")) - node.level + package]
-                    base = ".".join([*anchor, *([base] if base else [])])
-                for alias in node.names:
-                    bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
-        return bindings
 
     def _file(self, dotted: str) -> Path | None:
         if dotted not in self._files:
@@ -483,21 +494,65 @@ def _bound_names(statement: ast.stmt) -> Iterator[str]:
                     yield node.id
 
 
-def _functions(
-    node: ast.AST, owner: ast.ClassDef | None = None
-) -> Iterator[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]]:
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, _FUNCTIONS):
-            yield child, owner
-            yield from _functions(child, None)
-        elif isinstance(child, ast.ClassDef):
-            yield from _functions(child, child)
-        else:
-            yield from _functions(child, owner)
+def _index(
+    tree: ast.Module,
+) -> tuple[list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]], list[ast.stmt]]:
+    """Every function with the class it is a method of, and every import, in one
+    pre-order pass. Recursive generators here cost a third of collection time."""
+    functions, imports = [], []
+    stack: list[tuple[ast.AST, ast.ClassDef | None]] = [(tree, None)]
+    while stack:
+        node, owner = stack.pop()
+        if isinstance(node, _FUNCTIONS):
+            functions.append((node, owner))
+            owner = None
+        elif isinstance(node, ast.ClassDef):
+            owner = node
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        children = list(ast.iter_child_nodes(node))
+        stack.extend((child, owner) for child in reversed(children))
+    return functions, imports
+
+
+def _bindings(imports: list[ast.stmt], dotted: str, package: bool) -> dict[str, str]:
+    # Imports at any depth: one inside a function resolves file-wide, a small superset.
+    bindings = {}
+    for node in imports:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                bindings[alias.asname or top] = alias.name if alias.asname else top
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                anchor = dotted.split(".")[: len(dotted.split(".")) - node.level + package]
+                base = ".".join([*anchor, *([base] if base else [])])
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
+    return bindings
 
 
 def _methods(owner: ast.ClassDef, names: tuple[str, ...]) -> Iterator[ast.stmt]:
     return (node for node in owner.body if isinstance(node, _FUNCTIONS) and node.name in names)
+
+
+@contextmanager
+def gc_paused() -> Iterator[None]:
+    """Pause the cyclic GC while classifying. Parsing every test file builds millions of
+    AST nodes, and each full collection rescans them: more than half the classifier's time.
+    AST nodes hold no cycles, so dropping the classifier frees them by refcount."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _is_pytestmark(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.Assign) and has_explicit_mark(statement)
 
 
 def has_explicit_mark(decorated: ast.stmt) -> bool:
@@ -558,6 +613,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     # Runs before pytest_shard's trylast hook, so every shard divides the same subset.
     if not config.getoption("--platform-subset"):
         return
+    with gc_paused():
+        _select(config, items)
+
+
+def _select(config: pytest.Config, items: list[pytest.Item]) -> None:
     classifier = PlatformClassifier(config.rootpath)
     includes = [(config.invocation_params.dir / path).resolve() for path in config.getoption("--platform-include")]
     selected, deselected = [], []
