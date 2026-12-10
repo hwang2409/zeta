@@ -934,7 +934,7 @@ async def test_login_complete_finishes_pending_login(tmp_path, monkeypatch, prov
         if provider == "codex":
             fields["scope"] = "openid profile email offline_access"
         reply = await rpc(reader, writer, "login_complete", provider=provider, callback_url=redirect_url(captured, **fields))
-        assert reply["result"] == {"state": "pending"}
+        assert reply.get("result") == {"state": "pending"}
         await settled(server, provider)
         assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
         assert captured["exchanges"] == [("synthetic-code", captured["redirect"])]
@@ -973,7 +973,7 @@ async def test_login_complete_error_contract(tmp_path, monkeypatch):
             assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
         assert captured["exchanges"] == []
         # The login kept waiting: the right URL still completes it.
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good))["result"] == {"state": "pending"}
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good)).get("result") == {"state": "pending"}
         await settled(server)
         assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
     finally:
@@ -992,19 +992,19 @@ async def test_login_complete_requires_a_pending_login(tmp_path, monkeypatch):
         return await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
 
     try:
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url="http://localhost:1/callback?code=x&state=y"))["error"] == _not_pending()
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url="http://localhost:1/callback?code=x&state=y")).get("error") == _not_pending()
         assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
         assert (await rpc(reader, writer, "login_cancel", provider="claude"))["result"] == {"state": "cancelled"}
-        assert (await submit())["error"] == _not_pending()
+        assert (await submit()).get("error") == _not_pending()
         for code, terminal in (("synthetic", "succeeded"), ("fails", "failed")):
             assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
             # Another provider has no pending login even while this one waits.
             other = await rpc(reader, writer, "login_complete", provider="codex", callback_url=redirect_url(captured, code=code, state=captured["state"]))
-            assert other["error"] == _not_pending()
-            assert (await submit(code))["result"] == {"state": "pending"}
+            assert other.get("error") == _not_pending()
+            assert (await submit(code)).get("result") == {"state": "pending"}
             await settled(server)
             assert (await rpc(reader, writer, "login_status", provider="claude"))["result"]["state"] == terminal
-            assert (await submit(code))["error"] == _not_pending()
+            assert (await submit(code)).get("error") == _not_pending()
         assert [code for code, _ in captured["exchanges"]] == ["synthetic", "fails"]
     finally:
         await close_serve(server, writer)
@@ -1020,7 +1020,7 @@ async def test_login_complete_second_submission_is_refused(tmp_path, monkeypatch
     try:
         assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
         good = redirect_url(captured, code="synthetic", state=captured["state"])
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good))["result"] == {"state": "pending"}
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good)).get("result") == {"state": "pending"}
         for url in (good, redirect_url(captured, code="second", state=captured["state"]), "not a url"):
             reply = await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
             assert reply.get("error") == _already_submitted(), url
@@ -1088,9 +1088,9 @@ async def test_login_complete_other_connection_cannot_submit(tmp_path, monkeypat
         assert SUBMIT in hello["result"]["capabilities"]["features"]
         assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
         url = redirect_url(captured, code="synthetic", state=captured["state"])
-        assert (await rpc(other, other_writer, "login_complete", provider="claude", callback_url=url))["error"] == _not_pending()
+        assert (await rpc(other, other_writer, "login_complete", provider="claude", callback_url=url)).get("error") == _not_pending()
         assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url))["result"] == {"state": "pending"}
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("result") == {"state": "pending"}
         await settled(server)
         assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
         assert captured["exchanges"] == [("synthetic", captured["redirect"])]
@@ -1106,7 +1106,7 @@ async def test_login_complete_provider_error_fails_login(tmp_path, monkeypatch):
         url = redirect_url(
             captured, error="access_denied", error_description="CANARY_provider_text", state=captured["state"]
         )
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url))["result"] == {"state": "pending"}
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("result") == {"state": "pending"}
         await settled(server)
         status = (await rpc(reader, writer, "login_status", provider="claude"))["result"]
         assert status == {"state": "failed", "error": {
@@ -1114,7 +1114,7 @@ async def test_login_complete_provider_error_fails_login(tmp_path, monkeypatch):
             "message": "Sign-in was rejected or the browser callback was invalid. Please try again.",
         }}
         assert captured["exchanges"] == []
-        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url))["error"] == _not_pending()
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("error") == _not_pending()
     finally:
         await close_serve(server, writer)
 
