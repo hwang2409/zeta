@@ -1493,6 +1493,52 @@ async def test_root_notice_printed_in_child_view_survives_return_and_older_reloa
                 await await_or_fail(run_task, what="child-view notice TUI shutdown")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vim_mode", [True, False], ids=("vim", "emacs"))
+async def test_child_view_keyboard_reaches_the_composer_and_escape_returns(
+    tmp_path: Path, vim_mode: bool,
+) -> None:
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        with ConversationStore(store.session_dir / "agents", session_id="1") as child:
+            child.start_agent_lifecycle(
+                model="offline", handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+                depth=1, agent_type="worker", description="worker 1",
+            )
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=tmp_path, vim_mode=vim_mode)
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            session = app._make_session()
+            buffer = session.default_buffer
+            navigation = app._agent_navigation
+            run_task = asyncio.create_task(app.run(session))
+            try:
+                await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="ready TUI")
+                await _enter_child(app, pipe, child_id="1")
+                assert navigation.child_view_focused()
+                await _send(pipe, "/approve x")
+                await _wait_until(lambda: buffer.text == "/approve x", what="typed /approve in the child composer")
+                assert session.layout.has_focus(buffer), "typing in a child view must focus the composer"
+                if vim_mode:
+                    await _send(pipe, "\x1b")
+                    await _wait_until(
+                        lambda: session.app.vi_state.input_mode is InputMode.NAVIGATION,
+                        what="vim NORMAL mode after the first Escape",
+                    )
+                    assert navigation.child_view_active, "Escape in vim INSERT must only leave INSERT"
+                await _send(pipe, "\x1b")
+                await _wait_until(
+                    lambda: not navigation.child_view_active,
+                    what="root view after Escape from the child composer",
+                )
+                assert buffer.text == "/approve x", "returning to root must keep the composer text"
+            finally:
+                with set_app(session.app):
+                    app.request_exit()
+                await await_or_fail(run_task, what="child-view keyboard TUI shutdown")
+
+
 @pytest.mark.skipif(
     bool(os.environ.get("CI")) and sys.version_info < (3, 14),
     reason="real-TUI finder regression runs once in the Python 3.14 PR job",
