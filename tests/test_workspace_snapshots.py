@@ -111,7 +111,7 @@ def test_snapshot_and_restore_round_trip(git_repo: Path, tmp_path: Path) -> None
         "tracked.txt": "staged edit\n",
         "untracked.txt": "untracked payload\n",
     }
-    assert not store.is_dirty(git_repo)
+    assert store.dirty_paths(git_repo) is None
 
 
 def test_restore_never_deletes_ignored_files(git_repo: Path, tmp_path: Path) -> None:
@@ -142,7 +142,7 @@ def test_undo_leaves_excluded_files_and_nested_repos_alone(
     try:
         before = store.take(git_repo, label="before")
         (git_repo / "local.env").write_text("TOKEN=v2\n")
-        assert not store.is_dirty(git_repo)
+        assert store.dirty_paths(git_repo) is None
         nested = git_repo / "nested"
         nested.mkdir()
         _init_repo(nested)
@@ -345,16 +345,16 @@ def test_undo_and_redo_keep_every_file(
         before_state = _tree_state(git_repo)
         before = store.take(git_repo, label="before")
         change(git_repo, tmp_path)
-        assert store.is_dirty(git_repo)
+        assert store.dirty_paths(git_repo) is not None
         after_state = _tree_state(git_repo)
         outside_state = _tree_state(outside)
         after = store.take(git_repo, label="after")
-        assert not store.is_dirty(git_repo)
+        assert store.dirty_paths(git_repo) is None
 
         store.restore(before.id)
         assert _tree_state(git_repo) == before_state
         assert _tree_state(outside) == outside_state
-        assert not store.is_dirty(git_repo)
+        assert store.dirty_paths(git_repo) is None
         store.restore(after.id)
         assert _tree_state(git_repo) == after_state
         assert _tree_state(outside) == outside_state
@@ -491,13 +491,13 @@ def test_undo_redo_stack_navigation(git_repo: Path, tmp_path: Path) -> None:
     assert store.redo_target() is None
 
 
-def test_is_dirty_detects_workspace_drift(git_repo: Path, tmp_path: Path) -> None:
+def test_dirty_paths_detects_workspace_drift(git_repo: Path, tmp_path: Path) -> None:
     session_dir = tmp_path / "session"
     store = WorkspaceSnapshotStore(session_dir, "session-1")
     store.take(git_repo, label="base")
-    assert not store.is_dirty(git_repo)
+    assert store.dirty_paths(git_repo) is None
     (git_repo / "tracked.txt").write_text("drift\n")
-    assert store.is_dirty(git_repo)
+    assert store.dirty_paths(git_repo) is not None
 
 
 def test_dirty_guard_names_the_changed_paths(git_repo: Path, tmp_path: Path) -> None:
@@ -1260,7 +1260,7 @@ async def test_incomplete_current_snapshot_cannot_overwrite_dirty_files(
     snapshots = reopened._snapshots()
     assert [snap.label for snap in snapshots.snapshots] == ["older"]
     assert snapshots.current_id is None
-    assert snapshots.is_dirty(git_repo)
+    assert snapshots.dirty_paths(git_repo) is not None
     assert _dirty_guard(snapshots, str(git_repo), forced=False) is not None
     assert _dirty_guard(snapshots, str(git_repo), forced=True) is None
 
@@ -1278,14 +1278,14 @@ def test_invalid_snapshot_row_preserves_valid_rows(
     assert [snap.label for snap in reopened.snapshots] == ["valid"]
     assert reopened.current_id == reopened.snapshots[0].id
     assert reopened.is_corrupt
-    assert reopened.is_dirty(git_repo)
+    assert reopened.dirty_paths(git_repo) is not None
 
 
 def test_empty_snapshot_store_does_not_report_clean(git_repo: Path, tmp_path: Path) -> None:
     from zeta.tui.checkpoints import _dirty_guard
 
     store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
-    assert store.is_dirty(git_repo)
+    assert store.dirty_paths(git_repo) is not None
     assert _dirty_guard(store, str(git_repo), forced=False) is not None
 
 
@@ -1333,7 +1333,7 @@ async def test_corrupt_current_snapshot_allows_only_forced_recovery(
     assert "workspace restored" in await reopened.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "older snapshot\n"
     # Matching a valid tree must not clear the corrupt-state safety guard.
-    assert reopened._snapshots().is_dirty(git_repo)
+    assert reopened._snapshots().dirty_paths(git_repo) is not None
     assert "corrupt" in await reopened.slash_undo("")
     assert "workspace restored" in await reopened.slash_undo("--force")
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
@@ -1399,7 +1399,7 @@ async def test_corrupt_snapshot_marker_clears_only_through_explicit_reset(
     loaded = _make_tui(conversation)._snapshots()
     assert not loaded.is_corrupt
     assert loaded.snapshots == (older,)
-    assert not loaded.is_dirty(git_repo)
+    assert loaded.dirty_paths(git_repo) is None
     assert "snapshot skipped" not in await reopened.slash_checkpoint("after-reset")
 
 

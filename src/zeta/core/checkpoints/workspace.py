@@ -963,11 +963,6 @@ class WorkspaceSnapshotStore:
         self._current_id = snapshot_id
         self._persist()
 
-    def is_dirty(self, cwd: str | Path) -> bool:
-        """Return True when the working tree differs or cannot be verified clean."""
-
-        return self.dirty_paths(cwd) is not None
-
     def dirty_paths(self, cwd: str | Path) -> tuple[str, ...] | None:
         """Return the paths changed since the reference snapshot, or None when clean.
 

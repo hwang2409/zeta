@@ -1204,16 +1204,19 @@ def _dirty_guard(
     paths = snapshots.dirty_paths(cwd)
     if paths is None:
         return None
-    named = ""
-    if paths:
-        named = ", ".join(strip_terminal_controls(path) for path in paths[:3])
-        if len(paths) > 3:
-            named += f" and {len(paths) - 3} more"
-        named = f" ({named})"
     return (
-        f"workspace has uncommitted edits since the last snapshot{named}; "
+        f"workspace has uncommitted edits since the last snapshot{_name_paths(paths)}; "
         "re-run with --force to overwrite"
     )
+
+
+def _name_paths(paths: tuple[str, ...]) -> str:
+    if not paths:
+        return ""
+    named = ", ".join(strip_terminal_controls(path) for path in paths[:3])
+    if len(paths) > 3:
+        named += f" and {len(paths) - 3} more"
+    return f" ({named})"
 
 
 def _navigate_workspace(

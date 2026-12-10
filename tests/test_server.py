@@ -5936,6 +5936,14 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
             )
         )[-1]
 
+    async def context_tokens():
+        text = (await rpc("slash_run", text="/status"))["result"]["text"]
+        return re.search(r"^tokens_in_current_context: (.*)$", text, re.MULTILINE).group(1)
+
+    def branch_estimate():
+        estimate = server.controllers.attached().runtime.loop.store.current_request_estimate()
+        return "unknown" if estimate is None else str(estimate)
+
     try:
         assert (await rpc("session_tree"))["result"] == {"branches": []}
         for text in ("first", "second"):
@@ -5952,6 +5960,7 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
             "branches"
         ]
         assert len(branches) == 2
+        assert await context_tokens() == branch_estimate()
         assert all(branch["depth"] == 1 for branch in branches)
         assert sum(branch["current"] for branch in branches) == 1
         forked = (await rpc("session_history"))["result"]["messages"]
@@ -5961,6 +5970,7 @@ async def test_tree_fork_switch_and_history_persist(tmp_path):
         ] == -32602
         branches = (await rpc("switch_branch", head_id=original))["result"]["branches"]
         assert sum(branch["current"] for branch in branches) == 1
+        assert await context_tokens() == branch_estimate()
         restored = (await rpc("session_history"))["result"]["messages"]
         assert restored == history["messages"]
         reopened = await asyncio.wait_for(_open_session(tmp_path, sid), 10)
