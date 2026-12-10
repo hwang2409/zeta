@@ -433,8 +433,10 @@ class MCPManagementService:
         return home_path, project_path, trust_path
 
     def _acquire_locks(
-        self, paths: tuple[Path, ...]
+        self, paths: tuple[Path, ...], *, write: bool
     ) -> tuple[list[object], set[Path]]:
+        # A read never creates the project `.zeta/` or its lock: writers lock
+        # the home and trust files too, so those locks alone exclude them.
         handles: list[object] = []
         unavailable: set[Path] = set()
         deadline = time.monotonic() + self._lock_timeout
@@ -447,7 +449,8 @@ class MCPManagementService:
                         if not project_root.is_dir():
                             unavailable.add(path)
                             continue
-                        path.parent.mkdir(parents=False, exist_ok=True)
+                        if write:
+                            path.parent.mkdir(parents=False, exist_ok=True)
                     except FileNotFoundError:
                         unavailable.add(path)
                         continue
@@ -456,11 +459,12 @@ class MCPManagementService:
                 lock_path = path.with_name(f".{path.name}.lock")
                 self._ensure_open()
                 try:
-                    handle = lock_path.open("a+")
+                    handle = lock_path.open("a+" if write or project_root is None else "r")
                 except FileNotFoundError:
                     if project_root is None:
                         raise
-                    unavailable.add(path)
+                    if write or not project_root.is_dir():
+                        unavailable.add(path)
                     continue
                 try:
                     while True:
@@ -672,11 +676,11 @@ class MCPManagementService:
         return candidate.revision, candidate.entries
 
     @contextmanager
-    def _locked_paths(self):
+    def _locked_paths(self, *, write: bool):
         self._ensure_open()
         home_path, project_path, trust_path = self._canonical_paths()
         paths = tuple(path for path in (home_path, project_path, trust_path) if path is not None)
-        handles, unavailable = self._acquire_locks(paths)
+        handles, unavailable = self._acquire_locks(paths, write=write)
         try:
             yield home_path, None if project_path in unavailable else project_path, trust_path, project_path
         finally:
@@ -690,7 +694,9 @@ class MCPManagementService:
         snapshot: bool = False,
         require_project: bool = False,
     ) -> _ManagementCandidate:
-        with self._locked_paths() as (home_path, usable_project, trust_path, project_path):
+        with self._locked_paths(write=mutation is not None) as (
+            home_path, usable_project, trust_path, project_path
+        ):
             if require_project and usable_project is None:
                 raise self._no_project_error()
             revision_paths = (home_path, usable_project, trust_path)
@@ -1044,7 +1050,7 @@ class MCPManagementService:
         self, name: str, scope: Scope, revision: str | None,
     ) -> tuple[ManagedServer, MCPServerConfig | None]:
         # The writer locks cannot stop external edits; validate and parse the same bytes.
-        with self._locked_paths() as (home, project, trust_path, _):
+        with self._locked_paths(write=False) as (home, project, trust_path, _):
             paths = (home, project, trust_path)
             files = self._read_snapshot(paths)
             self._check_revision(revision, paths, files)
