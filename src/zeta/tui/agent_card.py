@@ -692,7 +692,6 @@ class AgentTranscriptControl(UIControl):
             provider=self._source.replay_provider if self._source is not None else None,
             # ctrl+y retries the root's failed turn, so the child card offers no retry.
             offer_retry=False,
-            include_thoughts=True,
             replay_tool_results=True,
             replay_tool_starts=True,
         )
