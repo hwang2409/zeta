@@ -657,6 +657,8 @@ async def test_manual_compact_avoids_summarization_cost(tmp_path: Path) -> None:
 async def test_resumed_status_shows_stored_request_estimate_until_compact(
     tmp_path: Path,
 ) -> None:
+    from tests.support.owned import await_or_fail
+
     def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
         return ContextAssembler(
             store,
@@ -711,11 +713,34 @@ async def test_resumed_status_shows_stored_request_estimate_until_compact(
         assert await resumed.slash_compact() != "compact: nothing to compact"
         compacted = resumed_assembler.last_context
         assert compacted is not None and compacted.token_count < stored
+        assert resumed_store.latest_compaction_marker().data.get("kind", "summary") == "summary"
         status = await registry.dispatch(resumed, "/status")
         assert f"tokens_in_current_context: {compacted.token_count}\n" in status
+        assert f" {compacted.token_count} (0%) " in toolbar(resumed)
     finally:
         await asyncio.wait_for(resumed.close(), 10)
         resumed_store.close()
+
+    # a summary marker stores no accounting: the next resume shows the same count
+    again_store = ConversationStore(root, session_id=store.session_id)
+    again = TUIApp(
+        AgentLoop(
+            FakeBackend([]), again_store,
+            context_assembler=assembler(again_store, FakeBackend([])),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    try:
+        status = await registry.dispatch(again, "/status")
+        assert f"tokens_in_current_context: {compacted.token_count}\n" in status, (
+            "resume after a summary /compact lost the context count"
+        )
+        assert f" {compacted.token_count} (0%) " in toolbar(again)
+    finally:
+        await await_or_fail(again.close(), what="second resumed app close")
+        again_store.close()
 
 
 @pytest.mark.asyncio
@@ -1779,6 +1804,31 @@ def test_resume_after_eviction_shows_the_evicted_context_count(tmp_path: Path) -
         resumed = ContextAssembler(resumed_store, token_budget=200_000, retained_tail=8)
         assert resumed.display_context_tokens == shown, (
             "resume lost the context count the live session showed"
+        )
+    finally:
+        resumed_store.close()
+
+
+def test_resume_shows_an_eviction_newer_than_an_old_summary(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    store = _evictable_store(root)
+    # an old model summary without its own accounting, older than the eviction
+    store.append_compaction_marker("earlier turns summarized", 1, 2)
+    assembler = ContextAssembler(store, token_budget=200_000, retained_tail=8)
+    try:
+        context = asyncio.run(
+            assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+        )
+        assert context.compacted
+        shown = assembler.display_context_tokens
+        assert shown == context.token_count
+    finally:
+        store.close()
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    try:
+        resumed = ContextAssembler(resumed_store, token_budget=200_000, retained_tail=8)
+        assert resumed.display_context_tokens == shown, (
+            "an older summary marker hid the newer eviction's context count"
         )
     finally:
         resumed_store.close()
