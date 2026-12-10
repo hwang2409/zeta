@@ -419,12 +419,14 @@ class ServerSlashSession:
         if state is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         state.usage_tracker.record_compaction(state.model)
-        if after == before:
-            return "compact: nothing to compact"
-        return (
-            f"{compaction_row_text(loop.store.latest_compaction_marker())}; "
-            f"tokens after: {loop.context_assembler.display_context_tokens}"
+        row = (
+            compaction_row_text(loop.store.latest_compaction_marker())
+            if after != before
+            else None
         )
+        if row is None:
+            return "compact: nothing to compact"
+        return f"{row}; tokens after: {loop.context_assembler.display_context_tokens}"
 
     async def slash_vim(self, args: str) -> str:
         runtime = self._runtime

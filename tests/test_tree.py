@@ -15,7 +15,7 @@ from rich.console import Console
 
 from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import close_owned_app
+from tests.support.owned import await_or_fail, close_owned_app
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -297,9 +297,17 @@ async def test_slash_fork_names_a_checkpoint_on_another_branch(tmp_path: Path) -
     store.append_message_fork(first.id)
     app = _make_tui(store)
 
-    result = await app.slash_fork("cp1")
-    assert result == "fork failed: checkpoint 'cp1' is on another branch; see /tree"
-    await close_owned_app(app)
+    shown_states: list[str] = []
+    invalidate = app._invalidate_prompt
+    app._invalidate_prompt = lambda: (shown_states.append(app._loop_state), invalidate())[-1]
+    try:
+        result = app.slash_fork("cp1")
+        if inspect.isawaitable(result):
+            result = await await_or_fail(result, what="/fork cp1")
+        assert "restoring workspace" not in shown_states, shown_states
+        assert result == "fork failed: checkpoint 'cp1' is on another branch; see /tree"
+    finally:
+        await close_owned_app(app)
 
 
 def test_slash_fork_by_index_out_of_range(tmp_path: Path) -> None:
@@ -719,7 +727,7 @@ async def test_tree_switch_runs_off_loop_and_cancel_still_finalizes(
         asyncio.get_running_loop().call_soon(callback_ran.set)
         result = app.slash_tree(str(index))
         if inspect.isawaitable(result):
-            result = await asyncio.wait_for(result, 10)
+            result = await await_or_fail(result, what="/fork cp1")
         watcher_thread.join(15)
 
         assert observed.get("during_hold"), (

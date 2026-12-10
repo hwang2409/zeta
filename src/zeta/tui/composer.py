@@ -961,9 +961,9 @@ class SubmissionMixin:
             return
         self._compaction_markers_seen = count
         marker = self.loop.store.latest_compaction_marker()
-        if marker is not None:
+        if marker is not None and (row := compaction_row_text(marker)) is not None:
             # An echo of the stored row, so a reload shows that row in its place.
-            self._print_unit(system_row(compaction_row_text(marker)))
+            self._print_unit(system_row(row))
 
     def _handle_slash_output(self, output: str) -> None:
         if self._fork_rebuilt:
