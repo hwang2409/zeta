@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from ...agent.tool_results import validated_tool_result
 from ...core.abort import AbortSignal
+from ...core.context_parts.code_audit import nested_call_index
 from ...core.tool_dispatch import ToolDispatchCoordinator, execute_owned_tool
 from ...protocol.types import (
     StreamEvent,
@@ -78,8 +79,7 @@ class LoopNestedToolExecutor:
         self._coordinator = coordinator
 
     async def __call__(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:
-        call_id = f"{self.outer.id}:code:{parent.call_index}"
-        if parent.call_id != self.outer.id or call.id != call_id or not 1 <= parent.call_index <= 50:
+        if parent.call_id != self.outer.id or nested_call_index(call.id, self.outer.id) != parent.call_index:
             return ToolResult(call.id, "invalid nested call identity", True)
         if call.id in self._seen:
             return ToolResult(call.id, "duplicate_tool_call", True)
