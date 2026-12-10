@@ -2521,7 +2521,9 @@ async def test_context_error_with_empty_split_summaries_uses_bounded_fallback() 
     assert result.startswith("[automatic fallback summary:")
     assert len(result) <= 120
     assert calls == 7
-    assert telemetry[-1]["fallback_count"] == 3
+    # Both parts fall back to the same whole-source fallback, which is kept once
+    # and returned; no third fallback of the source is needed.
+    assert telemetry[-1]["fallback_count"] == 2
 
 
 @pytest.mark.asyncio
@@ -2565,6 +2567,67 @@ async def test_oversized_message_fallback_uses_original_structured_message() -> 
     )
 
     assert "UNIQUE-CONTENT" in result
+
+
+@pytest.mark.asyncio
+async def test_oversized_message_fallback_appears_once_across_its_fragments() -> None:
+    reduce_sources: list[str] = []
+
+    class EmptyMapBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            output = ""
+            if source.startswith('["'):
+                reduce_sources.append(source)
+                output = "reduced"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, output),
+            )
+
+    result = await CompactionPolicy(EmptyMapBackend()).summarize_chunked(
+        [text(MessageRole.USER, "UNIQUE-CONTENT-" + "x" * 6_000)],
+        max_source_tokens=500,
+    )
+
+    assert result == "reduced"
+    assert len(reduce_sources) == 1
+    summaries = json.loads(reduce_sources[0])
+    assert sum("UNIQUE-CONTENT" in summary for summary in summaries) == 1, summaries
+    assert all(summary.strip() for summary in summaries), summaries
+
+
+@pytest.mark.asyncio
+async def test_oversized_message_keeps_its_tail_when_only_the_head_is_summarized() -> None:
+    reduce_sources: list[str] = []
+
+    class HeadOnlyBackend(CompletionBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            source = messages[-1].content[0].text.split("\n\n", 1)[1]
+            output = ""
+            if source.startswith('["'):
+                reduce_sources.append(source)
+                output = "reduced"
+            elif source.startswith('{"'):
+                output = "MODEL-SUMMARY-OF-HEAD"
+            yield StreamEvent(
+                StreamEventType.MESSAGE_END,
+                message=text(MessageRole.ASSISTANT, output),
+            )
+
+    result = await CompactionPolicy(HeadOnlyBackend()).summarize_chunked(
+        [text(MessageRole.ASSISTANT, "HEAD\n" + "x" * 6_000 + "\nTAIL-LINE-UNIQUE")],
+        max_source_tokens=500,
+    )
+
+    assert result == "reduced"
+    assert len(reduce_sources) == 1
+    summaries = json.loads(reduce_sources[0])
+    assert summaries[0] == "MODEL-SUMMARY-OF-HEAD", summaries
+    assert sum("TAIL-LINE-UNIQUE" in summary for summary in summaries) == 1, summaries
+    assert len(summaries) == 2, summaries
 
 
 @pytest.mark.asyncio
