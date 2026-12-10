@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -421,8 +422,9 @@ async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
     registry.register("echo", lambda arguments: "must not run")
     original_write = ConversationStore._write_line
 
-    def torn_write(writer: ConversationStore, row: dict[str, object]) -> None:
+    def torn_write(writer: ConversationStore, line: bytes) -> None:
         # The approval append runs on the store's off-loop durable writer.
+        row = json.loads(line)
         if row.get("type") == "message" and row.get("data", {}).get(
             "approval_requests"
         ):
@@ -430,7 +432,7 @@ async def test_torn_request_write_does_not_leave_a_tool_call_or_start_event(
                 handle.write(b'{"seq":2,"id":"torn"')
                 handle.flush()
             raise RuntimeError("simulated crash")
-        original_write(writer, row)
+        original_write(writer, line)
 
     # test-contract: durability tear the request row on the off-loop writer
     monkeypatch.setattr(ConversationStore, "_write_line", torn_write)
