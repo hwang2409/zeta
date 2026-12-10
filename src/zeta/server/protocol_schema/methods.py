@@ -459,6 +459,10 @@ _SESSION = {
     "login_start": (_object(optional={"provider": STRING, "account": STRING}), _LOGIN),
     "login_status": (_PROVIDER, _LOGIN),
     "login_cancel": (_PROVIDER, _LOGIN),
+    "login_complete": (
+        _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        _object({"state": {"const": "pending"}}),
+    ),
     "login_providers": (OBJECT, _object({"providers": _array(_object({"provider": STRING, "credentials_present": BOOLEAN}))})),
     "ping": (OBJECT, _object({"pong": {"const": True}})),
     "list_projects": (

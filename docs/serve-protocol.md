@@ -594,6 +594,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `project_init` | `1.0` | `project_init_v1` | `controller_write` | no |
 | `session_interaction_join` | `1.1` | `shared_session_interaction` | `controller_write` | no |
 | `process_status` | `1.0` | `process_status_v1` | `read` | no |
+| `login_complete` | `1.1` | `login_callback_submit_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -3139,6 +3140,54 @@ Unexpected errors that reach the negotiated resource handler's error boundary
 return `-32000` with the fixed message `unexpected server or storage failure`.
 The unnegotiated methods keep legacy error handling.
 
+### login callback submission (`login_callback_submit_v1` feature)
+
+With protocol 1.1 or later and `login_callback_submit_v1`, a controller can
+finish a pending `login_start` when the browser that signed in runs on another
+device. The provider redirects that browser to `http://localhost:<port>/...` on
+its own device, where nothing listens. The user copies the full URL from that
+browser's address bar, and the client sends it:
+
+`login_complete {provider, callback_url}`. `provider` is `claude` or `codex`.
+`callback_url` is the complete redirect URL, at most 4096 characters. Clients
+should trim surrounding whitespace before they send it; zeta does not.
+
+The method is controller-only and applies only to a login that this connection
+started with either form of `login_start` and that is still pending. Another
+connection's login is never visible: it returns `login_not_pending`. An
+observer receives `-32008` with `data.code` and `data.reason` set to
+`observer_read_only` and `data.method: "login_complete"` before params are
+validated.
+
+zeta accepts the URL only when all of these hold: it starts with exactly the
+redirect URI of the pending attempt (`http`, host `localhost`, the provider's
+port and path) followed by `?`; it has no fragment, no user info, and only
+printable ASCII; percent escapes are well formed; no query field repeats; and
+the fields are either `code` and `state` (optionally `scope` and `iss`) with a
+non-empty `code`, or a provider error with `error` and `state` (optionally
+`error_description`, `error_uri`, `iss`). `state` must equal the pending
+attempt's state. A bare code is not accepted.
+
+On acceptance the result is `{"state":"pending"}`: the callback was handed to
+the login task, which now exchanges the code. Poll `login_status` for
+`succeeded` or `failed`; a provider error URL is accepted and then reports
+`failed` with `error.code: "login_callback_error"`. The local loopback listener
+stays open until a callback is accepted; the first valid callback from either
+path wins, and the login completes at most once.
+
+Errors: wrong shape, unknown provider, unknown param, oversized or invalid URL
+return `-32602` with `data.code: "invalid_params"`; a URL from another login
+attempt adds `data.reason: "state_mismatch"`, other invalid URLs of a valid
+length add `data.reason: "callback_url_invalid"`. A rejected URL does not
+change the pending login. No pending login for the provider on this connection
+returns `-32005` with `data.code: "login_not_pending"`. A second submission
+after a callback was accepted (from this method or the loopback listener)
+returns `-32005` with `data.code: "login_callback_already_submitted"`.
+
+zeta never echoes, logs, persists, or traces the submitted URL, the code, the
+state, or provider responses. `login_cancel`, disconnect, and serve shutdown
+discard the pending callback state.
+
 ### skills and agent profiles (`library_read_v1` feature)
 
 All four methods are read-only and available to observers who negotiate the
@@ -3478,6 +3527,8 @@ Error descriptors are:
 | `invalid_session_grants_params` | `-32602` | `invalid_session_grants_params` | session_grants parameters are invalid |
 | `invalid_session_grants_revoke` | `-32602` | `invalid_session_grants_revoke` | revoke_session_grants parameters are invalid |
 | `login_in_progress` | `-32005` | `login_in_progress` | a login is already pending |
+| `login_not_pending` | `-32005` | `login_not_pending` | no pending login for this provider on this connection |
+| `login_callback_already_submitted` | `-32005` | `login_callback_already_submitted` | a callback was already accepted for this login |
 | `observer_read_only` | `-32008` | `observer_read_only` | a read-only observer requested a write method |
 | `project_not_found` | `-32602` | `project_not_found` | the requested project does not exist |
 | `project_registry_busy` | `-32000` | `project_registry_busy` | another process holds the project registry lock |
@@ -4374,6 +4425,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
+| `login_callback_submit_v1` | none | none | enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) resource family |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->
@@ -4397,7 +4449,7 @@ An observer must negotiate `serve_observers` and cannot promote to controller.
 The legacy controller slot is released only after controller cleanup. For
 multi-controller role limits, see [`multi_controller`](#multi_controller).
 
-observers are limited to `list_sessions`, `status`, `session_tree`, `session_history`, `session_history_and_subscribe`, `child_run_history`, `child_run_events`, `model_catalog`, `session_settings`, `ping`, and `delivery_status`, plus `session_grants` when that feature is negotiated, `content_read` when both `serve_observers` and `content_read` are negotiated, `child_run_list` when `child_runs` is negotiated, and `telemetry_*` and read-only `state_*` methods when their respective read features are negotiated. `child_run_history` and `child_run_events` are available only when their respective features are negotiated. all project and account methods, `path_complete`, `slash_list`, `login_status`, and `list_sessions` with `project_id` return `-32008` with data `{ "code": "observer_read_only", "method": "..." }`. `session_snapshot` is not available until the durable continuation slice.
+observers are limited to `list_sessions`, `status`, `session_tree`, `session_history`, `session_history_and_subscribe`, `child_run_history`, `child_run_events`, `model_catalog`, `session_settings`, `ping`, and `delivery_status`, plus `session_grants` when that feature is negotiated, `content_read` when both `serve_observers` and `content_read` are negotiated, `child_run_list` when `child_runs` is negotiated, and `telemetry_*` and read-only `state_*` methods when their respective read features are negotiated. `child_run_history` and `child_run_events` are available only when their respective features are negotiated. all project and account methods, `path_complete`, `slash_list`, `login_status`, `login_complete`, and `list_sessions` with `project_id` return `-32008` with data `{ "code": "observer_read_only", "method": "..." }`. `session_snapshot` is not available until the durable continuation slice.
 
 observer `list_sessions` returns the same catalog rows, fields, bounded `first_message_preview` values, frame-size handling, and `list_sessions_paging` `offset`/`limit`/`next_offset` behavior as a controller. Both roles use one shared catalog projection. The observer remains read-only; project-filtered catalog requests remain unavailable.
 
