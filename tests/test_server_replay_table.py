@@ -789,7 +789,7 @@ async def _publication_routes(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del monkeypatch
-    server, client, session_id = await _started(tmp_path, transport, extra=("session_grants",))
+    server, client, session_id = await _started(tmp_path, transport, extra=("session_grants", "delivery_id"))
     joined = await _join(client, session_id)
     stream_id = joined["result"]["replay"]["stream_id"]
     ordinary = (

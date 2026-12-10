@@ -140,7 +140,7 @@ class RemoteSessionClient:
         transport = self._transport(target, lambda item: loop.call_soon_threadsafe(self._admit, queue, item))
         transport.start(remote_bridge_command("attach", session_id, target.remote_home))
         for request in (
-            {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.1", "role": "observer", "features": ["session_replay_seq", "serve_observers"]}},
+            {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"protocol_version": "1.1", "role": "observer", "features": ["session_replay_seq", "serve_observers", "assistant_reset"]}},
             {"jsonrpc": "2.0", "id": HISTORY_REQUEST_ID, "method": "session_history_and_subscribe", "params": {"session_id": session_id}},
         ):
             transport.send((json.dumps(request, separators=(",", ":")) + "\n").encode())

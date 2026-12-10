@@ -26,7 +26,9 @@ from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
 
-_PROVIDERS = cast(frozenset[str], CLOSED_VARIANTS["account.provider"])
+_PROVIDERS = frozenset({"anthropic", "codex"})
+# Stored providers that no writer creates any more; load skips their entries.
+_RETIRED_PROVIDERS = cast(frozenset[str], CLOSED_VARIANTS["account.provider"]) - _PROVIDERS
 _MAX_SWEEP_WARNING_PATHS = 5
 _SLUG = re.compile(r"^[a-z0-9_-]{1,32}$")
 
@@ -89,6 +91,10 @@ def _registry_reference_index(
     if set(labels) - set(accounts):
         raise ValueError
     return references
+
+
+def _retired_key(key: object) -> bool:
+    return isinstance(key, str) and key.split(":", 1)[0] in _RETIRED_PROVIDERS
 
 
 class AccountError(RuntimeError):
@@ -328,6 +334,11 @@ class _AccountRegistry:
             accounts = dict(value["accounts"])
             defaults = dict(value["defaults"])
             labels = dict(value.get("labels", {}))
+            for key in [key for key in accounts if _retired_key(key)]:
+                del accounts[key]
+                labels.pop(key, None)
+            for provider in _RETIRED_PROVIDERS:
+                defaults.pop(provider, None)
             normalized = {
                 "version": 1,
                 "accounts": accounts,

@@ -310,7 +310,9 @@ class FinishGateState:
 
         instance_id = child_loop.agent_instance_id
         flow = getattr(child_loop, "step_delivery", None)
-        owned_children = bool(self.owned_children(child_loop))
+        owned_child_can_wake = instance_id is not None and (
+            child_loop._background_owner.owns_wake_source(instance_id)
+        )
         owned_tasks = bool(self.owned_tasks(child_loop))
         pending_question = instance_id is not None and (
             child_loop._background_owner.conversation_channel.has_pending_question(
@@ -318,7 +320,7 @@ class FinishGateState:
             )
         )
         pending_delivery = flow is not None and flow.has_model_visible_delivery
-        return any((owned_children, owned_tasks, pending_question, pending_delivery))
+        return any((owned_child_can_wake, owned_tasks, pending_question, pending_delivery))
 
     async def run_model_turn(
         self,

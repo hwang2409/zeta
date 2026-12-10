@@ -20,7 +20,6 @@ from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
 if TYPE_CHECKING:
-    from ..providers.google import GoogleCredentialDriver
     from .store import AccountCredentials, AccountStore, ExistingCredentialAttempt
     from .usage import UsageRefresher
 
@@ -163,8 +162,6 @@ class _RefreshTasks:
                 # The one log for this refresh; waiters only re-raise it to their callers.
                 if bounded:
                     logger.info("Codex credential refresh failed")
-                elif account.provider == "google":
-                    logger.info("Google credential refresh failed: %s", type(error).__name__)
                 else:
                     logger.info("%s credential refresh failed: %r", account, error)
             with self._lock:
@@ -336,16 +333,8 @@ class AccountHome:
     def credentials(self, provider: str, account: AccountId | None) -> AccountCredentials:
         from ..codex import CodexCredentialDriver
         from ..providers.anthropic import AnthropicCredentialDriver
-        from ..providers.google_unavailable import GoogleIntegrationUnavailable
         from .store import AccountCredentials
 
-        if provider == "google":
-            driver = self.store._google_driver
-            if driver is None:
-                raise GoogleIntegrationUnavailable
-            if account is not None and account.provider != provider:
-                raise ValueError("account provider does not match")
-            return AccountCredentials(self.store, account or self.store.resolve_account(provider), driver)
         canonical = "anthropic" if provider == "claude" else provider
         if canonical not in {"anthropic", "codex"}:
             raise ValueError("provider has no named account credentials")
@@ -366,9 +355,7 @@ class AccountHomes:
         self._refreshes = _RefreshTasks()
         self._close_task: CloseOnce | None = None
 
-    def open(
-        self, home: str | Path, *, _google_driver: GoogleCredentialDriver | None = None
-    ) -> AccountHome:
+    def open(self, home: str | Path) -> AccountHome:
         """Bind off-loop using the store's checked directory open, not a leaf resolve."""
         from .store import AccountStore
         from .usage import UsageRefresher
@@ -386,9 +373,6 @@ class AccountHomes:
                 existing = self._homes.get(identity)
                 if existing is not None:
                     return existing
-                if _google_driver is not None:
-                    _google_driver.bind(candidate)
-                    candidate._google_driver = _google_driver
                 candidate._expected_identity = identity
                 # Prevent a deleted inode from being reused while it is an owner key.
                 self._pins.append(weakref.finalize(candidate, os.close, os.dup(fd)))
@@ -422,9 +406,6 @@ class AccountHomes:
                 home._usage.stop()  # a home bound during begin_stop missed its stop
                 await home._usage.join()
         await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._refreshes.receipts(snapshot)))
-        for home in self._homes.values():
-            if home.store._google_driver is not None:
-                await home.store._google_driver.close()
         for pin in self._pins:
             pin()
         self._pins.clear()
