@@ -12,7 +12,6 @@ from ...core.child_runs import child_can_suspend
 from ...core.session_files import open_session_file, session_root
 from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
-from ...core.store._rows import MessageFacts, RowRef
 from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.types import ToolCall
 
@@ -103,21 +102,16 @@ class _Snapshot:
     parent_marker: object
 
 
-def _may_hold_discovery_rows(ref: RowRef) -> bool:
-    """Filter on row refs before decoding: only start rows and non-user
-    messages (agent calls are assistant tool_use blocks) matter here."""
-    if ref.type == "child_run_started":
-        return True
-    return ref.type == "message" and not (
-        isinstance(ref.facts, MessageFacts) and ref.facts.is_user
-    )
+# Discovery reads agent calls (message rows) and start rows. Filtering on the
+# row ref skips decoding the rest, mostly notification rows.
+_DISCOVERY_ROW_TYPES = frozenset({"message", "child_run_started"})
 
 
 def _read_snapshot(store: ConversationStore) -> _Snapshot:
     entries = tuple(
         store.entry(ref)
         for ref in store.branch_refs()
-        if _may_hold_discovery_rows(ref)
+        if ref.type in _DISCOVERY_ROW_TYPES
     )
     return _Snapshot(
         started=tuple(entry for entry in entries if entry.type == "child_run_started"),
