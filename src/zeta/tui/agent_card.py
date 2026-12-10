@@ -1315,6 +1315,8 @@ class AgentNavigation:
         else:
             self.focus_composer()
         self.refresh(force=True)
+        # Down from the composer always lands on the first row under the root row.
+        self.selected_index = min(1, max(0, len(self.entries) - 1))
 
     def list_back(self) -> None:
         self.back_to_parent()
@@ -1347,11 +1349,12 @@ class AgentNavigation:
         ):
             self._on_return_to_main()
             return None
-        if entry.path == self.root_path:
-            if self.child_view_active:
-                self.exit_navigation(preselect_path=self.current_path)
-            return None
         if entry.path == self.current_path:
+            # The row of the view already shown: hand the keys back to the composer.
+            self.focus_composer()
+            return None
+        if entry.path == self.root_path:
+            self.exit_navigation(preselect_path=self.current_path)
             return None
         task = self.transcript_control.activate(entry.path)
         if task is None:
