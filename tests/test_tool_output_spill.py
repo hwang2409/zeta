@@ -13,12 +13,13 @@ import threading
 import tracemalloc
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
 from zeta.core.store import ConversationStore
 from zeta.mcp.client import MCPResourceContent, translate_call_result
 from zeta.mcp.resources import fetch_resource
@@ -74,7 +75,7 @@ def _serve(body: bytes) -> Iterator[str]:
         def log_message(self, format: str, *args: object) -> None:
             del format, args
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
