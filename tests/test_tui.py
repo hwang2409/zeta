@@ -19321,6 +19321,48 @@ async def test_root_tui_page_uses_nearest_duplicate_tool_call_dependency(
 
 
 @pytest.mark.asyncio
+async def test_root_tui_page_names_every_parallel_call_of_an_older_owner(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    names = ("alpha.txt", "bravo.txt", "charlie.txt")
+    store.append_message(
+        Message(
+            MessageRole.ASSISTANT,
+            [
+                TextContent("owner text"),
+                *(
+                    ToolUseContent(ToolCall(f"call-{name}", "read", {"path": name}))
+                    for name in names
+                ),
+            ],
+        )
+    )
+    for index in range(140):
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"gap-{index}")]))
+    for name in names:
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [],
+                tool_result=ToolResult(f"call-{name}", f"result {name}"),
+            )
+        )
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+    )
+    app._active_session = app._make_session()
+
+    async with owned_app(app):
+        assert await app._rebuild_transcript_async()
+        rendered = Text.from_ansi(app._transcript.render(120)).plain
+        for name in names:
+            assert name in rendered, f"a parallel call's result lost its name: {name}"
+
+
+@pytest.mark.asyncio
 async def test_child_activation_discards_stale_slow_target_and_returns_to_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
