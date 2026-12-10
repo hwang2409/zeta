@@ -20,11 +20,13 @@ from tests.support.login import (
 from tests.support.owned import await_or_fail
 from tests.support.processes import readline_ready
 from tests.support.serve_close import close_serve
+from tests.support.server_client import open_serve_tcp
 from tests.support.storage_homes import initialize_storage_home
 from tests.test_server import _connect, _request
+from tests.test_server_observers import _observer
 from zeta.accounts import AccountStore
 from zeta.core import login_flow
-from zeta.core.login_flow import LoginPortInUseError
+from zeta.core.login_flow import LoginPortInUseError, SubmitOutcome
 from zeta.oauth import OAuthTokens
 from zeta.providers import anthropic
 from zeta.providers import login as providers
@@ -835,5 +837,315 @@ async def test_google_login_rpc_advertises_warning_and_refuses_before_account_lo
             "state": "failed", "error": {"code": "google_integration_unavailable", "message": help_text},
         }
         assert (await rpc(reader, writer, "login_status", provider="google"))["error"]["code"] == -32602
+    finally:
+        await close_serve(server, writer)
+
+
+SUBMIT = "login_callback_submit_v1"
+_TOKENS = OAuthTokens("access", "refresh", 4_000_000_000)
+
+
+def stub_login(monkeypatch, provider="claude", *, exchange=None):
+    """Fake the provider's authorize URL and token exchange; record each exchange."""
+    captured = {"exchanges": []}
+    suffix = "anthropic" if provider == "claude" else "codex"
+
+    def build(state, challenge, redirect):
+        captured.update(state=state, redirect=redirect)
+        return "https://authorize.invalid/?" + urlencode({"state": state})
+
+    async def exchanged(client, code, state, verifier, redirect):
+        captured["exchanges"].append((code, redirect))
+        if exchange is not None:
+            await exchange(code)
+        return _TOKENS
+
+    monkeypatch.setattr(providers, f"build_{suffix}_authorization_url", build)
+    monkeypatch.setattr(providers, f"exchange_{suffix}_authorization_code", exchanged)
+    monkeypatch.setattr(providers, "extract_account_id", lambda _: "test-account")
+    return captured
+
+
+def redirect_url(captured, **fields):
+    return f"{captured['redirect']}?{urlencode(fields)}"
+
+
+def controller_logins(server):
+    [logins] = [client.logins for client in server.connections.clients() if client.logins.tasks]
+    return logins
+
+
+async def settled(server, provider="claude"):
+    task = controller_logins(server).tasks[provider]
+    await await_or_fail(asyncio.gather(task, return_exceptions=True), what=f"{provider} login task")
+
+
+def _not_pending():
+    return {
+        "code": -32005, "message": "no pending login for this provider",
+        "data": {"code": "login_not_pending"},
+    }
+
+
+def _already_submitted():
+    return {
+        "code": -32005, "message": "a callback was already accepted for this login",
+        "data": {"code": "login_callback_already_submitted"},
+    }
+
+
+def _invalid(reason=None):
+    data = {"code": "invalid_params"}
+    if reason is not None:
+        data["reason"] = reason
+    return {"code": -32602, "message": "invalid params", "data": data}
+
+
+async def test_login_complete_is_hidden_without_the_feature(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    server, reader, writer, hello = await connect(tmp_path, features=["account_list_idle_v1"])
+    try:
+        assert "login_complete" not in hello["capabilities"]["requests"]
+        assert SUBMIT not in hello["capabilities"]["features"]
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        url = redirect_url(captured, code="synthetic", state=captured["state"])
+        reply = await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
+        assert reply["error"]["code"] == -32601
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
+        assert captured["exchanges"] == []
+    finally:
+        await close_serve(server, writer)
+    server, reader, writer, hello = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert SUBMIT in hello["capabilities"]["features"]
+        assert "login_complete" in hello["capabilities"]["requests"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+async def test_login_complete_finishes_pending_login(tmp_path, monkeypatch, provider):
+    captured = stub_login(monkeypatch, provider)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider=provider))["result"]["state"] == "pending"
+        fields = {"code": "synthetic-code", "state": captured["state"]}
+        if provider == "codex":
+            fields["scope"] = "openid profile email offline_access"
+        reply = await rpc(reader, writer, "login_complete", provider=provider, callback_url=redirect_url(captured, **fields))
+        assert reply.get("result") == {"state": "pending"}
+        await settled(server, provider)
+        assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
+        assert captured["exchanges"] == [("synthetic-code", captured["redirect"])]
+        saved = await asyncio.to_thread(credential_store, provider, home=server.home)
+        assert await await_or_fail(asyncio.to_thread(saved.read), what="saved credentials") == _TOKENS
+    finally:
+        await close_serve(server, writer)
+
+
+async def test_login_complete_error_contract(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        state = captured["state"]
+        good = redirect_url(captured, code="synthetic", state=state)
+        cases = [
+            ({"provider": "unsupported", "callback_url": good}, _invalid()),
+            ({"provider": "google", "callback_url": good}, _invalid()),
+            ({"provider": "claude"}, _invalid()),
+            ({"callback_url": good}, _invalid()),
+            ({"provider": "claude", "callback_url": good, "account": "work"}, _invalid()),
+            ({"provider": "claude", "callback_url": 7}, _invalid()),
+            ({"provider": "claude", "callback_url": good + "x" * (4097 - len(good))}, _invalid()),
+            ({"provider": "claude", "callback_url": good + "\ud800"}, _invalid("callback_url_invalid")),
+            ({"provider": "claude", "callback_url": good + "\u00e9"}, _invalid("callback_url_invalid")),
+            ({"provider": "claude", "callback_url": good + "#"}, _invalid("callback_url_invalid")),
+            ({"provider": "claude", "callback_url": redirect_url(captured, code="synthetic")}, _invalid("callback_url_invalid")),
+            ({"provider": "claude", "callback_url": "synthetic"}, _invalid("callback_url_invalid")),
+            ({"provider": "claude", "callback_url": redirect_url(captured, code="synthetic", state="other-attempt")},
+             _invalid("state_mismatch")),
+        ]
+        for params, expected in cases:
+            reply = await rpc(reader, writer, "login_complete", **params)
+            assert reply.get("error") == expected, params
+            assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
+        assert captured["exchanges"] == []
+        # The login kept waiting: the right URL still completes it.
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good)).get("result") == {"state": "pending"}
+        await settled(server)
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
+    finally:
+        await close_serve(server, writer)
+
+
+async def test_login_complete_requires_a_pending_login(tmp_path, monkeypatch):
+    async def exchange(code):
+        if code == "fails":
+            raise RuntimeError("synthetic exchange failure")
+    captured = stub_login(monkeypatch, exchange=exchange)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+
+    async def submit(code="synthetic"):
+        url = redirect_url(captured, code=code, state=captured["state"])
+        return await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
+
+    try:
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url="http://localhost:1/callback?code=x&state=y")).get("error") == _not_pending()
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        assert (await rpc(reader, writer, "login_cancel", provider="claude"))["result"] == {"state": "cancelled"}
+        assert (await submit()).get("error") == _not_pending()
+        for code, terminal in (("synthetic", "succeeded"), ("fails", "failed")):
+            assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+            # Another provider has no pending login even while this one waits.
+            other = await rpc(reader, writer, "login_complete", provider="codex", callback_url=redirect_url(captured, code=code, state=captured["state"]))
+            assert other.get("error") == _not_pending()
+            assert (await submit(code)).get("result") == {"state": "pending"}
+            await settled(server)
+            assert (await rpc(reader, writer, "login_status", provider="claude"))["result"]["state"] == terminal
+            assert (await submit(code)).get("error") == _not_pending()
+        assert [code for code, _ in captured["exchanges"]] == ["synthetic", "fails"]
+    finally:
+        await close_serve(server, writer)
+
+
+async def test_login_complete_second_submission_is_refused(tmp_path, monkeypatch):
+    release = asyncio.Event()
+
+    async def exchange(code):
+        await await_or_fail(release.wait(), what="release token exchange")
+    captured = stub_login(monkeypatch, exchange=exchange)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        good = redirect_url(captured, code="synthetic", state=captured["state"])
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=good)).get("result") == {"state": "pending"}
+        for url in (good, redirect_url(captured, code="second", state=captured["state"]), "not a url"):
+            reply = await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
+            assert reply.get("error") == _already_submitted(), url
+        release.set()
+        await settled(server)
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
+        assert captured["exchanges"] == [("synthetic", captured["redirect"])]
+    finally:
+        release.set()
+        await close_serve(server, writer)
+
+
+async def test_login_complete_after_listener_callback_is_refused(tmp_path, monkeypatch):
+    release = asyncio.Event()
+
+    async def exchange(code):
+        await await_or_fail(release.wait(), what="release token exchange")
+    captured = stub_login(monkeypatch, exchange=exchange)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        status = await await_or_fail(
+            callback(captured["redirect"], {"code": "listener", "state": captured["state"]}),
+            what="loopback callback",
+        )
+        assert status == 200
+        url = redirect_url(captured, code="pasted", state=captured["state"])
+        reply = await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)
+        assert reply.get("error") == _already_submitted()
+        release.set()
+        await settled(server)
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
+        assert captured["exchanges"] == [("listener", captured["redirect"])]
+    finally:
+        release.set()
+        await close_serve(server, writer)
+
+
+async def test_login_complete_rejects_observer(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    observer, observer_writer = await _observer(server, features=["serve_observers", SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        url = redirect_url(captured, code="synthetic", state=captured["state"])
+        for params in ({"provider": "claude", "callback_url": url}, {"unknown": 1}):
+            reply = (await _request(observer, observer_writer, "observer", "login_complete", params))[-1]
+            assert reply.get("error") == {
+                "code": -32008, "message": "method is unavailable to read-only observers",
+                "data": {"code": "observer_read_only", "reason": "observer_read_only", "method": "login_complete"},
+            }
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
+        assert captured["exchanges"] == []
+    finally:
+        await close_serve(server, writer, observer_writer)
+
+
+async def test_login_complete_other_connection_cannot_submit(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    features = ["multi_controller", SUBMIT]
+    server, reader, writer, _ = await connect(tmp_path, features=features)
+    other, other_writer = await await_or_fail(open_serve_tcp(server), what="second controller")
+    try:
+        hello = await rpc(other, other_writer, "hello", protocol_version="1.1", features=features)
+        assert SUBMIT in hello["result"]["capabilities"]["features"]
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        url = redirect_url(captured, code="synthetic", state=captured["state"])
+        assert (await rpc(other, other_writer, "login_complete", provider="claude", callback_url=url)).get("error") == _not_pending()
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "pending"}
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("result") == {"state": "pending"}
+        await settled(server)
+        assert (await rpc(reader, writer, "login_status", provider="claude"))["result"] == {"state": "succeeded"}
+        assert captured["exchanges"] == [("synthetic", captured["redirect"])]
+    finally:
+        await close_serve(server, writer, other_writer)
+
+
+async def test_login_complete_provider_error_fails_login(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        url = redirect_url(
+            captured, error="access_denied", error_description="CANARY_provider_text", state=captured["state"]
+        )
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("result") == {"state": "pending"}
+        await settled(server)
+        status = (await rpc(reader, writer, "login_status", provider="claude"))["result"]
+        assert status == {"state": "failed", "error": {
+            "code": "login_callback_error",
+            "message": "Sign-in was rejected or the browser callback was invalid. Please try again.",
+        }}
+        assert captured["exchanges"] == []
+        assert (await rpc(reader, writer, "login_complete", provider="claude", callback_url=url)).get("error") == _not_pending()
+    finally:
+        await close_serve(server, writer)
+
+
+async def test_disconnect_erases_pending_callback(tmp_path, monkeypatch):
+    captured = stub_login(monkeypatch)
+    closed = asyncio.Event()
+    real_close = server_login.Logins.close
+
+    async def close(self):
+        await real_close(self)
+        closed.set()
+    monkeypatch.setattr(server_login.Logins, "close", close)
+    server, reader, writer, _ = await connect(tmp_path, features=[SUBMIT])
+    try:
+        assert (await rpc(reader, writer, "login_start", provider="claude"))["result"]["state"] == "pending"
+        stale = redirect_url(captured, code="synthetic", state="other-attempt")
+        reply = await rpc(reader, writer, "login_complete", provider="claude", callback_url=stale)
+        assert reply.get("error") == _invalid("state_mismatch")
+        manager = controller_logins(server)
+        slot = manager.callbacks["claude"]
+        writer.close()
+        await await_or_fail(closed.wait(), what="disconnect closes logins")
+        assert manager.callbacks == {} and manager.tasks == {}
+        url = redirect_url(captured, code="synthetic", state=captured["state"])
+        assert slot.offer(url) is SubmitOutcome.NOT_OPEN
+        # Erasure: the slot no longer references the state or any code.
+        assert captured["state"] not in repr(vars(slot))
+        port = urlsplit(captured["redirect"]).port
+        listener = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", port)
+        listener.close()
+        await listener.wait_closed()
+        assert captured["exchanges"] == []
     finally:
         await close_serve(server, writer)
