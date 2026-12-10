@@ -250,6 +250,69 @@ async def test_trapped_call_projection_respects_frame_budget(tmp_path):
     assert all(row.get("error") == {"class": "ToolError", "kind": "error"} for row in retained)
 
 
+async def test_two_hundred_approved_calls_then_a_catchable_limit(tmp_path):
+    (tmp_path / "small").write_text("s")
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    result, _, calls = await run_script(tmp_path, '''
+        let ok = 0, limit = null;
+        for (let i = 0; i < 200; i++) if ((await tools.read({path: 'small'})).content.includes('s')) ok++;
+        try { await tools.read({path: 'small'}); } catch (error) { limit = error.message; }
+        output([ok, limit]);
+        ''', policy=policy, on_event=approve)
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == [200, "code mode allows at most 200 tool calls"]
+    projection = result.structured_content["code_mode"]
+    assert [row["index"] for row in projection["calls"]] == list(range(1, 201))
+    assert projection["omitted_calls"] == 0 and len(json.dumps(projection).encode()) <= FRAME
+    messages, _ = calls[1]
+    assert ':code:' not in json.dumps([message.to_dict() for message in messages])
+    reopened = ConversationStore(tmp_path / "session", session_id=next((tmp_path / "session").glob("*/conversation.jsonl")).parent.name)
+    try:
+        history = history_projection(reopened, fidelity=True)
+        indexes = set()
+        for i in range(len(history.entry_groups)):
+            group, _, _, _ = _history_group(history, i, end=i + 1, include_delivery_id=False,
+                                             fidelity=True, content_read=False, approval_origin=False,
+                                             backward=False, validator=None)
+            indexes.update(row["code_call_index"] for row in group if "code_call_index" in row)
+        assert indexes == set(range(1, 201)), "resume lost nested call indexes above 50"
+    finally:
+        reopened.close()
+
+
+async def test_bad_request_rejects_only_its_own_call(tmp_path):
+    (tmp_path / "small").write_text("s")
+    result, _, _ = await run_script(tmp_path, '''
+        const replies = await Promise.allSettled([
+            tools.read({path: 'small'}),
+            tools.write({path: 'huge', content: 'x'.repeat(2 * 1024 * 1024)}),
+            tools.call('read', ['not', 'an', 'object']),
+            tools.read({path: 'small'}),
+        ]);
+        output(replies.map(r => r.status === 'fulfilled' ? r.value.content : r.reason.message));
+        ''')
+    assert json.loads(result.content) == [
+        "s", "tool request exceeds 1 MiB", "invalid nested call", "s",
+    ], result.content
+    assert not (tmp_path / "huge").exists()
+
+
+async def test_one_write_of_200_kb_is_exact(tmp_path):
+    # Quotes, escapes, non-ASCII and surrogate pairs make chunk edges land inside escapes and pairs.
+    unit = 'ab"\\\u00e9\U0001F600\n\t'
+    result, _, _ = await run_script(tmp_path, f'''
+        const r = await tools.write({{path: 'big', content: {json.dumps(unit)}.repeat(17000)}});
+        output(r.content.length > 0);
+        ''')
+    assert result.content == "true", result.content
+    assert (tmp_path / "big").read_bytes() == (unit * 17000).encode()
+
+
 async def test_code_mode_is_off_by_default(tmp_path):
     from tests.support.serve_close import close_serve
     from tests.test_server import _connect, _request
