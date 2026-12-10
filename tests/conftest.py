@@ -894,3 +894,12 @@ def system_temp_root_is_not_a_zeta_home() -> Generator[None, None, None]:
         f"a test used the temp root {root} as a zeta home and wrote {added}; "
         "put the store under its own home, e.g. Path(d) / 'home' / 'sessions'"
     )
+
+
+@pytest.fixture(autouse=True)
+def _diag_temp_root(request):
+    import tempfile
+    root = Path(tempfile.gettempdir())
+    had = (root / "storage-format.json").exists()
+    yield
+    assert had or not (root / "storage-format.json").exists(), f"DIAG53 {request.node.nodeid}"
