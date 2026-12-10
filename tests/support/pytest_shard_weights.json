@@ -190,6 +190,7 @@
     "tests/test_package_imports.py": 847,
     "tests/test_path_identity.py": 12,
     "tests/test_permissions.py": 670,
+    "tests/test_platform_marks.py": 12800,
     "tests/test_pr_coverage.py": 64,
     "tests/test_prerecipe_resume.py": 1725,
     "tests/test_process_output.py": 39,

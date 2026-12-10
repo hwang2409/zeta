@@ -18,6 +18,7 @@ import zeta.agent.runner as agent_runner_module
 import zeta.providers.anthropic as anthropic_module
 import zeta.providers.codex as codex_module
 import zeta.providers.completion as completion_module
+import zeta.tools.registry as registry_module
 from tests.support.branch_reads import (
     branch_messages,
     ends_between_turns,
@@ -34,6 +35,7 @@ from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.context import AssembledContext, ContextAssembler
 from zeta.core.store import ConversationStore
+from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.prompts import load_identity
 from zeta.protocol.types import (
     HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
@@ -1495,6 +1497,49 @@ async def test_parallel_cancellation_persists_resolved_results(tmp_path: Path) -
     assert results[second_call.id].content == "two"
     assert not results[first_call.id].is_error
     assert not results[second_call.id].is_error
+
+
+@pytest.mark.asyncio
+async def test_parallel_dispatch_does_not_copy_tool_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, register_builtin=False, skill_catalog=SkillCatalog.empty())
+
+    async def echo(arguments: dict[str, object]) -> str:
+        return str(arguments["value"])
+
+    registry.register("echo", echo, parallel_safe=True)
+    loop = AgentLoop(FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty())
+    copies = 0
+    copy_definition = registry_module._copy_definition
+
+    def counted_copy(*args: object) -> object:
+        nonlocal copies
+        copies += 1
+        return copy_definition(*args)
+
+    # test-contract: seam a schema deep copy per call shows only as time; count the copy seam.
+    monkeypatch.setattr(registry_module, "_copy_definition", counted_copy)
+    calls = [ToolCall(f"call-{index}", "echo", {"value": index}) for index in range(3)]
+    try:
+        events = [
+            event
+            async for event in dispatch_tool_calls(
+                ToolBatchOutcome(loop, calls, _validated_tool_result)
+            )
+        ]
+    finally:
+        await loop.close()
+        store.close()
+
+    results = [
+        event.tool_result.content
+        for event in events
+        if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None
+    ]
+    assert sorted(results) == ["0", "1", "2"]
+    assert copies == 0, "tool dispatch copied a tool definition"
 
 
 @pytest.mark.parametrize(
