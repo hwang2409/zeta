@@ -54,7 +54,7 @@ WAIT_SIGNATURE: Final = (
     "`interrupted` or kind `not_running` also ends it. Pass `cursor` as `after` to wait again."
 )
 SPAWN_SIGNATURE: Final = (
-    f" `agent` needs `background: true` (at most {CODE_MODE_MAX_SPAWNS} agent calls per script); "
+    f" `agent` needs `background: true` (max {CODE_MODE_MAX_SPAWNS} calls per script); "
     "the handle is `structuredContent.child_instance_id`."
 )
 
