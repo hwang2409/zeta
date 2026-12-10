@@ -55,9 +55,9 @@ from zeta.server.handlers.history_projection import _history_group, history_proj
 from zeta.skills import SkillCatalog
 from zeta.submission.pipeline import SubmissionPipeline
 from zeta.tools import ToolRegistry
+from zeta.tools import code as code_tool
 from zeta.tools import registry as registry_module
 from zeta.tools.agent.approval import ChildApprovalPolicy
-from zeta.tools import code as code_tool
 from zeta.tools.code._guest import FRAME, run_guest
 from zeta.tools.registry import ToolOrigin
 from zeta.tui.checkpoints import render_replayed_message
