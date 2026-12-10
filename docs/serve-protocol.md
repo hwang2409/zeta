@@ -3136,7 +3136,8 @@ receive `-32008` with `data.code` and `data.reason` set to `observer_read_only`
 and `data.method: "account_list"`.
 
 `login_providers` lists only `claude` and `codex`. `login_start` with any other
-provider returns `-32602` with `data.code: "invalid_params"`.
+provider returns `-32602`. The reply has `data.code: "invalid_params"` only when
+this feature is negotiated; otherwise it has no `data`.
 
 The same feature extends the controller-only `login_start` request to
 `{provider, account?}`. `provider` is `claude` or `codex`. `account` is a named
