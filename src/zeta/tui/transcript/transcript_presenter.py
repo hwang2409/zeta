@@ -248,6 +248,12 @@ class TranscriptPresenter:
 
         return tuple(self._assistant_message_printed)
 
+    @property
+    def thought_rows(self) -> tuple[RenderableType, ...]:
+        """The finished thoughts whose rows are still printed."""
+
+        return tuple(self._finished_thoughts.keys())
+
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""
 
