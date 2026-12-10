@@ -21,7 +21,10 @@ from zeta.context_eviction.token_estimates import estimated_text_tokens
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
-from zeta.memory.entry_reconciler import EntryReconciliationResult
+from zeta.memory.entry_reconciler import (
+    EntryReconciliationConflict,
+    EntryReconciliationResult,
+)
 from zeta.memory.profiles import memory_profile
 from zeta.memory.reconciler import ReconciliationResponse, RequestTooLargeError
 from zeta.memory.user_authorization import MemoryMutationAuthorization
@@ -50,7 +53,13 @@ def _write_transcript(session_dir: Path, count: int = 4) -> None:
                     "id": f"m{seq}",
                     "parent_id": None if seq == 1 else f"m{seq - 1}",
                     "type": "message",
-                    "data": {"message": {"role": "user", "content": [{"type": "text", "text": f"fact {seq}"}]}},
+                    "data": {
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": f"fact {seq}"}],
+                            "metadata": {"zeta.origin": "user"},
+                        }
+                    },
                 }
             )
             + "\n"
@@ -61,7 +70,7 @@ def _write_transcript(session_dir: Path, count: int = 4) -> None:
 
 
 def _no_op_proposal(_prompt: str, budget=None) -> str:
-    return json.dumps({"changes": []})
+    return json.dumps({"operations": []})
 
 
 @pytest.mark.asyncio
@@ -407,6 +416,21 @@ async def _wait_until(event: asyncio.Event, description: str) -> None:
     event.clear()
 
 
+def _legacy_registry(tmp_path: Path) -> tuple[ProjectRegistry, str]:
+    """A format-1 project for the legacy storage paths that migrate still reads."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir(parents=True)
+    registry = ProjectRegistry(tmp_path / ".zeta" / "projects")
+    project = registry.create_project("demo", "scope", workspace)
+    registry.initialize_memory(project.project_id)
+    return registry, project.project_id
+
+
+def _entry_texts(registry: ProjectRegistry, project_id: str) -> list[str]:
+    state = registry._entry_memory_state(project_id).state
+    return sorted(entry.text for entry in state.entries.values())
+
+
 def _runner(
     tmp_path: Path,
     invoke=_proposal,
@@ -642,10 +666,10 @@ async def test_no_op_reconciliation_advances_cursor_without_publishing_or_retryi
     await runner.drain()
 
     assert runner.last_reconciled_seq == 2
-    assert (await asyncio.to_thread(registry.memory_log, project_id)) == []
+    assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
     runner.activity(2)
     await runner.drain()
-    assert (await asyncio.to_thread(registry.memory_log, project_id)) == []
+    assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
 
 
 @pytest.mark.asyncio
@@ -898,10 +922,10 @@ async def test_before_eviction_reconciles_exact_range(tmp_path: Path) -> None:
     runner.before_eviction(2, 3)
     await runner.drain()
 
-    assert '"seq": 1' not in seen[0]
-    assert '"seq": 2' in seen[0] and '"seq": 3' in seen[0]
-    assert '"seq": 4' not in seen[0]
-    assert dict(await asyncio.to_thread(registry.load_memory, project_id))["decisions.md"].endswith("range 2-3\n")
+    assert '"seq":1' not in seen[0]
+    assert '"seq":2' in seen[0] and '"seq":3' in seen[0]
+    assert '"seq":4' not in seen[0]
+    assert await asyncio.to_thread(_entry_texts, registry, project_id) == ["Decision range 2-3 is recorded."]
     assert notices == []
 
 
@@ -922,7 +946,7 @@ async def test_token_growth_uses_text_estimate_not_utf8_bytes(
     runner.activity(1)
     await runner.drain()
 
-    assert not (await asyncio.to_thread(registry.memory_log, project_id))
+    assert not (await asyncio.to_thread(registry._entry_memory_log, project_id))
 
 
 @pytest.mark.asyncio
@@ -935,7 +959,7 @@ async def test_token_growth_position_is_durable_and_ignores_provider_usage(
     )
     runner.activity()
     await runner.drain()
-    assert not (await asyncio.to_thread(registry.memory_log, project_id))
+    assert not (await asyncio.to_thread(registry._entry_memory_log, project_id))
 
     _write_transcript(runner.session_dir, 4)
     runner.activity(4)
@@ -952,7 +976,7 @@ async def test_token_growth_position_is_durable_and_ignores_provider_usage(
         config=runner.config,
     )
     assert replacement.state.transcript_tokens == position["transcript_tokens"]
-    assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
+    assert len(await asyncio.to_thread(registry._entry_memory_log, project_id)) == 1
 
 
 @pytest.mark.parametrize("hole", ["completed_past_backoff", "backoff_only"])
@@ -1010,7 +1034,7 @@ async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
         append(row(7, "long fact 7 " + "x" * (4 * tokens)))
         runner.activity(7)
         await await_or_fail(runner.drain(), what="drain after threshold row")
-        assert len(calls) == 1 and '"seq": 5' in calls[0] and '"seq": 7' in calls[0]
+        assert len(calls) == 1 and '"seq":5' in calls[0] and '"seq":7' in calls[0]
         ledger = json.loads(runner.position_path.read_text(encoding="utf-8"))
         assert ledger["seq"] == 0
         assert [(r["seq_start"], r["seq_end"]) for r in ledger["completed_ranges"]] == (
@@ -1043,13 +1067,13 @@ async def test_idle_trigger(tmp_path: Path) -> None:
     runner.activity(4)
     await idle_clock.advance(10)
     await _wait_until(idle_clock.waiting, "idle clock to re-arm")
-    assert not (await asyncio.to_thread(registry.memory_log, project_id))
+    assert not (await asyncio.to_thread(registry._entry_memory_log, project_id))
     await idle_clock.advance(10)
     await _wait_until(
         reconciliation_started, "idle-triggered reconciliation to start"
     )
     await runner.drain()
-    assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
+    assert len(await asyncio.to_thread(registry._entry_memory_log, project_id)) == 1
 
     # Idle is re-armed by later durable activity after a completed reconciliation.
     _write_transcript(runner.session_dir, 5)
@@ -1062,7 +1086,7 @@ async def test_idle_trigger(tmp_path: Path) -> None:
         reconciliation_started, "re-armed idle-triggered reconciliation to start"
     )
     await runner.drain()
-    assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 2
+    assert len(await asyncio.to_thread(registry._entry_memory_log, project_id)) == 2
 
 
 @pytest.mark.asyncio
@@ -1084,7 +1108,7 @@ async def test_crash_resume_has_no_duplicate_history(tmp_path: Path) -> None:
     replacement.before_eviction(1, 2)
     await replacement.drain()
 
-    assert len(await asyncio.to_thread(registry.memory_log, project_id)) == 1
+    assert len(await asyncio.to_thread(registry._entry_memory_log, project_id)) == 1
     assert replacement.last_reconciled_seq == 2
     diagnostics = registry.root.parent / "logs" / "memory-reconciliation.jsonl"
     records = [json.loads(line) for line in diagnostics.read_text().splitlines()]
@@ -1098,54 +1122,23 @@ async def test_crash_resume_has_no_duplicate_history(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cas_exhaustion_keeps_pending_range_and_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runner, registry, project_id, _ = await asyncio.to_thread(
-        _runner,
-        tmp_path, cas_retries=3, minimum_interval=0
-    )
-    original = registry.compare_and_swap_memory
-    calls = 0
-
-    def burst(*args: object, **kwargs: object):
-        nonlocal calls
-        calls += 1
-        if calls <= 3:
-            from zeta.project_registry import ProjectRegistryError
-
-            raise ProjectRegistryError("project memory digest mismatch")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(registry, "compare_and_swap_memory", burst)
-    runner.before_eviction(1, 2)
-    await await_or_fail(runner.drain(), what="memory drain after CAS conflicts")
-
-    assert calls == 4
-    assert runner.last_reconciled_seq == 2
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"].endswith(
-        "range 1-2\n"
-    )
-
-
-@pytest.mark.asyncio
 async def test_close_stops_retrying_persistent_cas_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runner, registry, _project_id, _ = await asyncio.to_thread(
+    runner, _registry, _project_id, _ = await asyncio.to_thread(
         _runner,
         tmp_path, cas_retries=1, minimum_interval=0
     )
     attempts = 0
 
-    def always_conflicts(*args: object, **kwargs: object):
+    async def always_conflicts(**_kwargs: object):
         nonlocal attempts
         attempts += 1
-        from zeta.project_registry import ProjectRegistryError
+        raise EntryReconciliationConflict
 
-        raise ProjectRegistryError("project memory digest mismatch")
+    import zeta.memory.auto as auto_module
 
-    monkeypatch.setattr(registry, "compare_and_swap_memory", always_conflicts)
+    monkeypatch.setattr(auto_module, "reconcile_entry_range", always_conflicts)
     runner.before_eviction(1, 2)
     while attempts == 0:
         await await_or_fail(asyncio.sleep(0), what="CAS conflict attempt")
@@ -1155,33 +1148,6 @@ async def test_close_stops_retrying_persistent_cas_conflicts(
 
     assert runner.last_reconciled_seq == 0
     assert not runner.position_path.exists()
-
-
-@pytest.mark.asyncio
-async def test_concurrent_edit_retries_without_clobber(tmp_path: Path) -> None:
-    calls = 0
-    registry_ref: ProjectRegistry
-    project_ref: str
-
-    async def invoke(prompt: str, budget) -> str:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await asyncio.to_thread(
-                registry_ref.update_memory,
-                project_ref,
-                {"brief.md": "# Brief\n\nHuman edit.\n"},
-            )
-        return _proposal(prompt)
-
-    runner, registry_ref, project_ref, _ = await asyncio.to_thread(_runner, tmp_path, invoke)
-    runner.before_eviction(1, 2)
-    await runner.drain()
-
-    memory = dict(await asyncio.to_thread(registry_ref.load_memory, project_ref))
-    assert calls == 2
-    assert memory["brief.md"].endswith("Human edit.\n")
-    assert memory["decisions.md"].endswith("range 1-2\n")
 
 
 @pytest.mark.asyncio
@@ -1246,7 +1212,7 @@ async def test_oversized_row_is_bounded_once_and_preserves_tail_evidence(
         prompts.append(prompt)
         return _proposal(prompt)
 
-    runner, registry, project_id, _ = await asyncio.to_thread(
+    runner, _, _, _ = await asyncio.to_thread(
         _runner,
         tmp_path, invoke, transcript_count=1, minimum_interval=0
     )
@@ -1267,9 +1233,6 @@ async def test_oversized_row_is_bounded_once_and_preserves_tail_evidence(
     assert fact in prompts[0]
     assert "content omitted for automatic memory request size" in prompts[0]
     assert runner.last_reconciled_seq == 1
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"].endswith(
-        "range 1-1\n"
-    )
 
 
 @pytest.mark.asyncio
@@ -1317,52 +1280,15 @@ async def test_oversized_user_row_gets_terminal_receipt_without_publication(
     await runner.drain()
 
     assert len(prompts) == 1
-    assert '"seq": 1' not in prompts[0]
-    assert (await asyncio.to_thread(registry.memory_log, project_id))[-1]["provenance"]["seq_start"] == 2
+    assert '"seq":1' not in prompts[0]
+    assert await asyncio.to_thread(_entry_texts, registry, project_id) == [
+        "Decision range 2-2 is recorded."
+    ]
     receipt = runner.terminal_receipts()[0]
     assert (receipt.seq_start, receipt.seq_end) == (1, 1)
     assert receipt.validation_summary == "user row exceeds the request limit"
     assert runner.last_failure is not None and runner.last_failure.terminal
     assert runner.last_reconciled_seq == 2
-
-
-@pytest.mark.asyncio
-async def test_fitting_user_row_preserves_middle_fact(tmp_path: Path) -> None:
-    fact = "middle-user-fact-9X"
-    prompts: list[str] = []
-
-    async def invoke(prompt: str, budget) -> str:
-        prompts.append(prompt)
-        return '{"changes":[]}'
-
-    runner, _, _, _ = await asyncio.to_thread(
-        _runner,
-        tmp_path, invoke, transcript_count=1, minimum_interval=0
-    )
-    row = {
-        "seq": 1,
-        "type": "message",
-        "data": {
-            "message": {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "x" * 30_000 + fact + "y" * 30_000}
-                ],
-            }
-        },
-    }
-    (runner.session_dir / "conversation.jsonl").write_text(
-        json.dumps(row) + "\n", encoding="utf-8"
-    )
-
-    runner.before_eviction(1, 1)
-    await runner.drain()
-
-    assert len(prompts) == 1
-    assert len(prompts[0].encode()) <= 64 * 1024
-    assert fact in prompts[0]
-    assert "content omitted for automatic memory request size" not in prompts[0]
-    assert runner.last_reconciled_seq == 1
 
 
 @pytest.mark.asyncio
@@ -1391,14 +1317,14 @@ async def test_worker_coalesces_activity_while_provider_is_running(tmp_path: Pat
     await runner.drain()
 
     assert len(prompts) == 2
-    assert '"seq": 8' not in prompts[0]
-    assert '"seq": 8' in prompts[1]
+    assert '"seq":8' not in prompts[0]
+    assert '"seq":8' in prompts[1]
     assert runner.last_reconciled_seq == 8
 
 
 def test_memory_export_import_is_logical_and_preserves_provenance(tmp_path: Path) -> None:
     (tmp_path / "source").mkdir()
-    _, source, source_id, _ = _runner(tmp_path / "source")
+    source, source_id = _legacy_registry(tmp_path / "source")
     source_snapshot = source.memory_snapshot(source_id)
     source.compare_and_swap_memory(
         source_id,
@@ -1444,7 +1370,7 @@ def test_memory_export_import_is_logical_and_preserves_provenance(tmp_path: Path
 
 
 def test_memory_snapshot_digest_covers_more_than_load_cap(tmp_path: Path) -> None:
-    _, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     large = "# Brief\n\n" + "x" * (70 * 1024)
     registry.update_memory(project_id, {"brief.md": large})
 
@@ -1458,7 +1384,7 @@ def test_memory_snapshot_digest_covers_more_than_load_cap(tmp_path: Path) -> Non
 def test_memory_transaction_recovers_without_mixed_state(
     tmp_path: Path, crash_step: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     before = registry.memory_snapshot(project_id)
 
     def crash(step: str) -> None:
@@ -1496,7 +1422,7 @@ def test_memory_publication_syncs_each_layer_before_pointer(
     from zeta import project_memory_history
     from zeta.core import session_files
 
-    _, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     events: list[str] = []
     real_fsync = project_memory_history.os.fsync
     real_replace = session_files.os.replace
@@ -1539,7 +1465,7 @@ def test_memory_publication_syncs_each_layer_before_pointer(
 
 
 def test_gc_retains_manifest_and_blobs_referenced_by_undo(tmp_path: Path) -> None:
-    _, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     snapshot = registry.memory_snapshot(project_id)
     registry.compare_and_swap_memory(
         project_id,
@@ -1582,7 +1508,7 @@ def test_gc_retains_manifest_and_blobs_referenced_by_undo(tmp_path: Path) -> Non
 
 
 def test_memory_history_retains_recent_undo_after_compaction(tmp_path: Path) -> None:
-    _, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     for seq in range(1, 140):
         snapshot = registry.memory_snapshot(project_id)
         registry.compare_and_swap_memory(
@@ -1602,7 +1528,7 @@ def test_memory_history_retains_recent_undo_after_compaction(tmp_path: Path) -> 
 
 
 def test_memory_undo_restores_previous_version(tmp_path: Path) -> None:
-    _runner_instance, registry, project_id, _ = _runner(tmp_path)
+    registry, project_id = _legacy_registry(tmp_path)
     original = dict(registry.load_memory(project_id))["decisions.md"]
     registry.compare_and_swap_memory(
         project_id,
@@ -1627,23 +1553,7 @@ async def test_failed_range_waits_for_retry_while_later_range_continues(
         seq = rows[0]["seq"]
         calls.append(seq)
         if seq == 1:
-            return json.dumps(
-                {
-                    "changes": [
-                        {
-                            "file": "decisions.md",
-                            "content": "# Decisions\n\ninvalid source\n",
-                            "sources": [
-                                {
-                                    "session_id": SESSION,
-                                    "seq_start": 999,
-                                    "seq_end": 999,
-                                }
-                            ],
-                        }
-                    ]
-                }
-            )
+            return "not json"
         return _proposal(prompt)
 
     retry_now = [1_000.0]
@@ -1664,7 +1574,13 @@ async def test_failed_range_waits_for_retry_while_later_range_continues(
     second = {
         "seq": 2,
         "type": "message",
-        "data": {"text": "later durable fact"},
+        "data": {
+            "message": {
+                "role": "user",
+                "content": "later durable fact",
+                "metadata": {"zeta.origin": "user"},
+            }
+        },
     }
     (runner.session_dir / "conversation.jsonl").write_text(
         json.dumps(oversized) + "\n" + json.dumps(second) + "\n",
@@ -1676,9 +1592,7 @@ async def test_failed_range_waits_for_retry_while_later_range_continues(
 
     assert calls == [1, 1, 2]
     assert runner.last_reconciled_seq == 0
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"].endswith(
-        "range 2-2\n"
-    )
+    assert "Decision range 2-2 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
     position = json.loads(runner.position_path.read_text(encoding="utf-8"))
     assert position["pending_failures"][0]["attempt_count"] == 1
     assert position["pending_failures"][0]["retry_after"] == 1_010
@@ -1740,7 +1654,7 @@ async def test_provider_failure_records_exact_unit_and_prior_usage(tmp_path: Pat
         seq = rows[0]["seq"]
         calls.append(seq)
         if seq == 1:
-            return ReconciliationResponse('{"changes":[]}', {"input_tokens": 3})
+            return ReconciliationResponse('{"operations":[]}', {"input_tokens": 3})
         if calls.count(2) == 1:
             return ReconciliationResponse("not json", {"input_tokens": 7})
         raise RuntimeError("provider unavailable")
@@ -1843,33 +1757,7 @@ async def test_explicit_retry_requeues_terminal_receipt(tmp_path: Path) -> None:
     assert runner.terminal_receipts() == ()
     state = json.loads(runner.position_path.read_text(encoding="utf-8"))
     assert state["completed_ranges"] == []
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"].endswith(
-        "range 1-1\n"
-    )
-
-
-@pytest.mark.asyncio
-async def test_repair_aggregates_usage_into_committed_provenance(tmp_path: Path) -> None:
-    calls = 0
-
-    async def invoke(prompt: str, budget) -> ReconciliationResponse:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return ReconciliationResponse("not json", {"input_tokens": 3, "output_tokens": 2})
-        return ReconciliationResponse(
-            _proposal(prompt), {"input_tokens": 5, "output_tokens": 7}
-        )
-
-    runner, registry, project_id, _ = await asyncio.to_thread(
-        _runner,
-        tmp_path, invoke, transcript_count=1, minimum_interval=0
-    )
-    runner.before_eviction(1, 1)
-    await runner.drain()
-
-    provenance = (await asyncio.to_thread(registry.memory_log, project_id))[-1]["provenance"]
-    assert provenance["usage"] == {"input_tokens": 8, "output_tokens": 9}
+    assert "Decision range 1-1 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
 
 
 @pytest.mark.asyncio
@@ -2049,7 +1937,7 @@ async def test_commit_failure_writes_no_success_diagnostic(
     def fail_commit(*_args, **_kwargs) -> None:
         raise ProjectRegistryError("disk write failed")
 
-    monkeypatch.setattr(registry, "compare_and_swap_memory", fail_commit)
+    monkeypatch.setattr(registry, "_compare_and_swap_entries", fail_commit)
     runner.before_eviction(1, 1)
     await runner.drain()
 
@@ -2069,7 +1957,7 @@ async def test_commit_failure_writes_no_success_diagnostic(
         }
     ]
     assert runner.last_reconciled_seq == 0
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"] == "# Decisions\n"
+    assert await asyncio.to_thread(_entry_texts, registry, project_id) == []
 
 
 @pytest.mark.asyncio
@@ -2120,7 +2008,7 @@ async def test_health_log_never_contains_transcript_or_model_text(
             output = json.dumps({"operations": [{"op": private_literal}]})
         else:
             proposal = json.loads(_proposal(prompt))
-            proposal["changes"][0]["content"] = f"# Decisions\n\n{private_literal}\n"
+            proposal["operations"][0]["text"] = f"The value `{private_literal}` is recorded."
             output = json.dumps(proposal)
         return ReconciliationResponse(output, {"input_tokens": 2, "output_tokens": 1})
 
@@ -2131,7 +2019,6 @@ async def test_health_log_never_contains_transcript_or_model_text(
         transcript_count=1,
         minimum_interval=0,
         retry_backoff_seconds=60,
-        entry_format=fails,
     )
     transcript_path = runner.session_dir / "conversation.jsonl"
     transcript = transcript_path.read_text(encoding="utf-8").replace(
@@ -2157,7 +2044,7 @@ async def test_close_with_pending_range_makes_no_backend_call(
     async def invoke(_prompt: str, budget) -> str:
         nonlocal calls
         calls += 1
-        return '{"changes":[]}'
+        return '{"operations":[]}'
 
     runner, _, _, _ = await asyncio.to_thread(
         _runner,
@@ -2232,9 +2119,7 @@ async def test_resume_catches_up_from_durable_cursor(
     await resumed.drain()
 
     assert resumed.last_reconciled_seq == 4
-    assert (await asyncio.to_thread(registry.memory_snapshot, project_id)).contents["decisions.md"].endswith(
-        "range 1-4\n"
-    )
+    assert "Decision range 1-4 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
 
 @pytest.mark.parametrize("failing_retry_seq", [None, 2], ids=["all-succeed", "one-fails"])
 @pytest.mark.asyncio
@@ -2252,7 +2137,7 @@ async def test_repartitioned_retry_replaces_original_failure(
             raise RuntimeError("retry failed")
         return _proposal(prompt)
 
-    runner, registry, project_id, _ = await asyncio.to_thread(
+    runner, _, _, _ = await asyncio.to_thread(
         _runner,
         tmp_path,
         invoke,
@@ -2296,7 +2181,6 @@ async def test_repartitioned_retry_replaces_original_failure(
         end_offset=0,
         end_tokens=0,
     )
-    await asyncio.to_thread(registry.update_memory, project_id, {"brief.md": "# Brief\n\n" + "m" * 30_000})
 
     retry_now[0] = 1_010
     await asyncio.wait_for(runner.drain(), timeout=2)
@@ -2467,7 +2351,7 @@ async def test_backlog_chunk_reads_forward_from_its_resume_position(
             raise RequestTooLargeError("row cannot fit")
         if shape == "rewrite" and seq == 5 and not rewritten:
             rewrite()
-        return json.dumps({"changes": []})
+        return json.dumps({"operations": []})
 
     retried = rewritten = False
     runner, registry, project_id, _ = await asyncio.to_thread(

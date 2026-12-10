@@ -74,10 +74,6 @@ async def _wait_for_idle(wake: asyncio.Event, timeout: float) -> None:
 _MAX_TRANSCRIPT_CHUNK_BYTES = 96 * 1024
 _ROW_SEEK_BLOCK_BYTES = 64 * 1024
 _MAX_FAILURE_LOG_BYTES = 64 * 1024
-_LEGACY_MEMORY_STATUS = (
-    "automatic project-memory reconciliation is off: this project uses the legacy "
-    "memory format; run `zeta project memory migrate` to turn it on"
-)
 _LOG = logging.getLogger(__name__)
 # resume catches up only this much recent transcript; older backlog gets a skip receipt
 _CATCH_UP_WINDOW_TOKENS = 200_000
@@ -272,7 +268,7 @@ class AutoMemoryReconciler:
         if broken is not None:
             return broken.status_line()
         if self._legacy_memory:
-            return _LEGACY_MEMORY_STATUS
+            return self._legacy_memory_status()
         scanner_failure = self.scanner_failure
         if scanner_failure is not None:
             seq, cause = scanner_failure
@@ -304,6 +300,13 @@ class AutoMemoryReconciler:
         if never and not parts:
             parts.append("behind: no reconcile yet")
         return "; ".join(parts) or "healthy"
+
+    def _legacy_memory_status(self) -> str:
+        return (
+            "automatic project-memory reconciliation is off: this project uses the "
+            "legacy memory format; run `zeta project memory "
+            f"{self.project_id} migrate` to turn it on"
+        )
 
     def terminal_receipts(self) -> tuple[TerminalReceipt, ...]:
         """Return durable terminal receipts for this session."""
@@ -813,7 +816,7 @@ class AutoMemoryReconciler:
         # a format-1 project keeps its files untouched and its cursor in place until migrated
         legacy = await asyncio.to_thread(self.registry.memory_format, self.project_id) != 2
         if legacy and not self._legacy_memory and self.notice is not None:
-            self.notice(_LEGACY_MEMORY_STATUS)
+            self.notice(self._legacy_memory_status())
         self._legacy_memory = legacy
         if legacy:
             return
