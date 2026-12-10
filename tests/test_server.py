@@ -21,7 +21,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
@@ -11165,12 +11165,16 @@ async def test_slash_run_during_running_turn_applies_busy_policy(
     class PausedBackend(ServerFakeBackend):
         @owned_completion
         async def complete(self, messages, tool_schemas):
-            async for event in super().complete(messages, tool_schemas, control=completion_control()):
-                yield event
-                if event.type == StreamEventType.MESSAGE_UPDATE:
-                    started.set()
-                    # test-contract: seam the whole serve journey owns the hang guard
-                    await release.wait()
+            # the busy turn is cancelled at release.wait(); closing the inner
+            # run then cancels and awaits its attempt producer.
+            inner = super().complete(messages, tool_schemas, control=completion_control())
+            async with aclosing(inner):
+                async for event in inner:
+                    yield event
+                    if event.type == StreamEventType.MESSAGE_UPDATE:
+                        started.set()
+                        # test-contract: seam the whole serve journey owns the hang guard
+                        await release.wait()
 
     server = ZetaServer(
         home=tmp_path,

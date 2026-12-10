@@ -12802,12 +12802,16 @@ async def test_app_surfaces_compacting_state_before_provider_output(
 
 
 @pytest.mark.asyncio
-async def test_compaction_row_matches_live_and_rebuild(tmp_path: Path) -> None:
+# stored: a resumed session already holds the marker, so a compacting step that writes none prints no row.
+@pytest.mark.parametrize("stored", [False, True], ids=["live-marker", "stored-marker"])
+async def test_compaction_row_matches_live_and_rebuild(tmp_path: Path, stored: bool) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(
         with_message_origin(Message(MessageRole.USER, [TextContent("old user")]), MessageOrigin.USER)
     )
     store.append_message(Message(MessageRole.ASSISTANT, [TextContent("old reply")]))
+    if stored:
+        store.append_compaction_marker("provider summary", 1, 2)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("one")]), ScriptedTurn(content=[TextContent("two")])])
     app = TUIApp(
         AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
@@ -12840,6 +12844,8 @@ async def test_compaction_row_matches_live_and_rebuild(tmp_path: Path) -> None:
         return [line.strip() for line in plain.splitlines() if "compact" in line]
 
     try:
+        if stored:
+            assert await app._rebuild_transcript_async()
         await app._consume_turn("first")
         await app._consume_turn("second")
         live = compaction_rows()

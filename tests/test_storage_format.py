@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.support.processes import join_spawned, wait_ready
 from zeta import storage_format
 from zeta.core.checkpoints import ConversationIntegrityError
@@ -226,11 +227,9 @@ def test_first_start_waits_for_a_concurrent_bootstrap_then_opens(
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
 
 
-@pytest.mark.parametrize(
-    ("held", "notices", "alive"), [(2.0, 1, True), (0.05, 0, True), (2.0, 1, False)]
-)
+@pytest.mark.parametrize(("slow", "alive"), [(True, True), (False, True), (True, False)])
 def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
-    tmp_path: Path, held: float, notices: int, alive: bool
+    tmp_path: Path, slow: bool, alive: bool
 ) -> None:
     pid = os.getpid()
     if not alive:  # a crashed holder's pid: the process is gone
@@ -239,6 +238,8 @@ def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
         pid = dead.pid
     holder = _hold_exclusive_lock(tmp_path)
     os.pwrite(holder, f"{pid}\n".encode(), 0)
+    lines: list[str] = []
+    noticed = threading.Event()
     try:
         started = subprocess.Popen(
             [
@@ -253,22 +254,44 @@ def test_first_start_says_once_that_it_waits_for_a_slow_bootstrap(
             stderr=subprocess.PIPE,
             text=True,
         )
+
+        def read_stderr() -> None:
+            assert started.stderr is not None
+            for line in started.stderr:
+                lines.append(line)
+                if "waiting for another zeta process" in line:
+                    noticed.set()
+            noticed.set()  # the child exited without a notice
+
+        reader = threading.Thread(target=read_stderr, daemon=True)
+        reader.start()
         try:
-            time.sleep(held)
+            if slow:
+                # hold until the child says it waits: a slow child start must not
+                # end the hold before its own notice threshold has passed.
+                noticed.wait(hang_guard(10))
+                # test-contract: latency hold one more notice interval so a repeat would show
+                time.sleep(storage_format._BOOTSTRAP_NOTICE_SECONDS)
+            else:
+                # test-contract: latency a bootstrap far below the 1 s notice threshold
+                time.sleep(0.05)
             (tmp_path / "storage-format.json").write_text(
                 json.dumps({"writer_epoch": storage_format.WRITER_EPOCH}) + "\n"
             )
         finally:
             fcntl.flock(holder, fcntl.LOCK_UN)
-        _stdout, stderr = started.communicate(timeout=30)
+        started.wait(hang_guard(30))
+        reader.join(hang_guard(10))
     finally:
         os.close(holder)
+    stderr = "".join(lines)
     assert started.returncode == 0, stderr
     named = f" (pid {pid})" if alive else ""
     expected = (
         f"zeta: waiting for another zeta process{named} "
         f"to finish creating {tmp_path.resolve()}"
     )
+    notices = 1 if slow else 0
     assert stderr.splitlines().count(expected) == notices, stderr
     assert stderr.count("waiting for another zeta process") == notices, stderr
 

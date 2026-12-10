@@ -13,7 +13,7 @@ from zeta.tools.code._guest import GuestError, run_guest
 async def test_guest_runs_dependent_calls_without_ambient_io():
     entered = []
 
-    async def dispatch(name, args, index):
+    async def dispatch(name, args, index, approval_wait):
         entered.append((name, args, index))
         return {"ok": True, "value": args["x"]}
 
@@ -30,7 +30,7 @@ async def test_guest_runs_dependent_calls_without_ambient_io():
 async def test_guest_oversized_reply_leaves_siblings_intact():
     sizes = [6200, 65536, 65514, 6200]
     # Preserve both order and full content, without outputting the large replies to the model.
-    async def dispatch(name, args, index):
+    async def dispatch(name, args, index, approval_wait):
         return {"ok": True, "value": str(index % 10) * sizes[index - 1]}
 
     result = await await_or_fail(run_guest(f'''
@@ -51,7 +51,7 @@ async def test_cancel_drains_host_and_guest():
     entered = []
     canceled = []
 
-    async def dispatch(name, args, index):
+    async def dispatch(name, args, index, approval_wait):
         entered.append(index)
         if len(entered) == 2:
             both_entered.set()

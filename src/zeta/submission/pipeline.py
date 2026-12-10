@@ -790,6 +790,11 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if self._provider_entry is not None:
             self._dispatch_steer_entries()
             return
+        if self._slash_tasks:
+            # A slash command can move the branch or the workspace off the loop (/fork
+            # restores files in a thread). A wake waits for it, as queued prompts do
+            # (_next_message); _SlashDone runs this dispatch again when it settles.
+            return
         retry_kind = self._notification_retry.ready_kind
         if retry_kind == "wake":
             self.start_notification_wake()

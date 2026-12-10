@@ -27,8 +27,10 @@ class PendingAnswer:
     tail without its printed rows puts them back after the pages. Notices
     printed under the answer follow it, and move to its row once it is stored.
     Once the row is stored and the message ended, its printed text rows
-    collapse into the stored row in their place; thought and tool rows stay
-    printed, as the stored row does not paint them. From then on the pager's
+    collapse into the stored row in their place. The stored row paints no
+    thought: each printed thought becomes a kept notice after the row before
+    the answer, so any page holding that row shows it above the answer. Tool
+    rows stay printed; the tool result row paints them. From then on the pager's
     own rule (a stored page drops the printed copy it holds) shows it once on
     any page. A stored answer with no printed copy left comes in through the
     newer edge. The prompt prints before the store writes its row: once it
@@ -48,6 +50,8 @@ class PendingAnswer:
         # The answer's printed rows and the notices under it, in print order.
         self._rows: list[TUIHistoryUnit] = []
         self._notices: list[str] = []
+        # The message's printed thoughts, kept above the answer once it is stored.
+        self._thoughts: list[TUIHistoryUnit] = []
 
     @property
     def active(self) -> bool:
@@ -65,16 +69,21 @@ class PendingAnswer:
         if self._position is None:
             self._ended = False
             self._rows.clear()
+            self._thoughts.clear()
             self._position = position
 
-    def ended(self, answer_rows: tuple[Any, ...]) -> None:
-        """The message ended; ``answer_rows`` are what its text printed.
+    def ended(self, answer_rows: tuple[Any, ...], thought_rows: tuple[Any, ...]) -> None:
+        """The message ended; ``answer_rows`` and ``thought_rows`` are what its text and thoughts printed.
 
-        Only those rows become the stored row: its replay paints no thought, and
-        a tool card comes with the tool result row, so those rows stay printed.
+        Only the text rows become the stored row: its replay paints no thought,
+        so the thoughts are kept apart, and a tool card comes with the tool
+        result row, so those rows stay printed.
         """
 
         self._ended = True
+        self._thoughts = [
+            row for row in self._rows if any(row.value is value for value in thought_rows)
+        ]
         self._rows = [
             row
             for row in self._rows
@@ -116,6 +125,10 @@ class PendingAnswer:
             return False
         for notice_id in self._notices:
             self._pager.anchor_notice(notice_id, after=answer.id)
+        if position:
+            before = store.branch_refs()[position - 1].id
+            for thought in self._thoughts:
+                self._pager.keep_notice(thought, after=before)
         rows = self._ids(notices=False)
         changed = False
         if rows and self._pager.prints(rows):
@@ -129,6 +142,7 @@ class PendingAnswer:
         self._position = None
         self._rows.clear()
         self._notices.clear()
+        self._thoughts.clear()
         return changed
 
     def _settle_prompt(self, store: ConversationStore) -> None:
@@ -195,6 +209,7 @@ class PendingAnswer:
             self._position = None
             self._rows.clear()
             self._notices.clear()
+            self._thoughts.clear()
         return changed
 
 

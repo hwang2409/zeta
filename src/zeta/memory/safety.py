@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import re
 
-_KEY_PREFIX = r"\b(?:\w*_|)(?:password|passwd|api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*"
+# `secret` may carry a key suffix (`AWS_SECRET_ACCESS_KEY=...`); other
+# suffixes such as `_name` or `_count` name non-secret values. A quoted key
+# (`"api_key": ...`) needs its value on the same line, so code such as
+# `case "password":` followed by a block is not a secret.
+_KEY_PREFIX = (
+    r"\b(?:\w*_|)(?:password|passwd|api[_ -]?key|access[_ -]?token"
+    r"|secret(?:[_-]?(?:access[_-]?)?key)?)(?:[\"'][ \t]*[:=][ \t]*|\s*[:=]\s*)"
+)
 # Token patterns cannot hide a match of their own kind inside one match, so a
 # plain scan finds all of them. Key matches can overlap, so find their
 # prefixes separately from their values.
@@ -14,12 +21,13 @@ _TOKEN_PATTERNS = (
         r".*?-----END (?P=label)-----",
         re.IGNORECASE | re.DOTALL,
     ),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     # Limit the prose exception to three short words and 40 characters total.
     re.compile(
         r"\b(?!(?-i:sk-learn-(?=[a-z-]{1,31}(?![\w-]))"
         r"[a-z]{1,12}-[a-z]{1,12}-[a-z]{1,12})(?![\w-]))"
-        r"(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{16,}\b",
+        # GitHub issues lowercase prefixes; `GHS_*` constant names are not tokens.
+        r"(?:sk[-_]|ghp_|(?-i:gh[ousr]_)|github_pat_)[A-Za-z0-9_-]{16,}\b",
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:xox[abcprs]-|xapp-|xoxe(?:\.xox[bp])?-)[A-Za-z0-9-]{16,}"),
