@@ -158,8 +158,7 @@ class CallbackSlot:
             self._result.set_exception(error)
 
     async def wait(self) -> AuthorizationCode:
-        if self._result is None:
-            raise LoginError("OAuth callback was not received")
+        assert self._result is not None, "open the slot before waiting"
         return await self._result
 
     def close(self) -> None:
