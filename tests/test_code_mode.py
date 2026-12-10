@@ -1057,7 +1057,7 @@ async def test_exclusive_inner_call_completes_in_outer_slot(tmp_path):
 async def test_wall_stops_while_nested_calls_wait_for_approval(tmp_path, monkeypatch, calls):
     # Each answer comes after more than a whole wall. The wall stops while at least one call waits,
     # so with two overlapping asks it must stay stopped until the last one is answered.
-    wall = 1.5
+    wall = 3.0
     monkeypatch.setattr(code_tool, 'run_guest', functools.partial(run_guest, wall=wall))
     policy = ApprovalPolicy()
     asks, answered = [], []
@@ -1081,6 +1081,30 @@ async def test_wall_stops_while_nested_calls_wait_for_approval(tmp_path, monkeyp
     assert not result.is_error, result.content
     assert json.loads(result.content) == [True] * calls
     assert answered == [True] * calls
+
+
+async def test_wall_restarts_after_approval_is_answered(tmp_path, monkeypatch):
+    # The approved call then runs longer than the whole wall, so the restarted wall must end the script.
+    wall = 3.0
+    monkeypatch.setattr(code_tool, 'run_guest', functools.partial(run_guest, wall=wall))
+    policy = ApprovalPolicy()
+    (tmp_path / 'page').write_text('slow')
+
+    def answer(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, 'allow')
+
+    async def slow_after_approval(name, arguments):
+        if name == 'read':
+            await asyncio.sleep(wall + 2)
+        return True
+
+    result, _, _ = await run_script(tmp_path, '''
+        const reply = await tools.read({path: 'page'});
+        output(reply.content);
+    ''', policy=policy, on_event=answer, configure=lambda registry: registry.set_pre_execute_hook(slow_after_approval))
+    assert result.is_error
+    assert 'code mode wall deadline exceeded' in result.content
 
 
 @pytest.mark.parametrize('delegated', [False, True], ids=['direct', 'delegated'])
