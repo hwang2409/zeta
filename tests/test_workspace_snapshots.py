@@ -500,6 +500,27 @@ def test_is_dirty_detects_workspace_drift(git_repo: Path, tmp_path: Path) -> Non
     assert store.is_dirty(git_repo)
 
 
+def test_dirty_guard_names_the_changed_paths(git_repo: Path, tmp_path: Path) -> None:
+    from zeta.tui.checkpoints import _dirty_guard
+
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        store.take(git_repo, label="base")
+        (git_repo / "tracked.txt").write_text("drift\n")
+        assert _dirty_guard(store, str(git_repo), forced=False) == (
+            "workspace has uncommitted edits since the last snapshot (tracked.txt); "
+            "re-run with --force to overwrite"
+        )
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (git_repo / name).write_text("new\n")
+        assert _dirty_guard(store, str(git_repo), forced=False) == (
+            "workspace has uncommitted edits since the last snapshot "
+            "(a.txt, b.txt, c.txt and 1 more); re-run with --force to overwrite"
+        )
+    finally:
+        store.close()
+
+
 def test_non_git_workspace_records_unavailable_snapshot(tmp_path: Path) -> None:
     workspace = tmp_path / "plain"
     workspace.mkdir()

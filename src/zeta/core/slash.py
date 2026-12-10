@@ -645,7 +645,7 @@ class SlashSession(Protocol):
 
     async def slash_compact(self) -> str: ...
 
-    def slash_checkpoint(self, args: str) -> str: ...
+    async def slash_checkpoint(self, args: str) -> str: ...
 
     def slash_fork(self, args: str) -> str | Awaitable[str]: ...
 
@@ -665,9 +665,9 @@ class SlashSession(Protocol):
 
     def slash_tools(self, args: str) -> str: ...
 
-    def slash_undo(self, args: str) -> str: ...
+    async def slash_undo(self, args: str) -> str: ...
 
-    def slash_redo(self, args: str) -> str: ...
+    async def slash_redo(self, args: str) -> str: ...
 
     def slash_new(self, args: str) -> str: ...
 
@@ -1102,12 +1102,12 @@ def _register_builtins(
         )
     )
     for name, method, description, reason in (
-        ("checkpoint", "slash_checkpoint", "save a checkpoint", pending),
-        ("fork", "slash_fork", "fork from a prior user message or checkpoint", pending),
-        ("tree", "slash_tree", "list branches or switch to one", pending),
+        ("checkpoint", "slash_checkpoint", "save a checkpoint", native),
+        ("fork", "slash_fork", "fork from a prior user message or checkpoint", native),
+        ("tree", "slash_tree", "list branches or switch to one", native),
         ("tools", "slash_tools", "list tools or trust project tools", pending),
-        ("undo", "slash_undo", "restore the previous workspace snapshot", pending),
-        ("redo", "slash_redo", "restore the next workspace snapshot", pending),
+        ("undo", "slash_undo", "restore the previous workspace snapshot", native),
+        ("redo", "slash_redo", "restore the next workspace snapshot", native),
         ("new", "slash_new", "start a fresh session in this window", loop_owned),
         ("name", "slash_name", "name the current session for the picker", loop_owned),
     ):

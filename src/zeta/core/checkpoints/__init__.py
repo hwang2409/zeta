@@ -172,6 +172,12 @@ class BranchInfo:
     is_current: bool
 
 
+def _fork_label_text(text: str) -> str:
+    """Cut a fork label to 48 characters and mark the cut with an ellipsis."""
+
+    return text if len(text) <= 48 else text[:47].rstrip() + "…"
+
+
 def _message_preview(entry: ConversationEntry) -> str | None:
     message = Message.from_dict(entry.data["message"])
     text = " ".join(
@@ -563,7 +569,7 @@ class CheckpointForkMixin:
             if isinstance(block, TextContent) and block.text.strip()
         )
         if text:
-            return " ".join(text.split())[:48]
+            return _fork_label_text(" ".join(text.split()))
         return f"message seq {entry.seq}"
 
     @staticmethod
@@ -573,7 +579,7 @@ class CheckpointForkMixin:
             if getattr(walker.facts, "is_user", False):
                 text = getattr(walker.facts, "message_preview", None)
                 if text:
-                    return text[:48]
+                    return _fork_label_text(text)
             walker = by_id.get(walker.parent_id) if walker.parent_id else None
         return f"branch seq {head.seq}"
 

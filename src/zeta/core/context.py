@@ -241,6 +241,14 @@ class ContextAssembler(ContextMarkerMixin):
         if self.last_context is not None:
             return self.last_context.token_count
         return None
+    def reset_display_to_active_branch(self) -> None:
+        """Show the new branch's stored request estimate after a fork or switch.
+
+        The abandoned branch's request and assembly no longer describe this
+        context, so the display falls back to what a resume would show.
+        """
+        self._display_tokens = self.store.current_request_estimate()
+        self.last_context = None
     @property
     def calibration_ratio(self) -> float:
         return self._request_budget.ratio
