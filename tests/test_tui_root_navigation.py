@@ -4082,3 +4082,26 @@ async def test_a_reset_mid_stream_keeps_the_answer_above_a_later_notice(root_hom
         app._rebuild_transcript()
         await driver.settle("idle after the reload")
         assert order() == ["prompt zz-reset", "answer zz-head", "zz-tail", "notice zz-reset"], driver.screen()
+
+
+@pytest.mark.asyncio
+async def test_an_approval_row_cut_inside_a_color_code_shows_no_partial_code(
+    root_home: RootHome,
+) -> None:
+    # The row keeps 60 characters of the command: the cut lands inside "\x1b[31m".
+    call = ToolCall("zz457", "bash", {"command": "x" * 54 + "\x1b[31mzzred tail"})
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[call]),
+        ScriptedTurn(content=[TextContent("answer zz-457")]),
+    ])
+    async with running_tui(root_home, backend, ask_approval=True) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        await driver.send("prompt zz-457" + ENTER)
+        await driver.until(lambda: app.pending_approvals, what="the bash approval")
+        await driver.send(f"/approve {call.id}" + ENTER)
+        await driver.until(lambda: "answer zz-457" in driver.screen(), what="the tool answer")
+        await driver.settle("idle after the turn")
+        row = next(line for line in _lines(driver) if "approval · approved bash" in line)
+        # The cut drops the split code whole: no "\x1b[" eats the "..." that ends the row.
+        assert row.endswith(" · " + "x" * 54 + "..."), f"the cut code garbled the row: {row!r}"

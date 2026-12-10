@@ -53,8 +53,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill and agent-profile reloads emit `config_changed`',
     FeatureDescriptor.PING: 'the `ping` request exists and appears in `capabilities.requests`',
     FeatureDescriptor.ASSISTANT_RESET: (
-        'enables post-stream provider retry; `assistant_reset` removes failed attempt output before '
-        'replacement deltas'
+        'enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt '
+        'output before replacement deltas'
     ),
     FeatureDescriptor.MODEL_INPUT_IDS: (
         '`slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by '
@@ -73,7 +73,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
-        'does too; adds `delivery_status`'
+        'does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event'
     ),
     FeatureDescriptor.SERVE_OBSERVERS: (
         '`hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers '
@@ -96,8 +96,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.SESSION_HISTORY_FIDELITY: (
         'preserves bounded tool arguments and structured results in live tool events and `session_history`; '
-        'adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image '
-        'metadata stubs'
+        'with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and '
+        'tool-result image metadata stubs'
     ),
     FeatureDescriptor.SESSION_REPLAY_SEQ: (
         'enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and '

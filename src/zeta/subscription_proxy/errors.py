@@ -22,8 +22,6 @@ from ..providers.completion import (
     PrematureCompletionError,
     ProviderStallError,
 )
-from ..providers.google import GoogleModelNotFound, GoogleRequestInvalid
-from ..providers.google_unavailable import GoogleIntegrationUnavailable
 
 
 class Fault(Enum):
@@ -73,17 +71,13 @@ def classify(error: object) -> Fault:
     code = getattr(error, "code", None)
     if isinstance(error, Rejected):
         return error.fault
-    if isinstance(error, GoogleRequestInvalid):
-        return Fault.INVALID
-    if isinstance(error, GoogleModelNotFound):
-        return Fault.NOT_FOUND
     if status == 429 or code == "rate_limit_error" or getattr(error, "subscription_limit", None):
         return Fault.LIMITED
     if isinstance(error, (AnthropicAuthError, ProviderLoginRequiredError)) or status in (401, 403) or code == "auth_error":
         return Fault.LOGIN
     if isinstance(error, (
         AnthropicBackendError, AccountCredentialLockTimeoutError, httpx.HTTPError,
-        TimeoutError, CompletionCleanupError, PrematureCompletionError, ProviderStallError, GoogleIntegrationUnavailable,
+        TimeoutError, CompletionCleanupError, PrematureCompletionError, ProviderStallError,
     )) or status is not None or getattr(error, "provider_error", False):
         return Fault.UPSTREAM
     return Fault.INTERNAL

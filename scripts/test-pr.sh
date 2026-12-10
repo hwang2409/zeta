@@ -135,6 +135,7 @@ dirty_digest=$( {
 } | sha256sum | cut -d' ' -f1 )
 
 reason() { awk -v reason="$1" '{print $0 "\t" reason}'; }
+test_target='^(src/.+/)?tests/.*test_[^/]*[.]py$'
 non_test_changes=
 if [ -n "$args" ]; then
     planned=$(printf '%s\n' "$args" | sed '/^$/d' | reason "explicit path")
@@ -144,9 +145,10 @@ else
         git diff --diff-filter=ACMRTUXB --name-only "$base" | reason "changed since origin/main merge base"
         git diff --diff-filter=ACMRTUXB --name-only | reason "uncommitted change"
         git ls-files --others --exclude-standard -- tests src | reason "untracked test file"
-    } | awk -F "$tab" '$1 ~ "^(src/.+/)?tests/.*test_[^/]*[.]py$" && !seen[$1]++' | sort -t "$tab" -k1,1 )
-    # Untracked non-test files are scratch, not a branch change.
-    non_test_changes=$(git diff --name-only "$base" | grep -v '^tests/' || true)
+    } | awk -F "$tab" -v target="$test_target" '$1 ~ target && !seen[$1]++' | sort -t "$tab" -k1,1 )
+    # Untracked non-test files are scratch, not a branch change. Test helpers
+    # (conftest.py, tests/support/) are not targets, so they count here.
+    non_test_changes=$(git diff --name-only "$base" | grep -Ev "$test_target" || true)
 fi
 targets=$(printf '%s\n' "$planned" | cut -f1 | sed '/^$/d')
 
