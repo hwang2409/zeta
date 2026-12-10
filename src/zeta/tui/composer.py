@@ -786,8 +786,7 @@ class ComposerAttachmentMixin:
                 candidate is None
                 or self._active_task is None
                 or self._active_task.done()
-                or self._loop_state
-                not in {"streaming", "compacting", "tool-running", "approval"}
+                or self._loop_state not in {"streaming", "compacting", "tool-running"}
             ):
                 self._print_notice(
                     Text("undo unavailable: turn already completed", style=theme.DIM)

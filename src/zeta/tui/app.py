@@ -738,7 +738,7 @@ class TUIApp(
 
     def _render_root_resident_history(self) -> None:
         self._render_resident_history()
-        if self._loop_state == "approval":
+        if self.pending_approvals:
             self._approval_units.clear()
             self._present_pending_approvals()
 
