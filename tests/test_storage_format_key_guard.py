@@ -40,7 +40,6 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.memory.entry_reconciler", "_parse", "model output"),
     ("zeta.memory.entry_sync", "merge_entry_states", "in-memory value"),
     ("zeta.memory.migration", "migrate_format_one", "in-memory value"),
-    ("zeta.memory.reconciler", "parse_proposal", "model output"),
     ("zeta.memory_migration_plan", "build_migration_plan", "in-memory value"),
     ("zeta.project_memory_history", "_validate_updates", "in-memory value"),
     ("zeta.project_memory_history", "_import_memory_locked", "in-memory value"),
@@ -66,7 +65,6 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
 
     ("zeta.server.session_replay.__init__", "join_history_and_subscribe", "rpc params"),
     ("zeta.subscription_proxy.anthropic", "_object", "rpc params"),
-    ("zeta.subscription_proxy.request", "envelope", "rpc params"),
     # The byte keys are inbound HTTP headers; they are never persisted.
     ("zeta.subscription_proxy.request", "_responses_length", "rpc params"),
     ("zeta.telemetry.receiver.reader", "_only", "rpc params"),

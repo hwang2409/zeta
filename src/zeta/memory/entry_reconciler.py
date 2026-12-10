@@ -23,6 +23,7 @@ from zeta.providers.completion import CompletionRetryBudget
 from .entry_request import (
     _MAX_OPERATIONS,
     _MAX_PROPOSED_TEXT_BYTES,
+    _EntryPreparedRequest,
     _prepare_request,
     _stored_rank,
 )
@@ -43,7 +44,6 @@ from .entry_store import (
 )
 from .provider import use_response_byte_limit
 from .reconciler import (
-    PreparedRequest,
     ReconciliationError,
     ReconciliationResponse,
     RequestTooLargeError,
@@ -701,7 +701,7 @@ def _expired_operations(state: MemoryState, now: str) -> tuple[ExpireOperation, 
 
 
 def _repair_prompt(
-    request: PreparedRequest, error: _ProposalError, invalid: str
+    request: _EntryPreparedRequest, error: _ProposalError, invalid: str
 ) -> str:
     errors = json.dumps(list(error.errors), ensure_ascii=False, separators=(",", ":"))
     safe_invalid = str(_sanitized(invalid))

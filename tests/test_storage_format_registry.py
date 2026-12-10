@@ -51,7 +51,6 @@ from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
 from zeta.memory.entry_sync import parse_resolution_candidates
-from zeta.oauth import GoogleAccountState
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
@@ -89,6 +88,9 @@ from zeta.storage_format import (
     validate_retention_state,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
+
+# Retired shapes keep their registry entry so stored data stays readable; no code reads them.
+_RETIRED_KEY_SETS = {"oauth.google"}
 
 
 @pytest.mark.parametrize("race", ["double-close", "retain-vs-close"])
@@ -218,7 +220,7 @@ def test_every_registry_name_has_one_production_owner() -> None:
                 name_node.value, str
             ), f"{path}:{node.lineno} must use a literal stored-shape name"
             owners[name_node.value] = (str(path), node.lineno)
-    expected_owners = set(ACCEPTED_KEY_SETS)
+    expected_owners = set(ACCEPTED_KEY_SETS) - _RETIRED_KEY_SETS
     assert set(owners) == expected_owners, {
         "missing_owners": sorted(expected_owners - set(owners)),
         "unregistered_owners": sorted(set(owners) - expected_owners),
@@ -601,20 +603,6 @@ def test_strict_production_validators_are_bound_to_registry(
             acp_agent,
             {"command": "agent", "args": [], "enabled": True},
             frozenset({"command", "args"}),
-        ),
-        ShapeCase(
-            "oauth.google",
-            GoogleAccountState.from_mapping,
-            {
-                "version": 1,
-                "access_mode": "antigravity",
-                "project_id": "fake-project",
-                "paid_tier_id": "fake-tier",
-                "region": "fake-region",
-                "api_endpoint": "https://fake.googleapis.com",
-                "account_binding": "a" * 64,
-            },
-            frozenset({"version", "access_mode", "project_id", "paid_tier_id", "api_endpoint", "account_binding"}),
         ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
@@ -1555,7 +1543,7 @@ def test_strict_production_validators_are_bound_to_registry(
 
     try:
         assert {case.name for case in cases} == (
-            set(ACCEPTED_KEY_SETS)
+            set(ACCEPTED_KEY_SETS) - _RETIRED_KEY_SETS
         )
         for case in cases:
             result = case.validator(dict(case.valid))
