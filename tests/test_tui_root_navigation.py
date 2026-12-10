@@ -3128,6 +3128,9 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
             painted = _painted(app)
             counts = {mark: painted.count(mark) for mark in marks}
             assert all(count == 1 for count in counts.values()), f"{when}: {counts}\n{painted}"
+            if case == "thinking answer":
+                # The printed thought stays above its answer (ZETA-342).
+                assert painted.index("✱ thought ·") < painted.index("answer zz-a"), f"{when}: thought below its answer\n{painted}"
 
         shown("at the live tail")
         for _press in range(200):
