@@ -24,10 +24,14 @@ class _FreezeAfterFullCollection:
         if phase != "stop" or info["generation"] != 2:
             return
         if self.baseline and self.frozen > self.baseline * RESCAN_GROWTH:
-            # The next full collection scans the whole heap and freezes again.
-            gc.unfreeze()
-            self.baseline = self.frozen = 0
-            return
+            # The running sum also counts frozen survivors that were freed
+            # since; take the real count before paying for a whole-heap scan.
+            self.frozen = gc.get_freeze_count()
+            if self.frozen > self.baseline * RESCAN_GROWTH:
+                # The next full collection scans the whole heap and freezes again.
+                gc.unfreeze()
+                self.baseline = self.frozen = 0
+                return
         # After a full collection every survivor is in generation 2. Count only
         # them: gc.get_freeze_count() walks the whole frozen heap on each call.
         self.frozen += len(gc.get_objects(generation=2))

@@ -10901,6 +10901,35 @@ assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
     assert result.returncode == 0, result.stderr
 
 
+def test_tui_heap_policy_does_not_rescan_for_frozen_survivors_that_were_freed() -> None:
+    # ZETA-466: survivors frozen by one full collection and freed afterwards are
+    # not heap growth; counting them made the policy rescan the whole heap often.
+    script = """
+import gc
+from zeta.core.gc_policy import tui_heap_policy
+
+whole_heap_scans = []
+def watch(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        whole_heap_scans.append(gc.get_freeze_count() == 0)
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    gc.callbacks.insert(0, watch)
+    for _ in range(6):
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn
+    gc.callbacks.remove(watch)
+    assert not any(whole_heap_scans), f"whole-heap rescans: {whole_heap_scans}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_rebuild_transcript_matches_character_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
