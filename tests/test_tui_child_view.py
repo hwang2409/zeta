@@ -801,6 +801,9 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
             assert "running…" not in screen, f"a call waiting for approval says running:\n{screen}"
 
             await _send(pipe, "y")
+            # The live reply can paint before the periodic page refresh brings the
+            # stored second result row (a running row can also come and go first).
+            await _wait_for_screen(app, "bash printf par-two · exit 0", "the second result row")
             await _wait_for_screen(app, "caller done", "the child's final reply")
             screen = await _terminal_text(app)
             assert screen.index("bash printf par-one") < screen.index("bash printf par-two"), screen
