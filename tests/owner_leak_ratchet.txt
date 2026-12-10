@@ -653,7 +653,6 @@ tests/test_agent_navigation.py::test_breadcrumb_colours_main_and_subagent_crumbs
 tests/test_agent_navigation.py::test_child_replay_bounds_thoughts_and_text_before_rendering::ConversationStore=4
 tests/test_agent_navigation.py::test_child_replay_caps_mixed_tool_rows_at_multiple_widths::ConversationStore=4
 tests/test_agent_navigation.py::test_child_replay_caps_rendered_rows_at_multiple_widths::ConversationStore=4
-tests/test_agent_navigation.py::test_child_replay_renders_incomplete_tool_start::ConversationStore=4
 tests/test_agent_navigation.py::test_child_replay_uses_child_provider_metadata[None-**child thought**]::ConversationStore=4
 tests/test_agent_navigation.py::test_child_replay_uses_child_provider_metadata[claude-**child thought**]::ConversationStore=4
 tests/test_agent_navigation.py::test_child_replay_uses_child_provider_metadata[codex-child thought]::ConversationStore=4
