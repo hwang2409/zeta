@@ -65,6 +65,14 @@ REACHED = {
         ),
         "signals",
     ),
+    "product entry module": (
+        "import zeta.tools.bash as bash_tool\n\ndef target(m):\n    m.setattr(bash_tool, 'LIMIT', 1)\n",
+        "processes",
+    ),
+    "product entry re-export": (
+        "from zeta.mcp import StdioMCPClient\n\ndef target(config):\n    StdioMCPClient(config)\n",
+        "processes",
+    ),
     "loop method": (
         (
             "import asyncio\n\nasync def target(fd):\n"
@@ -83,6 +91,10 @@ NEUTRAL = {
     "asyncio.sleep": "import asyncio\n\nasync def target():\n    await asyncio.sleep(0)\n",
     "platform name in a string": "def target():\n    return 'subprocess.run'\n",
     "unused module import": "import subprocess\n\ndef target():\n    return 1\n",
+    "other product code": (
+        "from zeta.core.store import ConversationStore\n\ndef target(tmp_path):\n"
+        "    ConversationStore(tmp_path)\n"
+    ),
 }
 
 

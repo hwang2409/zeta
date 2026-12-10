@@ -6,9 +6,11 @@ test under a ``--platform-include`` path, and deselects the rest before
 
 A test is platform when it carries ``@pytest.mark.platform`` or when the source of its
 function, of the repo test helpers it reaches, or of its fixtures uses one of
-``CATEGORIES``. The classifier reads test code only: a test that reaches platform
-behavior through ``src/zeta`` alone (store locks, product subprocesses) needs the
-explicit marker. Plain file reads and writes are not platform.
+``CATEGORIES``. The classifier reads test code only. Product code counts through a
+curated list of product modules whose job is a category (``_MODULES``: the bash tool,
+stdio MCP, serve sockets, lock modules, ...); a test that reaches platform behavior
+through other product code (store locks) needs the explicit marker. Plain file reads
+and writes are not platform, and importing ``zeta`` alone is not.
 """
 
 from __future__ import annotations
@@ -47,6 +49,29 @@ _MODULES = {
     "http.server": SOCKETS,
     "select": EVENT_LOOP,
     "selectors": EVENT_LOOP,
+    # Product modules whose job is one of the categories: a test that uses them starts
+    # real processes, ptys, sockets, or lock files even if its own code never does.
+    "zeta.core.process": PROCESSES,
+    "zeta.tools.bash": PROCESSES,
+    "zeta.tools.zeta_background": PROCESSES,
+    "zeta.tools._shared.process": PROCESSES,
+    "zeta.tools._shared.background_spawn": PROCESSES,
+    "zeta.tools._shared.tool_process_record": PROCESSES,
+    "zeta.mcp.stdio": PROCESSES,
+    "zeta.remote.transport": PROCESSES,
+    "zeta.remote.update": PROCESSES,
+    "zeta.remote_sync.ssh": PROCESSES,
+    "zeta.telemetry.receiver.autostart": PROCESSES,
+    "zeta.telemetry.receiver.process": PROCESSES,
+    "zeta.voice.process": PROCESSES,
+    "zeta.voice._capture_supervisor": PROCESSES,
+    "zeta.subscription_proxy.codex_child": PTY,
+    "zeta.server.server": SOCKETS,
+    "zeta.server.transport": SOCKETS,
+    "zeta.remote.bridge": SOCKETS,
+    "zeta.remote.host": SOCKETS,
+    "zeta.locking": FILE_LOCKS,
+    "zeta.project_locking": FILE_LOCKS,
 }
 _OS = {
     PROCESSES: "fork system popen setsid setpgid setpgrp getpgid waitpid wait wait4"
@@ -68,6 +93,12 @@ _QUALNAMES = {f"os.{name}": category for category, names in _OS.items() for name
     "prompt_toolkit.input.create_pipe_input": EVENT_LOOP,
     # Repo helpers whose callers reach the platform only through product code.
     "tests.support.sockets.short_socket_path": SOCKETS,
+    # Package re-exports of the product modules in _MODULES.
+    "zeta.mcp.StdioMCPClient": PROCESSES,
+    "zeta.server.ZetaServer": SOCKETS,
+    "zeta.server.run_server": SOCKETS,
+    "zeta.server.ServerAlreadyListeningError": SOCKETS,
+    "zeta.telemetry.receiver.run_receiver": PROCESSES,
 }
 # Method names that mean the platform on whatever object they are called.
 _METHODS = {
@@ -98,7 +129,8 @@ _METHODS = {
 # Modules with both platform and plain functions: getattr() with a computed name on them
 # hides which one runs. Computed imports hide it for these and the platform modules.
 _MIXED = {"os", "asyncio"}
-_OPAQUE_ROOTS = _MIXED | {name.split(".")[0] for name in _MODULES}
+# A computed ``zeta.<name>`` import stays readable: it names product code, not the OS.
+_OPAQUE_ROOTS = _MIXED | {name.split(".")[0] for name in _MODULES if not name.startswith("zeta.")}
 _SETUP_METHODS = (
     "setup_method", "setup_class", "teardown_method", "teardown_class",
     "setUp", "setUpClass", "asyncSetUp", "tearDown", "tearDownClass", "asyncTearDown",
@@ -142,12 +174,14 @@ class PlatformClassifier:
     def __init__(self, root: Path) -> None:
         self._root = root.resolve()
         self._modules: dict[Path, _Module | None] = {}
+        self._resolved: dict[str, Path] = {}
+        self._by_name: dict[str, _Module | None] = {}  # as given, before resolve()
         self._files: dict[str, Path | None] = {}
         self._done: dict[tuple[Path, int], str | None] = {}
         self._active: set[tuple[Path, int]] = set()
         self._cuts = 0
 
-    def reason_at(self, path: Path, line: int) -> str | None:
+    def reason_at(self, path: Path | str, line: int) -> str | None:
         """Why the function starting at ``line`` of ``path`` is platform, or ``None``."""
         module = self._module(path)
         if module is None or line not in module.starts:
@@ -159,11 +193,11 @@ class PlatformClassifier:
         code = getattr(inspect.unwrap(function), "__code__", None)
         if code is None:
             return None
-        return self.reason_at(Path(code.co_filename), code.co_firstlineno)
+        return self.reason_at(code.co_filename, code.co_firstlineno)
 
     def is_autouse(self, function: object) -> bool:
         code = getattr(inspect.unwrap(function), "__code__", None)
-        module = self._module(Path(code.co_filename)) if code else None
+        module = self._module(code.co_filename) if code else None
         if module is None or code.co_firstlineno not in module.starts:
             return False
         node = module.starts[code.co_firstlineno][0]
@@ -218,11 +252,21 @@ class PlatformClassifier:
             or path.name == "conftest.py"
         )
 
-    def _module(self, path: Path) -> _Module | None:
-        path = path.resolve()
-        if path not in self._modules:
-            self._modules[path] = self._parse(path) if self._readable(path) else None
-        return self._modules[path]
+    def resolve(self, path: Path | str) -> Path:
+        # Path.resolve() costs a syscall per part; collection asks ~750k times for ~500 files.
+        key = str(path)
+        if key not in self._resolved:
+            self._resolved[key] = Path(key).resolve()
+        return self._resolved[key]
+
+    def _module(self, path: Path | str) -> _Module | None:
+        key = str(path)
+        if key not in self._by_name:
+            resolved = self.resolve(key)
+            if resolved not in self._modules:
+                self._modules[resolved] = self._parse(resolved) if self._readable(resolved) else None
+            self._by_name[key] = self._modules[resolved]
+        return self._by_name[key]
 
     def _parse(self, path: Path) -> _Module | None:
         try:
@@ -502,7 +546,7 @@ def item_reason(classifier: PlatformClassifier, item: pytest.Item) -> str | None
         # nothing about this one; one defined in the test's own file does.
         code = getattr(inspect.unwrap(fixture), "__code__", None)
         if code is None or (
-            Path(code.co_filename).resolve() != item.path.resolve() and classifier.is_autouse(fixture)
+            classifier.resolve(code.co_filename) != classifier.resolve(item.path) and classifier.is_autouse(fixture)
         ):
             continue
         if reason := classifier.function_reason(fixture):
@@ -520,7 +564,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("platform") is None and (reason := item_reason(classifier, item)):
             item.add_marker(pytest.mark.platform(reason=reason))
-        path = item.path.resolve()
+        path = classifier.resolve(item.path)
         keep = item.get_closest_marker("platform") is not None or any(
             path == include or path.is_relative_to(include) for include in includes
         )
