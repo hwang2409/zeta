@@ -163,6 +163,12 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
+def compaction_row_text(marker: Any) -> str:
+    """The one row a compaction marker shows: live, after /compact, and on reload."""
+
+    return f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
+
+
 class StoredRowEcho(str):
     """A slash result that repeats the row its command just stored.
 
@@ -229,7 +235,7 @@ class CheckpointTranscriptMixin:
             return "compact unavailable while a turn is running"
         before = self.loop.store.compaction_marker_count()
         try:
-            context = await self.loop.context_assembler.assemble_context(
+            await self.loop.context_assembler.assemble_context(
                 backend=self.loop.backend,
                 force=True,
                 bypass_eviction_hysteresis=True,
@@ -241,12 +247,7 @@ class CheckpointTranscriptMixin:
         after = self.loop.store.compaction_marker_count()
         if after == before:
             return "compact: nothing to compact"
-        marker = self.loop.store.latest_compaction_marker()
-        return StoredRowEcho(
-            "compacted entries "
-            f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
-            f"tokens after: {context.token_count}"
-        )
+        return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
         if self.active:
@@ -315,6 +316,9 @@ class CheckpointTranscriptMixin:
         self, index, source, snapshots, target_snapshot, forced
     ) -> str:
         async def commit_and_rebuild() -> str:
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
             try:
                 entry = await self.loop.store.append_message_fork_async(source.id)
             except (ValueError, ConversationIntegrityError) as exc:
@@ -348,10 +352,17 @@ class CheckpointTranscriptMixin:
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
             try:
+                checkpoint = self.loop.store.resolve_checkpoint(selector)
+            except ValueError as exc:
+                return f"fork failed: {exc}"
+            target_snapshot = snapshots.by_checkpoint(checkpoint.id)
+            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if refusal is not None:
+                return refusal
+            try:
                 entry = await self.loop.store.append_fork_async(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
-            target_snapshot = _resolve_fork_snapshot(snapshots, entry)
             _, restore_note = _restore_workspace(
                 snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
             )
@@ -612,7 +623,7 @@ class CheckpointTranscriptMixin:
             self._submit_input(value, internal=internal)
         return True
 
-    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[None] | None:
+    def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[list[str]] | None:
         if not notification_ids:
             return None
         task = asyncio.create_task(
@@ -851,10 +862,7 @@ class HistoryEntryRenderer:
         elif entry.type == "fork":
             self._print_system(_fork_banner(entry))
         elif entry.type == "compaction":
-            self._print_system(
-                "[compaction marker: entries "
-                f"{entry.data['source_seq_start']}–{entry.data['source_seq_end']}]"
-            )
+            self._print_system(compaction_row_text(entry))
         elif entry.type == "turn_end":
             text = {
                 "user_stop": "turn stopped by the user",
@@ -1144,13 +1152,20 @@ def _snapshot_note(snapshot: WorkspaceSnapshot | None) -> str:
     return f"workspace: {snapshot.file_count} files"
 
 
-def _resolve_fork_snapshot(
-    snapshots: WorkspaceSnapshotStore, fork_entry: object
-) -> WorkspaceSnapshot | None:
-    from_id = fork_entry.data.get("from_entry_id")  # type: ignore[attr-defined]
-    if not isinstance(from_id, str):
+def _restore_refusal(
+    snapshots: WorkspaceSnapshotStore,
+    target: WorkspaceSnapshot | None,
+    forced: bool,
+) -> str | None:
+    """Return why a fork must not start, checked before anything is written."""
+
+    if target is None:
         return None
-    return snapshots.by_checkpoint(from_id)
+    try:
+        snapshots.check_restore(target)
+    except WorkspaceSnapshotError as exc:
+        return f"fork refused: {exc}, then run the command again{' with --force' if forced else ''}"
+    return None
 
 
 def _dirty_guard(

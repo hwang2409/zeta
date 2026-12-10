@@ -4058,7 +4058,7 @@ async def test_tui_resume_renders_legacy_summary_marker_fixture(
     try:
         await resumed._rebuild_transcript_async()
         rendered = Text.from_ansi(resumed._transcript.render(120)).plain
-        assert "[compaction marker: entries 1–2]" in rendered
+        assert "compacted entries 1–2" in rendered
         assert "current question" in rendered
     finally:
         await resumed.close()

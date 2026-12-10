@@ -449,20 +449,7 @@ def _restore_from_tree(
     """
 
     safety_ref = f"{SNAPSHOT_SAFETY_REF_NAMESPACE}/{uuid.uuid4().hex}"
-    target_entries = _tree_files(scratch_dir, repo_root, tree_sha)
-    at_risk = _unsnapshotted_paths(
-        Path(repo_root), _tracked_and_untracked(repo_root), target_entries
-    )
-    if at_risk:
-        shown = ", ".join(at_risk[:5]) + (
-            f" and {len(at_risk) - 5} more" if len(at_risk) > 5 else ""
-        )
-        one = len(at_risk) == 1
-        raise WorkspaceRestoreRefused(
-            f"restore would overwrite or delete {len(at_risk)} "
-            f"{'path' if one else 'paths'} that no snapshot holds (ignored, excluded, "
-            f"or in a nested repo): {shown}; move {'it' if one else 'them'} out of the way"
-        )
+    target_entries = _check_restore(scratch_dir, repo_root, tree_sha)
     safety_commit, _safety_tree, saved_entries = _write_current_shadow_commit(
         scratch_dir, repo_root, message="zeta pre-restore safety"
     )
@@ -481,6 +468,36 @@ def _restore_from_tree(
     finally:
         if committed:
             _delete_shadow_ref(scratch_dir, safety_ref)
+
+
+def _check_restore(scratch_dir: Path, repo_root: str, tree_sha: str) -> list[str]:
+    """Refuse a restore that would destroy unsaved paths; return the target files.
+
+    Read-only: it writes no file, ref, or cursor, so callers run it before any
+    other change. A path it cannot inspect is a refusal, not a crash.
+    """
+
+    target_entries = _tree_files(scratch_dir, repo_root, tree_sha)
+    try:
+        at_risk = _unsnapshotted_paths(
+            Path(repo_root), _tracked_and_untracked(repo_root), target_entries
+        )
+    except OSError as exc:
+        raise WorkspaceRestoreRefused(
+            f"restore cannot inspect {exc.filename or repo_root}: "
+            f"{exc.strerror or exc}; fix its access"
+        ) from exc
+    if at_risk:
+        shown = ", ".join(at_risk[:5]) + (
+            f" and {len(at_risk) - 5} more" if len(at_risk) > 5 else ""
+        )
+        one = len(at_risk) == 1
+        raise WorkspaceRestoreRefused(
+            f"restore would overwrite or delete {len(at_risk)} "
+            f"{'path' if one else 'paths'} that no snapshot holds (ignored, excluded, "
+            f"or in a nested repo): {shown}; move {'it' if one else 'them'} out of the way"
+        )
+    return target_entries
 
 
 def _unsnapshotted_paths(
@@ -925,6 +942,20 @@ class WorkspaceSnapshotStore:
         self._current_id = snapshot.id
         self._persist()
         return snapshot
+
+    def check_restore(self, snapshot: WorkspaceSnapshot) -> None:
+        """Raise WorkspaceRestoreRefused when restoring ``snapshot`` would be refused.
+
+        Read-only, so a caller can refuse before it writes anything else.
+        A target that is not restorable has nothing to refuse here.
+        """
+
+        resolution = self.resolve_restore_target(snapshot)
+        if resolution.status != "restorable":
+            return
+        assert resolution.repo_root is not None and resolution.tree_sha is not None
+        with self._shadow_workspace() as scratch:
+            _check_restore(scratch, resolution.repo_root, resolution.tree_sha)
 
     def set_current(self, snapshot_id: str | None) -> None:
         if snapshot_id is not None and self.by_id(snapshot_id) is None:

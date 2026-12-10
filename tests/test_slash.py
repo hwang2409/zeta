@@ -719,6 +719,97 @@ async def test_resumed_status_shows_stored_request_estimate_until_compact(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["no-op assembly", "resume after compact", "summary request"]
+)
+async def test_status_context_keeps_the_request_estimate_until_a_compaction(
+    tmp_path: Path, case: str
+) -> None:
+    from tests.support.owned import await_or_fail
+
+    def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
+        return ContextAssembler(
+            store,
+            backend=backend,
+            token_budget=1_000_000,
+            retained_tail=1,
+            token_counter=_compaction_token_count,
+        )
+
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
+    root = tmp_path / "sessions"
+    backend = FakeBackend(
+        [
+            ScriptedTurn([TextContent("one")]),
+            ScriptedTurn([TextContent("two")]),
+            ScriptedTurn([TextContent("summary")]),
+        ]
+    )
+    store = ConversationStore(root)
+    live = assembler(store, backend)
+    app = TUIApp(
+        AgentLoop(
+            backend, store, context_assembler=live, skill_catalog=SkillCatalog.empty()
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    shown_during_summary: list[int | None] = []
+    complete = backend.complete
+
+    def observed_complete(messages, tool_schemas, **kwargs):
+        shown_during_summary.append(live.display_context_tokens)
+        return complete(messages, tool_schemas, **kwargs)
+
+    try:
+        await app._consume_turn("first")
+        await app._consume_turn("second")
+        stored = branch_messages(store)[-1].metadata["context_estimate_tokens"]
+        assert isinstance(stored, int)
+        if case == "no-op assembly":
+            # a non-dispatching assembly that compacts nothing replaces no request
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("note")]))
+            context = await live.assemble_context()
+            assert context.token_count != stored
+            status = await registry.dispatch(app, "/status")
+            assert f"tokens_in_current_context: {stored}\n" in status
+        elif case == "summary request":
+            backend.complete = observed_complete
+            assert await app.slash_compact() != "compact: nothing to compact"
+            # the bar never shows the summary prompt size during compaction
+            assert shown_during_summary == [stored]
+        else:
+            assert await app.slash_compact() != "compact: nothing to compact"
+    finally:
+        await await_or_fail(app.close(), what="live app close")
+        store.close()
+    if case != "resume after compact":
+        return
+
+    resumed_backend = FakeBackend([])
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    resumed_assembler = assembler(resumed_store, resumed_backend)
+    resumed = TUIApp(
+        AgentLoop(
+            resumed_backend, resumed_store, context_assembler=resumed_assembler,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="claude",
+        model="claude-haiku-4-5",
+    )
+    try:
+        # the stored estimate predates the newer compaction marker
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {stored}\n" not in status
+        context = await resumed_assembler.assemble_context()
+        status = await registry.dispatch(resumed, "/status")
+        assert f"tokens_in_current_context: {context.token_count}\n" in status
+    finally:
+        await await_or_fail(resumed.close(), what="resumed app close")
+        resumed_store.close()
+
+
+@pytest.mark.asyncio
 async def test_errored_turn_usage_does_not_leak_to_next_model(tmp_path: Path) -> None:
     class _ErrorBackend(FakeBackend):
         @owned_completion

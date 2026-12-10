@@ -80,6 +80,7 @@ from ..agent_send import (  # noqa: F401
     _agent_send,
     send_to_run,
 )
+from ..code import output_budget
 from ..registry import (
     AbortSignal,
     ToolExecutionContext,
@@ -957,8 +958,8 @@ async def _agent_output(
     stream_publisher: object = None,
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
-    del abort_signal, stream_publisher, execution_context
-    max_bytes = registry.max_output_chars
+    del abort_signal, stream_publisher
+    max_bytes = output_budget(registry, execution_context)
     handle = arguments.get("handle")
     if type(handle) is not str or not handle:
         return _agent_error("handle must be a nonempty string", max_bytes)

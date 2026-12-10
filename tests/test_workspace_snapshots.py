@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.branch_reads import branch_entries
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import close_owned_app
 from zeta.core.checkpoints import workspace as workspace_module
@@ -556,6 +557,63 @@ async def test_slash_fork_restores_tree(git_repo: Path, tmp_path: Path) -> None:
     assert "workspace restored" in result
     assert (git_repo / "tracked.txt").read_text() == "initial tracked\n"
     await close_owned_app(app)
+
+
+@pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
+async def test_refused_fork_restore_writes_no_fork(
+    git_repo: Path, tmp_path: Path, selector: str
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    try:
+        (git_repo / "x").mkdir()
+        (git_repo / "x" / "y").write_text("snapshot\n")
+        app.slash_checkpoint("baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        (git_repo / "x" / "y").unlink()
+        (git_repo / "x").rmdir()
+        (git_repo / ".git" / "info" / "exclude").write_text("x\n")
+        (git_repo / "x").write_text("excluded work\n")
+
+        result = await app.slash_fork(selector)
+
+        assert "no snapshot holds" in result and "run the command again" in result
+        assert [entry for entry in branch_entries(store) if entry.type == "fork"] == []
+        assert (git_repo / "x").read_text() == "excluded work\n"
+    finally:
+        await close_owned_app(app)
+
+
+def test_unreadable_path_refuses_restore(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = WorkspaceSnapshotStore(tmp_path / "session", "session-1")
+    try:
+        (git_repo / "d").mkdir()
+        (git_repo / "d" / "f.txt").write_text("snapshot\n")
+        before = store.take(git_repo, label="before")
+        after = store.take(git_repo, label="after")
+        real_lstat = os.lstat
+        blocked = git_repo / "d"
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == blocked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        # test-contract: seam an unreadable path is hard to make portably (root ignores modes).
+        monkeypatch.setattr(workspace_module.os, "lstat", lstat)
+        with pytest.raises(workspace_module.WorkspaceRestoreRefused, match="Permission denied"):
+            store.restore(before.id)
+        with pytest.raises(workspace_module.WorkspaceRestoreRefused, match="Permission denied"):
+            store.check_restore(before)
+        assert store.current_id == after.id
+    finally:
+        store.close()
 
 
 def test_slash_fork_refuses_dirty_workspace_without_force(

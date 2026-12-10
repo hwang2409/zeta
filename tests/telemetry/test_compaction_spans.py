@@ -153,7 +153,7 @@ def _serve_compact(loop: AgentLoop) -> str:
 def test_manual_compact_is_one_root_span_with_the_summary_as_child(tmp_path, traced, surface) -> None:
     telemetry, memory = traced
     loop = _loop(tmp_path, ScriptedBackend("claude", MODEL, ["reply"]), telemetry, history=3, budget=1_000)
-    assert surface(loop) == "compacted entries 1\u20132; tokens after: 32"
+    assert surface(loop).startswith("compacted entries 1\u20132")
     spans = memory.get_finished_spans()
     assert sorted(span.name for span in spans) == [CHAT, COMPACT]
     (compact,), (summary,) = _by_name(spans)[COMPACT], _by_name(spans)[CHAT]
