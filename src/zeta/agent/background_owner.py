@@ -105,6 +105,8 @@ class BackgroundAgentOwner:
         self._child_stores: dict[str, ConversationStore] = {}
         self.project_context_loops: dict[str, Any] = {}
         self._descriptions: dict[str, str] = {}
+        # idle children that published their stall, with their own wake check
+        self._stalled: dict[str, Callable[[], bool]] = {}
         self._canceling = False
         self._cancel_requested: set[str] = set()
         self._cancel_confirmations: dict[
@@ -442,6 +444,7 @@ class BackgroundAgentOwner:
         if (store := self._child_stores.pop(instance_id, None)) is not None:
             self.project_context_loops.pop(store.session_id, None)
         self._descriptions.pop(instance_id, None)
+        self._stalled.pop(instance_id, None)
         parent_id = self._parent_ids.pop(instance_id, None)
         self._original_parent_ids.pop(instance_id, None)
         self._cancel_requested.discard(instance_id)
@@ -565,6 +568,20 @@ class BackgroundAgentOwner:
             (instance_id, self._descriptions.get(instance_id, "background task"))
             for instance_id in self._cancellers
             if self._parent_ids.get(instance_id) == parent_instance_id
+        )
+
+    def mark_stalled(self, instance_id: str, can_wake_again: Callable[[], bool]) -> None:
+        """Record an idle child that published its stall; it waits until cleared."""
+        self._stalled[instance_id] = can_wake_again
+
+    def clear_stalled(self, instance_id: str) -> None:
+        self._stalled.pop(instance_id, None)
+
+    def owns_wake_source(self, parent_instance_id: str) -> bool:
+        """Whether an owned child runs or can still wake; a stalled idle child cannot."""
+        return any(
+            (check := self._stalled.get(child)) is None or check()
+            for child, _description in self.owned_running(parent_instance_id)
         )
 
     async def wait_for_store_closes(self) -> None:
