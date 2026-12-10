@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self
 
 import httpx
@@ -273,6 +274,7 @@ class InferenceObservation:
     is the span's error; otherwise ``error`` (an exception or an ERROR event's
     ``ErrorInfo``) is. Usage sums every attempt, because retries are one call.
     Time to first token is the span start to the call's first decoded model output.
+    ``request_timing`` is the same call's timing for the assistant row's metadata.
     """
 
     def __init__(self) -> None:
@@ -283,6 +285,8 @@ class InferenceObservation:
         self._model: str | None = None
         self._finish_reason: str | None = None
         self._started_ns = 0
+        self._started_at: float | None = None
+        self._ended_ns: int | None = None
         self._ttft_ns: int | None = None
         self._retries = 0
 
@@ -292,6 +296,7 @@ class InferenceObservation:
     def start(self, span: SpanHandle) -> None:
         span.__enter__()
         self._span = span
+        self._started_at = time.time()
         self._started_ns = time.monotonic_ns()
 
     def observe(self, event: StreamEvent) -> None:
@@ -304,6 +309,7 @@ class InferenceObservation:
             if type(model) is str:
                 self._model = model
         elif event.type is StreamEventType.MESSAGE_END:
+            self._ended_ns = time.monotonic_ns()
             self._attempt_usage = _usage_tokens(event.data.get("usage")) or self._attempt_usage
             reason = event.data.get("stop_reason")
             if type(reason) is str:
@@ -323,6 +329,23 @@ class InferenceObservation:
                 self._finished_usage = failed if self._finished_usage is None else _add_usage(self._finished_usage, failed)
             self._attempt_usage = None
             self._finish_reason = None
+
+    def request_timing(self) -> dict[str, object] | None:
+        """Wall start, time to first token, and duration; None before dispatch.
+
+        The duration ends at the last MESSAGE_END, or now when the call ended
+        without one (an abort or a failure). Retries are part of the one call.
+        """
+        if self._started_at is None:
+            return None
+        ended_ns = self._ended_ns if self._ended_ns is not None else time.monotonic_ns()
+        timing: dict[str, object] = {
+            "started_at": datetime.fromtimestamp(self._started_at, UTC).isoformat(timespec="milliseconds"),
+            "duration_ms": (ended_ns - self._started_ns) // 1_000_000,
+        }
+        if self._ttft_ns is not None:
+            timing["ttft_ms"] = self._ttft_ns // 1_000_000
+        return timing
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
         span, self._span = self._span, None

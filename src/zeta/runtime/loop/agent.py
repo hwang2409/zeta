@@ -102,7 +102,6 @@ from ...tools.registry import (
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
-    InferenceObservation,
     _error_info,
     account_generation,
     account_safe_message,
@@ -942,7 +941,7 @@ class AgentLoop(
             incomplete_tool_name: str | None = None
             provider_started = False
             # the one owner of this call's inference span: leaving the block ends it once
-            with InferenceObservation() as inference:
+            with self._observe_inference() as inference:
                 try:
                     if redispatch != "provider":
                         account_context = getattr(self, "account_context", None)

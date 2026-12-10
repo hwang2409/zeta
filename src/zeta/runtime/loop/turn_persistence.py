@@ -24,6 +24,7 @@ from ...protocol.types import (
     harness_notice,
 )
 from ...providers.stream_diagnostics import fd_diagnostics
+from ._completion import InferenceObservation
 from .empty_turn import annotate_turn_metadata
 
 if TYPE_CHECKING:
@@ -32,6 +33,13 @@ if TYPE_CHECKING:
 
 class TurnPersistenceMixin:
     """Own provider metadata and partial-turn durability."""
+
+    _turn_inference: InferenceObservation | None = None
+
+    def _observe_inference(self: AgentLoop) -> InferenceObservation:
+        """Open this step's model-call observation; its timing annotates the step's rows."""
+        self._turn_inference = InferenceObservation()
+        return self._turn_inference
 
     def _finalize_tool_results(
         self: AgentLoop,
@@ -76,6 +84,9 @@ class TurnPersistenceMixin:
         if account_context is not None and account_context.active_provider is not None:
             metadata["account_provider"] = account_context.active_provider
             metadata["account_switch_sequence"] = account_context.switch_sequence
+        timing = None if self._turn_inference is None else self._turn_inference.request_timing()
+        if timing is not None:
+            metadata["request_timing"] = timing
         if metadata != annotated.metadata:
             annotated = Message(
                 annotated.role,
