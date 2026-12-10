@@ -1242,13 +1242,11 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "tomlkit" },
+    { name = "wasmtime" },
     { name = "websockets" },
 ]
 
 [package.optional-dependencies]
-code = [
-    { name = "wasmtime" },
-]
 otel = [
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-proto" },
@@ -1265,7 +1263,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-xdist" },
     { name = "ruff" },
-    { name = "zeta", extra = ["code", "otel"] },
+    { name = "zeta", extra = ["otel"] },
 ]
 
 [package.metadata]
@@ -1286,10 +1284,10 @@ requires-dist = [
     { name = "starlette", marker = "extra == 'otel'", specifier = ">=0.40" },
     { name = "tomlkit", specifier = ">=0.15.2" },
     { name = "uvicorn", marker = "extra == 'otel'", specifier = ">=0.32" },
-    { name = "wasmtime", marker = "extra == 'code'", specifier = "==50.0.1" },
+    { name = "wasmtime", specifier = "==50.0.1" },
     { name = "websockets", specifier = ">=15,<16" },
 ]
-provides-extras = ["code", "otel"]
+provides-extras = ["otel"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1299,5 +1297,5 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "ruff", specifier = ">=0.16.6" },
-    { name = "zeta", extras = ["otel", "code"] },
+    { name = "zeta", extras = ["otel"] },
 ]

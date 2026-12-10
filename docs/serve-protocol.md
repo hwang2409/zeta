@@ -793,6 +793,15 @@ each message it returns with `trust`: `trusted_assignment` when its authority is
 allows only `action: "list"` and `action: "sent"`; its nested `tool_end` carries
 `code_parent_id` like any nested call.
 
+The `code` tool is on by default; `[code_mode] enabled = false` in
+`settings.toml` removes it and `wait`. An install without its `wasmtime`
+dependency also has no `code` or `wait`, and its `hello` `notices` include one
+line that names the reinstall command. A call that a `code` script makes is a
+nested call with `tool_call.id` `<code id>:code:<n>`. Its live `tool_start`,
+`tool_output`, and `tool_end` events carry
+`code_parent_id` (the `code` call's id) and `code_call_index` (`n`); its
+history rows carry the same two keys.
+
 The `wait` tool exists only inside `code`; it is never in the model's top-level
 tool list, so it appears only as a nested `tool_start`/`tool_end` with
 `code_parent_id` and as a `code_mode.calls` entry. Its `structured_content` is
@@ -805,11 +814,13 @@ events add `status` and `question_id` when present. It carries no notification
 text: the model still gets each notification once, after the `code` call.
 
 Inside `code`, `agent` starts only background children (`background: true`),
-at most 10 per script; other calls get a catchable error result. Its nested
-`tool_start`/`tool_end` carry `code_parent_id` like any nested call. The
-child's later terminal `tool_end` uses the same nested `tool_call.id` and also
-carries `code_parent_id` and `code_call_index`, so a client attaches it to the
-code cell. The running receipt goes to the script only; history has no
+and a script may make at most 10 `agent` calls (a refused call counts); other
+calls get a catchable error result. A headless run does not offer `agent` to
+the script. Its nested `tool_start`/`tool_end` carry `code_parent_id` like any
+nested call. The child's later background `tool_output` progress events and its
+terminal `tool_end` use the same nested `tool_call.id` and also carry
+`code_parent_id` and `code_call_index`, so a client attaches them to the code
+cell. The running receipt goes to the script only; history has no
 separate tool result row for the nested call. A child keeps running when its
 script fails; the failed `code` result text ends with
 `Started background agents: <handles>.`

@@ -425,7 +425,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self.is_code_mode_call():
             from ..runtime.loop.nested_tools import describe_code
 
-            describe_code(self, schemas)
+            schemas = describe_code(self, schemas)
         return schemas
     @property
     def tool_schemas(self) -> list[ToolSchema]:
