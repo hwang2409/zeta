@@ -3332,6 +3332,63 @@ async def test_a_rebuild_keeps_the_tail_or_the_scrolled_row(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", "//"], ids=["prompt", "escaped-slash"])
+async def test_a_prompt_sent_while_scrolled_up_brings_the_view_to_its_reply(
+    tmp_path: Path, prefix: str
+) -> None:
+    home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
+    long = ScriptedTurn(content=[TextContent("\n\n".join(f"zzanswer-1 line {i}" for i in range(25)))])
+    backend = FakeBackend([long, ScriptedTurn(content=[TextContent("zzanswer-2 line 24")])])
+    async with running_tui(home, backend, painted=False) as driver:
+        transcript = driver.app._transcript
+        await driver.settle("idle before the first prompt")
+        await driver.send("zzprompt-1" + ENTER)
+        await driver.until(lambda: "zzanswer-1 line 24" in driver.screen(), what="answer 1", seconds=30)
+        await driver.settle("idle after answer 1")
+        for _press in range(3):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        assert not transcript.follow_tail, "PageUp never left the tail"
+        await driver.send(f"{prefix}zzprompt-2" + ENTER)
+        await driver.until(lambda: len(backend.calls) >= 2 and driver.app._loop_state == "idle", what="turn 2", seconds=30)
+        await driver.settle("idle after answer 2")
+        assert transcript.follow_tail and "zzanswer-2 line 24" in driver.screen(), (
+            f"the sent prompt left the view scrolled up: {transcript.position_indicator()}\n{driver.screen()}"
+        )
+        assert "zzprompt-2" in driver.screen(), f"the sent prompt is off-screen:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
+async def test_an_approval_that_arrives_while_scrolled_up_brings_the_view_to_its_card(
+    tmp_path: Path,
+) -> None:
+    home = await asyncio.to_thread(_small_root_home, tmp_path / "home")
+    long = ScriptedTurn(content=[TextContent("\n\n".join(f"zzanswer-1 line {i}" for i in range(25)))])
+    call = ToolCall("zz440", "bash", {"command": "echo zz-approve-me"})
+    backend = FakeBackend([long, ScriptedTurn(tool_calls=[call])])
+    async with running_tui(home, backend, painted=False, ask_approval=True) as driver:
+        app = driver.app
+        transcript = app._transcript
+        await driver.settle("idle before the first prompt")
+        await driver.send("zzprompt-1" + ENTER)
+        await driver.until(lambda: "zzanswer-1 line 24" in driver.screen(), what="answer 1", seconds=30)
+        await driver.settle("idle after answer 1")
+        for _press in range(3):
+            await driver.send(PAGE_UP)
+            await driver.settle("idle after PageUp")
+        assert not transcript.follow_tail, "PageUp never left the tail"
+        # A wake turn, not a typed prompt, asks for the approval: nothing else moves the view.
+        seed_completion(app.loop.store, "zzchild", child_session_path=str(home.home / "zzchild"),
+                        description="zzchild", status="completed", text="zz done")
+        app.loop.notify_background_persisted()
+        await driver.until(lambda: app.pending_approvals, what="the bash approval", seconds=30)
+        await driver.settle("idle with the approval pending")
+        assert transcript.follow_tail and "zz-approve-me" in driver.screen(), (
+            f"the approval card stayed below a scrolled-up view: {transcript.position_indicator()}\n{driver.screen()}"
+        )
+
+
+@pytest.mark.asyncio
 async def test_an_answer_stored_while_a_rebuild_reads_comes_in_at_the_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
