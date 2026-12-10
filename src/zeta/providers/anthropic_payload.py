@@ -13,9 +13,9 @@ from ..media.images import (
     image_dimensions,
     image_signature_matches,
 )
+from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     ContentBlock,
     ImageContent,
     Message,
@@ -31,7 +31,6 @@ from ..protocol.types import (
 )
 from .payload_common import (
     images_before_prompt,
-    is_harness_notification,
     provider_messages,
 )
 
@@ -194,7 +193,7 @@ def build_messages_payload(
     for message in messages:
         if message.role is MessageRole.SYSTEM:
             content = _wire_content(message.content)
-            if system_at_head and not is_harness_notification(message):
+            if in_system_prompt(message, at_head=system_at_head):
                 if not normalize_history or (content and any(
                     block.get("type") != "text" or block.get("text", "").strip()
                     for block in content
@@ -203,7 +202,7 @@ def build_messages_payload(
             elif content:
                 for block in content:
                     if block.get("type") == "text":
-                        block["text"] = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{block['text']}"
+                        block["text"] = marked(block["text"])
                 if (
                     previous_message_was_nudge
                     and message.metadata.get("zeta_event") == "agent_notifications"

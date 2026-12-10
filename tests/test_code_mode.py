@@ -28,6 +28,7 @@ from zeta.core.approval import (
     ApprovalRequest,
     ApprovalRule,
 )
+from zeta.core.context_parts.code_audit import nested_approval_anchors
 from zeta.core.store import ConversationStore
 from zeta.core.tool_dispatch import (
     ToolBatchOutcome,
@@ -840,6 +841,48 @@ async def test_restart_does_not_resume_inner_call(tmp_path):
         assert inner.id not in json.dumps([message.to_dict() for message in messages])
     finally:
         await await_or_fail(loop.close(), what="close recovered owner")
+        store.close()
+
+
+async def test_nested_approval_scan_matches_full_decode(tmp_path, monkeypatch):
+    root = tmp_path / "session"
+    store = ConversationStore(root, session_id="scan", cwd=tmp_path)
+    try:
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("start")]))
+        seed_approval_request(store, "plain", ToolCall("plain", "write", {"path": "a", "content": "b"}))
+    finally:
+        store.close()
+
+    def owner(store):
+        skills = SkillCatalog.empty()
+        registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=skills,
+                                approval_policy=ApprovalPolicy(), code_mode_enabled=True)
+        return AgentLoop(FakeBackend([]), store, registry=registry, skill_catalog=skills, skip_mcp_mount=True)
+
+    def decoded(store):
+        return nested_approval_anchors(tuple(store.entry(ref) for ref in store.branch_refs()))
+
+    store = ConversationStore(root, session_id="scan")
+    loop = owner(store)
+    try:
+        expected = decoded(store)
+        with monkeypatch.context() as patched:
+            patched.setattr(ConversationStore, "entry", lambda *_: pytest.fail("decoded a row without a :code: request"))
+            assert loop._nested_approval_ids() == expected == {}
+        outer = ToolCall("outer", "code", {"script": "output(null)"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(outer)]))
+        seed_approval_request(store, "outer:code:1", ToolCall("outer:code:1", "write", {"path": "x", "content": "y"}))
+        seed_approval_request(store, "stray:code:1", ToolCall("stray:code:1", "write", {"path": "x", "content": "y"}))
+    finally:
+        await await_or_fail(loop.close(), what="close scan owner")
+        store.close()
+    store = ConversationStore(root, session_id="scan")
+    loop = owner(store)
+    try:
+        assert list(loop._nested_approval_ids()) == ["outer:code:1"]
+        assert loop._nested_approval_ids() == decoded(store)
+    finally:
+        await await_or_fail(loop.close(), what="close scan owner")
         store.close()
 
 

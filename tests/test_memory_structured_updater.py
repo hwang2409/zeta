@@ -2307,6 +2307,7 @@ async def test_reconciliation_retry_is_idempotent_after_cursor_crash(
     await replacement.drain()
     await replacement.close()
 
+    assert calls == 1, "a published range must not call the model again"
     history_after_retry = json.loads(
         (registry.root / project_id / "memory-current.json").read_text()
     )["history"]

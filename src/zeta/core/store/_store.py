@@ -743,7 +743,7 @@ class ConversationStore(
                 entry, offset=offset, length=len(encoded_row)
             )
             offset += len(encoded_row)
-            self._record_entry_prefix(entry)
+            self._record_entry_prefix(encoded_row)
             self._entry_ids.add(entry.id)
             if validated_message is None:
                 fold.apply(entry)
@@ -822,11 +822,12 @@ class ConversationStore(
                 )
             finally:
                 self._resident_rows.truncate_to(resident_length)
-        encoded_length = len(encode_json(entry.to_dict())) + 1
+        encoded_line = self._encoded_entry_line(entry)
+        encoded_length = len(encoded_line)
         previous_deadline = self._write_deadline
         self._write_deadline = deadline
         try:
-            self._write_line(entry.to_dict())
+            self._write_line(encoded_line)
         finally:
             self._write_deadline = previous_deadline
         if linear:
@@ -848,7 +849,7 @@ class ConversationStore(
             ),
             length=encoded_length,
         )
-        self._record_entry_prefix(entry)
+        self._record_entry_prefix(encoded_line)
         self._entry_ids.add(entry.id)
         self._sent_message_receipts.extend(sent_message_receipts(entry))
         if linear:
