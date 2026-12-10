@@ -462,6 +462,91 @@ async def test_child_view_status_bar_and_undo_leave_the_streaming_parent_alone(
             await await_or_fail(task, what="child bar TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_a_child_view_shows_and_answers_only_its_own_approval(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "approval task", "description": "asker", "background": True,
+            })]),
+            ScriptedTurn(tool_calls=[ToolCall("spawn-b", "agent", {
+                "prompt": "quiet task", "description": "quiet", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+        ],
+        {
+            "approval task": [
+                ScriptedTurn(tool_calls=[ToolCall("one", "bash", {"command": "printf child-one"})]),
+                ScriptedTurn(tool_calls=[ToolCall("two", "bash", {"command": "printf child-two"})]),
+                ScriptedTurn(content=[TextContent("asker done")]),
+            ],
+            "quiet task": [ScriptedTurn(content=[TextContent("quiet done")])],
+        },
+        parent_prompt="start children", parent_waits_for_children=False,
+        gated_child_prompts={"quiet task"},
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    navigation = app._agent_navigation
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start children")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the asker's approval")
+            first = app.pending_approvals[0]
+            assert first.tool_call.id == "one"
+            await _wait_until(
+                lambda: len(navigation.entries) == 3, what="both children in the agent list"
+            )
+            asker = next(e.path.name for e in navigation.entries if "asker" in e.label)
+            quiet = next(e.path.name for e in navigation.entries if "quiet" in e.label)
+
+            # The quiet child's view does not show the asker's card, so y must not answer it.
+            await _enter_child(app, pipe, child_id=quiet)
+            assert "command=printf child-one" not in await _terminal_text(app)
+            await _send(pipe, "y")
+            # Keys run in order: the list focus proves y was handled first.
+            await _send(pipe, "\x1b[B")
+            await _wait_until(navigation.list_focused, what="agent list focus after y")
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "y answered an approval the quiet child's view does not show"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+
+            await _return_to_root(app, pipe)
+            await _enter_child(app, pipe, child_id=asker)
+            await _wait_for_screen(
+                app, "command=printf child-one", "the asker's approval card in its own view"
+            )
+            bar = (await _terminal_text(app)).splitlines()[-1]
+            assert "approval" in bar and "parent: approval" not in bar, bar
+
+            await _send(pipe, "y")
+            await _wait_for_screen(
+                app, "command=printf child-two", "the asker's second approval card in its own view"
+            )
+            assert navigation.child_view_active and navigation.current_path.name == asker
+            assert [request.tool_call.id for request in app.pending_approvals] == ["two"]
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="child approval TUI shutdown")
+
+
 def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
     # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
     assert "streaming" in format_status("codex", "offline", "loading").plain

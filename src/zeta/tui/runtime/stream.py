@@ -39,7 +39,12 @@ class StreamEventMixin:
                     event.tool_call,
                     event.data.get("submission_id", self._active_turn_submission_id),
                 )
-            if self._agent_navigation.child_view_active:
+            # The viewed child's own request shows in its view; any other leaves for the root card.
+            if self._agent_navigation.child_view_active and not any(
+                event.tool_call is not None
+                and item.request.tool_call.id == event.tool_call.id
+                for item in self.viewed_child_approvals
+            ):
                 self._agent_navigation.exit_navigation()
             self._reset_stream_state()
             self._loop_state = "approval"

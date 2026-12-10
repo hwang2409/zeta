@@ -81,6 +81,7 @@ class ForkRuntimeMixin:
         self._fork_controller: ForkStackController | None = None
         self._approval_units: dict[str, tuple[object, bool]] = {}
         self._approval_handles_seen: frozenset[str] = frozenset()
+        self._approval_labels: dict[str, str] = {}
         self._approval_label_tasks: set[asyncio.Task[None]] = set()
         self._run_result = RuntimeResult.EXIT
 
@@ -99,13 +100,52 @@ class ForkRuntimeMixin:
             approval.request for approval in self._fork_controller.pending_approvals
         )
 
+    def _owned_pending_approvals(self) -> tuple[OwnedApproval, ...]:
+        if self._fork_controller is not None:
+            return self._fork_controller.pending_approvals
+        return tuple(
+            OwnedApproval(self, request) for request in self.local_pending_approvals
+        )
+
+    @property
+    def approvals_in_view(self) -> tuple[OwnedApproval, ...]:
+        """The pending requests the viewed transcript shows a card for."""
+
+        return self._approvals_in_view(self._owned_pending_approvals())
+
+    def _approvals_in_view(
+        self, approvals: tuple[OwnedApproval, ...]
+    ) -> tuple[OwnedApproval, ...]:
+        # The root view shows every card; TUIApp narrows a child view to its own.
+        return approvals
+
+    def _approval_cards_changed(self) -> None:
+        """Repaint the cards a view other than the root transcript shows."""
+
     @property
     def first_pending_approval_key(self) -> str | None:
-        if self._fork_controller is not None:
-            approvals = self._fork_controller.pending_approvals
-            return approvals[0].handle if approvals else None
-        approvals = self.local_pending_approvals
-        return str(approvals[0].key) if approvals else None
+        """The request y/n answer: the first card the viewed transcript shows."""
+
+        approvals = self.approvals_in_view
+        if not approvals:
+            return None
+        return approvals[0].handle or str(approvals[0].request.key)
+
+    def child_approval_cards(self, child_instance_id: str | None) -> tuple[Panel, ...]:
+        """The same cards as the root's, for one child's own requests."""
+
+        return tuple(
+            _approval_card(
+                item,
+                index == 0,
+                item.request.label
+                or self._approval_labels.get(item.handle or str(item.request.key)),
+                self.loop.store.cwd,
+            )
+            for index, item in enumerate(
+                own_approvals(self._owned_pending_approvals(), child_instance_id)
+            )
+        )
 
     async def resolve_local_approval(
         self,
@@ -159,6 +199,12 @@ class ForkRuntimeMixin:
                     task.add_done_callback(self._approval_label_tasks.discard)
         # A repaint or a moved y/n shortcut reprints a card; only a new request moves the view.
         self._approval_handles_seen = frozenset(current)
+        self._approval_labels = {
+            handle: label
+            for handle, label in self._approval_labels.items()
+            if handle in current
+        }
+        self._approval_cards_changed()
         if arrived:
             self._show_arrived_approval()
         self._invalidate_prompt()
@@ -171,8 +217,10 @@ class ForkRuntimeMixin:
         handle = item.handle or str(item.request.key)
         if label is None or self._approval_units.get(handle, (None,))[0] is not unit:
             return
+        self._approval_labels[handle] = label
         card = _approval_card(item, shortcut, label, self.loop.store.cwd)
         self._transcript.replace(unit, card)
+        self._approval_cards_changed()
         self._invalidate_prompt()
 
     async def _close_approval_labels(self) -> None:
@@ -180,6 +228,18 @@ class ForkRuntimeMixin:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def own_approvals(
+    approvals: tuple[OwnedApproval, ...], child_instance_id: str | None
+) -> tuple[OwnedApproval, ...]:
+    """The requests one child asked for itself; none when the child is unknown."""
+
+    return tuple(
+        item for item in approvals
+        if child_instance_id is not None
+        and item.request.child_instance_id == child_instance_id
+    )
 
 
 def _approval_card(

@@ -17,7 +17,7 @@ from prompt_toolkit.layout.containers import HSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.text import Text
 
 from ..agent.child_stream import live_child_text
@@ -151,6 +151,8 @@ class AgentTranscriptControl(UIControl):
         )
         self._live_text = ""
         self._live_unit = None
+        self.approval_cards: Callable[[Path], tuple[RenderableType, ...]] | None = None
+        self._approval_units: list[Any] = []
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -682,6 +684,7 @@ class AgentTranscriptControl(UIControl):
         self.presenter.clear()
         self._live_text = ""
         self._live_unit = None
+        self._approval_units = []
         units = tuple(unit for page in pages for unit in page.units)
         renderer = HistoryEntryRenderer(
             tuple(unit.value for unit in units),
@@ -702,18 +705,35 @@ class AgentTranscriptControl(UIControl):
             finally:
                 self.transcript.end_history_entry()
         self.render_live_text()
+        self.render_approval_cards()
         if anchor is not None:
             self.transcript.restore_durable_scroll_anchor(anchor)
+
+    def shows_child_tail(self) -> bool:
+        path = self._path
+        return (
+            path is not None and path != self._root_path
+            and not self.history_pager.can_load_newer
+        )
+
+    def render_approval_cards(self) -> None:
+        """Show the viewed child's pending approval cards below its tail."""
+
+        for unit in self._approval_units:
+            self.transcript.remove(unit, leading_blank=True)
+        self._approval_units = []
+        path = self._path
+        if self.approval_cards is None or path is None or not self.shows_child_tail():
+            return
+        for card in self.approval_cards(path):
+            unit = self.presenter.print_unit(card)
+            if unit is not None:
+                self._approval_units.append(unit)
 
     def render_live_text(self) -> None:
         """Update the transient tail without rebuilding the durable pages."""
         path = self._path
-        text = (
-            live_child_text(path)
-            if path is not None and path != self._root_path
-            and not self.history_pager.can_load_newer
-            else ""
-        )
+        text = live_child_text(path) if path is not None and self.shows_child_tail() else ""
         if text == self._live_text:
             return
         self._live_text = text
@@ -721,6 +741,9 @@ class AgentTranscriptControl(UIControl):
             rendered = Text(strip_terminal_controls(text), style=theme.BODY)
             if self._live_unit is None:
                 self._live_unit = self.transcript.append(rendered)
+                if self._approval_units:
+                    # Approval cards stay the last rows of the view.
+                    self.render_approval_cards()
             else:
                 self._live_unit = self.transcript.replace(self._live_unit, rendered)
         elif self._live_unit is not None:
@@ -908,8 +931,12 @@ class AgentNavigation:
     def child_instance_id(self) -> str | None:
         if not self.child_view_active:
             return None
-        metadata = self._cached_agent_metadata(self.current_path)
-        handle = metadata.get("handle")
+        return self.child_handle(self.current_path)
+
+    def child_handle(self, path: Path) -> str | None:
+        if path == self.root_path:
+            return None
+        handle = self._cached_agent_metadata(path).get("handle")
         return handle if type(handle) is str and handle else None
 
     def child_queued_messages(self) -> tuple[str, tuple[str, ...]] | None:

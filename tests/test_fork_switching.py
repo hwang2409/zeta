@@ -409,6 +409,7 @@ def test_approval_shortcut_submits_owner_qualified_handle() -> None:
     app._fork_controller = SimpleNamespace(
         pending_approvals=(OwnedApproval(SimpleNamespace(), request, "approval-7"),)
     )
+    app._agent_navigation = SimpleNamespace(child_view_active=False)
     app._submit_input = lambda value, *, internal: submitted.append((value, internal))
 
     TUIApp._answer_first_pending(app, "approve")

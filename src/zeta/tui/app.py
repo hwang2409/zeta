@@ -70,7 +70,7 @@ from .composer import (
     build_key_bindings,
     parse_submission,
 )
-from .fork_session import ForkRuntimeMixin
+from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
 from .layout import (
     CONTENT_MARGIN,
@@ -401,6 +401,9 @@ class TUIApp(
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
         self._agent_navigation._main_transcript_widget = self._transcript
+        self._agent_navigation.transcript_control.approval_cards = lambda path: (
+            app.child_approval_cards(app._agent_navigation.child_handle(path))
+        )
         self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
             root_path=self.loop.store.session_dir,
@@ -613,7 +616,7 @@ class TUIApp(
             append_history=False,
             on_approve=lambda: app._answer_first_pending("approve"),
             on_deny=lambda: app._answer_first_pending("deny"),
-            approval_active=lambda: bool(app.pending_approvals),
+            approval_active=lambda: bool(app.approvals_in_view),
             on_plan_toggle=lambda: app.toggle_plan_mode(),
             on_scroll_up=lambda: app._scroll_history_up(),
             on_scroll_down=lambda: app._scroll_history_down(),
@@ -796,9 +799,31 @@ class TUIApp(
             # The resident pages end before the session tail: read the tail page as a rebuild does.
             self._rebuild_transcript()
 
+    def _approvals_in_view(
+        self, approvals: tuple[OwnedApproval, ...]
+    ) -> tuple[OwnedApproval, ...]:
+        navigation = self._agent_navigation
+        if not navigation.child_view_active:
+            return approvals
+        # Paged above the child's tail, its cards are not rendered: y/n answer nothing.
+        if not navigation.transcript_control.shows_child_tail():
+            return ()
+        return own_approvals(approvals, navigation.child_instance_id())
+
+    @property
+    def viewed_child_approvals(self) -> tuple[OwnedApproval, ...]:
+        """The pending requests the viewed child asked for itself; none at the root."""
+
+        return own_approvals(
+            self._owned_pending_approvals(), self._agent_navigation.child_instance_id()
+        )
+
+    def _approval_cards_changed(self) -> None:
+        self._agent_navigation.transcript_control.render_approval_cards()
+
     def _show_arrived_approval(self) -> None:
-        # A new approval card prints at the root tail; a child view keeps its place.
-        if not self._agent_navigation.child_view_active:
+        # A new card prints at the tail of the view that shows it; another child's view keeps its place.
+        if not self._agent_navigation.child_view_active or self.viewed_child_approvals:
             self._history_bottom()
 
     def _navigate_history_user(self, direction: str) -> None:
