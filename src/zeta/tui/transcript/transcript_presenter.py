@@ -29,7 +29,6 @@ from .transcript import (
     TranscriptWidget,
     _event_tool_lifecycle_key,
     _StreamingText,
-    _tool_lifecycle_key,
     _ToolUnit,
     _TranscriptUnit,
 )
@@ -645,26 +644,6 @@ class TranscriptPresenter:
             self.append_blank()
         self.transcript.start_tool(call.id, call, rendered, event)
         self._printed_units = True
-
-    def print_approval_card(
-        self, call_id: str, card: RenderableType
-    ) -> _TranscriptUnit | None:
-        """Print a call's approval card in place of its replayed start.
-
-        A call that waits for its approval does not run yet, so the approval
-        card is its only row.
-        """
-
-        transcript = self.transcript
-        lifecycle_key = _tool_lifecycle_key(call_id)
-        tool = transcript._tools.pop(lifecycle_key, None)
-        if tool is not None:
-            transcript._card_units.pop(lifecycle_key, None)
-            tool.card.release_transcript_source()
-            started = next((unit for unit in transcript._units if unit.value is tool), None)
-            if started is not None:
-                transcript.remove(started, leading_blank=True)
-        return self.print_unit(card)
 
     def commit_tool_region(self) -> None:
         final_renders = self._pending_tool_renders

@@ -153,6 +153,7 @@ class AgentTranscriptControl(UIControl):
         self._live_unit = None
         self.approval_cards: Callable[[Path], tuple[tuple[str, RenderableType], ...]] | None = None
         self.approval_units: list[Any] = []
+        self._waiting_calls: frozenset[str] = frozenset()
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -697,6 +698,7 @@ class AgentTranscriptControl(UIControl):
             offer_retry=False,
             replay_tool_results=True,
             replay_tool_starts=True,
+            waiting_calls=self._waiting_calls,
         )
         for unit in units:
             self.transcript.begin_history_entry(unit.entry_id)
@@ -717,18 +719,16 @@ class AgentTranscriptControl(UIControl):
         )
 
     def render_approval_cards(self) -> None:
-        """Show the viewed child's pending approval cards below its tail."""
-
+        """Show the viewed child's approval cards; new waiting calls replay the pages without running rows."""
+        path = self._path
+        cards = self.approval_cards(path) if self.approval_cards and path and self.shows_child_tail() else ()
+        waiting, self._waiting_calls = self._waiting_calls, frozenset(call_id for call_id, _ in cards)
+        if waiting != self._waiting_calls:
+            self.render_pages(self.history_pager.pages)
+            return
         for unit in self.approval_units:
             self.transcript.remove(unit, leading_blank=True)
-        self.approval_units = []
-        path = self._path
-        if self.approval_cards is None or path is None or not self.shows_child_tail():
-            return
-        for call_id, card in self.approval_cards(path):
-            unit = self.presenter.print_approval_card(call_id, card)
-            if unit is not None:
-                self.approval_units.append(unit)
+        self.approval_units = [u for _id, card in cards if (u := self.presenter.print_unit(card)) is not None]
 
     def render_live_text(self) -> None:
         """Update the transient tail without rebuilding the durable pages."""

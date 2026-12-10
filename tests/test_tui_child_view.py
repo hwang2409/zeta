@@ -688,6 +688,67 @@ async def test_a_child_view_shows_one_row_per_tool_call(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_approval(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "two parallel calls", "description": "caller", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+        ],
+        {"two parallel calls": [
+            ScriptedTurn(tool_calls=[
+                ToolCall("one", "bash", {"command": "printf par-one"}),
+                ToolCall("two", "bash", {"command": "printf par-two"}),
+            ]),
+            ScriptedTurn(content=[TextContent("caller done")]),
+        ]},
+        parent_prompt="start child", parent_waits_for_children=False,
+        gated_child_prompts=(),
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the child's first approval")
+            await _enter_child(app, pipe, child_id="1")
+            await _wait_for_screen(app, "command=printf par-one", "the first call's approval card")
+            screen = await _terminal_text(app)
+            assert "running…" not in screen, (
+                f"a call queued behind another call's approval says running:\n{screen}"
+            )
+
+            await _send(pipe, "y")
+            await _wait_for_screen(app, "command=printf par-two", "the second call's approval card")
+            await _wait_for_screen(app, "bash printf par-one · exit 0", "the first result row")
+            screen = await _terminal_text(app)
+            assert "running…" not in screen, f"a call waiting for approval says running:\n{screen}"
+
+            await _send(pipe, "y")
+            await _wait_for_screen(app, "caller done", "the child's final reply")
+            screen = await _terminal_text(app)
+            assert screen.index("bash printf par-one") < screen.index("bash printf par-two"), screen
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="queued child call TUI shutdown")
+
+
+@pytest.mark.asyncio
 async def test_a_root_turn_end_keeps_a_pending_child_approval_on_the_root(
     tmp_path: Path,
 ) -> None:
