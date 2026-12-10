@@ -896,10 +896,20 @@ def system_temp_root_is_not_a_zeta_home() -> Generator[None, None, None]:
     )
 
 
-@pytest.fixture(autouse=True)
-def _diag_temp_root(request):
+
+def _diag53_hook():
+    import sys
     import tempfile
-    root = Path(tempfile.gettempdir())
-    had = (root / "storage-format.json").exists()
-    yield
-    assert had or not (root / "storage-format.json").exists(), f"DIAG53 {request.node.nodeid}"
+    import traceback
+
+    root = str(Path(tempfile.gettempdir()))
+    names = {root + "/.storage-format.lock", root + "/storage-format.json"}
+
+    def hook(event, args):
+        if event == "open" and args and str(args[0]) in names:
+            raise RuntimeError("DIAG53 " + "".join(traceback.format_stack(limit=25)))
+
+    sys.addaudithook(hook)
+
+
+_diag53_hook()
