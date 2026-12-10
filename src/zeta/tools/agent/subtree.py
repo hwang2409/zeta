@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -263,7 +263,7 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
             path = _path_for(root_path, root_id, handle)
             try:
                 done = path is not None and lifecycle is not None and _is_finished_agent_status(
-                    _project_agent_status(lifecycle, handle, path, notifications=())
+                    _project_agent_status(lifecycle, handle, path)
                 )
             except Exception:  # noqa: BLE001 - damage takes the full path
                 done = False
@@ -450,10 +450,10 @@ class _SubtreeDiscovery:
         if not handle.startswith(f"{self.caller}:"):
             return False
         requested = self.requested_handle
+        # The handle form reads only the path to the handle: its output
+        # reports nothing from the handle's descendants.
         return requested is None or (
-            requested == handle
-            or requested.startswith(f"{handle}:")
-            or handle.startswith(f"{requested}:")
+            requested == handle or requested.startswith(f"{handle}:")
         )
 
 
@@ -488,6 +488,7 @@ def read_output_result(
 def read_status_result(
     store: ConversationStore,
     *,
+    report_statuses: Mapping[str, str],
     requested_handle: str | None,
     offset: int,
     limit: int | None,
@@ -525,11 +526,6 @@ def read_status_result(
     tree = _finished_tree(store) if requested_handle is None else None
     receipts = _discover(store, requested_handle, observations=observations, tree=tree)
     omitted = tree.omitted(receipts) if tree is not None else set()
-    fresh_store = _open_snapshot(store.session_dir.absolute())
-    try:
-        notifications = fresh_store.agent_notifications(pending_only=False)
-    finally:
-        fresh_store.close()
     children = []
     for handle, child_path in receipts.items():
         if handle in omitted:
@@ -560,7 +556,7 @@ def read_status_result(
                     lifecycle,
                     handle,
                     child_path,
-                    notifications=notifications,
+                    report_status=report_statuses.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
