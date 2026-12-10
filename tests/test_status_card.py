@@ -631,7 +631,7 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
                     "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
                 )
                 authority = "trusted_assignment" if viewed == opened.store.session_dir else "information"
-                assert f"relay authority: {authority}" in rendered
+                assert f"relay_authority: {authority}" in rendered
                 app.close_status_card()
             app._submit_input("/relay-authority off")
             await await_submission_pipeline(app)
