@@ -12198,9 +12198,9 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     app, session = _agent_list_session(tmp_path, 2)
     navigation = app._agent_navigation
     navigation.bind_layout(session.layout, session.default_buffer)
-    navigation.selected_index = 2
 
     navigation.focus_list()
+    navigation.move_selection(1)
     focused = render_full_screen(session, 80, 12)
     focused_list_styles = [
         focused.data_buffer[row][column].style
@@ -12239,6 +12239,7 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
     assert all("agent-list.selected" not in style for style in unfocused_list_styles)
     assert "> Agent 2" not in unfocused_text
 
+    # Down from the composer lands on the first child again.
     navigation.focus_list()
     refocused = render_full_screen(session, 80, 12)
     refocused_text = "\n".join(
@@ -12249,7 +12250,7 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
             for column in range(80)
         )
     )
-    assert "> Agent 2" in refocused_text
+    assert "> Agent 1" in refocused_text
 
 
 @pytest.mark.asyncio
