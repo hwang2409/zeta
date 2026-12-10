@@ -47,7 +47,7 @@ from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
 from ...core.context import BudgetExceeded, ContextAssembler
-from ...core.context_parts.code_audit import nested_approval_anchors
+from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationStore
@@ -657,7 +657,7 @@ class AgentLoop(
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
     def _nested_approval_ids(self) -> dict[str, str]:
-        return nested_approval_anchors(tuple(self.store.entry(ref) for ref in self.store.branch_refs()))
+        return branch_nested_approval_anchors(self.store)
 
     async def _recover_nested_approvals(self) -> None:
         for call_id in self._nested_approval_ids():
