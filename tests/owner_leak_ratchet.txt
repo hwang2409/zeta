@@ -5136,7 +5136,6 @@ tests/test_workspace_snapshots.py::test_invalid_snapshot_row_preserves_valid_row
 tests/test_workspace_snapshots.py::test_invalid_snapshot_row_preserves_valid_rows[invalid]::WorkspaceSnapshotStore=2
 tests/test_workspace_snapshots.py::test_invalid_snapshot_row_preserves_valid_rows[row1]::WorkspaceSnapshotStore=2
 tests/test_workspace_snapshots.py::test_invalid_snapshot_row_preserves_valid_rows[row3]::WorkspaceSnapshotStore=2
-tests/test_workspace_snapshots.py::test_is_dirty_detects_workspace_drift::WorkspaceSnapshotStore=1
 tests/test_workspace_snapshots.py::test_non_git_workspace_records_unavailable_snapshot::WorkspaceSnapshotStore=1
 tests/test_workspace_snapshots.py::test_reset_discards_invalid_restore_root[file]::AgentLoop=3
 tests/test_workspace_snapshots.py::test_reset_discards_invalid_restore_root[file]::BackgroundTaskRegistry=3
