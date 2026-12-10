@@ -160,22 +160,44 @@ class StartupFactsMixin:
         return tuple(records)
 
     def current_request_estimate(self) -> int | None:
-        """Return the newest stored request estimate. A newer compaction marker
-        replaced that request's context: then return the eviction's own
-        after-count, which is what the live session showed, or None."""
+        """Return the context size shown to the user, in whole-request units
+        (tool schemas included): the newest stored request estimate minus what
+        each newer compaction marker saved. A newer marker without its own
+        accounting (a model summary) leaves it unknown: None. With no stored
+        request, the newest eviction's own after-count is the only number."""
+        saved = 0
+        newest_after: int | None = None
         for ref in reversed(self._resident_rows.branch_refs()):
             if ref.type == "compaction":
-                telemetry = self._resident_rows.entry(ref).data.get("telemetry") or {}
-                after = telemetry.get("tokens_after")
-                return after if type(after) is int else None
+                marker = self._resident_rows.entry(ref)
+                marker_saved = compaction_tokens_saved(marker)
+                if marker_saved is None:
+                    return None
+                if newest_after is None:
+                    newest_after = marker.data["telemetry"]["tokens_after"]
+                saved += marker_saved
+                continue
             facts = ref.facts
             if (
                 isinstance(facts, MessageFacts)
                 and facts.calibration is not None
                 and facts.calibration.estimate is not None
             ):
-                return facts.calibration.estimate
+                return max(0, facts.calibration.estimate - saved)
+        return newest_after
+
+
+def compaction_tokens_saved(marker: ConversationEntry) -> int | None:
+    """Return the tokens one eviction marker saved, from its own accounting.
+
+    A marker that made the context larger saved 0. A marker without the
+    accounting (a model summary) returns None.
+    """
+    telemetry = marker.data.get("telemetry") or {}
+    before, after = telemetry.get("tokens_before"), telemetry.get("tokens_after")
+    if type(before) is not int or type(after) is not int:
         return None
+    return max(0, before - after)
 
 
 def _message_identity_digest(message: Mapping[str, object]) -> str:

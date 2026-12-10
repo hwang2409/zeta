@@ -45,7 +45,7 @@ from .project_context import (
     project_instructions_command,
 )
 from .store import ConversationEntry
-from .store._rows import TranscriptRows
+from .store._rows import TranscriptRows, compaction_tokens_saved
 
 
 class UsageCounterSource(Protocol):
@@ -341,6 +341,14 @@ def render_context_gauge(
     return f"[{'#' * filled}{'-' * (width - filled)}] {percent}%"
 
 
+def compaction_row_text(marker: ConversationEntry) -> str:
+    """The one row a compaction marker shows: live, after /compact, and on reload."""
+
+    row = f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
+    saved = compaction_tokens_saved(marker)
+    return row if saved is None else f"{row} · {saved} tokens saved"
+
+
 def compaction_summary(
     marker: ConversationEntry,
     entries: Sequence[ConversationEntry],
@@ -349,16 +357,12 @@ def compaction_summary(
 ) -> CompactionSummary:
     """Build display data from one durable compaction marker."""
 
-    telemetry = marker.data.get("telemetry") or {}
-    evicted, before, after = (
-        telemetry.get(key) for key in ("items_evicted", "tokens_before", "tokens_after")
-    )
-    if all(type(value) is int for value in (evicted, before, after)):
+    evicted = (marker.data.get("telemetry") or {}).get("items_evicted")
+    saved = compaction_tokens_saved(marker)
+    if type(evicted) is int and saved is not None:
         # An eviction marker replaces the whole earlier view, so its source
         # range says nothing about this step. Its own accounting does.
-        return CompactionSummary(
-            turn=turn, entries_folded=evicted, tokens_saved=max(0, before - after)
-        )
+        return CompactionSummary(turn=turn, entries_folded=evicted, tokens_saved=saved)
     source_messages, entries_folded = _compaction_source(marker, entries)
     marker_message, summary = _compaction_replacements(marker)
     source_tokens = sum(token_counter(message) for message in source_messages)

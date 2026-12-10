@@ -29,6 +29,7 @@ from ..core.slash import (
     SlashStatus,
     SlashStatusSnapshot,
     build_slash_status,
+    compaction_row_text,
     create_slash_registry,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
@@ -406,7 +407,7 @@ class ServerSlashSession:
             return f"compact {_UNAVAILABLE_NOTICE}"
         before = loop.store.compaction_marker_count()
         try:
-            context = await loop.context_assembler.assemble_context(
+            await loop.context_assembler.assemble_context(
                 backend=loop.backend,
                 force=True,
                 bypass_eviction_hysteresis=True,
@@ -420,11 +421,9 @@ class ServerSlashSession:
         state.usage_tracker.record_compaction(state.model)
         if after == before:
             return "compact: nothing to compact"
-        marker = loop.store.latest_compaction_marker()
         return (
-            "compacted entries "
-            f"{marker.data['source_seq_start']}–{marker.data['source_seq_end']}; "
-            f"tokens after: {context.token_count}"
+            f"{compaction_row_text(loop.store.latest_compaction_marker())}; "
+            f"tokens after: {loop.context_assembler.display_context_tokens}"
         )
 
     async def slash_vim(self, args: str) -> str:
