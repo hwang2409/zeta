@@ -642,16 +642,12 @@ class TranscriptWidget(
 
         if not self._follow_tail or self._search_active or self.finder_active:
             return
-        # A dependency unit matches the row the widget shows it by: its own
-        # entry's, painted by that entry or by the dependency (ZETA-366).
+        # A dependency unit matches the widget row of the entry it shows (ZETA-366).
         ids = {(shown_entry_id(unit.entry_id), unit.unit_ordinal) for unit in front_units}
         values = {id(unit.value) for unit in front_units if unit.value is not None}
         start = next(
-            (
-                index
-                for index, unit in enumerate(self._units)
-                if unit.pager_identity in ids or id(unit.value) in values
-            ),
+            (index for index, unit in enumerate(self._units)
+             if unit.pager_identity in ids or id(unit.value) in values),
             0,
         )
         if not start:
