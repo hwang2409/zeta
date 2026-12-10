@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import io
 import json
@@ -54,9 +55,10 @@ from zeta.server.handlers.history_projection import _history_group, history_proj
 from zeta.skills import SkillCatalog
 from zeta.submission.pipeline import SubmissionPipeline
 from zeta.tools import ToolRegistry
+from zeta.tools import code as code_tool
 from zeta.tools import registry as registry_module
 from zeta.tools.agent.approval import ChildApprovalPolicy
-from zeta.tools.code._guest import FRAME
+from zeta.tools.code._guest import FRAME, run_guest
 from zeta.tools.registry import ToolOrigin
 from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.transcript.transcript import TranscriptWidget
@@ -1049,6 +1051,60 @@ async def test_exclusive_inner_call_completes_in_outer_slot(tmp_path):
         assert (tmp_path / 'receipt').read_text() == 'ok'
     finally:
         assert not any(thread.name == 'zeta-code-guest' for thread in threading.enumerate())
+
+
+@pytest.mark.parametrize('calls', [1, 2], ids=['single', 'overlapping'])
+async def test_wall_stops_while_nested_calls_wait_for_approval(tmp_path, monkeypatch, calls):
+    # Each answer comes after more than a whole wall. The wall stops while at least one call waits,
+    # so with two overlapping asks it must stay stopped until the last one is answered.
+    wall = 3.0
+    monkeypatch.setattr(code_tool, 'run_guest', functools.partial(run_guest, wall=wall))
+    policy = ApprovalPolicy()
+    asks, answered = [], []
+    for index in range(calls):
+        (tmp_path / f'page-{index}').write_text(f'late {index}')
+
+    async def answer_late(event):
+        if event.type is not StreamEventType.TOOL_APPROVAL_START:
+            return
+        asks.append(event.tool_call.id)
+        if len(asks) < calls:
+            return
+        for call_id in asks:
+            await asyncio.sleep(wall + 0.5)
+            answered.append(policy.resolve(call_id, 'allow'))
+
+    result, _, _ = await run_script(tmp_path, f'''
+        const replies = await Promise.all(Array.from({{length: {calls}}}, (_, i) => tools.read({{path: `page-${{i}}`}})));
+        output(replies.map(reply => reply.content.includes('late')));
+    ''', policy=policy, on_event=answer_late)
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == [True] * calls
+    assert answered == [True] * calls
+
+
+async def test_wall_restarts_after_approval_is_answered(tmp_path, monkeypatch):
+    # The approved call then runs longer than the whole wall, so the restarted wall must end the script.
+    wall = 3.0
+    monkeypatch.setattr(code_tool, 'run_guest', functools.partial(run_guest, wall=wall))
+    policy = ApprovalPolicy()
+    (tmp_path / 'page').write_text('slow')
+
+    def answer(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, 'allow')
+
+    async def slow_after_approval(name, arguments):
+        if name == 'read':
+            await asyncio.sleep(wall + 2)
+        return True
+
+    result, _, _ = await run_script(tmp_path, '''
+        const reply = await tools.read({path: 'page'});
+        output(reply.content);
+    ''', policy=policy, on_event=answer, configure=lambda registry: registry.set_pre_execute_hook(slow_after_approval))
+    assert result.is_error
+    assert 'code mode wall deadline exceeded' in result.content
 
 
 @pytest.mark.parametrize('delegated', [False, True], ids=['direct', 'delegated'])

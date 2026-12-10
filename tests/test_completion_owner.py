@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Sequence
+import gc
+import sys
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -25,10 +27,12 @@ from zeta.providers.completion import (
     CompletionRetryBudget,
     CompletionRun,
     DeadlineClock,
+    IteratorProviderAttempt,
     ProviderAttempt,
     ResetPolicy,
     TaskDeadlineExceeded,
     TransportActivity,
+    report_transport_activity,
 )
 from zeta.tui.render import render_event
 
@@ -999,3 +1003,41 @@ async def test_outside_cancel_with_the_task_deadline_stays_a_cancel() -> None:
         attempt.release.set()
         await _within(completion.aclose())
     assert isinstance(outcome[0], asyncio.CancelledError)
+
+
+def test_an_abandoned_attempt_producer_is_collected_without_a_context_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a caller that drops an attempt unclosed (a nested fake decoder whose
+    # outer generator is cancelled) leaves its producer task pending; when the
+    # task is destroyed, closing the coroutine must not touch the reporter.
+    unraisable: list[str] = []
+    monkeypatch.setattr(
+        sys, "unraisablehook", lambda hook: unraisable.append(repr(hook.exc_value))
+    )
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        report_transport_activity(TransportActivity.TRANSPORT_ONLY)
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+        # test-contract: seam the test abandons the attempt at this wait
+        await asyncio.Event().wait()
+
+    async def read_two() -> tuple[IteratorProviderAttempt, list[AttemptSignal]]:
+        attempt = IteratorProviderAttempt(source())
+        signals = [await _within(attempt.__anext__()) for _ in range(2)]
+        return attempt, signals
+
+    loop = asyncio.new_event_loop()
+    try:
+        attempt, signals = loop.run_until_complete(read_two())
+    finally:
+        loop.close()
+    # the decoder reports through the reporter its producer installed
+    assert (signals[0].activity, signals[0].event) == (
+        TransportActivity.TRANSPORT_ONLY,
+        None,
+    )
+    assert signals[1].event is not None
+    del attempt, signals
+    gc.collect()
+    assert unraisable == [], unraisable

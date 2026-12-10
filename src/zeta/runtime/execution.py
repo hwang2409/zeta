@@ -41,6 +41,8 @@ class ToolStreamPublisher(Protocol):
 class NestedToolParent:
     call_id: str
     call_index: int
+    # Told True when the call starts to wait for approval and False when that wait ends.
+    approval_wait: Callable[[bool], None] | None = None
 
 
 class NestedToolExecutor(Protocol):

@@ -118,6 +118,10 @@ class LoopNestedToolExecutor:
                 "approval_end": StreamEventType.TOOL_APPROVAL_END,
                 "execution_start": StreamEventType.TOOL_EXECUTION_START,
             }.get(kind)
+            if event_type is StreamEventType.TOOL_APPROVAL_START and parent.approval_wait is not None:
+                parent.approval_wait(True)
+            if event_type is StreamEventType.TOOL_APPROVAL_END and parent.approval_wait is not None:
+                parent.approval_wait(False)
             if event_type is not None:
                 publish(StreamEvent(event_type, tool_call=call, data=payload or {}))
 
