@@ -47,7 +47,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.empty_turn import build_nudge_message
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog, discover_session_skills
-from zeta.tools.agent_send import send_to_run
+from zeta.tools.agent_send import FollowUpQueued, send_to_run
 from zeta.tui._attachments import build_user_message
 from zeta.tui.app import TUIApp
 from zeta.tui.slash_handlers import SlashHandlerMixin
@@ -745,13 +745,13 @@ async def test_agent_send_entry_persists_agent_send_origin(tmp_path: Path) -> No
     await asyncio.wait_for(backend.child_started.wait(), timeout=2)
     handle = _run_handle_from_receipt(store)
     child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-    assert await send_to_run(
+    assert isinstance(await send_to_run(
         store,
         handle,
         "also check tests",
         owner=loop._background_owner,
         channel=loop._background_owner.conversation_channel,
-    ) is None
+    ), FollowUpQueued)
     backend.release_child.set()
     await wait_background_owner(loop)
     assert store.agent_notifications(pending_only=False)[-1].data["status"] == "completed"

@@ -813,6 +813,19 @@ when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
 events add `status` and `question_id` when present. It carries no notification
 text: the model still gets each notification once, after the `code` call.
 
+The `agent_send` tool's `structured_content` is
+`{"child_instance_id":"...","prompt_id":"..."}`. `prompt_id` is the id of the
+durable pending-prompt row written to the child's transcript. An `agent_status`
+child row for a child that was sent follow-ups adds
+`follow_ups: {"counts": {...}, "recent": [{"prompt_id":"...","state":"..."}]}`.
+`counts` maps each state to the number of the child's follow-ups in it;
+`recent` lists the newest three, oldest first. `state` is a transport fact
+read from the child's transcript, never a claim that the model read the text:
+`queued` (written, not yet in the conversation), `admitted` (its user message
+is in the child's conversation, delivery not yet closed), `settled` (admitted,
+then closed), or `terminal_unread` (closed or the child ended before it entered
+the conversation). Old sessions without these fields are unchanged.
+
 Inside `code`, `agent` starts only background children (`background: true`),
 and a script may make at most 10 `agent` calls (a refused call counts); other
 calls get a catchable error result. A headless run does not offer `agent` to

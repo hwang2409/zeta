@@ -1381,7 +1381,7 @@ async def test_send_to_run_is_not_blocked_by_a_held_child_root_lock(tmp_path: Pa
     finally:
         fcntl.flock(root_fd, fcntl.LOCK_UN)
         os.close(root_fd)
-    assert result is None
+    assert isinstance(result, agent_runtime.FollowUpQueued)
     assert [
         entry.data["text"]
         for entry in await asyncio.to_thread(child.pending_prompts)
