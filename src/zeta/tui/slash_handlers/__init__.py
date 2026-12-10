@@ -134,9 +134,13 @@ class SlashHandlerMixin:
             # With no key, answer the card that shows the y/n hint on the screen, never another.
             requested_key = self.first_pending_approval_key
             if requested_key is None:
-                if not self.pending_approvals:
-                    return "approval · no matching request"
-                return "approval · no approval on screen; scroll to its card or name its key"
+                # The reply goes where the user looks: a scrolled-up or child view hides the transcript tail.
+                self.show_status_notice(
+                    "approval · no approval on screen; scroll to its card or name its key"
+                    if self.pending_approvals
+                    else "approval · no matching request"
+                )
+                return ""
         controller = self._fork_controller
         if controller is None:
             await self.resolve_local_approval(decision, requested_key, always=always)

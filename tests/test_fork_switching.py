@@ -528,7 +528,8 @@ def test_shortcut_card_tracks_first_pending_approval(
             self._init_fork_runtime()
             self.approvals = approvals
             self.resolved: list[str | None] = []
-            self._presenter = SimpleNamespace(print_unit=lambda card: card)
+            # The y/n card is the form a card that fits the screen shows.
+            self._presenter = SimpleNamespace(print_unit=lambda card: getattr(card, "fits", card))
             self._transcript = SimpleNamespace(
                 remove=lambda unit, *, leading_blank: None
             )
@@ -650,8 +651,11 @@ def test_replaced_approval_handle_renders_new_card(
     app.sync_visible_approvals((OwnedApproval(owner, old_request, "approval-1"),))
     app.sync_visible_approvals((OwnedApproval(owner, replacement, "approval-2"),))
 
+    # The y/n card renders a y/n form and a key form.
     assert cards == [
         ("read", {"path": "x"}, "approval-1"),
+        ("read", {"path": "x"}, "approval-1"),
+        ("bash", {"command": "pwd"}, "approval-2"),
         ("bash", {"command": "pwd"}, "approval-2"),
     ]
     assert removed == [units[0]]

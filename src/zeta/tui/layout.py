@@ -586,6 +586,9 @@ def status_toolbar(app: Any, terminal_width: int | None = None) -> list[tuple[st
         if state.disconnected:
             text += " · disconnected"
         return [("class:status-bar", text.ljust(width)[:width])]
+    if notice := app.status_notice:
+        # A short reply to the user's own command; it may cover the notices below briefly.
+        return [("class:status-bar", notice.ljust(width)[:width])]
     if process_update_monitor(zeta.__file__ or "").current is not None:
         text = "zeta updated · /restart"
         if app.restart_pending:

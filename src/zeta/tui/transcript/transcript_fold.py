@@ -14,6 +14,9 @@ import re
 from typing import Any
 
 from prompt_toolkit.data_structures import Point
+from rich.console import Console
+
+from ..cards.base import TallFallback
 
 
 class TranscriptFoldMixin:
@@ -31,6 +34,25 @@ class TranscriptFoldMixin:
         if fold.key in self._fold_open:
             self._fold_open[key] = self._fold_open.pop(fold.key)
         fold.key = key
+
+    def _set_viewport_height(self, height: int) -> None:
+        if height == self._viewport_height:
+            return
+        self._viewport_height = height
+        # A card that chose its rows by the old height renders again.
+        for unit in self._units:
+            if unit is not None and isinstance(unit.value, TallFallback):
+                self.touch(unit)
+
+    def _print_fitting(self, console: Console, output: Any, renderable: Any) -> None:
+        if not isinstance(renderable, TallFallback):
+            console.print(renderable)
+            return
+        console.print(renderable.fits)
+        if output.getvalue().count("\n") > self._viewport_height:
+            output.seek(0)
+            output.truncate()
+            console.print(renderable.taller)
 
     def _visible_locations(self) -> list[tuple[Any, int]]:
         if self._uses_virtual_history():

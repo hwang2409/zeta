@@ -391,3 +391,16 @@ class Fold:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         yield self.full if self.default_open else self.summary
 
+
+@dataclass(frozen=True)
+class TallFallback:
+    """A card the transcript shows as ``taller`` when ``fits`` has more rows than its screen.
+
+    Outside the transcript every row prints, so ``fits`` shows.
+    """
+
+    fits: RenderableType
+    taller: RenderableType
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield self.fits
