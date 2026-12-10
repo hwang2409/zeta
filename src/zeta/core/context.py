@@ -232,9 +232,9 @@ class ContextAssembler(ContextMarkerMixin):
         """Return the context size the user sees; no budget decision reads it.
 
         It is the whole-request estimate (tool schemas included) of the last
-        session request, or the stored one after resume, unless a newer
-        compaction (for example a /compact) has replaced that request's context.
-        Before either exists it is the last assembly's count.
+        session request, minus what each newer compaction (for example a
+        /compact) saved. The store computes it, live and after resume. Before
+        a request exists it is the last assembly's count.
         """
         if self._display_tokens is not None:
             return self._display_tokens
@@ -704,7 +704,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._request_budget.reset_provider_total()
         self.last_context = proposed
         # a committed compaction replaces the last request's context on display
-        self._display_tokens = proposed.token_count
+        self._display_tokens = self.store.current_request_estimate()
         return proposed
 
     def _prepare_assembly(
@@ -844,8 +844,7 @@ class ContextAssembler(ContextMarkerMixin):
                 else:
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
-                    if plan.context is not None:
-                        self._display_tokens = plan.context.token_count
+                    self._display_tokens = self.store.current_request_estimate()
             if stale:
                 branch = await asyncio.to_thread(
                     lambda: [

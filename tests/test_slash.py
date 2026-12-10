@@ -1784,6 +1784,49 @@ def test_resume_after_eviction_shows_the_evicted_context_count(tmp_path: Path) -
         resumed_store.close()
 
 
+@pytest.mark.asyncio
+async def test_compact_shows_the_request_estimate_minus_what_it_saved(
+    tmp_path: Path,
+) -> None:
+    from tests.support.owned import await_or_fail
+
+    root = tmp_path / "sessions"
+    store = _evictable_store(root)
+    backend = FakeBackend([ScriptedTurn([TextContent("done")])])
+    loop = AgentLoop(
+        backend,
+        store,
+        context_assembler=ContextAssembler(
+            store, backend=backend, token_budget=200_000, retained_tail=8
+        ),
+        skill_catalog=SkillCatalog.empty(),
+    )
+    app = TUIApp(loop, provider="codex", model="offline")
+    try:
+        await app._consume_turn("next request")
+        stored = branch_messages(store)[-1].metadata["context_estimate_tokens"]
+        assert backend.calls[-1][1], "the request carried no tool schemas"
+        assert app.loop.context_assembler.display_context_tokens == stored
+        row = await app.slash_compact()
+        saved = app.slash_status().compaction_history[-1].tokens_saved
+        assert saved > 0
+        shown = app.loop.context_assembler.display_context_tokens
+        assert shown == stored - saved, (
+            f"/compact shows {shown}, not the request estimate {stored} minus "
+            f"the {saved} tokens it saved"
+        )
+        assert row.endswith(f" · {saved} tokens saved")
+    finally:
+        await await_or_fail(app.close(), what="app close")
+        store.close()
+    resumed_store = ConversationStore(root, session_id=store.session_id)
+    try:
+        resumed = ContextAssembler(resumed_store, token_budget=200_000, retained_tail=8)
+        assert resumed.display_context_tokens == shown
+    finally:
+        resumed_store.close()
+
+
 def test_compaction_history_uses_the_active_fork_branch(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "sessions")
     store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("original")]), MessageOrigin.USER))
