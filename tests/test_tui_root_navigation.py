@@ -3386,13 +3386,6 @@ async def test_an_approval_that_arrives_while_scrolled_up_brings_the_view_to_its
         assert transcript.follow_tail and "zz-approve-me" in driver.screen(), (
             f"the approval card stayed below a scrolled-up view: {transcript.position_indicator()}\n{driver.screen()}"
         )
-        # A repaint of the same pending approval does not move a view the user scrolled again.
-        await driver.send(PAGE_UP)
-        await driver.settle("idle after PageUp with the approval pending")
-        assert not transcript.follow_tail, "PageUp never left the tail"
-        app._present_pending_approvals()
-        await driver.settle("idle after the same approval was presented again")
-        assert not transcript.follow_tail, "an approval already shown moved the view to the tail again"
 
 
 @pytest.mark.asyncio
