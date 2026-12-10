@@ -822,7 +822,7 @@ def _format_status(status: SlashStatus) -> str:
     )
     if status.relay_status is not None:
         lines.append(f"relay: {status.relay_status}")
-    lines.append(f"relay authority: {status.relay_authority}")
+    lines.append(f"relay_authority: {status.relay_authority}")
     if status.todo_counts is not None:
         pending, in_progress, completed, canceled = status.todo_counts
         lines.append(
