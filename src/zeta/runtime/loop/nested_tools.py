@@ -31,8 +31,10 @@ CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "task_input", "task_kill",
     "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
-    "request_attention", "resolve_attention", "todo", "skill", "inbox",
+    "resolve_attention", "todo", "skill", "inbox",
 })
+# request_attention stays top-level only: it has no approval and no dedupe, so a
+# script loop could file one user attention item per nested call.
 # Tools whose other actions stay top-level only; the script gets a catchable refusal.
 CODE_MODE_ALLOWED_ACTIONS: Final = MappingProxyType({"inbox": ("list", "sent")})
 STALLED_CHILDREN_EXAMPLE: Final = (

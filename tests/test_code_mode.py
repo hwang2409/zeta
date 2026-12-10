@@ -419,7 +419,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 970, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 950, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     assert full["description"].endswith(nested_tools.STALLED_CHILDREN_EXAMPLE)
 
@@ -544,7 +544,7 @@ async def test_inner_deny_is_catchable(tmp_path, delegated):
 
 async def test_unexposed_controls(tmp_path):
     names = ["finish", "ask_parent", "agent", "agent_handoff", "session_push",
-             "mcp_discover", "code", "unknown", "read"]
+             "mcp_discover", "code", "request_attention", "unknown", "read"]
 
     def configure(registry):
         registry.unregister("read")
@@ -567,7 +567,6 @@ SMALL_TOOL_CALLS = {
     "task_input": {"task_id": "missing-task", "data": "x"},
     "task_kill": {"task_id": "missing-task"},
     "agent_cancel": {"handle": "test:missing"},
-    "request_attention": {"title": "from code", "why": "a script asked", "kind": "answer"},
     "resolve_attention": {"attention_id": "missing-item", "decision": "closed by code"},
 }
 
@@ -602,7 +601,6 @@ async def test_small_tools_run_inside_code_through_the_top_level_gate(tmp_path, 
     assert rows["todo"] == {"ok": True, "value": {
         "items": SMALL_TOOL_CALLS["todo"]["items"], "counts": {"pending": 1, "in_progress": 0, "completed": 0,
                                                               "canceled": 0}}}
-    assert rows["request_attention"]["ok"], rows["request_attention"]
     # The rest reach their handlers and fail on the missing target, as a top-level call would.
     for name in ("skill", "task_input", "task_kill", "agent_cancel", "resolve_attention"):
         assert rows[name]["name"] == "ToolError", (name, rows[name])
