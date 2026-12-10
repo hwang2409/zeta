@@ -46,6 +46,12 @@ def dependency_unit_id(dependency_id: str, owner_id: str) -> str:
     return f"{dependency_id}{_DEPENDENCY}{owner_id}"
 
 
+def shown_entry_id(unit_id: str) -> str:
+    """Return the store entry a history unit shows: a dependency card shows its dependency."""
+
+    return unit_id.partition(_DEPENDENCY)[0]
+
+
 def owning_entry_id(unit_id: str) -> str:
     """Return the store entry whose bundle holds this history unit."""
 
@@ -163,6 +169,8 @@ class RootTUIHistorySource:
                         )
             elif entry.type in {"notification_tui_presented", "notification_ack"}:
                 # A delivered card shows at the row that settled it: where it printed live.
+                # Only the settling marker (``settling_marker_ids``) carries it; the store
+                # fold knows of a presentation marker on a page that is not loaded.
                 notification_id = entry.data["notification_id"]
                 if (
                     entry.type == "notification_tui_presented"

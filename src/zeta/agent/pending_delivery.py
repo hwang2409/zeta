@@ -1000,6 +1000,13 @@ def send_rejection(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class FollowUpQueued:
+    """Receipt for one follow-up: the id of its durable pending-prompt row."""
+
+    prompt_id: str
+
+
 async def send_to_run(
     parent_store: ConversationStore,
     child_instance_id: object,
@@ -1008,8 +1015,11 @@ async def send_to_run(
     owner: BackgroundAgentOwner,
     channel: ConversationChannel,
     origin: MessageOrigin = MessageOrigin.AGENT_SEND,
-) -> str | None:
-    """Queue one follow-up through the child's resident delivery flow."""
+) -> FollowUpQueued | str:
+    """Queue one follow-up through the child's resident delivery flow.
+
+    Returns the queued receipt, or the reason the child refused it.
+    """
 
     if type(child_instance_id) is not str or not child_instance_id.strip():
         return "child_instance_id must be a nonempty string"
@@ -1024,9 +1034,10 @@ async def send_to_run(
         return rejection
     transition = owner.run_transition(child_instance_id)
     question_id = answer_question_id(message)
+    queued: list[ConversationEntry] = []
 
     async def enqueue() -> None:
-        await channel.produce_to(
+        result = await channel.produce_to(
             child_instance_id,
             PromptInput(
                 message,
@@ -1036,6 +1047,7 @@ async def send_to_run(
                 answer_question_id=question_id,
             ),
         )
+        queued.append(result.entries[0])
 
     durable = transition is not None and transition.durable_questions and bool(transition.questions())
     try:
@@ -1063,4 +1075,4 @@ async def send_to_run(
                 },
             ),
         )
-    return None
+    return FollowUpQueued(queued[0].id)

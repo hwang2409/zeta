@@ -17,7 +17,8 @@ import zeta.providers.codex as codex_module
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.completion import completion_control
 from tests.support.credentials import codex_credentials
-from tests.support.owned import await_or_fail
+from tests.support.http_servers import LoopbackHTTPServer
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountCredentials
 from zeta.core.context import ContextAssembler
 from zeta.core.slash import SlashStatus, _format_status
@@ -3696,7 +3697,7 @@ def test_expired_codex_token_refreshes_once_across_two_processes(tmp_path: Path)
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     server.refresh_count = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -3744,7 +3745,7 @@ def test_expired_codex_token_refreshes_once_across_two_processes(tmp_path: Path)
                 if process.pid is not None and process.is_alive():
                     process.kill()
                 if process.pid is not None:
-                    process.join()
+                    process.join(timeout=hang_guard())
     finally:
         server.shutdown()
         server.server_close()

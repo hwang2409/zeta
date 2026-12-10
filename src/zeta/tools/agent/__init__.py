@@ -77,6 +77,7 @@ from ...skills.agent_catalog import AgentCatalog
 from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
+    FollowUpQueued,
     _agent_send,
     send_to_run,
 )
@@ -643,6 +644,14 @@ def _provider_switch_text(record: object) -> str:
     return f"; provider_switch: {record.get('state')}" + (f" from {source}" if source else "")
 
 
+def _follow_ups_text(record: object) -> str:
+    if type(record) is not dict:
+        return ""
+    counts = ", ".join(f"{count} {state}" for state, count in record["counts"].items())
+    recent = ", ".join(f"{item['prompt_id']} {item['state']}" for item in record["recent"])
+    return f"; follow_ups: {counts} (newest: {recent})"
+
+
 def _status_response(
     children: list[dict[str, StructuredContentValue]],
     *,
@@ -687,6 +696,7 @@ def _status_response(
         ) is not None else "")
         + (f"; model: {child['model']}" if child.get("model") else "")
         + _provider_switch_text(child.get("provider_switch"))
+        + _follow_ups_text(child.get("follow_ups"))
         for child in children
     )
     omission_notice = (
