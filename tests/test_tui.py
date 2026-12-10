@@ -37,6 +37,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import create_app_session, set_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point, Size
@@ -9241,9 +9242,6 @@ async def test_queued_panel_follows_the_viewed_session(
 
 @pytest.mark.asyncio
 async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> None:
-    # Backslash-prefixed submissions opt into the legacy follow-up behavior
-    # (deliver as a fresh turn once the running turn ends) instead of the
-    # ZETA-82 default of steering-mid-turn.
     backend = QueueOrderBackend()
     output = StringIO()
     app = TUIApp(
@@ -9260,7 +9258,7 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
         pipe.send_text("first\r")
         await backend.started.wait()
-        pipe.send_text("\\ second\r")
+        pipe.send_text("second\r")
         await wait_until(lambda: app.queued_messages == ("second",))
         assert "› second" in "".join(
             text for _style, text in queued_lines(_panel(app), 80)
@@ -9311,8 +9309,8 @@ async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
     try:
         app._submit_input("first")
         await await_or_fail(backend.started.wait(), what="first turn start")
-        app._submit_input("broken")
-        app._submit_input("\\ follow-up")
+        app._submit_input("broken", steer=True)
+        app._submit_input("follow-up")
 
         assert await await_or_fail(after_failure, what="steer presentation") == [
             "first",
@@ -9358,6 +9356,46 @@ async def test_ctrl_d_resets_cursor_before_prompt_toolkit_exit() -> None:
         pipe.send_text("\x04")
         with pytest.raises(EOFError):
             await asyncio.wait_for(prompt, 10)
+
+
+
+@pytest.mark.asyncio
+async def test_modify_other_keys_is_on_only_while_zeta_owns_the_terminal() -> None:
+    stream = StringIO()
+    output = Vt100_Output(stream, lambda: Size(rows=24, columns=80))
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=output,
+            key_bindings=build_key_bindings(
+                on_interrupt=lambda: None,
+                on_exit=lambda: session.app.exit(exception=EOFError()),
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+            ),
+            multiline=True,
+        )
+        ready = asyncio.Event()
+        prompt = asyncio.create_task(session.prompt_async(pre_run=ready.set))
+        await asyncio.wait_for(ready.wait(), 10)
+        await wait_until(lambda: "\x1b[>4;1m" in stream.getvalue())
+        # Ctrl+Z and $EDITOR hand the terminal over through run_in_terminal.
+        await asyncio.wait_for(
+            run_in_terminal(lambda: stream.write("<other program>")), 10
+        )
+        await wait_until(lambda: stream.getvalue().count("\x1b[>4;1m") == 2)
+        pipe.send_text("\x04")
+        with pytest.raises(EOFError):
+            await asyncio.wait_for(prompt, 10)
+        session.restore_terminal()
+
+    written = stream.getvalue()
+    before, after = written.split("<other program>")
+    switch = r"\x1b\[>4(;1)?m"
+    # On for zeta, off for the other program, on again, then off at exit and
+    # again in restore_terminal.
+    assert re.findall(switch, before) == [";1", ""]
+    assert re.findall(switch, after) == [";1", "", ""]
 
 
 def test_main_exits_on_ctrl_d_at_empty_prompt(tmp_path: Path) -> None:
@@ -13602,7 +13640,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13686,7 +13724,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
     with create_pipe_input() as pipe:
         session: FullScreenPromptSession | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13832,7 +13870,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13938,14 +13976,36 @@ async def test_vi_composer_can_show_approval_prompt_while_in_normal_mode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("newline", ["\x1b[27;2;13~", "\x1b\r", "\x0a"])
+@pytest.mark.parametrize("newline", ["\x1b\r", "\x0a"])
 async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
+    assert await _vi_composer_submissions(f"line one{newline}line two\r") == [
+        ("line one\nline two", False)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enter", "steer"),
+    [
+        ("\r", False),
+        ("\x1b[27;2;13~", True),  # Shift+Enter
+        ("\x1b[27;5;13~", True),  # Ctrl+Enter
+        ("\x1b[27;6;13~", True),  # Ctrl+Shift+Enter
+    ],
+)
+async def test_vi_composer_modified_enter_submits_as_steer(
+    enter: str, steer: bool
+) -> None:
+    assert await _vi_composer_submissions(f"go{enter}") == [("go", steer)]
+
+
+async def _vi_composer_submissions(keys: str) -> list[tuple[str, bool]]:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
-        submitted: list[str] = []
+        submitted: list[tuple[str, bool]] = []
 
-        def submit(value: str) -> None:
-            submitted.append(value)
+        def submit(value: str, steer: bool) -> None:
+            submitted.append((value, steer))
             assert session is not None
             session.app.exit()
 
@@ -13964,10 +14024,9 @@ async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
         )
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
-        pipe.send_text(f"line one{newline}line two\r")
-        await task
-
-    assert submitted == ["line one\nline two"]
+        pipe.send_text(keys)
+        await asyncio.wait_for(task, 10)
+    return submitted
 
 
 @pytest.mark.asyncio

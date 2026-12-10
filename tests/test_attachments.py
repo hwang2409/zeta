@@ -60,7 +60,7 @@ async def run_ctrl_v(app: TUIApp, value: str) -> list[str]:
     submitted: list[str] = []
     session: PromptSession[str] | None = None
 
-    def submit(text: str) -> None:
+    def submit(text: str, _steer: bool) -> None:
         submitted.append(text)
         assert session is not None
         session.app.exit()

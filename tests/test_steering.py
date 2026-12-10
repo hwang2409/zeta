@@ -1,5 +1,5 @@
 
-"""Tests for ZETA-82 mid-turn steering + composer escape hatches."""
+"""Tests for mid-turn steering + composer escape hatches."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prompt_toolkit import PromptSession
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -51,6 +52,7 @@ from zeta.skills import SkillCatalog
 from zeta.tui.app import FullScreenPromptSession, TUIApp
 from zeta.tui.composer import build_key_bindings, parse_submission
 from zeta.tui.key_bindings import DEFAULTS, resolve_keybindings
+from zeta.tui.layout import queued_lines, queued_panel
 
 # --- fakes ------------------------------------------------------------------
 
@@ -107,37 +109,18 @@ async def _drive(coro: asyncio.Task[Any]) -> None:
 # --- parse_submission -------------------------------------------------------
 
 
-def test_parse_submission_defaults_to_steering() -> None:
-    assert parse_submission("hello") == ("hello", True, None)
-
-
-def test_parse_submission_backslash_marks_follow_up() -> None:
-    assert parse_submission("\\ hey") == ("hey", False, None)
-    # Only the marker + one separating space is stripped so the user's
-    # composer whitespace survives into undo.
-    assert parse_submission("\\   hey  ") == ("  hey  ", False, None)
-    assert parse_submission("\\hey") == ("hey", False, None)
-
-
-def test_parse_submission_double_backslash_escapes_to_literal_prefix() -> None:
-    text, steer, passthrough = parse_submission("\\\\path")
-    assert text == "\\path"
-    assert steer is True
-    assert passthrough is None
-
-
 def test_parse_submission_bang_routes_to_passthrough() -> None:
-    assert parse_submission("!ls -la") == (None, True, "ls -la")
+    assert parse_submission("!ls -la") == (None, "ls -la")
 
 
 def test_parse_submission_double_bang_is_repeat_last() -> None:
-    assert parse_submission("!!") == (None, True, "")
-    assert parse_submission("!!  rerun") == (None, True, "rerun")
+    assert parse_submission("!!") == (None, "")
+    assert parse_submission("!!  rerun") == (None, "rerun")
 
 
 def test_parse_submission_blank_returns_none() -> None:
-    assert parse_submission("") == (None, True, None)
-    assert parse_submission("   \n  ") == (None, True, None)
+    assert parse_submission("") == (None, None)
+    assert parse_submission("   \n  ") == (None, None)
 
 
 def test_open_editor_default_is_ctrl_x_ctrl_e() -> None:
@@ -303,6 +286,12 @@ async def test_multiple_steers_deliver_in_order_at_one_boundary(
 async def _await(event: asyncio.Event) -> None:
     async with asyncio.timeout(hang_guard()):
         await event.wait()
+
+
+async def wait_until(check: Callable[[], bool]) -> None:
+    async with asyncio.timeout(hang_guard()):
+        while not check():
+            await asyncio.sleep(0.01)
 
 
 # test-contract: seam TUIApp has no public task-draining close method
@@ -945,9 +934,15 @@ async def test_retry_timer_cancelled_on_pipeline_close(
 
 
 @pytest.mark.asyncio
-async def test_pipeline_routes_default_submission_as_steer(
+@pytest.mark.parametrize("send", ["\r", "\x1b[27;2;13~"], ids=["enter", "shift-enter"])
+@pytest.mark.parametrize(
+    "running_key", ["\r", "\x1b[27;2;13~"], ids=["queues", "steers"]
+)
+async def test_enter_queues_and_shift_enter_steers_while_a_turn_runs(
     tmp_path: Path,
     release_app_resources: Callable[..., None],
+    send: str,
+    running_key: str,
 ) -> None:
     tool_call = ToolCall("call-3", "noop", {})
 
@@ -973,88 +968,68 @@ async def test_pipeline_routes_default_submission_as_steer(
         model="offline",
         console=Console(file=StringIO(), force_terminal=False),
     )
-
     release_app_resources(app, backend.release_turn1)
+    steers = running_key != "\r"
 
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("prompt")
-    await _await(backend.turn1_streaming)
-    provider_task = app._submissions.provider_task
-    assert provider_task is not None
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("second thoughts")
-    assert app.loop.has_pending_steering
-    backend.release_turn1.set()
-    async with asyncio.timeout(10):
-        await provider_task
+    def user_texts() -> list[str]:
+        return [
+            block.text
+            for message in branch_messages(store)
+            if message.role is MessageRole.USER
+            for block in message.content
+            if isinstance(block, TextContent)
+        ]
 
-    user_texts = [
-        block.text
-        for message in branch_messages(store)
-        if message.role is MessageRole.USER
-        for block in message.content
-        if isinstance(block, TextContent)
-    ]
-    assert user_texts == ["prompt", "second thoughts"]
-    # Only ONE provider run_turn call was made — steering never spawned a new
-    # top-level turn, it injected into the running one.
-    assert len(backend.calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_backslash_prefix_defers_to_after_turn_end(
-    tmp_path: Path,
-    release_app_resources: Callable[..., None],
-) -> None:
-    tool_call = ToolCall("call-4", "noop", {})
-
-    async def noop_tool(
-        arguments: dict[str, object],
-        abort_signal: object,
-        publisher: object,
-    ) -> str:
-        del arguments, abort_signal, publisher
-        return "ok"
-
-    backend = SteerToolBackend(tool_call)
-    store = ConversationStore(tmp_path / "sessions")
-    app = TUIApp(
-        AgentLoop(
-            backend,
-            store,
-            tools={"noop": noop_tool},
-            max_turns=3,
-            skill_catalog=SkillCatalog.empty(),
-        ),
-        provider="codex",
-        model="offline",
-        console=Console(file=StringIO(), force_terminal=False),
-    )
-
-    release_app_resources(app, backend.release_turn1)
-
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("prompt")
-    await _await(backend.turn1_streaming)
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("\\ follow-up")
-    # The blocked first turn proves the follow-up cannot inject before release.
-    assert app.loop.has_pending_steering is False
-    backend.release_turn1.set()
-    await _await(backend.call_started[2])
-    follow_up_task = app._submissions.provider_task
-    assert follow_up_task is not None
-    async with asyncio.timeout(10):
-        await follow_up_task
-
-    user_texts = [
-        block.text
-        for message in branch_messages(store)
-        if message.role is MessageRole.USER
-        for block in message.content
-        if isinstance(block, TextContent)
-    ]
-    assert user_texts == ["prompt", "follow-up"]
+    with create_pipe_input() as pipe:
+        session = PromptSession(
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=build_key_bindings(
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+                on_interrupt=app.abort_active,
+                on_exit=app.request_exit,
+                # The same wiring as TUIApp._make_session.
+                on_submit=lambda value, steer: app._submit_input(value, steer=steer),
+            ),
+            multiline=True,
+        )
+        run_task = asyncio.create_task(app.run(session))
+        try:
+            assert app._composer_placeholder() == "type a message..."
+            # Idle: Enter and Shift+Enter both start a turn.
+            pipe.send_text(f"prompt{send}")
+            await _await(backend.turn1_streaming)
+            assert app._composer_placeholder() == "enter queues · shift+enter steers"
+            # A leading backslash is plain text, not a follow-up marker.
+            pipe.send_text(f"\\more{running_key}")
+            if steers:
+                await wait_until(lambda: app.loop.has_pending_steering)
+                assert app.queued_messages == ()
+            else:
+                await wait_until(lambda: app.queued_messages == ("\\more",))
+                rows = queued_lines(queued_panel(None, app.queued_messages), 80)
+                panel = "".join(text for _style, text in rows)
+                assert "queued · main · 1" in panel
+                assert "› \\more" in panel
+                assert app.loop.has_pending_steering is False
+            backend.release_turn1.set()
+            # A steer joins turn 1 at its tool boundary: the second provider call
+            # sees it. A queued message starts its own turn (a third call).
+            await _await(backend.call_started[1 if steers else 2])
+            await wait_until(lambda: user_texts() == ["prompt", "\\more"])
+            second_call = [
+                block.text
+                for message in backend.calls[1]
+                for block in message.content
+                if isinstance(block, TextContent)
+            ]
+            assert ("\\more" in second_call) is steers
+            await wait_until(lambda: app._submissions.provider_task is None)
+            assert len(backend.calls) == (2 if steers else 3)
+        finally:
+            pipe.send_text("\x04")
+            await asyncio.wait_for(run_task, 10)
 
 
 @pytest.mark.asyncio
@@ -1093,7 +1068,7 @@ async def test_abort_drops_pending_steering(
     await app._handle_prompt_value("prompt")
     await _await(backend.turn1_streaming)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("ghost")
+    await app._handle_prompt_value("ghost", steer=True)
     assert app.loop.has_pending_steering
     app.abort_active()
     await _await_pipeline_consumer(app)
@@ -1162,7 +1137,7 @@ async def test_toolless_turn_delivers_late_steer_as_next_turn(
     await app._handle_prompt_value("prompt")
     await _await(backend.turn1_streaming)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("late")
+    await app._handle_prompt_value("late", steer=True)
     assert app.loop.has_pending_steering
     backend.release_turn1.set()
     await _await(backend.call_started[1])
@@ -1203,7 +1178,7 @@ async def test_queued_message_dispatches_after_stale_notification_wake(
     await app._handle_prompt_value("prompt")
     await _await(backend.turn1_streaming)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("queued")
+    await app._handle_prompt_value("queued", steer=True)
     assert app.loop.has_pending_steering
     app._submissions.wake()
     backend.release_turn1.set()
@@ -1284,9 +1259,9 @@ async def test_toolless_turn_delivers_two_late_steers_in_order(
     await app._handle_prompt_value("prompt")
     await _await(backend.turn1_streaming)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("late one")
+    await app._handle_prompt_value("late one", steer=True)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("late two")
+    await app._handle_prompt_value("late two", steer=True)
     assert app.loop.has_pending_steering
     backend.release_turn1.set()
     await _await(backend.call_started[2])
@@ -1330,7 +1305,7 @@ async def test_undo_during_late_steer_auto_turn_restores_steer(
     await app._handle_prompt_value("prompt")
     await _await(backend.turn1_streaming)
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("late")
+    await app._handle_prompt_value("late", steer=True)
     assert app.loop.has_pending_steering
     backend.release_turn1.set()
     await _await(backend.turn2_streaming)
@@ -1430,7 +1405,7 @@ async def test_open_editor_binding_wires_to_buffer_open_in_editor() -> None:
                     on_history_next=lambda _buffer: None,
                     on_interrupt=lambda: None,
                     on_exit=lambda: None,
-                    on_submit=lambda _value: None,
+                    on_submit=lambda _value, _steer: None,
                 ),
                 multiline=True,
             )
@@ -1675,7 +1650,7 @@ async def test_8k_steering_alone_over_budget_keeps_main_requeue(
         provider_task = await turns.get()
     assert app.loop.step_delivery is not None
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value(oversized)
+    await app._handle_prompt_value(oversized, steer=True)
     assert app.loop.has_pending_steering
     captured = store.pending_client_steering()
     assert captured
