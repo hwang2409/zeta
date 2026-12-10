@@ -793,6 +793,17 @@ each message it returns with `trust`: `trusted_assignment` when its authority is
 allows only `action: "list"` and `action: "sent"`; its nested `tool_end` carries
 `code_parent_id` like any nested call.
 
+The `wait` tool exists only inside `code`; it is never in the model's top-level
+tool list, so it appears only as a nested `tool_start`/`tool_end` with
+`code_parent_id` and as a `code_mode.calls` entry. Its `structured_content` is
+`{"events":[...],"cursor":12,"timed_out":false}` plus `"interrupted":"input"`
+when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
+`child_completion`, `child_idle`, `child_question`, `child_hold`,
+`child_stall`, or `not_running`), `task_id` or `handle`, and, except for
+`not_running`, the notification row's `seq`; task events add `exit_code`, child
+events add `status` and `question_id` when present. It carries no notification
+text: the model still gets each notification once, after the `code` call.
+
 All four project requests work before and after session attachment. Unknown
 projects return `-32602` with structured data
 `{"code":"project_not_found","project_id":"<requested id>"}`. Invalid params,

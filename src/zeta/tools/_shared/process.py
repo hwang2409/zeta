@@ -196,6 +196,10 @@ class BackgroundTaskRegistry:
         """A task exit is still being delivered; ending the session now would cut it."""
         return bool(self._exit_deliveries)
 
+    def exit_delivery_pending_for(self, task_id: str) -> bool:
+        """This task's exit notification is still being committed."""
+        return task_id in self._exit_deliveries
+
     def _begin_exit_delivery(self, task_id: str) -> None:
         self._exit_deliveries.add(task_id)
 

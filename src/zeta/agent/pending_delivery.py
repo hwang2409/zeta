@@ -72,6 +72,8 @@ def delivery_preview(text: str) -> str:
 
 
 RequestCause = Literal["after_tools", "terminal_fallback", "idle_start", "retry"]
+NotificationMatch = Callable[[ConversationEntry], bool]
+WaitOutcome = Literal["notification", "input", "timeout"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +163,7 @@ class StepDeliveryFlow:
         self._initialized = False
         self.question_settlement = False
         self._tool_reserve: tuple[list[Mapping[str, Any]], int] | None = None
+        self._waiters: list[tuple[NotificationMatch, asyncio.Future[WaitOutcome]]] = []
 
     async def initialize(self) -> None:
         """Warm the isolated writer before this flow accepts timed input."""
@@ -268,14 +271,72 @@ class StepDeliveryFlow:
     def wake(self, source: DeliverySource) -> None:
         if source not in {"prompt", "notification"}:
             raise ValueError("unknown delivery source")
+        self._on_owner_loop(self._arm_edge, source)
+
+    def undelivered_notifications(
+        self, match: NotificationMatch
+    ) -> tuple[ConversationEntry, ...]:
+        """Return committed model-visible notifications ``match`` selects, oldest first.
+
+        A read only: nothing is acknowledged, so the model still gets each body
+        exactly once through normal delivery.
+        """
+
+        return tuple(sorted(
+            (
+                entry
+                for entry in self.store.delivery_fold.active_notifications.values()
+                if entry.data.get("display_only") is not True and match(entry)
+            ),
+            key=lambda entry: entry.seq,
+        ))
+
+    async def wait_for_notification(
+        self, match: NotificationMatch, timeout: float
+    ) -> WaitOutcome:
+        """Wait until a notification ``match`` selects commits, new input arrives,
+        or ``timeout`` passes. It acknowledges nothing; a cancel ends it at once.
+        """
+
+        self._require_owner_loop()
+        if self.store.has_pending_client_steering or any(
+            prompt_id != self.active_prompt_id
+            for prompt_id in self.store.delivery_fold.active_prompts
+        ):
+            return "input"
+        waiter = (match, self._loop.create_future())
+        self._waiters.append(waiter)
+        try:
+            async with asyncio.timeout(timeout):
+                return await waiter[1]
+        except TimeoutError:
+            return "timeout"
+        finally:
+            self._waiters.remove(waiter)
+
+    def input_arrived(self) -> None:
+        """End every notification wait: user input must not wait behind a script."""
+
+        self._on_owner_loop(self._wake_waiters, "prompt")
+
+    def _on_owner_loop(self, callback: Callable[[DeliverySource], None], source: DeliverySource) -> None:
         try:
             owner_loop = asyncio.get_running_loop() is self._loop
         except RuntimeError:
             owner_loop = False
         if owner_loop:
-            self._arm_edge(source)
+            callback(source)
         else:
-            self._loop.call_soon_threadsafe(self._arm_edge, source)
+            self._loop.call_soon_threadsafe(callback, source)
+
+    def _wake_waiters(self, source: DeliverySource) -> None:
+        for match, future in self._waiters:
+            if future.done():
+                continue
+            if source == "prompt":
+                future.set_result("input")
+            elif self.undelivered_notifications(match):
+                future.set_result("notification")
 
     async def prepare_request(
         self,
@@ -861,6 +922,7 @@ class StepDeliveryFlow:
 
     def _arm_edge(self, source: DeliverySource) -> None:
         self._edges.add(source)
+        self._wake_waiters(source)
         if self._wake_sink is not None and not (
             source == "notification" and self._low_capacity_notifications
         ):

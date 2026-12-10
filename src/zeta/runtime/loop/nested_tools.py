@@ -20,6 +20,7 @@ from ...protocol.types import (
     ToolSchema,
 )
 from ...tools.registry import ToolOrigin
+from ...tools.wait import DEFAULT_TIMEOUT_SECONDS
 from ..execution import NestedToolParent
 
 if TYPE_CHECKING:
@@ -31,7 +32,7 @@ CODE_MODE_ALLOWED_NAMES: Final = frozenset({
     "read", "write", "edit", "bash", "fetch", "websearch", "project",
     "recall_history", "run_background", "task_output", "task_input", "task_kill",
     "agent_send", "agent_status", "agent_output", "agent_cancel", "list_attention",
-    "resolve_attention", "todo", "skill", "inbox",
+    "resolve_attention", "todo", "skill", "inbox", "wait",
 })
 # request_attention stays top-level only: it has no approval and no dedupe, so a
 # script loop could file one user attention item per nested call.
@@ -45,11 +46,23 @@ STALLED_CHILDREN_EXAMPLE: Final = (
 )
 
 
+WAIT_SIGNATURE: Final = (
+    " `wait({task_ids?, handles?, after?, timeout?})` (at most 300 s) returns "
+    "`{events: [{kind, task_id|handle, seq}], cursor, timed_out}` for those tasks or direct children; "
+    "pass `cursor` as `after` to wait again."
+)
+
+
 def authority_snapshot(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> Mapping[str, ToolDefinition]:
+    # Code-only tools are never in the top-level schemas; their authority is the registry's own policy.
+    names = [schema["name"] for schema in schemas] + sorted(
+        name for name in registry.registered_names
+        if (definition := registry.definition_reference(name)) is not None and definition.code_only
+    )
     return MappingProxyType({
         name: definition
-        for schema in schemas
-        if (definition := registry.definition_reference(name := schema["name"])) is not None
+        for name in names
+        if (definition := registry.definition_reference(name)) is not None
         and definition.origin is ToolOrigin.PACKAGED_BUILTIN
     })
 
@@ -68,7 +81,16 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
         + (STALLED_CHILDREN_EXAMPLE if "agent_status" in exposed else "")
+        + (WAIT_SIGNATURE if "wait" in exposed else "")
     )
+
+
+def _clamp_wait(call: ToolCall, wall_left: float) -> ToolCall:
+    # A wait counts against the script's wall; it ends 5 s early so the script can still output.
+    timeout = call.arguments.get("timeout", DEFAULT_TIMEOUT_SECONDS)
+    if not isinstance(timeout, int | float) or isinstance(timeout, bool):
+        return call  # schema validation rejects it
+    return replace(call, arguments={**call.arguments, "timeout": max(0.0, min(timeout, wall_left - 5))})
 
 
 class LoopNestedToolExecutor:
@@ -107,6 +129,8 @@ class LoopNestedToolExecutor:
             actions = CODE_MODE_ALLOWED_ACTIONS.get(call.name)
             if actions is not None and call.arguments.get("action") not in actions:
                 return ToolResult(call.id, f"{refusal} for this action; allowed actions: {', '.join(actions)}", True)
+            if call.name == "wait" and parent.wall_left is not None:
+                call = _clamp_wait(call, parent.wall_left())
             return await self._run(call, parent)
 
     async def _run(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:

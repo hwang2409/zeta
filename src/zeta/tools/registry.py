@@ -181,6 +181,7 @@ class ToolDefinition:
     approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
+    code_only: bool = False  # callable only inside `code`; never in the top-level tool list
     def schema(self) -> ToolSchema:
         return {
             "name": self.name,
@@ -305,6 +306,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._todo_store = session_store
         self.sent_message_tracker: Any = None
         self._agent_runner: Callable[..., Awaitable[ToolHandlerResult]] | None = None
+        self.delivery_flow: Callable[[], Awaitable[Any]] | None = None  # set by AgentLoop: its StepDeliveryFlow
         self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
@@ -411,7 +413,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     def schemas(self) -> list[ToolSchema]:
         schemas: list[ToolSchema] = []
         for name, definition in self._tools.items():
-            if name in self._mcp_hidden or not self.tool_is_allowed(name):
+            if name in self._mcp_hidden or definition.code_only or not self.tool_is_allowed(name):
                 continue
             schema = definition.schema()
             if definition.actions is not None:
@@ -515,6 +517,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         approval_subject: str | None = None,
         approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
+        code_only: bool = False,
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
@@ -592,6 +595,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             approval_subject_resolver=approval_subject_resolver,
             call_preparer=call_preparer,
             actions=normalized_actions,
+            code_only=code_only,
         )
         self._tools[name] = definition
         self._mcp_owned.pop(name, None)
@@ -818,6 +822,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             clone.pre_execute_hook,
         )
         clone._agent_runner = None
+        clone.delivery_flow = None
         clone.agent_catalog = self.agent_catalog
         clone.project_id = self.project_id
         clone.inbox_target_ids = self.inbox_target_ids

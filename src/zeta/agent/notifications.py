@@ -48,6 +48,7 @@ class AgentNotificationMixin:
     _inbox_delivery_in_flight: set[str] | None
 
     def _initialize_step_delivery(self, store: ConversationStore) -> None:
+        self.tool_registry.delivery_flow = self._ensure_step_delivery
         try:
             asyncio.get_running_loop()
         except RuntimeError:
