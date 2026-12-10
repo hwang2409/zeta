@@ -4,8 +4,8 @@ import asyncio
 import os
 import re
 import sys
-from collections.abc import Callable
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing, asynccontextmanager
 from io import StringIO
 from pathlib import Path
 from time import perf_counter
@@ -2662,3 +2662,124 @@ def test_text_lines_splits_on_cr_lf_and_crlf(text: str, lines: list[str]) -> Non
     from zeta.tui.agent_view_state import _text_lines
 
     assert list(_text_lines(text)) == lines
+
+
+@asynccontextmanager
+async def _one_child_tui(tmp_path: Path, *, vim_mode: bool) -> AsyncIterator[tuple[TUIApp, object, list[None]]]:
+    """Run the real TUI on a root with one running child; yield a processed-key counter."""
+
+    with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+        with ConversationStore(store.session_dir / "agents", session_id="1") as child:
+            child.start_agent_lifecycle(
+                model="offline", handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+                depth=1, agent_type="worker", description="worker 1",
+            )
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent("child fixture")]))
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+        app = TUIApp(loop, provider="codex", model="offline", zeta_home=tmp_path, vim_mode=vim_mode)
+        output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            session = app._make_session()
+            run_task = asyncio.create_task(app.run(session))
+            try:
+                await _wait_until(lambda: session.app.is_running and app.interaction_ready(), what="ready TUI")
+                processed: list[None] = []
+                session.app.key_processor.after_key_press += lambda _processor: processed.append(None)
+                yield app, pipe, processed
+            finally:
+                with set_app(session.app):
+                    app.request_exit()
+                await await_or_fail(run_task, what="one-child TUI shutdown")
+
+
+async def _send_keys(pipe, processed: list[None], data: str, count: int) -> None:
+    """Send keys and return once the key processor has handled ``count`` of them."""
+
+    target = len(processed) + count
+    await _send(pipe, data)
+    await _wait_until(lambda: len(processed) >= target, what=f"processed keys {data!r}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["child", "root"])
+async def test_emacs_escape_acts_at_once_and_keeps_the_next_typed_key(
+    tmp_path: Path, view: str,
+) -> None:
+    async with _one_child_tui(tmp_path, vim_mode=False) as (app, pipe, processed):
+        session = app._active_session
+        buffer = session.default_buffer
+        navigation = app._agent_navigation
+        if view == "child":
+            await _enter_child(app, pipe, child_id="1")
+            await _send_keys(pipe, processed, "/\x7f", 2)
+            assert session.layout.has_focus(buffer) and not buffer.text
+            exits: list[None] = []
+            exit_navigation = navigation.exit_navigation
+            navigation.exit_navigation = lambda: (exits.append(None), exit_navigation())[-1]
+        # Escape typed on its own, then "/help" as new keys, as a person types them.
+        await _send_keys(pipe, processed, "\x1b", 1)
+        if view == "child":
+            assert exits == [None], "emacs Escape in the child composer must leave at once, not wait as a meta prefix"
+            await _wait_until(lambda: not navigation.child_view_active, what="root view after Escape")
+            await navigation.wait_for_publication()
+        await _send_keys(pipe, processed, "/help", 5)
+        assert buffer.text == "/help", f"the key typed after Escape was lost: {buffer.text!r}"
+        # A terminal Alt chord (Escape and the key in one read) still runs its emacs command.
+        buffer.text = "ab cd"
+        await _send_keys(pipe, processed, "\x1bb", 2)
+        assert buffer.cursor_position == 3, "Alt+b must still move back one word"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vim_mode", "keys", "typed"),
+    [(False, "ax", "ax"), (False, "xa", "xa"), (True, "ax", "x"), (True, "xa", "xa")],
+    ids=("emacs-a", "emacs-x", "vim-a", "vim-x"),
+)
+async def test_child_transcript_types_unbound_printable_keys_into_the_composer(
+    tmp_path: Path, vim_mode: bool, keys: str, typed: str,
+) -> None:
+    async with _one_child_tui(tmp_path, vim_mode=vim_mode) as (app, pipe, processed):
+        session = app._active_session
+        await _enter_child(app, pipe, child_id="1")
+        assert app._agent_navigation.child_view_focused()
+        await _send_keys(pipe, processed, keys, len(keys))
+        assert session.layout.has_focus(session.default_buffer)
+        assert session.default_buffer.text == typed, "a printable key typed in the child transcript was dropped"
+
+
+@pytest.mark.asyncio
+async def test_agent_list_enter_on_the_current_row_returns_to_the_composer(tmp_path: Path) -> None:
+    async with _one_child_tui(tmp_path, vim_mode=False) as (app, pipe, processed):
+        session = app._active_session
+        buffer = session.default_buffer
+        navigation = app._agent_navigation
+        await _wait_until(lambda: bool(navigation.entries), what="agent list rows")
+        await _wait_until(app.composer_can_focus_agent_list, what="composer ready for the agent list")
+        await _send_keys(pipe, processed, "\x1b[B", 1)
+        assert navigation.list_focused()
+        assert navigation.entries[navigation.selected_index].path.name == "1", "first Down must land on the first child"
+        await _send_keys(pipe, processed, "\x1b[A", 1)
+        assert navigation.entries[navigation.selected_index].path == navigation.root_path
+        await _send_keys(pipe, processed, "\r", 1)
+        assert session.layout.has_focus(buffer), "Enter on the main row at root must return to the composer"
+        await _send_keys(pipe, processed, "q", 1)
+        assert buffer.text == "q"
+
+
+@pytest.mark.asyncio
+async def test_agent_list_down_from_the_composer_always_lands_on_the_first_child(tmp_path: Path) -> None:
+    async with _one_child_tui(tmp_path, vim_mode=False) as (app, pipe, processed):
+        session = app._active_session
+        buffer = session.default_buffer
+        navigation = app._agent_navigation
+        await _wait_until(lambda: bool(navigation.entries), what="agent list rows")
+        await _wait_until(app.composer_can_focus_agent_list, what="composer ready for the agent list")
+        await _send_keys(pipe, processed, "\x1b[B\x1b[A", 2)
+        assert navigation.entries[navigation.selected_index].path == navigation.root_path
+        await _send_keys(pipe, processed, "\x1b", 1)
+        assert session.layout.has_focus(buffer)
+        await _send_keys(pipe, processed, "\x1b[B", 1)
+        assert navigation.entries[navigation.selected_index].path.name == "1", "Down must land on the first child every time"
+        await _send_keys(pipe, processed, "w", 1)
+        assert session.layout.has_focus(buffer) and buffer.text == "w", "a letter typed in the agent list was dropped"

@@ -1068,9 +1068,11 @@ def test_agent_list_selection_highlight_follows_focus(tmp_path: Path) -> None:
         for style, text in line
     )
 
+    # Down from the composer lands on the first row under the root row.
+    assert navigation.selected_index == 1
     navigation.focus_composer()
     unfocused = _list_fragments(navigation)
-    assert navigation.selected_index == 2
+    assert navigation.selected_index == 1
     assert all(
         style == "class:agent-list" and ">" not in text
         for line in unfocused
@@ -1381,7 +1383,7 @@ async def test_send_to_run_is_not_blocked_by_a_held_child_root_lock(tmp_path: Pa
     finally:
         fcntl.flock(root_fd, fcntl.LOCK_UN)
         os.close(root_fd)
-    assert result is None
+    assert isinstance(result, agent_runtime.FollowUpQueued)
     assert [
         entry.data["text"]
         for entry in await asyncio.to_thread(child.pending_prompts)

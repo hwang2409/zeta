@@ -119,7 +119,12 @@ from zeta.skills.agent_catalog import AgentCatalog, discover_session_agents
 from zeta.storage_format import WRITER_EPOCH
 from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
-from zeta.tools.agent import ChildApprovalPolicy, agent_model_policy, send_to_run
+from zeta.tools.agent import (
+    ChildApprovalPolicy,
+    FollowUpQueued,
+    agent_model_policy,
+    send_to_run,
+)
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
 from zeta.tui.agent_card import AgentRunCommandMixin
@@ -3884,13 +3889,13 @@ async def test_post_cap_question_answer_completion_uses_three_causal_turns(
     await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 10)
     await asyncio.wait_for(backend.notification_turn_started.wait(), 10)
     child_handle = max(store.agent_children(), key=lambda handle: handle.count(":"))
-    assert await send_to_run(
+    assert isinstance(await send_to_run(
         store,
         child_handle,
         "queued follow-up",
         owner=loop._background_owner,
         channel=loop._background_owner.conversation_channel,
-    ) is None
+    ), FollowUpQueued)
     backend.release_notification_turn.set()
 
     await _wait_for_background_event(
@@ -4050,13 +4055,13 @@ async def test_follow_up_wakes_worker_waiting_in_finish_gate(
     try:
         backend.release_gate_turn.set()
         await asyncio.wait_for(waiting_for_follow_up.wait(), 10)
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             store,
             child_handle,
             "follow-up while waiting",
             owner=loop._background_owner,
             channel=channel,
-        ) is None
+        ), FollowUpQueued)
 
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         assert backend.follow_up_prompts == ["follow-up while waiting"]
@@ -4106,13 +4111,13 @@ async def test_follow_up_after_finish_gate_queue_check_is_delivered(
     try:
         backend.release_gate_turn.set()
         await asyncio.wait_for(queue_checked.wait(), 10)
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             store,
             child_handle,
             "follow-up after queue check",
             owner=loop._background_owner,
             channel=channel,
-        ) is None
+        ), FollowUpQueued)
         release_queue_check.set()
 
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
@@ -4158,13 +4163,13 @@ async def test_follow_up_between_gate_turns_is_delivered_once(
         child_handle = next(iter(store.agent_children()))
         backend.release_gate_turn.set()
         await asyncio.wait_for(before_wait.wait(), 10)
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             store,
             child_handle,
             "follow-up between gate turns",
             owner=loop._background_owner,
             channel=channel,
-        ) is None
+        ), FollowUpQueued)
         release_wait.set()
 
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
@@ -4219,13 +4224,13 @@ async def test_pending_follow_up_is_processed_before_finish_gate_timeout(
         # whether the follow-up arrives before an artificially tiny deadline.
         await asyncio.wait_for(waiting_for_follow_up.wait(), 10)
         child_handle = next(iter(store.agent_children()))
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             store,
             child_handle,
             "follow-up before bound",
             owner=owner,
             channel=channel,
-        ) is None
+        ), FollowUpQueued)
 
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         assert backend.follow_up_prompts == ["follow-up before bound"]
@@ -4489,14 +4494,13 @@ async def _run_post_cap_tool_cycle(
                 asyncio.wait_for(prompt_suppressed.wait(), 10)
             )
             assert (
-                await send_to_run(
+                isinstance(await send_to_run(
                     store,
                     child_handle,
                     "fresh external prompt",
                     owner=owner,
                     channel=owner.conversation_channel,
-                )
-                is None
+                ), FollowUpQueued)
             )
             backend.release_post_cap.set()
             done, pending = await await_or_fail(
@@ -12035,14 +12039,13 @@ async def test_agent_send_rewarms_50k_writer_before_commit_deadline(
         replacement.replace(child.path)
 
     assert (
-        await pending_delivery_module.send_to_run(
+        isinstance(await pending_delivery_module.send_to_run(
             parent,
             handle,
             "follow up",
             owner=owner,
             channel=owner.conversation_channel,
-        )
-        is None
+        ), FollowUpQueued)
     )
     fresh = ConversationStore(
         child.root_dir, session_id=child.session_id, _must_exist=True
@@ -13025,7 +13028,7 @@ async def test_turn_boundary_close_races_agent_send_atomically(
     asyncio.get_running_loop().call_soon(ticked.set)
     await asyncio.wait_for(ticked.wait(), timeout=10)
     release.set()
-    assert await asyncio.wait_for(send, timeout=10) is None
+    assert isinstance(await await_or_fail(send, what="committed follow-up send"), FollowUpQueued)
     terminal = await asyncio.wait_for(close, timeout=10)
     assert terminal.pending is True
     assert terminal.closed_empty is False
@@ -13415,7 +13418,7 @@ async def test_agent_send_waits_for_blocked_append_before_cancellation(
     release.set()
     result = await await_or_fail(task, what="committed agent_send result")
     assert result["isError"] is False
-    assert result["content"][0]["text"].startswith("queued a follow-up")
+    assert result["content"][0]["text"].startswith("queued follow-up ")
 
     assert [
         entry.data["text"]
@@ -13518,7 +13521,7 @@ async def test_agent_send_cancellation_reports_durable_outcome(
                     what="agent_send cancellation cleanup",
                 )
         assert result["isError"] is False
-        assert result["content"][0]["text"].startswith("queued a follow-up")
+        assert result["content"][0]["text"].startswith("queued follow-up ")
         assert [
             entry.data["text"]
             for entry in resident_entries(child_store)
@@ -13567,14 +13570,13 @@ async def test_agent_send_starts_new_episode_after_previous_turn_closed(
     assert terminal.pending is False
 
     assert (
-        await send_to_run(
+        isinstance(await send_to_run(
             store,
             handle,
             "next episode",
             owner=loop._background_owner,
             channel=loop._background_owner.conversation_channel,
-        )
-        is None
+        ), FollowUpQueued)
     )
     prompts = await child_store._to_thread_store(child_store.pending_prompts)
     assert [entry.data["text"] for entry in prompts] == ["next episode"]
@@ -13642,14 +13644,13 @@ async def test_a_follow_up_reaches_the_run_at_its_next_turn(tmp_path: Path) -> N
     # result, not by the provider tool_call.id, so round-trip that handle.
     handle = _run_handle_from_receipt(store)
     assert (
-        await send_to_run(
+        isinstance(await send_to_run(
             store,
             handle,
             "also check the tests",
             owner=loop._background_owner,
             channel=loop._background_owner.conversation_channel,
-        )
-        is None
+        ), FollowUpQueued)
     )
 
     backend.release_child.set()
@@ -13685,14 +13686,13 @@ async def test_a_follow_up_reaches_a_worker_at_its_next_turn(tmp_path: Path) -> 
     await asyncio.wait_for(backend.child_started.wait(), timeout=10)
     handle = _run_handle_from_receipt(store)
     assert (
-        await send_to_run(
+        isinstance(await send_to_run(
             store,
             handle,
             "also check the tests",
             owner=loop._background_owner,
             channel=loop._background_owner.conversation_channel,
-        )
-        is None
+        ), FollowUpQueued)
     )
 
     backend.release_child.set()
@@ -17172,14 +17172,13 @@ async def test_run_followup_message_row_origin_is_agent_send(tmp_path: Path) -> 
     marker = store.agent_children()[handle]
     child_path = Path(str(marker["child_session_path"]))
     assert (
-        await send_to_run(
+        isinstance(await send_to_run(
             store,
             handle,
             "also check the tests",
             owner=loop._background_owner,
             channel=loop._background_owner.conversation_channel,
-        )
-        is None
+        ), FollowUpQueued)
     )
     backend.release_child.set()
     await wait_background_owner(loop)
@@ -18666,18 +18665,17 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
     loop._background_owner.register(
         "root:1", run.cancel, run, parent_store=parent, active_store=child
     )
-    answer_send: asyncio.Task[str | None] | None = None
+    answer_send: asyncio.Task[FollowUpQueued | str] | None = None
     try:
         await await_or_fail(idle_entries.get(), what="first idle entry")
         assert (
-            await send_to_run(
+            isinstance(await send_to_run(
                 parent,
                 "root:1",
                 "ask now",
                 owner=loop._background_owner,
                 channel=loop._background_owner.conversation_channel,
-            )
-            is None
+            ), FollowUpQueued)
         )
         await await_or_fail(idle_entries.get(), what="question idle entry")
         assert (
@@ -18715,7 +18713,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
             "answered child must start its new idle notice while the answer ack is held"
         )
         release_answer_ack.set()
-        assert await await_or_fail(answer_send, what="question answer send") is None
+        assert isinstance(await await_or_fail(answer_send, what="question answer send"), FollowUpQueued)
         release_answer_notice.set()
         await await_or_fail(
             answer_notice_published.wait(), what="answered idle notice publication"
@@ -19270,14 +19268,13 @@ async def test_idle_child_is_running_during_wake_turn(
     try:
         await await_or_fail(first_idle.wait(), what="first idle transition")
         assert (
-            await send_to_run(
+            isinstance(await send_to_run(
                 parent_store,
                 "parent:1",
                 "continue",
                 owner=owner,
                 channel=owner.conversation_channel,
-            )
-            is None
+            ), FollowUpQueued)
         )
         await await_or_fail(wake_started.wait(), what="external wake turn start")
         assert child_store.agent_lifecycle()["state"] == "running"
@@ -21156,13 +21153,13 @@ async def test_wait_with_running_task_wakes_parent_then_accepts_approval(
     owner.conversation_channel.register_delivery_flow(
         "root:1", pending_delivery_module.StepDeliveryFlow(child)
     )
-    assert await send_to_run(
+    assert isinstance(await send_to_run(
         parent,
         "root:1",
         "approved",
         owner=owner,
         channel=owner.conversation_channel,
-    ) is None
+    ), FollowUpQueued)
     assert (await asyncio.to_thread(child.pending_prompts))[0].data["text"] == "approved"
     owner.cancel_subtree("root:1")
     await asyncio.wait_for(owner.wait(), timeout=10)
@@ -21951,10 +21948,10 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         assert len(questions) == 1
         assert questions[0].data.get("routing_note") is None
         question_data = questions[0].data
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             lead_store, worker_handle, f"Re {question_data['question_id']}: continue",
             owner=loop._background_owner, channel=loop._background_owner.conversation_channel,
-        ) is None
+        ), FollowUpQueued)
         await asyncio.wait_for(backend.lead_completion_seen.wait(), 10)
         assert not any(
             entry.type == "notification" and entry.data.get("kind") == "child_question"
@@ -24323,14 +24320,13 @@ async def test_idle_child_wake_tool_count_is_cumulative(
         ] == 2
 
         assert (
-            await send_to_run(
+            isinstance(await send_to_run(
                 parent_store,
                 handle,
                 "follow up",
                 owner=loop._background_owner,
                 channel=loop._background_owner.conversation_channel,
-            )
-            is None
+            ), FollowUpQueued)
         )
         await await_or_fail(second_idle.wait(), what="second idle transition")
         assert _read_agent_status(parent_store, requested_handle=handle)[0][
@@ -24375,11 +24371,11 @@ async def test_pre_dispatch_timeout_delivers_queued_follow_up(tmp_path, monkeypa
     try:
         await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
         await await_or_fail(entered.wait(), what="child context preparation entered")
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             store, _run_handle_from_receipt(store), "also check the tests",
             owner=loop._background_owner,
             channel=loop._background_owner.conversation_channel,
-        ) is None
+        ), FollowUpQueued)
         clock.advance(15 * 60)
         # The old code has no timer. Let it finish so it fails at the outcome,
         # not at the test's safety deadline. At the exact boundary expiry wins.

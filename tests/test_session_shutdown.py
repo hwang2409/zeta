@@ -444,7 +444,7 @@ def test_recovery_and_send_release_borrowed_child_stores(
     from zeta.agent.pending_delivery import StepDeliveryFlow
     from zeta.protocol.types import ToolCall
     from zeta.storage_format import WRITER_EPOCH
-    from zeta.tools.agent_send import send_to_run
+    from zeta.tools.agent_send import FollowUpQueued, send_to_run
 
     manager = SessionManager(tmp_path / "home")
     opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
@@ -497,13 +497,13 @@ def test_recovery_and_send_release_borrowed_child_stores(
         # test-contract: seam verifies replacement construction in this test
         monkeypatch.setattr(ConversationStore, "__init__", record)
         # test-contract: seam verifies send_to_run store replacement behavior
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             opened.store,
             "child",
             "follow-up",
             owner=loop._background_owner,
             channel=channel,
-        ) is None
+        ), FollowUpQueued)
         resident_child.close()
         await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
         await loop.close()

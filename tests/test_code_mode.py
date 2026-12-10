@@ -802,7 +802,9 @@ async def test_nested_agent_send_keeps_top_level_gate(tmp_path, decision, delega
             child.close()
     assert prompted == ([] if decision == "rule" else [("agent_send", "outer")])
     if decision == "allow":
-        assert json.loads(result.content) == {"child_instance_id": handle}, result.content
+        assert json.loads(result.content) == {
+            "child_instance_id": handle, "prompt_id": prompts[0].id,
+        }, result.content
         assert [entry.data["text"] for entry in prompts] == [answer]
         assert answered, "the Re answer from code did not resolve the child question"
         nested = [row for row in rows if row.get("code_parent_id") == "outer"]
