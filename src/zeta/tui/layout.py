@@ -213,7 +213,18 @@ class TranscriptMargins(VSplit):
     content width, so after painting, rows the transcript tagged with
     ``USER_BAND_CLASS`` are extended across the margins in their edge style.
     Untagged rows, tool cards included, keep their inset whatever their colour.
+
+    While ``dimmed()`` holds (a panel overlays the transcript), every painted
+    cell gets the theme's dim foreground appended, so the text stays in place
+    but reads as background. Only the cell styles change; the transcript
+    content is not rendered again.
     """
+
+    def __init__(
+        self, children: Sequence[AnyContainer], *, dimmed: Callable[[], bool] = lambda: False
+    ) -> None:
+        super().__init__(children)
+        self._dimmed = dimmed
 
     def write_to_screen(
         self,
@@ -227,6 +238,8 @@ class TranscriptMargins(VSplit):
         super().write_to_screen(
             screen, mouse_handlers, write_position, parent_style, erase_bg, z_index
         )
+        if self._dimmed():
+            screen.fill_area(write_position, f"fg:{theme.DIM}", after=True)
         start = write_position.xpos
         end = start + write_position.width
         left, right = start + CONTENT_MARGIN, end - CONTENT_MARGIN - 1
@@ -771,7 +784,11 @@ def full_screen_content(
             Window(width=CONTENT_MARGIN, char=" "),
             transcript,
             Window(width=CONTENT_MARGIN, char=" "),
-        ]
+        ],
+        dimmed=lambda: any(
+            active is not None and active()
+            for active in (status_active, tasks_active, decisions_active, finder_active)
+        ),
     )
     content_rows = [transcript_content, bottom]
     if decisions_answer_window is not None:
