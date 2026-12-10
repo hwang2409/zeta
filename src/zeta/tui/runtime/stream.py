@@ -27,9 +27,14 @@ class StreamEventMixin:
     """Render model, tool, and background stream events."""
 
     def _turn_loop_state(self) -> str:
-        # A resumed tool or a background approval can end while no root turn runs.
+        # A resumed tool can end while no root turn runs.
         task = self._active_task
         return "streaming" if task is not None and not task.done() else "idle"
+
+    def _root_loop_state(self) -> str:
+        """The root's shown state: a pending approval anywhere in the tree outranks its activity."""
+
+        return "approval" if self.pending_approvals else self._loop_state
 
     def _handle_tool_event(self, event: StreamEvent) -> bool:
         self._refresh_decisions_for_event(event)
@@ -48,7 +53,6 @@ class StreamEventMixin:
             ):
                 self._agent_navigation.exit_navigation()
             self._reset_stream_state()
-            self._loop_state = "approval"
             self._repaint_accounts_picker()
             self._present_pending_approvals()
             return False
@@ -59,7 +63,6 @@ class StreamEventMixin:
                 self._print_system(
                     f"approval for {event.tool_call.id} closed: its turn ended before an answer"
                 )
-            self._loop_state = self._turn_loop_state()
             self._repaint_accounts_picker()
             self._present_pending_approvals()
             return False
