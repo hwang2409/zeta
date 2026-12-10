@@ -346,8 +346,7 @@ class CheckpointTranscriptMixin:
                 self.loop.store.bash_cwd,
                 forced=forced,
             )
-            await self._rebuild_transcript_async()
-            self._fork_rebuilt = True
+            await self._show_new_branch()
             header = (
                 f"forked to user message {index} at seq {source.seq} "
                 f"(label '{entry.data['label']}')"
@@ -388,8 +387,7 @@ class CheckpointTranscriptMixin:
                 self.loop.store.bash_cwd,
                 forced=forced,
             )
-            await self._rebuild_transcript_async()
-            self._fork_rebuilt = True
+            await self._show_new_branch()
             message = (
                 f"forked to checkpoint '{entry.data['label']}' at seq "
                 f"{entry.data['from_seq']}"
@@ -427,11 +425,17 @@ class CheckpointTranscriptMixin:
                 await self.loop.store.switch_to_branch_async(target.head.id)
             except (ValueError, ConversationIntegrityError) as exc:
                 return f"tree: switch failed: {exc}"
-            await self._rebuild_transcript_async()
-            self._fork_rebuilt = True
+            await self._show_new_branch()
             return f"switched to branch {index} (head seq {target.head.seq})"
 
         return await self._await_committed_branch_operation(commit_and_rebuild())
+
+    async def _show_new_branch(self) -> None:
+        # The abandoned branch's context size and usage do not describe this one.
+        self.loop.context_assembler.reset_display_to_active_branch()
+        self._usage.clear()
+        await self._rebuild_transcript_async()
+        self._fork_rebuilt = True
 
     async def _await_committed_branch_operation(
         self, operation: Awaitable[str]
@@ -839,7 +843,6 @@ class HistoryEntryRenderer:
         print_system: Callable[[str], None],
         provider: str | None,
         offer_retry: bool,
-        include_thoughts: bool = False,
         replay_tool_results: bool = False,
         replay_tool_starts: bool = False,
     ) -> None:
@@ -849,7 +852,6 @@ class HistoryEntryRenderer:
         self._print_system = print_system
         self._provider = provider
         self._offer_retry = offer_retry
-        self._include_thoughts = include_thoughts
         self._replay_tool_results = replay_tool_results
         self._replay_tool_starts = replay_tool_starts
         self._tool_calls: dict[str, ToolCall] = {}
@@ -946,7 +948,7 @@ class HistoryEntryRenderer:
             print_user=self._print_user,
             print_unit=self._print_unit,
             tool_calls=self._tool_calls,
-            include_thoughts=self._include_thoughts,
+            include_thoughts=True,
             replay_tool_results=self._replay_tool_results,
             replay_tool_starts=self._replay_tool_starts,
             provider=self._provider,
@@ -1092,7 +1094,10 @@ def _fork_banner(entry: object) -> str:
     from_seq = data.get("from_seq", "?")
     source_type = data.get("source_type", "checkpoint")
     if source_type == "message":
-        return f"forked to user message '{label}' at seq {from_seq}"
+        return (
+            f"forked to user message '{label}' at seq {from_seq} · "
+            "the next turn answers this prompt"
+        )
     if source_type == "branch":
         return f"switched to branch '{label}' at seq {from_seq}"
     return f"forked to checkpoint '{label}' at seq {from_seq}"
@@ -1194,12 +1199,22 @@ def _dirty_guard(
         return snapshots.corruption_message
     if git_repo_root(cwd) is None:
         return None
-    if not snapshots.is_dirty(cwd):
+    paths = snapshots.dirty_paths(cwd)
+    if paths is None:
         return None
     return (
-        "workspace has uncommitted edits since the last snapshot; "
+        f"workspace has uncommitted edits since the last snapshot{_name_paths(paths)}; "
         "re-run with --force to overwrite"
     )
+
+
+def _name_paths(paths: tuple[str, ...]) -> str:
+    if not paths:
+        return ""
+    named = ", ".join(strip_terminal_controls(path) for path in paths[:3])
+    if len(paths) > 3:
+        named += f" and {len(paths) - 3} more"
+    return f" ({named})"
 
 
 def _navigate_workspace(

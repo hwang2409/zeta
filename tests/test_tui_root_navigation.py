@@ -3081,8 +3081,14 @@ _LONG_TURN_CASES = {
     "thinking answer": (
         ["prompt zz-a"],
         [ScriptedTurn(content=[ThinkingContent("thought zz-t"), TextContent("answer zz-a")])],
-        # The stored answer paints no thought: the printed thought stays, folded.
+        # The store keeps no unsigned thought: the printed thought stays, folded.
         ["✱ thought ·"],
+    ),
+    "signed thinking answer": (
+        ["prompt zz-a"],
+        [ScriptedTurn(content=[ThinkingContent("thought zz-t", "sig-t"), TextContent("answer zz-a")])],
+        # The stored answer paints its thought folded, above its text.
+        ["✱ thought"],
     ),
     # The second prompt is typed while the first answer streams, after its last
     # tool boundary: it prints then, and is stored a whole turn later.
@@ -3128,9 +3134,9 @@ async def test_scrolling_back_over_long_turns_shows_each_row_once(root_home: Roo
             painted = _painted(app)
             counts = {mark: painted.count(mark) for mark in marks}
             assert all(count == 1 for count in counts.values()), f"{when}: {counts}\n{painted}"
-            if case == "thinking answer":
+            if case.endswith("thinking answer"):
                 # The printed thought stays above its answer (ZETA-342).
-                assert painted.index("✱ thought ·") < painted.index("answer zz-a"), f"{when}: thought below its answer\n{painted}"
+                assert painted.index("✱ thought") < painted.index("answer zz-a"), f"{when}: thought below its answer\n{painted}"
 
         shown("at the live tail")
         for _press in range(200):
@@ -3187,6 +3193,62 @@ async def test_a_repaint_keeps_the_finished_thought_header_and_its_fold(root_hom
         await driver.settle("idle after the second repaint")
         painted = _painted(app)
         assert painted.count("✱ thought ·") == 1 and painted.count("plan zz-t") == 1, painted
+
+
+_THOUGHT_CASES = {
+    "before the answer": (
+        [ScriptedTurn(content=[ThinkingContent("plan zz-t", "sig-t"), TextContent("answer zz-a")])],
+        ["prompt zz-a", "✱ thought", "answer zz-a"],
+    ),
+    "before a tool call": (
+        [
+            ScriptedTurn(
+                content=[ThinkingContent("plan zz-t", "sig-t")],
+                tool_calls=[ToolCall("zz439", "read", {"path": "zz-missing.txt"})],
+            ),
+            ScriptedTurn(content=[TextContent("answer zz-a")]),
+        ],
+        ["prompt zz-a", "✱ thought", "read path=zz-missing.txt", "answer zz-a"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_THOUGHT_CASES))
+@pytest.mark.asyncio
+async def test_a_thought_keeps_its_folded_row_live_after_a_reload_and_a_resume(
+    root_home: RootHome, case: str
+) -> None:
+    # ZETA-439: a resume lost every thought row, and a thought before a tool call
+    # was gone live as soon as its message ended.
+    turns, expected = _THOUGHT_CASES[case]
+    backend = FakeBackend(turns)
+
+    def order(app: TUIApp) -> list[str]:
+        return [mark for line in _painted(app).splitlines() for mark in expected if mark in line]
+
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        await driver.send("prompt zz-a" + ENTER)
+        await driver.until(lambda: len(backend.calls) == len(turns) and app._loop_state == "idle", what="the turn")
+        await driver.settle("idle after the turn")
+        assert order(app) == expected, f"live:\n{_painted(app)}"
+        # Opened on its live row, the thought stays open when the stored row repaints it.
+        (thought,) = (unit for unit in app._transcript._units if "✱ thought" in _painted_unit(app, unit))
+        assert app._transcript.toggle_fold(thought)
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert order(app) == expected, f"the reload moved or lost a row:\n{_painted(app)}"
+        assert "plan zz-t" in _painted(app), f"the reload folded the opened thought:\n{_painted(app)}"
+    async with running_tui(root_home, FakeBackend([]), painted=False) as driver:
+        app = driver.app
+        await driver.until(lambda: "answer zz-a" in driver.screen(), what="the resumed tail")
+        await driver.settle("idle after the resume")
+        assert order(app) == expected, f"the resume moved or lost a row:\n{_painted(app)}"
+        # The replayed thought is folded and opens like a live one.
+        assert "plan zz-t" not in _painted(app), _painted(app)
+        (thought,) = (unit for unit in app._transcript._units if "✱ thought" in _painted_unit(app, unit))
+        assert app._transcript.toggle_fold(thought)
+        assert "plan zz-t" in _painted(app), _painted(app)
 
 
 def test_a_print_under_a_collapsed_answer_keeps_the_answer() -> None:

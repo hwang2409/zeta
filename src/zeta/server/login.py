@@ -19,9 +19,13 @@ from ..accounts import (
     AccountStore,
 )
 from ..core.login_flow import (
+    MAX_CALLBACK_URL_LENGTH,
+    CallbackSlot,
     LoginError,
     LoginPortInUseError,
     LoginPublicationError,
+    Rejected,
+    SubmitOutcome,
     _wait_bounded_work,
     run_login,
 )
@@ -92,6 +96,7 @@ class Logins:
         self._publication_owner = partial(account_operations.run, "login_publication", None)
         self.tasks: dict[str, asyncio.Task[dict]] = {}
         self.operations: dict[str, _LoginOperation] = {}
+        self.callbacks: dict[str, CallbackSlot] = {}
 
     def providers(self) -> dict:
         rows = []
@@ -138,11 +143,13 @@ class Logins:
             raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "server is closing")
         url = asyncio.get_running_loop().create_future()
         operation = _LoginOperation()
+        slot = CallbackSlot()
         task = asyncio.create_task(self._run(
-            provider, url, operation, account=account, named_accounts=named_accounts
+            provider, url, operation, account=account, named_accounts=named_accounts, callback=slot,
         ))
         self.tasks[provider] = task
         self.operations[provider] = operation
+        self.callbacks[provider] = slot
         await asyncio.wait((url, task), return_when=asyncio.FIRST_COMPLETED)
         if task.done():
             try:
@@ -150,10 +157,42 @@ class Logins:
             except AccountLockBusyError:
                 del self.tasks[provider]
                 del self.operations[provider]
+                del self.callbacks[provider]
                 raise ProtocolError(
                     ErrorDescriptor.LOGIN_IN_PROGRESS, "login is already pending"
                 ) from None
         return {"state": "pending", "authorization_url": url.result()}
+
+    async def login_complete(self, params: dict) -> dict:
+        """Hand a pasted redirect URL to this connection's pending login.
+
+        Never formats the URL into text: every refusal is a fixed error.
+        """
+        provider, url = params["provider"], params["callback_url"]
+        if (
+            provider not in ("claude", "codex")
+            or not isinstance(url, str)
+            or len(url) > MAX_CALLBACK_URL_LENGTH
+        ):
+            raise invalid_resource_params()
+        task = self.tasks.get(provider)
+        outcome = (
+            SubmitOutcome.NOT_OPEN if task is None or task.done()
+            else self.callbacks[provider].offer(url)
+        )
+        if isinstance(outcome, Rejected):
+            raise invalid_resource_params(reason=outcome.value)
+        if outcome is SubmitOutcome.NOT_OPEN:
+            raise ProtocolError(
+                ErrorDescriptor.LOGIN_NOT_PENDING, "no pending login for this provider"
+            )
+        if outcome is SubmitOutcome.ALREADY_SUBMITTED:
+            raise ProtocolError(
+                ErrorDescriptor.LOGIN_CALLBACK_ALREADY_SUBMITTED,
+                "a callback was already accepted for this login",
+            )
+        # ACCEPTED and DECLINED both reached the login; login_status reports how it ends.
+        return {"state": "pending"}
 
     async def login_status(self, params: dict) -> dict:
         _provider, task = self._provider_task(params)
@@ -206,6 +245,7 @@ class Logins:
         url: asyncio.Future[str],
         operation: _LoginOperation,
         account: str,
+        callback: CallbackSlot | None,
     ) -> dict:
         try:
             login = await asyncio.to_thread(self._prepare, login_provider, account)
@@ -219,6 +259,7 @@ class Logins:
                     publication_timeout_seconds=LOGIN_PUBLICATION_TIMEOUT_SECONDS,
                     on_publication_commit=operation.commit,
                     publication_owner=self._publication_owner,
+                    callback=callback,
                 )
             return {"state": "succeeded"}
         except TimeoutError:
@@ -261,6 +302,7 @@ class Logins:
         *,
         account: str = "default",
         named_accounts: bool = False,
+        callback: CallbackSlot | None = None,
     ) -> dict:
         operation = operation or _LoginOperation()
         login_provider = "anthropic" if provider == "claude" else provider
@@ -274,7 +316,7 @@ class Logins:
             locked = acquisition.exception() is None
             if cancelled:
                 raise asyncio.CancelledError
-            result = await self._attempt(login_provider, url, operation, account)
+            result = await self._attempt(login_provider, url, operation, account, callback)
         except asyncio.CancelledError:
             cancelled = True
         except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
@@ -305,3 +347,4 @@ class Logins:
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
         self.tasks.clear()
         self.operations.clear()
+        self.callbacks.clear()

@@ -25,6 +25,13 @@ class TranscriptFoldMixin:
         self._bump_revision()
         return True
 
+    def rekey_fold(self, fold: Any, key: Any) -> None:
+        """``fold`` now keeps the user's choice under ``key``, the choice made so far included."""
+
+        if fold.key in self._fold_open:
+            self._fold_open[key] = self._fold_open.pop(fold.key)
+        fold.key = key
+
     def _visible_locations(self) -> list[tuple[Any, int]]:
         if self._uses_virtual_history():
             return self._virtual_locations[: self._viewport_height]

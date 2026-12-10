@@ -8,6 +8,7 @@ from . import (
     interaction,
     library,
     library_writes,
+    login_callback,
     mcp_management,
     process_status,
     project_init,
@@ -28,4 +29,5 @@ FAMILIES = (
     project_init,
     interaction,
     process_status,
+    login_callback,
 )
