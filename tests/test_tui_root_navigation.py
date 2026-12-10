@@ -2490,7 +2490,7 @@ async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_a
         ScriptedTurn(content=[TextContent("answer zz-wake")]),
     ])
     marks = (
-        "approval · approved bash", "bash echo zz-out", "answer zz-tool",
+        "approval · approved bash · echo zz-out", "bash echo zz-out", "answer zz-tool",
         "turn started by", "zzchild", "answer zz-wake",
     )
     # The wake-cause row stays out of the transcript live, after a reload and a resume.
