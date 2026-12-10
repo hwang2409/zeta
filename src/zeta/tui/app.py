@@ -1409,7 +1409,10 @@ class TUIApp(
         """Settle the printed answer; repaint when that changed the pager's printed rows."""
 
         store = self.loop.store
-        if self._pending_answer.end(store) if end else self._pending_answer.settle(store):
+        settled = self._pending_answer.end(store) if end else self._pending_answer.settle(store)
+        # A root rebuild reset the pager and paints when its read lands: a paint
+        # now shows no rows and drops the place the view was scrolled to.
+        if settled and self._root_rebuild is None:
             self._paint_loaded_history(self._transcript, active=False)
         if end and not self._agent_navigation.child_view_active:
             # A stored answer no page shows yet comes in at the newer edge.
