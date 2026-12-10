@@ -2525,7 +2525,9 @@
     "assistant_reset": {
       "access": "read",
       "destination": "session",
-      "features": [],
+      "features": [
+        "assistant_reset"
+      ],
       "field_features": {},
       "legacy_observers": false,
       "params": {
@@ -3436,6 +3438,7 @@
       "access": "read",
       "destination": "session",
       "features": [
+        "delivery_id",
         "session_history_fidelity"
       ],
       "field_features": {},
