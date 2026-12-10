@@ -839,6 +839,31 @@ async def test_slash_undo_and_redo_flow(git_repo: Path, tmp_path: Path) -> None:
     assert (git_repo / "tracked.txt").read_text() == "edit-1\n"
 
 
+async def test_workspace_commands_run_after_a_fork_to_a_user_message(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("u1")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("a1")]))
+    app = _make_tui(store)
+    try:
+        await app._slash_commands.dispatch_async(app, "/checkpoint first")
+        (git_repo / "tracked.txt").write_text("edit-1\n")
+        await app._slash_commands.dispatch_async(app, "/checkpoint second")
+        forked = await app._slash_commands.dispatch_async(app, "/fork 1 --force")
+        assert "forked to user message 1" in forked
+        # The branch tip is now the unanswered prompt "u1"; no turn runs.
+
+        checkpoint = await app._slash_commands.dispatch_async(app, "/checkpoint after-fork")
+        assert "checkpoint 'after-fork'" in checkpoint, checkpoint
+        undo = await app._slash_commands.dispatch_async(app, "/undo")
+        assert "undone" in undo, undo
+    finally:
+        await close_owned_app(app)
+
+
 async def test_slash_undo_refuses_when_no_earlier_snapshot(
     git_repo: Path, tmp_path: Path
 ) -> None:
