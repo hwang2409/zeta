@@ -104,10 +104,22 @@ class _Snapshot:
     follow_ups: tuple[tuple[str, bool, bool], ...]
 
 
+# Discovery reads agent calls (message rows), start rows, and follow-up
+# prompt and ack rows. Filtering on the row ref skips decoding the rest,
+# mostly notification rows.
+_DISCOVERY_ROW_TYPES = frozenset(
+    {"message", "child_run_started", "pending_prompt", "pending_prompt_ack"}
+)
+
+
 def _read_snapshot(
     store: ConversationStore, *, with_follow_ups: bool = False
 ) -> _Snapshot:
-    entries = tuple(store.entry(ref) for ref in store.branch_refs())
+    entries = tuple(
+        store.entry(ref)
+        for ref in store.branch_refs()
+        if ref.type in _DISCOVERY_ROW_TYPES
+    )
     return _Snapshot(
         started=tuple(entry for entry in entries if entry.type == "child_run_started"),
         calls=_active_agent_calls(entries),

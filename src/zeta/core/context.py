@@ -187,7 +187,6 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
         calibration_records = self.store.context_calibration_records()
-        self._display_tokens = self.store.current_request_estimate()
         self._request_budget = ContextRequestBudget(
             calibration_records,
             provider_limit=self.token_budget,
@@ -218,6 +217,30 @@ class ContextAssembler(ContextMarkerMixin):
             self._prepare_assembly,
             lambda: self.estimator_token_budget,
             self._prompt_state,
+        )
+        self._display_tokens = self._stored_display_tokens()
+
+    def _stored_display_tokens(self) -> int | None:
+        """Return the context size a resume shows before any assembly.
+
+        A model-summary marker stores no token accounting, so when it hides the
+        stored request estimate, count the context it leaves: that is the
+        assembled count the live session showed after the summary.
+        """
+        estimate = self.store.current_request_estimate()
+        refs = self.store.context_refs()
+        if estimate is not None or all(ref.type != "compaction" for ref in refs):
+            return estimate
+        branch = [self.store.entry(ref) for ref in refs]
+        items = self._visible_items(
+            branch, active_source_seqs=self.store.context_source_seqs()
+        )
+        system_prompt = self._system_prompt_message()
+        return self._count(
+            [
+                *([] if system_prompt is None else [system_prompt]),
+                *(item.message for item in items),
+            ]
         )
 
     def update_system_prompt(self, system_prompt: Message) -> None:

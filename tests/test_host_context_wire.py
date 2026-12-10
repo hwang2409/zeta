@@ -1,4 +1,4 @@
-"""Host context reaches every provider as harness data right before its user text."""
+"""Harness data reaches every provider marked, and its token count matches its sent text."""
 
 import json
 from math import ceil
@@ -14,6 +14,7 @@ from zeta.protocol.types import (
     MessageOrigin,
     MessageRole,
     TextContent,
+    harness_notice,
 )
 from zeta.providers.anthropic_payload import build_messages_payload
 from zeta.providers.codex_payload import build_responses_payload
@@ -135,3 +136,44 @@ def test_token_count_of_a_framed_message_matches_its_sent_text() -> None:
     assert message_token_count(stored) == ceil(
         (compact_json_length(base) + compact_json_length(sent)) / 4
     )
+
+
+TURN_CONTEXT = Message(
+    MessageRole.SYSTEM,
+    [TextContent(host_context.framed_text({"text": "ticket NM-174 is open"}))],
+    metadata={"turn_context": True},
+)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex", "ollama"])
+def test_turn_context_is_a_marked_user_row_on_every_provider(provider: str) -> None:
+    turns, system = wire(
+        provider,
+        [SYSTEM, user("start"), Message(MessageRole.ASSISTANT, [TextContent("ok")]), TURN_CONTEXT],
+    )
+    assert system == "you are zeta"
+    assert turns[-1]["role"] == "user"
+    assert _texts(turns[-1]) == [
+        "[harness-injected system message; not written by the user]\n"
+        + TURN_CONTEXT.content[0].text
+    ]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        Message(
+            MessageRole.SYSTEM,
+            [TextContent('durable notifications:\n{"notification_id":"c-1","text":"done"}')],
+            metadata={"zeta_event": "agent_notifications"},
+        ),
+        harness_notice("nudge", "reply or call a tool", event="empty_turn_nudge"),
+        TURN_CONTEXT,
+    ],
+    ids=["notification", "nudge", "turn_context"],
+)
+def test_token_count_of_stored_harness_data_matches_its_sent_text(stored: Message) -> None:
+    turns, _ = wire("anthropic", [SYSTEM, user("start"), Message(MessageRole.ASSISTANT, [TextContent("ok")]), stored])
+    sent = Message(MessageRole.SYSTEM, [TextContent(_texts(turns[-1])[0])])
+    assert sent.content[0].text.startswith("[harness-injected system message;")
+    assert message_token_count(stored) == message_token_count(sent)

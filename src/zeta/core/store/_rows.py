@@ -163,8 +163,9 @@ class StartupFactsMixin:
         """Return the context size shown to the user, in whole-request units
         (tool schemas included): the newest stored request estimate minus what
         each newer compaction marker saved. A newer marker without its own
-        accounting (a model summary) leaves it unknown: None. With no stored
-        request, the newest eviction's own after-count is the only number."""
+        accounting (a model summary) hides every older request: the newest
+        newer eviction's own after-count is then the only number, else None.
+        With no stored request, that after-count is also the only number."""
         saved = 0
         newest_after: int | None = None
         for ref in reversed(self._resident_rows.branch_refs()):
@@ -172,7 +173,7 @@ class StartupFactsMixin:
                 marker = self._resident_rows.entry(ref)
                 marker_saved = compaction_tokens_saved(marker)
                 if marker_saved is None:
-                    return None
+                    return newest_after
                 if newest_after is None:
                     newest_after = marker.data["telemetry"]["tokens_after"]
                 saved += marker_saved
@@ -205,6 +206,11 @@ def _message_identity_digest(message: Mapping[str, object]) -> str:
 
 
 def _message_projection_digest(message: Mapping[str, object]) -> str:
+    return hashlib.sha256(encode_json(_delivery_projection(message))).hexdigest()
+
+
+def _delivery_projection(message: Mapping[str, object]) -> Mapping[str, object]:
+    """Return `message` itself when it has no client-delivery marker."""
     metadata = message.get("metadata", {})
     projection: Mapping[str, object] = message
     if isinstance(metadata, Mapping) and CLIENT_DELIVERY_METADATA in metadata:
@@ -216,12 +222,19 @@ def _message_projection_digest(message: Mapping[str, object]) -> str:
             projection["metadata"] = projection_metadata
         else:
             projection.pop("metadata", None)
-    return hashlib.sha256(encode_json(projection)).hexdigest()
+    return projection
 
 
 def _message_facts(entry: ConversationEntry) -> MessageFacts:
     message = entry.data["message"]
-    projection_digest = _message_projection_digest(message)
+    identity_digest = _message_identity_digest(message)
+    projection = _delivery_projection(message)
+    # Most messages carry no delivery marker: one encode serves both digests.
+    projection_digest = (
+        identity_digest
+        if projection is message
+        else hashlib.sha256(encode_json(projection)).hexdigest()
+    )
     is_user = message["role"] == "user"
     text = " ".join(
         block["text"].strip()
@@ -243,7 +256,7 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
         is_user and not is_passive_harness_message(message),
         " ".join(text.split())[:80] if text else None,
         projection_digest,
-        _message_identity_digest(message),
+        identity_digest,
     )
 
 

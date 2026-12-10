@@ -264,7 +264,7 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            text=_codex_hello_sse().replace('"hello"', json.dumps(json.dumps({"changes": []}))),
+            text=_codex_hello_sse().replace('"hello"', json.dumps(json.dumps({"operations": []}))),
             request=request,
         )
 

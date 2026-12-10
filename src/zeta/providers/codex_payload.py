@@ -13,10 +13,10 @@ from ..media.images import (
     image_description,
     image_signature_matches,
 )
+from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     ContentBlock,
     ImageContent,
     Message,
@@ -30,7 +30,6 @@ from ..protocol.types import (
 )
 from .payload_common import (
     images_before_prompt,
-    is_harness_notification,
     provider_messages,
 )
 
@@ -136,7 +135,7 @@ def build_responses_payload(
     system_at_head = True
     for message in messages:
         if message.role is MessageRole.SYSTEM:
-            if system_at_head and not is_harness_notification(message):
+            if in_system_prompt(message, at_head=system_at_head):
                 instructions.extend(
                     block.text
                     for block in message.content
@@ -146,7 +145,7 @@ def build_responses_payload(
                 wire_blocks = _wire_text(message.content, output=False)
                 for block in wire_blocks:
                     if block.get("type") == "input_text":
-                        block["text"] = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{block['text']}"
+                        block["text"] = marked(block["text"])
                 if wire_blocks:
                     input_items.append({"role": "user", "content": wire_blocks})
                 system_at_head = False

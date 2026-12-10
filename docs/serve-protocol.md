@@ -1879,9 +1879,9 @@ where status is:
   `delivered`, or `dropped`;
 - `unknown`: the ID was never accepted in this session.
 
-With `session_history_fidelity`, a queued steer that is dropped emits a live
-`delivery_status` event after the terminal row commits. Terminal `delivered` and
-`dropped` rows both appear in `session_history`. Each row has `id`,
+With `session_history_fidelity` and `delivery_id`, a queued steer that is dropped
+emits a live `delivery_status` event after the terminal row commits. Terminal
+`delivered` and `dropped` rows both appear in `session_history`. Each row has `id`,
 `role: "system"`, `event: "delivery_status"`, `delivery_id`, `method: "steer"`,
 `status`, and renderable `content`. New queued steers retain their accepted text,
 so live and reloaded terminal rows render that text. Legacy rows without retained
@@ -3694,7 +3694,7 @@ Event routing is:
 | `assistant_delta` | none | `read` | session | no | none |
 | `assistant_message` | none | `read` | session | no | none |
 | `retry` | none | `read` | session | no | none |
-| `assistant_reset` | none | `read` | session | no | none |
+| `assistant_reset` | `assistant_reset` | `read` | session | no | none |
 | `approval_request` | none | `read` | session | no | none |
 | `approval_end` | none | `read` | session | no | none |
 | `tool_start` | none | `read` | session | no | none |
@@ -3718,7 +3718,7 @@ Event routing is:
 | `served_turn_end` | none | `read` | session | no | none |
 | `agent_end` | none | `read` | session | no | none |
 | `error` | none | `read` | session | no | none |
-| `delivery_status` | `session_history_fidelity` | `read` | session | no | none |
+| `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none |
 | `turn_aborted` | none | `read` | session | no | none |
 | `usage` | none | `read` | session | no | none |
@@ -4004,7 +4004,8 @@ error code and message. Provider status and origin remain internal.
   `session_replay_seq` also gives the connection the semantics of
   `session_history_fidelity`, `session_history_backward`, and
   `user_message_event`, for the join result, later `session_history` pages, and
-  the `delivery_status` and `user_message` live filters. A replay client's
+  the `delivery_status` and `user_message` live filters (a live `delivery_status`
+  event also needs `delivery_id`). A replay client's
   history always carries user-message rows, so it also receives the live
   `user_message` echo (the `delivery_id` field stays per-connection). Observers
   receive controller session events only through a successful join.
@@ -4439,21 +4440,21 @@ negotiate a feature sees the behavior from before the feature existed.
 | `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
 | `live_config_changed` | none | none | live skill and agent-profile reloads emit `config_changed` |
 | `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
-| `assistant_reset` | none | none | enables post-stream provider retry; `assistant_reset` removes failed attempt output before replacement deltas |
+| `assistant_reset` | none | none | enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt output before replacement deltas |
 | `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |
 | `projects` | none | none | adds `list_projects`, `project_show`, `project_memory_log`, and `project_inbox`; `list_sessions` accepts `project_id` |
 | `projects-memory-v2` | `projects` | none | `project_show` and `project_memory_log` return the entry-memory views |
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
 | `turn_context` | none | none | adds `set_turn_context` for one-shot context on the next server-started turn |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
-| `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status` |
+| `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |
 | `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
 | `approval_reconnect` | none | none | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
 | `session_history_backward` | none | none | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
 | `session_host_commands` | none | none | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
 | `session_mcp_bindings` | none | none | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
-| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; adds dropped-steer `delivery_status` events, terminal steer history rows, and tool-result image metadata stubs |
+| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and tool-result image metadata stubs |
 | `session_replay_seq` | none | `session_history_backward`, `session_history_fidelity`, `user_message_event` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and its implied features let a replay client receive the live `user_message` echo its history already includes |
 | `child_run_history` | none | none | enables read-only paging of a selected child run's backward transcript history |
 | `child_run_events` | `child_run_history`, `child_runs`, `session_replay_seq` | none | enables the atomic newest-page and live child lifecycle join |
