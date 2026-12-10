@@ -707,8 +707,19 @@ def macos_suspects(gate: Gate, red: str) -> list[int]:
         if index and macos_ran(gate, sha, gate.check_runs(sha).get(MACOS_CHECK)):
             break
         if match := re.match(r"Merge pull request #(\d+)", subject):
-            suspects.append(int(match.group(1)))
+            suspects += [int(match.group(1)), *train_members(gate, sha)]
     return suspects
+
+
+def train_members(gate: Gate, sha: str) -> list[int]:
+    """The member PRs of a gate train merged as sha, in queue order: from its merge receipt, else from the member
+    merge subjects on sha^1..sha^2; [] for any other merge."""
+    members = (gate.state.receipt(sha) or {}).get("members")
+    if isinstance(members, list):
+        return [m["pr"] for m in members if isinstance(m, dict) and isinstance(m.get("pr"), int)]
+    code, out = gate.git("log", "--first-parent", f"-{MAX_TRAIN}", "--format=%s", f"{sha}^1..{sha}^2")
+    found = re.findall(r"^Merge pull request #(\d+) \(\w+\) into train/gate-\d+$", out if not code else "", re.MULTILINE)
+    return [int(pr) for pr in reversed(found)]
 
 
 def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
@@ -749,18 +760,28 @@ def failing_tests(gate: Gate, check: dict) -> set[str]:
     return files
 
 
-def macos_hold(gate: Gate, head: str, mac_head: str | None) -> None:
-    """Refuse a PR that changes a test file red main macOS fails, until a later main commit is green on macOS.
-    A PR green on macOS itself (the label route) is the fix path and passes."""
+def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
+    """Red main macOS as (what names it, its failing test files), or None when it holds nothing."""
     red = main_macos_red(gate)
     if red is None:
-        return
+        return None
     sha, check = red
     named = f"main macOS red on {sha[:12]} (merged in range: {', '.join(f'#{n}' for n in macos_suspects(gate, sha))})"
     tests = failing_tests(gate, check)
     if not tests:
         say(f"warning: {named}: no failing test file read from its job log; holding nothing")
+        return None
+    return named, tests
+
+
+def macos_hold(gate: Gate, head: str, mac_head: str | None, red: tuple[str, set[str]] | None | bool = True) -> None:
+    """Refuse a PR that changes a test file red main macOS fails, until a later main commit is green on macOS.
+    A PR green on macOS itself (the label route) is the fix path and passes. red: macos_red_tests when the caller
+    read it once for several PRs; True reads it here."""
+    red = macos_red_tests(gate) if red is True else red
+    if red is None:
         return
+    named, tests = red
     _, base = gate.git("merge-base", head, "origin/main")
     code, files = gate.git("diff", "--name-only", base, head)
     held = sorted(tests & set(files.split())) if not code else sorted(tests)
@@ -786,8 +807,10 @@ def join_queue(gate: Gate, mac_head: str | None = None) -> None:
             entry.pop("solo", None)  # a new reviewed head earns a new chance to ride a train
         entry["head"], entry["mac_head"] = gate.args.head, mac_head
         gate.state.drop_outcome(gate.pr)  # a train that requeued or dropped this PR is settled by this run
-    if gate.args.command == "hold":
+    if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
         entry["hold_pid"] = os.getpid()
+        entry.pop("head", None)
+        entry.pop("mac_head", None)
     gate.state.write_queue(queue)
 
 
@@ -1042,7 +1065,7 @@ class Dropped(GateExit):
         self.solo = solo
 
 
-def not_ready(gate: Gate, entry: dict, required: list[str]) -> str | None:
+def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[str]] | None) -> str | None:
     """Why a queue entry cannot ride a gate train now, or None: its PR must be open at the reviewed head, with the
     required checks passed on that head (one read, no wait), and red main macOS must not hold it."""
     try:
@@ -1052,7 +1075,7 @@ def not_ready(gate: Gate, entry: dict, required: list[str]) -> str | None:
         runs = gate.check_runs(entry["head"])
         if classify({name: outcome(runs.get(name)) for name in required}) != "done":
             return "required checks not green on its head"
-        macos_hold(gate, entry["head"], entry.get("mac_head"))
+        macos_hold(gate, entry["head"], entry.get("mac_head"), red)
     except GateExit as error:
         if error.code != REFUSED:
             raise
@@ -1067,13 +1090,14 @@ def train_candidates(gate: Gate) -> list[dict]:
     if not gate.entry.get("head") or "solo" in gate.entry:
         return []
     with gate.state.locked():
-        others = [e for e in gate.state.queue() if e.get("head") and "solo" not in e and gate.state.live(e["pr"])]
+        others = [e for e in gate.state.queue()
+                  if e.get("head") and "hold_pid" not in e and "solo" not in e and gate.state.live(e["pr"])]
     if not others:
         return []
-    required = required_checks(gate)
+    required, red = required_checks(gate), macos_red_tests(gate)
     ready = []
     for entry in [gate.entry, *others]:
-        reason = not_ready(gate, entry, required)
+        reason = not_ready(gate, entry, required, red)
         if reason is None:
             ready.append(entry)
         elif entry is gate.entry:
@@ -1251,9 +1275,10 @@ def merge_train(gate: Gate, branch: str, head: str, members: list[dict]) -> dict
                 raise Dropped(member["pr"], REQUEUE, f"macOS green on {member['mac_head'][:12]} does not cover "
                               f"{branch} after main moved", solo=True)
         wait_required(gate, final, [*required_checks(gate), MERGE_RESOLUTION_CHECK], number)
+        red = macos_red_tests(gate)
         for member in members:
             try:
-                macos_hold(gate, member["head"], member.get("mac_head"))
+                macos_hold(gate, member["head"], member.get("mac_head"), red)
             except GateExit as error:
                 raise Dropped(member["pr"], error.code, str(error)) if error.code == REFUSED else error
             pr = gate.read_pr(member["pr"])
