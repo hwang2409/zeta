@@ -70,7 +70,12 @@ import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
 import zeta.tui.slash_handlers as slash_handlers_module
 from tests.support.account_processes import hold_provider_login_lock
-from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
+from tests.support.branch_reads import (
+    branch_entries,
+    branch_messages,
+    ends_between_turns,
+    resident_entries,
+)
 from tests.support.completion import completion_control
 from tests.support.credentials import (
     anthropic_credentials,
@@ -5570,7 +5575,7 @@ async def test_compaction_failure_renders_reason_and_retry_succeeds(
     assert app.retry_available()
     assert "provider failure · backend_error" in rendered
     assert "summary completion failed" in rendered
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
     app.retry_failed_turn()
     assert app._active_task is not None
@@ -5647,7 +5652,7 @@ async def test_compaction_error_event_aborts_and_preserves_source(
     assert "compaction stream aborted" in rendered
     assert store.compaction_marker_count() == 0
     assert [entry.id for entry in branch_entries(store)][: len(baseline)] == baseline
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
     app.retry_failed_turn()
     assert app._active_task is not None

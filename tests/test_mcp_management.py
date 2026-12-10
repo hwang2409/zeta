@@ -1413,6 +1413,28 @@ async def test_mcp_startup_does_not_recreate_missing_session_cwd(
 
 
 @pytest.mark.asyncio
+async def test_mcp_startup_and_reads_create_nothing_in_the_workspace(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "repo"
+    project.mkdir()
+    store = ConversationStore(tmp_path / "sessions", cwd=project)
+    loop = AgentLoop(
+        FakeBackend([]),
+        store,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    loop.set_mcp_scope(home=tmp_path / "home", project_dir=project)
+    try:
+        await loop.ensure_mcp_servers()
+        assert "mcp error" not in await loop.slash_mcp("status")
+        assert sorted(project.iterdir()) == [], "a read created workspace files"
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("config_kind", ["owned_home", "external_config"])
 async def test_mcp_startup_does_not_recreate_deleted_config_root(
     tmp_path: Path,
@@ -1806,12 +1828,12 @@ async def test_missing_project_root_is_not_recreated_during_transaction(
     original_acquire = manager._acquire_locks
     removed = False
 
-    def remove_project_before_lock(paths):
+    def remove_project_before_lock(paths, *, write):
         nonlocal removed
         if not removed and any(path == project / ".zeta" / "mcp.json" for path in paths):
             removed = True
             project.rmdir()
-        return original_acquire(paths)
+        return original_acquire(paths, write=write)
 
     # test-contract: seam remove the project after paths resolve but before locking
     monkeypatch.setattr(manager, "_acquire_locks", remove_project_before_lock)
@@ -1837,8 +1859,8 @@ async def test_transaction_refuses_project_recreated_after_lock_decision(
     lock_decided = threading.Event()
     release = threading.Event()
 
-    def pause_after_lock_decision(paths):
-        result = original_acquire(paths)
+    def pause_after_lock_decision(paths, *, write):
+        result = original_acquire(paths, write=write)
         lock_decided.set()
         if not release.wait(10):
             raise AssertionError("transaction was not released")

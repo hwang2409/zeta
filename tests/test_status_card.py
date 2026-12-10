@@ -457,6 +457,8 @@ async def test_status_card_render_is_centered_and_bounded(tmp_path) -> None:
     session = app._make_session()
     app._active_session = session
     app._install_full_screen_layout(session)
+    for _ in range(40):
+        app._transcript.append(Text("#" * 96))
     app._status_card.set_lines(_lines(["status", "──────", "x" * 200]))
     app._status_card_open = True
 
@@ -464,6 +466,16 @@ async def test_status_card_render_is_centered_and_bounded(tmp_path) -> None:
     left, right, top, bottom = _card_bounds(screen, 100, 30)
     assert right - left + 1 == 72
     assert bottom - top + 1 < 30
+    beside = {
+        screen.data_buffer[y][x].char
+        for y in range(top - 1, bottom + 2)
+        for x in (left - 1, right + 1)
+    } | {
+        screen.data_buffer[y][x].char
+        for y in (top - 1, bottom + 1)
+        for x in range(left - 1, right + 2)
+    }
+    assert beside == {" "}, "transcript text touches the card border"
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
+from ..core.context_parts.code_audit import nested_call_data
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
@@ -1048,7 +1049,9 @@ async def _run_installed_child(
 
     def publish(status: str, *, step: bool = False) -> None:
         if background:
-            event_data: dict[str, object] = {"stream": "stdout"}
+            event_data: dict[str, object] = {
+                "stream": "stdout", **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
+            }
             if step:
                 event_data["step"] = status
             if loop.agent_instance_id is not None:

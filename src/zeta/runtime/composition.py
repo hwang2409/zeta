@@ -40,6 +40,7 @@ from ..storage_format import open_writer
 from ..telemetry import Telemetry
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
+from ..tools.code._guest import missing_runtime_notice
 from ..tools.registry import ToolRegistry
 from ..tools.relay import register_relay
 from .loop import AgentLoop
@@ -305,7 +306,7 @@ def compose_runtime(
             project_id=metadata.project_id,
             project_registry=project_registry,
             inbox_enabled=config.inbox_enabled and project_registry is not None,
-            code_mode_enabled=config.code_mode_enabled,
+            code_mode_enabled=config.code_mode_enabled and missing_runtime_notice() is None,
             command_niceness=config.command_niceness,
             tool_allow=tool_policy.allow,
             tool_deny=tool_policy.deny,

@@ -305,14 +305,20 @@ class CheckpointForkMixin:
             )
 
     def append_checkpoint(self, label: str | None = None) -> ConversationEntry:
-        """Append a checkpoint at the active turn boundary."""
+        """Append a checkpoint at the branch tip.
+
+        An unanswered user message at the tip is a valid checkpoint (a fork
+        back to it leaves the prompt for the next turn, as a message fork
+        does); an open tool call is not, because a fork back to it would
+        leave a tool call with no result.
+        """
 
         with self._append_lock():
             self._load()
             self._load_session_state_file()  # another store instance may have changed todo_dismissed
-            if not self.is_turn_boundary():
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot create a checkpoint while a turn is in flight"
+                    "cannot create a checkpoint while a tool call is pending"
                 )
             resolved_label = label.strip() if label is not None else ""
             if not resolved_label:
@@ -333,9 +339,23 @@ class CheckpointForkMixin:
 
         if not selector.strip():
             raise ValueError("fork requires a checkpoint label or sequence")
-        return self._resolve_checkpoint(
-            selector.strip(), self.relation_payloads({"checkpoint"})
-        )
+        selector = selector.strip()
+        branch = self.relation_payloads({"checkpoint"})
+        try:
+            return self._resolve_checkpoint(selector, branch)
+        except ValueError:
+            # /fork reaches only the active branch; a miss here may still exist on another.
+            on_branch = any(
+                _names_checkpoint(entry.seq, entry.data["label"], selector)
+                for entry in branch
+            )
+            elsewhere = any(
+                ref.type == "checkpoint" and _names_checkpoint(ref.seq, ref.facts[0], selector)
+                for ref in self._resident_rows.rows
+            )
+            if on_branch or not elsewhere:
+                raise
+        raise ValueError(f"checkpoint {selector!r} is on another branch; see /tree")
 
     def append_fork(self, selector: str) -> ConversationEntry:
         """Append a fork entry whose parent is an active checkpoint."""
@@ -343,9 +363,9 @@ class CheckpointForkMixin:
         with self._append_lock():
             self._load()
             self._load_session_state_file()  # another store instance may have changed session_state
-            if not self.is_turn_boundary():
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot fork while a turn is in flight"
+                    "cannot fork while a tool call is pending"
                 )
             checkpoint = self.resolve_checkpoint(selector)
             entry = self._append_row_unlocked(
@@ -361,21 +381,6 @@ class CheckpointForkMixin:
             self._todo_dismissed = checkpoint.data.get("todo_dismissed", False)
             self._write_session_state(self.bash_cwd, self._todo_items)
             return self._snapshot_entry(entry)
-
-    def is_turn_boundary(self) -> bool:
-        """Return whether the active branch ends between complete turns."""
-
-        last = self.last_message_ref()
-        if last is None:
-            return True
-        message = Message.from_dict(self.entry(last).data["message"])
-        return (
-            message.role is not MessageRole.USER
-            and not self._delivery_fold.open_tool_calls
-        )
-
-    def turn_in_flight(self) -> bool:
-        return not self.is_turn_boundary()
 
     def has_outstanding_tool_calls(self) -> bool:
         """Return whether any tool_call lacks a matching tool_result (O(1))."""
@@ -606,3 +611,9 @@ class CheckpointForkMixin:
         if label_matches:
             return label_matches[0]
         raise ValueError(f"checkpoint not found: {selector!r}")
+
+
+def _names_checkpoint(seq: int, label: object, selector: str) -> bool:
+    if CheckpointForkMixin._is_numeric_selector(selector):
+        return seq == int(selector)
+    return label == selector

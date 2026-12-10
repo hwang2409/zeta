@@ -25,7 +25,7 @@ from zeta.protocol.types import (
     TextContent,
 )
 from zeta.providers.completion import owned_completion
-from zeta.server.event_contract import tool_end
+from zeta.server.event_contract import tool_end, tool_output
 from zeta.tui.checkpoints import render_replayed_message
 from zeta.tui.transcript.transcript import TranscriptWidget
 from zeta.tui.transcript.transcript_presenter import TranscriptPresenter
@@ -135,6 +135,12 @@ async def test_spawned_child_reaches_wait_and_the_model_once_and_renders_in_the_
     ends = [tool_end(event, fidelity=True) for event in events if event.type is StreamEventType.TOOL_EXECUTION_END]
     assert [(row["tool_call"]["id"], row["data"].get("code_parent_id")) for row in ends
             if row["tool_call"]["name"] == "agent"] == [("outer:code:1", "outer"), ("outer:code:1", "outer")]
+    # The child's background progress events also name the code cell, or a client sees an unknown top-level id.
+    progress = [tool_output(event) for event in events if event.type is StreamEventType.TOOL_EXECUTION_UPDATE
+                and event.tool_call is not None and event.tool_call.id == "outer:code:1"]
+    assert progress, "the background child published no progress"
+    assert {(row["data"].get("code_parent_id"), row["data"].get("code_call_index")) for row in progress} == {
+        ("outer", 1)}, progress
     # TUI: the live cell and the resumed cell both show the nested spawn.
     live_text = _render_live(events)
     assert "code · 2 calls" in live_text and "part :1 · completed · 1 turn" in live_text, live_text
@@ -159,13 +165,17 @@ async def test_foreground_headless_and_eleventh_spawn_are_catchable_refusals(tmp
     assert not result.is_error, result.content
     value = json.loads(result.content)
     assert value["refused"] == ["inside code, agent requires background: true"] * 2 + [
-        "inside code, a script may start at most 10 agents"]
+        "inside code, a script may make at most 10 agent calls"]
     assert len(set(value["handles"])) == 10 and len(started) == 10
 
-    headless, _, _ = await run_script(
-        tmp_path / "headless", f"try {{ await {_spawn('h')}; }} catch (e) {{ output(e.content); }}",
+    # Headless refuses every nested spawn, so neither the description nor the script offers `agent`.
+    headless, _, calls = await run_script(
+        tmp_path / "headless", f"try {{ await {_spawn('h')}; }} catch (e) {{ output(String(e.message)); }}",
         loop_setup=lambda loop: setattr(loop, "one_shot", True))
-    assert json.loads(headless.content).startswith("inside code, agent is unavailable in a headless run")
+    assert "not a function" in json.loads(headless.content), headless.content
+    code, = (schema for schema in calls[0][1] if schema["name"] == "code")
+    assert "agent_status" in code["description"] and "tools.<name>(args)` with agent," not in code["description"]
+    assert "`agent` needs" not in code["description"], code["description"]
     assert len(started) == 10
 
 

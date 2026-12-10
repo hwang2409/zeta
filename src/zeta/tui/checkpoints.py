@@ -25,6 +25,7 @@ from ..core.checkpoints.workspace import (
     git_repo_root,
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
+from ..core.slash import compaction_row_text
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -163,12 +164,6 @@ def replay_provider(message: Message, *, provider: str | None = None) -> str | N
     return provider if provider in {"claude", "codex"} else None
 
 
-def compaction_row_text(marker: Any) -> str:
-    """The one row a compaction marker shows: live, after /compact, and on reload."""
-
-    return f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
-
-
 class StoredRowEcho(str):
     """A slash result that repeats the row its command just stored.
 
@@ -200,9 +195,22 @@ class CheckpointTranscriptMixin:
             )
         return self._workspace_snapshot_store
 
+    def _branch_busy_refusal(self, verb: str) -> str | None:
+        """Return why ``verb`` cannot change the branch or workspace now.
+
+        Only a running turn or an open tool call blocks; an unanswered user
+        prompt at the tip (after ``/fork <n>`` or a failed turn) does not.
+        """
+
+        if self.active:
+            return f"{verb} unavailable while a turn is running"
+        if self.loop.store.has_outstanding_tool_calls():
+            return f"{verb} unavailable while a tool call is pending"
+        return None
+
     async def slash_checkpoint(self, args: str) -> str:
-        if self.active or self.loop.store.turn_in_flight():
-            return "checkpoint unavailable while a turn is running"
+        if refusal := self._branch_busy_refusal("checkpoint"):
+            return refusal
         if args.strip() == "--reset":
             return await self._await_committed_branch_operation(
                 self._reset_snapshot_state()
@@ -212,7 +220,7 @@ class CheckpointTranscriptMixin:
         except ValueError as exc:
             return f"checkpoint failed: {exc}"
         return await self._await_committed_branch_operation(
-            self._snapshot_checkpoint(entry)
+            self._snapshot_checkpoint(entry), progress="saving snapshot"
         )
 
     async def _reset_snapshot_state(self) -> str:
@@ -262,10 +270,8 @@ class CheckpointTranscriptMixin:
         return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
-        if self.active:
-            return "fork unavailable while a turn is running"
-        if self.loop.store.has_outstanding_tool_calls():
-            return "fork unavailable while a tool call is pending"
+        if refusal := self._branch_busy_refusal("fork"):
+            return refusal
         if self.loop.background_children_running:
             return "fork unavailable while background agents are running"
         selector, forced = _parse_force(args)
@@ -355,7 +361,9 @@ class CheckpointTranscriptMixin:
                 return f"{header} ({restore_note})"
             return f"{header} · conversation-only, no workspace snapshot at this message"
 
-        return await self._await_committed_branch_operation(commit_and_rebuild())
+        return await self._await_committed_branch_operation(
+            commit_and_rebuild(), progress="restoring workspace"
+        )
 
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
@@ -396,7 +404,9 @@ class CheckpointTranscriptMixin:
                 return f"{message} ({restore_note})"
             return message
 
-        return await self._await_committed_branch_operation(commit_and_rebuild())
+        return await self._await_committed_branch_operation(
+            commit_and_rebuild(), progress="restoring workspace"
+        )
 
     def slash_tree(self, args: str) -> str | Awaitable[str]:
         if self.active:
@@ -407,8 +417,8 @@ class CheckpointTranscriptMixin:
             return _render_branch_tree(branches)
         if len(tokens) != 1 or not tokens[0].isdigit():
             return "tree: usage /tree [n]"
-        if self.loop.store.has_outstanding_tool_calls():
-            return "tree unavailable while a tool call is pending"
+        if refusal := self._branch_busy_refusal("tree"):
+            return refusal
         if self.loop.background_children_running:
             return "tree unavailable while background agents are running"
         index = int(tokens[0])
@@ -438,17 +448,31 @@ class CheckpointTranscriptMixin:
         self._fork_rebuilt = True
 
     async def _await_committed_branch_operation(
-        self, operation: Awaitable[str]
+        self, operation: Awaitable[str], *, progress: str | None = None
     ) -> str:
+        """Run ``operation`` to its end, even when the submission is cancelled.
+
+        Its result is returned after a cancel too: the step ran, so the submission
+        pipeline reports it instead of putting the command back in the composer.
+        ``progress`` shows in the status bar while the step runs.
+        """
+
         task = asyncio.create_task(operation)
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+        previous_state = self._loop_state
+        if progress is not None:
+            self._loop_state = progress
+            self._invalidate_prompt()
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if (current := asyncio.current_task()) is not None:
+                        current.uncancel()
+        finally:
+            if progress is not None and self._loop_state == progress:
+                self._loop_state = previous_state
+                self._invalidate_prompt()
         return task.result()
 
     async def slash_undo(self, args: str) -> str:
@@ -461,8 +485,8 @@ class CheckpointTranscriptMixin:
         remainder, forced = _parse_force(args)
         if remainder.strip():
             return f"{verb} unchanged: /{verb} accepts only --force"
-        if self.active or self.loop.store.turn_in_flight():
-            return f"{verb} unavailable while a turn is running"
+        if refusal := self._branch_busy_refusal(verb):
+            return refusal
         if self.loop.background_children_running:
             return f"{verb} unavailable while background agents are running"
         snapshots = self._snapshots()
@@ -474,7 +498,8 @@ class CheckpointTranscriptMixin:
                 verb=verb,
                 past=past,
                 forced=forced,
-            )
+            ),
+            progress="restoring workspace",
         )
 
     def retry_available(self) -> bool:

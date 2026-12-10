@@ -26,6 +26,7 @@ from prompt_toolkit.layout.menus import CompletionsMenu, MultiColumnCompletionsM
 from prompt_toolkit.layout.mouse_handlers import MouseHandler, MouseHandlers
 from prompt_toolkit.layout.screen import Char, Screen, WritePosition
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
+from prompt_toolkit.widgets import Box
 from rich.cells import cell_len
 
 import zeta
@@ -434,9 +435,14 @@ def status_card_float(
     edge offsets receives the entire space between those edges.  The card is
     allowed to grow with its content, but never beyond a comfortable width or
     the terminal's usable height.  Its window then owns the remaining scroll.
+    A one-cell blank gutter around the frame keeps transcript text from
+    running up to the card border.
     """
 
-    content = ConditionalContainer(status_window, Condition(status_active))
+    gutter = 1
+    content = ConditionalContainer(
+        Box(status_window, padding=gutter, char=" "), Condition(status_active)
+    )
 
     def card_width() -> int:
         terminal_width = get_app().output.get_size().columns
@@ -461,7 +467,12 @@ def status_card_float(
 
     if isinstance(status_window, Window):
         status_window.width = card_width
-    return Float(content, width=card_width, height=card_height, z_index=10)
+    return Float(
+        content,
+        width=lambda: card_width() + 2 * gutter,
+        height=lambda: card_height() + 2 * gutter,
+        z_index=10,
+    )
 
 
 def finder_float(

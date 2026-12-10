@@ -289,6 +289,19 @@ def test_message_fork_label_marks_a_cut_with_an_ellipsis(tmp_path: Path) -> None
         store.close()
 
 
+async def test_slash_fork_names_a_checkpoint_on_another_branch(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    first = store.append_message(with_message_origin(_msg(MessageRole.USER, "first"), MessageOrigin.USER))
+    store.append_message(_msg(MessageRole.ASSISTANT, "reply 1"))
+    store.append_checkpoint("cp1")
+    store.append_message_fork(first.id)
+    app = _make_tui(store)
+
+    result = await app.slash_fork("cp1")
+    assert result == "fork failed: checkpoint 'cp1' is on another branch; see /tree"
+    await close_owned_app(app)
+
+
 def test_slash_fork_by_index_out_of_range(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     store.append_message(with_message_origin(_msg(MessageRole.USER, "only one"), MessageOrigin.USER))

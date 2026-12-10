@@ -33,6 +33,7 @@ from ..storage_format import (
     pending_releases,
 )
 from ..telemetry import Telemetry, TelemetryError
+from ..tools.code._guest import missing_runtime_notice
 from . import (
     accounts,
     login,
@@ -1429,10 +1430,11 @@ class _Client:
             default_approval_mode=snapshot.effective_default,
             persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
-        if self.server._account_warnings:
+        startup_notices = [*self.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
+        if startup_notices:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)
-            notices.extend(self.server._account_warnings)
+            notices.extend(startup_notices)
         return result
 
     async def _write(self, payload: _Frame) -> bool:

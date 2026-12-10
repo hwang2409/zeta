@@ -169,7 +169,6 @@ def test_checkpoint_method_type_hints_resolve_conversation_entry() -> None:
         CheckpointForkMixin.list_user_message_forkpoints,
         CheckpointForkMixin.list_branches,
         CheckpointForkMixin.has_outstanding_tool_calls,
-        CheckpointForkMixin.is_turn_boundary,
         CheckpointForkMixin.list_checkpoints,
         CheckpointForkMixin._default_checkpoint_label,
         CheckpointForkMixin._message_fork_label,
@@ -317,12 +316,20 @@ def test_numeric_checkpoint_labels_are_reserved_for_sequence_selectors(
     assert fork.parent_id == target.id
 
 
-def test_checkpoint_and_fork_require_a_turn_boundary(tmp_path: Path) -> None:
+def test_checkpoint_and_fork_refuse_an_open_tool_call(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(message(MessageRole.USER, "in flight"), MessageOrigin.USER))
+    try:
+        store.append_message(with_message_origin(message(MessageRole.USER, "read it"), MessageOrigin.USER))
+        store.append_checkpoint("prompt")
+        call = ToolCall("open-1", "read", {"path": "README.md"})
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
 
-    with pytest.raises(ConversationIntegrityError, match="turn is in flight"):
-        store.append_checkpoint("blocked")
+        with pytest.raises(ConversationIntegrityError, match="tool call is pending"):
+            store.append_checkpoint("blocked")
+        with pytest.raises(ConversationIntegrityError, match="tool call is pending"):
+            store.append_fork("prompt")
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
