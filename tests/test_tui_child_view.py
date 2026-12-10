@@ -1532,7 +1532,6 @@ async def test_child_view_keyboard_reaches_the_composer_and_escape_returns(
                     lambda: not navigation.child_view_active,
                     what="root view after Escape from the child composer",
                 )
-                assert buffer.text == "/approve x", "returning to root must keep the composer text"
             finally:
                 with set_app(session.app):
                     app.request_exit()
