@@ -142,7 +142,9 @@ def test_unreadable_forms(tmp_path: Path, source: str, unreadable: list[str]) ->
 
 
 def test_subset_selects_marked_classified_and_included_tests(pytester: pytest.Pytester) -> None:
-    pytester.makeini("[pytest]\nmarkers =\n    platform: platform test\n")
+    pytester.makeini(
+        "[pytest]\nasyncio_default_fixture_loop_scope = function\nmarkers =\n    platform: platform test\n"
+    )
     pytester.makeconftest(
         "import os, socket\nimport pytest\n\n"
         "@pytest.fixture(autouse=True)\ndef everywhere():\n    socket.socket\n\n"

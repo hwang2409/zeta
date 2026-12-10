@@ -123,7 +123,7 @@ class _Module:
     path: Path
     dotted: str
     tree: ast.Module
-    bindings: dict[str, str]  # module-level name -> dotted name it imports
+    bindings: dict[str, str]  # imported name -> dotted name it refers to
     defs: dict[str, list[ast.stmt]] = field(default_factory=dict)
     starts: dict[int, tuple[ast.AST, ast.ClassDef | None]] = field(default_factory=dict)
 
@@ -185,12 +185,12 @@ class PlatformClassifier:
             return []
         found = []
         for statement in module.tree.body:
-            local = self._bindings([statement], module.dotted, module.path.name == "__init__.py")
-            constants, forwarded = _loop_constants(statement), _forwarded_calls(statement)
-            for node in ast.walk(statement):
+            nodes = list(ast.walk(statement))
+            constants, forwarded = _loop_constants(nodes), _forwarded_calls(nodes)
+            for node in nodes:
                 if id(node) in forwarded:
                     continue
-                form = self._opaque_call(module, node, local, constants)
+                form = self._opaque_call(module, node, constants)
                 if form is not None:
                     found.append(Unreadable(path, node.lineno, form, statement))
         return found
@@ -229,7 +229,7 @@ class PlatformClassifier:
         except (OSError, SyntaxError, UnicodeDecodeError):
             return None
         dotted = self._dotted(path)
-        module = _Module(path, dotted, tree, self._bindings(tree.body, dotted, path.name == "__init__.py"))
+        module = _Module(path, dotted, tree, self._bindings(tree, dotted, path.name == "__init__.py"))
         for statement in tree.body:
             for name in _bound_names(statement):
                 module.defs.setdefault(name, []).append(statement)
@@ -240,24 +240,21 @@ class PlatformClassifier:
         return module
 
     @staticmethod
-    def _bindings(statements: list[ast.stmt], dotted: str, package: bool) -> dict[str, str]:
+    def _bindings(tree: ast.Module, dotted: str, package: bool) -> dict[str, str]:
+        # Imports at any depth: one inside a function resolves file-wide, a small superset.
         bindings = {}
-        for statement in statements:
-            for node in ast.walk(statement):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.asname:
-                            bindings[alias.asname] = alias.name
-                        else:
-                            top = alias.name.split(".")[0]
-                            bindings[top] = top
-                elif isinstance(node, ast.ImportFrom):
-                    base = node.module or ""
-                    if node.level:
-                        anchor = dotted.split(".")[: len(dotted.split(".")) - node.level + package]
-                        base = ".".join([*anchor, *([base] if base else [])])
-                    for alias in node.names:
-                        bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    bindings[alias.asname or top] = alias.name if alias.asname else top
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    anchor = dotted.split(".")[: len(dotted.split(".")) - node.level + package]
+                    base = ".".join([*anchor, *([base] if base else [])])
+                for alias in node.names:
+                    bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
         return bindings
 
     def _file(self, dotted: str) -> Path | None:
@@ -301,13 +298,13 @@ class PlatformClassifier:
         return reason
 
     def _scan(self, module: _Module, node: ast.AST, owner: ast.ClassDef | None) -> str | None:
-        local = self._bindings(list(ast.iter_child_nodes(node)), module.dotted, module.path.name == "__init__.py")
-        constants = _loop_constants(node)
+        nodes = list(ast.walk(node))
+        constants = _loop_constants(nodes)
         if isinstance(node, _FUNCTIONS) and owner is not None:
             for method in _methods(owner, _SETUP_METHODS):
                 if method is not node and (reason := self._reason(module, method, owner)):
                     return reason
-        for child in ast.walk(node):
+        for child in nodes:
             if isinstance(child, (ast.Import, ast.ImportFrom)):
                 for alias in child.names:
                     name = alias.name if isinstance(child, ast.Import) else f"{child.module}.{alias.name}"
@@ -325,13 +322,13 @@ class PlatformClassifier:
                     if reason := self._reason(module, method, owner):
                         return reason
             if _is_call(child, "getattr") and len(child.args) >= 2 and isinstance(child.args[1], ast.Name):
-                base = self._qualname(module, child.args[0], local)
+                base = self._qualname(module, child.args[0])
                 for name in constants.get(child.args[1].id, ()) if base else ():
                     if category := category_of(f"{base}.{name}"):
                         return f"{category}: {base}.{name}"
-            qualname = self._qualname(module, child, local)
+            qualname = self._qualname(module, child)
             if qualname is None:
-                if isinstance(child, ast.Name) and child.id in module.defs and child.id not in local:
+                if isinstance(child, ast.Name) and child.id in module.defs:
                     for statement in module.defs[child.id]:
                         if statement is not node and (reason := self._reason(module, statement, None)):
                             return f"{child.id} -> {reason}"
@@ -346,31 +343,31 @@ class PlatformClassifier:
                         return f"{found.dotted}.{name} -> {reason}"
         return None
 
-    def _qualname(self, module: _Module, node: ast.AST, local: dict[str, str]) -> str | None:
+    def _qualname(self, module: _Module, node: ast.AST) -> str | None:
         """Dotted name of an imported name, attribute chain, or ``getattr(x, "name")``."""
         if isinstance(node, ast.Name):
-            return local.get(node.id) or module.bindings.get(node.id)
+            return module.bindings.get(node.id)
         if isinstance(node, ast.Attribute):
-            base = self._qualname(module, node.value, local)
+            base = self._qualname(module, node.value)
             return None if base is None else f"{base}.{node.attr}"
         if _is_call(node, "getattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
-            base = self._qualname(module, node.args[0], local)
+            base = self._qualname(module, node.args[0])
             return None if base is None else f"{base}.{node.args[1].value}"
         if (
             isinstance(node, ast.Call)
-            and self._import_call(module, node, local)
+            and self._import_call(module, node)
             and node.args
             and isinstance(node.args[0], ast.Constant)
         ):
             return str(node.args[0].value)
         return None
 
-    def _import_call(self, module: _Module, node: ast.Call, local: dict[str, str]) -> bool:
-        name = self._qualname(module, node.func, local) or getattr(node.func, "id", None)
+    def _import_call(self, module: _Module, node: ast.Call) -> bool:
+        name = self._qualname(module, node.func) or getattr(node.func, "id", None)
         return name in ("__import__", "importlib.import_module", "importlib.__import__")
 
     def _opaque_call(
-        self, module: _Module, node: ast.AST, local: dict[str, str], constants: dict[str, tuple[str, ...]]
+        self, module: _Module, node: ast.AST, constants: dict[str, tuple[str, ...]]
     ) -> str | None:
         if not isinstance(node, ast.Call):
             return None
@@ -378,11 +375,11 @@ class PlatformClassifier:
             name = node.args[1]
             if isinstance(name, ast.Name) and name.id in constants:
                 return None
-            base = self._qualname(module, node.args[0], local)
+            base = self._qualname(module, node.args[0])
             if base is not None and base in _MIXED:
                 return f"getattr({base}, {ast.unparse(node.args[1])})"
             return None
-        if node.args and not isinstance(node.args[0], ast.Constant) and self._import_call(module, node, local):
+        if node.args and not isinstance(node.args[0], ast.Constant) and self._import_call(module, node):
             # f"zeta.{name}" still names its package; only a computed package is opaque.
             argument = node.args[0]
             head = argument.values[0] if isinstance(argument, ast.JoinedStr) and argument.values else None
@@ -395,10 +392,10 @@ def _is_call(node: ast.AST, name: str) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
 
 
-def _loop_constants(node: ast.AST) -> dict[str, tuple[str, ...]]:
+def _loop_constants(nodes: list[ast.AST]) -> dict[str, tuple[str, ...]]:
     """Names bound by ``for name in ("a", "b")`` loops, with the strings they take."""
     constants: dict[str, tuple[str, ...]] = {}
-    for loop in ast.walk(node):
+    for loop in nodes:
         if (
             isinstance(loop, (ast.For, ast.AsyncFor, ast.comprehension))
             and isinstance(loop.target, ast.Name)
@@ -411,12 +408,12 @@ def _loop_constants(node: ast.AST) -> dict[str, tuple[str, ...]]:
     return constants
 
 
-def _forwarded_calls(node: ast.AST) -> set[int]:
+def _forwarded_calls(nodes: list[ast.AST]) -> set[int]:
     """``getattr(x, name)`` calls inside a ``__getattr__(self, name)`` proxy. They forward
     the product's own lookups: product-level platform use, not the test's."""
     return {
         id(call)
-        for function in ast.walk(node)
+        for function in nodes
         if isinstance(function, _FUNCTIONS) and function.name == "__getattr__" and function.args.args
         for call in ast.walk(function)
         if _is_call(call, "getattr")
