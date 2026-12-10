@@ -163,12 +163,15 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> None:
     home_epoch = manager.observed_storage_epoch if manager is not None else 0
 
     stop_recovery = threading.Event()
+    # A structural copy taken on the owner thread; the worker reads only the log tail since it.
+    root_state = root._snapshot_log_state()
 
     def recover() -> None:
         with ConversationStore(
             root.root_dir,
             session_id=root.session_id,
             cwd=root.cwd,
+            _validated_log_state=root_state,
             _storage_lease=root._storage_lease,
             _execution_lease=root.execution_lease,
         ) as worker_root:
