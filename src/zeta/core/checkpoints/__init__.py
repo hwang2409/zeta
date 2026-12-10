@@ -170,6 +170,7 @@ class BranchInfo:
     preview: str
     message_count: int
     is_current: bool
+    checkpoints: tuple[str, ...]
 
 
 def _fork_label_text(text: str) -> str:
@@ -248,6 +249,13 @@ def list_branches_from_entries(
             for candidate in chain
             if candidate.type == "message"
         )
+        checkpoints = tuple(
+            candidate.facts[0]
+            if getattr(candidate, "facts", None) is not None
+            else candidate.data["label"]
+            for candidate in chain
+            if candidate.type == "checkpoint"
+        )
         branches.append(
             BranchInfo(
                 head=ForkPoint(entry.seq, entry.id),
@@ -259,6 +267,7 @@ def list_branches_from_entries(
                 preview=preview,
                 message_count=message_count,
                 is_current=(entry.id == active_head_id),
+                checkpoints=checkpoints,
             )
         )
     branches.sort(key=lambda info: info.head.seq)

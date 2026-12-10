@@ -589,6 +589,34 @@ async def test_slash_fork_restores_tree(git_repo: Path, tmp_path: Path) -> None:
     await close_owned_app(app)
 
 
+async def test_fork_rebuild_keeps_the_checkpoint_snapshot_detail(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    from rich.text import Text
+
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    try:
+        app._active_session = app._make_session()
+        live = await app.slash_checkpoint("baseline")
+        assert "(workspace snapshot: 1 files" in live
+        store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("later")]), MessageOrigin.USER))
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("reply")]))
+
+        result = await app.slash_fork("baseline")
+        assert result.startswith("forked to checkpoint 'baseline'"), result
+
+        rendered = Text.from_ansi(app._transcript.render(160)).plain
+        assert "later" not in rendered, rendered
+        assert "checkpoint 'baseline' at seq 3 (workspace snapshot: 1 files" in rendered, rendered
+    finally:
+        await close_owned_app(app)
+
+
 @pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
 async def test_refused_fork_restore_writes_no_fork(
     git_repo: Path, tmp_path: Path, selector: str

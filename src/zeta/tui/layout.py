@@ -532,7 +532,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         return {
             "provider": app.provider,
             "model": app.model,
-            "loop_state": app._loop_state,
+            "loop_state": app._root_loop_state(),
             "usage": usage,
             "session_id": app.loop.store.session_id[:8],
             "token_count": assembler.display_context_tokens,
@@ -545,8 +545,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
             "undo_available": (
                 app._undo_candidate is not None
                 and app.active
-                and app._loop_state
-                in {"streaming", "compacting", "tool-running", "approval"}
+                and app._loop_state in {"streaming", "compacting", "tool-running"}
             ),
             "cwd": app.loop.store.cwd,
         }
@@ -562,10 +561,10 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     ).partition(":")
     cwd = child.get("cwd")
     own_approvals = len(app.viewed_child_approvals)
-    parent_state = app._loop_state
-    if own_approvals and parent_state == "approval" and own_approvals == len(app.pending_approvals):
-        # The root waits only on this child's requests: they are this view's approval.
-        parent_state = app._turn_loop_state()
+    # When the root waits only on this child's requests, they are this view's approval.
+    parent_state = (
+        app._loop_state if own_approvals == len(app.pending_approvals) else app._root_loop_state()
+    )
     return {
         "provider": provider,
         "model": model,

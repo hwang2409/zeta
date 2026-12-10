@@ -684,6 +684,63 @@ async def test_a_child_view_shows_one_row_per_tool_call(tmp_path: Path) -> None:
             await await_or_fail(task, what="child tool rows TUI shutdown")
 
 
+@pytest.mark.asyncio
+async def test_a_root_turn_end_keeps_a_pending_child_approval_on_the_root(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn", "agent", {
+                "prompt": "approval task", "description": "asker", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+            ScriptedTurn(content=[TextContent("second reply")]),
+        ],
+        {"approval task": [
+            ScriptedTurn(tool_calls=[ToolCall("one", "bash", {"command": "printf child-one"})]),
+            ScriptedTurn(content=[TextContent("asker done")]),
+        ]},
+        parent_prompt={"start child", "second message"}, parent_waits_for_children=False,
+        gated_child_prompts=set(),
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the child's approval")
+            await _wait_until(lambda: not app.active, what="idle root")
+
+            assert app._submit_input("second message")
+            await _wait_for_screen(app, "second reply", "second parent reply")
+            await _wait_until(lambda: not app.active, what="the end of the second turn")
+            assert [request.tool_call.id for request in app.pending_approvals] == ["one"]
+            await _wait_until(
+                lambda: re.search(r"^\s*>?\s*main · \S+", _drawn_terminal_text(app), re.MULTILINE),
+                what="the main row in the agent list",
+            )
+            screen = await _terminal_text(app)
+            assert re.search(r"^\s*>?\s*main · approval\s*$", screen, re.MULTILINE), (
+                "the root turn end dropped the child's pending approval from the main row:\n" + screen
+            )
+            assert "approval" in screen.splitlines()[-1], screen.splitlines()[-1]
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="TUI shutdown")
+
+
 def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:
     # Startup replay sets the root state to "loading"; the root bar shows it as streaming.
     assert "streaming" in format_status("codex", "offline", "loading").plain
