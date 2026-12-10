@@ -54,7 +54,7 @@ WAIT_SIGNATURE: Final = (
     "`interrupted` or kind `not_running` also ends it. Pass `cursor` as `after` to wait again."
 )
 SPAWN_SIGNATURE: Final = (
-    f" `agent` needs `background: true` (max {CODE_MODE_MAX_SPAWNS} per script); "
+    f" `agent` needs `background: true` (at most {CODE_MODE_MAX_SPAWNS} agent calls per script); "
     "the handle is `structuredContent.child_instance_id`."
 )
 
@@ -73,16 +73,27 @@ def authority_snapshot(registry: ToolRegistry, schemas: Sequence[ToolSchema]) ->
     })
 
 
-def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None:
+def exposed_names(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+) -> frozenset[str]:
+    # A headless run refuses every nested spawn, so the script is not told about `agent`.
+    exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
+    return exposed - {"agent"} if headless else exposed
+
+
+def describe_code(
+    registry: ToolRegistry, schemas: Sequence[ToolSchema], *, headless: bool = False,
+) -> list[ToolSchema]:
+    """Return the schemas with the `code` description built from what the script can call."""
     code = next((schema for schema in schemas if registry.is_code_mode_call(schema["name"])), None)
     if code is None:
-        return
-    exposed = CODE_MODE_ALLOWED_NAMES.intersection(authority_snapshot(registry, schemas))
+        return list(schemas)
+    exposed = exposed_names(registry, schemas, headless=headless)
     names = ", ".join(
         f"{name} ({'/'.join(actions)} only)" if (actions := CODE_MODE_ALLOWED_ACTIONS.get(name)) else name
         for name in sorted(exposed)
     ) or "none"
-    code["description"] = (
+    description = (
         "Combine or filter several tool results in JavaScript so only the selection reaches the model. "
         "Use it when a step needs several tool calls, or a loop over their results, and only a summary matters. "
         f"Use `await tools.<name>(args)` with {names}; call `output(value)` once."
@@ -90,6 +101,7 @@ def describe_code(registry: ToolRegistry, schemas: Sequence[ToolSchema]) -> None
         + (WAIT_SIGNATURE if "wait" in exposed else "")
         + (SPAWN_SIGNATURE if "agent" in exposed else "")
     )
+    return [{**schema, "description": description} if schema is code else schema for schema in schemas]
 
 
 def _clamp_wait(call: ToolCall, wall_left: float) -> ToolCall:
@@ -110,8 +122,9 @@ class LoopNestedToolExecutor:
         self.publish = publish
         self.environment = environment
         registry = loop.tool_registry
-        self.authority = authority_snapshot(registry, loop._active_tool_schemas())
-        self.exposed_names = CODE_MODE_ALLOWED_NAMES.intersection(self.authority)
+        schemas = loop._active_tool_schemas()
+        self.authority = authority_snapshot(registry, schemas)
+        self.exposed_names = exposed_names(registry, schemas, headless=getattr(loop, "one_shot", False))
         self._seen: set[str] = set()
         self._spawns = 0
         self._coordinator = coordinator
@@ -151,7 +164,7 @@ class LoopNestedToolExecutor:
             return "inside code, agent is unavailable in a headless run: it cannot start background children"
         self._spawns += 1
         if self._spawns > CODE_MODE_MAX_SPAWNS:
-            return f"inside code, a script may start at most {CODE_MODE_MAX_SPAWNS} agents"
+            return f"inside code, a script may make at most {CODE_MODE_MAX_SPAWNS} agent calls"
         return None
 
     async def _run(self, call: ToolCall, parent: NestedToolParent) -> ToolResult:

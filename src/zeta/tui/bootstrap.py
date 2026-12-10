@@ -44,6 +44,7 @@ from ..providers.factory import build_backend as build_network_backend
 from ..runtime import compose_runtime
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
+from ..tools.code._guest import missing_runtime_notice
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -642,6 +643,7 @@ def _create_app_with_root(
         + project_registry_notice
         + external_tools.notices
         + theme_notices
+        + tuple(filter(None, (missing_runtime_notice(),)))
     )
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings

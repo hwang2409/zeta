@@ -92,7 +92,7 @@ async def test_guest_memory_and_missing_output():
         await await_or_fail(run_guest("42;", [], None), what="guest requires explicit output")
 
 
-async def test_missing_extra_does_not_prevent_loading_tool(monkeypatch):
+async def test_missing_runtime_does_not_prevent_loading_tool(monkeypatch):
     from zeta.tools.code import _guest
 
     def missing(name):
@@ -101,8 +101,8 @@ async def test_missing_extra_does_not_prevent_loading_tool(monkeypatch):
 
     _guest.load_guest.cache_clear()
     monkeypatch.setattr(_guest, "import_module", missing)
-    with pytest.raises(GuestError, match=r"uv pip install 'zeta\[code\]'"):
-        await await_or_fail(run_guest("output(1);", [], None), what="missing optional runtime")
+    with pytest.raises(GuestError, match=r"uv tool install --reinstall --editable ~/fun/zeta"):
+        await await_or_fail(run_guest("output(1);", [], None), what="missing runtime")
 
 
 async def test_guest_compiles_once_and_keeps_no_state_between_calls(monkeypatch):

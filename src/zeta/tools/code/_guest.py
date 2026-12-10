@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from functools import lru_cache
 from importlib import import_module, metadata, resources
+from importlib.util import find_spec
 from typing import Any
 
 from ...core.context_parts.code_audit import MAX_NESTED_CALLS
@@ -47,6 +48,22 @@ class GuestError(ValueError):
     pass
 
 
+RUNTIME_MISSING = (
+    "the code tool is off: this zeta install lacks its wasmtime dependency. "
+    "Run `uv tool install --reinstall --editable ~/fun/zeta`, then restart zeta."
+)
+
+
+@lru_cache(maxsize=1)
+def missing_runtime_notice() -> str | None:
+    """Check once per process, without importing, that the guest runtime is installed.
+
+    wasmtime is a base dependency, but an editable tool install does not re-sync
+    when pyproject.toml changes, so an older install can lack it.
+    """
+    return None if find_spec("wasmtime") is not None else RUNTIME_MISSING
+
+
 def _config(wasm: Any) -> Any:
     config = wasm.Config()
     config.epoch_interruption = True
@@ -67,7 +84,7 @@ def load_guest() -> tuple[Any, bytes, str]:
         wasm = import_module("wasmtime")
         version = metadata.version("wasmtime")
     except ImportError as exc:
-        raise GuestError("code mode needs the optional runtime: uv pip install 'zeta[code]'") from exc
+        raise GuestError(RUNTIME_MISSING) from exc
     if version != VERSION:
         raise GuestError(f"code mode requires wasmtime=={VERSION}")
     files = resources.files(__package__)
@@ -390,7 +407,7 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
                 "Use direct calls for one tool or when the shell already filters results.\n"
                 "No filesystem, network, clocks, timers or persistent state in the sandbox.\n"
                 "Nested approvals still apply; catch ToolDenied or ToolError.\n"
-                "Use Promise.all for independent calls; up to 8 run at once."
+                "Use Promise.all for independent calls; only read-only tools such as read and fetch run in parallel."
             )
         _json_loads(bridge.output)
         return bytes(bridge.output)

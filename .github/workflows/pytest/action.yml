@@ -52,7 +52,7 @@ runs:
       run: |
         shard_args=()
         if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
-        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel --extra code pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
+        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
 
     # An xdist "worker crashed" with no Python stack (SIGKILL, native fault)
     # leaves its cause only in the kernel log.
