@@ -736,8 +736,11 @@ def approval_row_text(
     verb = {"allow": "approved", "deny": "denied"}.get(decision)
     if verb is None:
         return None
-    detail = _call_detail(tool_arguments) if isinstance(tool_arguments, dict) else ""
-    detail = _truncate(detail, MAX_APPROVAL_ROW_DETAIL)
+    detail = (
+        _call_detail(tool_arguments, MAX_APPROVAL_ROW_DETAIL)
+        if isinstance(tool_arguments, dict)
+        else ""
+    )
     return f"approval · {verb} {tool_name}" + (f" · {detail}" if detail else "")
 
 
