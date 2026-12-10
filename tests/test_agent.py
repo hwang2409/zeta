@@ -62,7 +62,7 @@ from zeta.agent.background_lifecycle import (
 from zeta.agent.background_owner import BackgroundAgentOwner, CancellationRequest
 from zeta.agent.child_context import _compose_child_system_prompt
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
-from zeta.agent.conversation_channel import ConversationChannel
+from zeta.agent.conversation_channel import ConversationChannel, child_stalled_prefix
 from zeta.agent.finish_gate import (
     FinishGateControl,
     FinishGateResult,
@@ -17914,6 +17914,10 @@ def _reminder_loop(
     return store, registry, loop
 
 
+def _stalled_text(text: str) -> str:
+    return child_stalled_prefix("root:1") + text
+
+
 async def _idle_notice_fixture(
     tmp_path: Path,
 ) -> tuple[
@@ -18201,7 +18205,7 @@ async def test_idle_notice_waits_for_finish_reminder_and_carries_its_text(
         # a waiting child is told to hand in through ask_parent, which then skips the reminder
         assert "hand in your current result or question with `ask_parent`" in prompts[1]
         assert len(notices) == 1
-        assert notices[0].data["text"] == "status after reminder"
+        assert notices[0].data["text"] == _stalled_text("status after reminder")
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18247,10 +18251,10 @@ async def test_child_that_handed_in_through_ask_parent_gets_no_finish_reminder(
         ]
         if later_user_turn:
             assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
-            assert notices[0].data["text"] == "later child message"
+            assert notices[0].data["text"] == _stalled_text("later child message")
         else:
             assert prompts == ["work"]
-            assert notices[0].data["text"] == "handed in; waiting for review"
+            assert notices[0].data["text"] == _stalled_text("handed in; waiting for review")
         assert len(notices) == 1
         assert wakes == ["notification"]
     finally:
@@ -18545,7 +18549,7 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
             if entry.data.get("kind") == "child_idle"
         ]
         assert len(notices) == 1
-        assert notices[0].data["text"] == "waiting for task"
+        assert notices[0].data["text"] == _stalled_text("waiting for task")
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18721,7 +18725,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         ]
         assert len(notices) == 2
         assert notices[0].id != notices[1].id
-        assert notices[1].data["text"] == answered_idle_text
+        assert notices[1].data["text"] == _stalled_text(answered_idle_text)
     finally:
         release_answer_ack.set()
         release_answer_notice.set()

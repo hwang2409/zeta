@@ -12,7 +12,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from ...accounts.status import account_status_text, project_account_status
-from ...agent.conversation_channel import child_note_prefix
+from ...agent.conversation_channel import child_note_prefix, child_stalled_prefix
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -595,6 +595,15 @@ def _render_child_idle(
             _notice_header(event, "note", identity, "running"),
             body=report.removeprefix(prefix),
             state="running",
+        )
+    stalled = child_stalled_prefix(str(event.data.get("child_instance_id")))
+    if report.startswith(stalled):
+        # a stalled idle child owns no wake source; it waits for the parent
+        return render_agent_message(
+            _notice_header(event, "idle", identity, "stalled"),
+            body=report.removeprefix(stalled),
+            result="owns no wake source; will not wake by itself",
+            state="stalled",
         )
     return render_agent_message(
         _notice_header(event, "idle", identity, "idle"),

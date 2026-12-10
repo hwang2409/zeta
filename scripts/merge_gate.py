@@ -44,8 +44,8 @@ exit codes: 0 merged and main green (verify: every adopted receipt green);
 2 usage, duplicate run or verifier, or environment;
 3 requeue (deadline, macOS not ready, left the queue, github unreachable:
 no parseable reply or a 5xx); 4 update-branch hit a conflict that needs a
-merge by hand; 5 merged, main not verified yet (deadline, github error, or
-another verifier): re-run verify; 6 merged and main red (red wins: 6 even when
+merge by hand; 5 merged, main not verified yet (deadline, github error,
+another verifier, or an unexpected error, named on stderr): re-run verify; 6 merged and main red (red wins: 6 even when
 a deadline, github error, or signal stops the wait for other receipts);
 128+N stopped by signal N (5 once merged). Exits 1, 3, and 128+N merge nothing unless the
 message says the merge call had started: then it may have landed, and the
@@ -583,9 +583,19 @@ def own_result(runs: list[dict], landed_age: float) -> str:
     return "none" if dead else "wait"
 
 
-def seconds_since(stamp: str) -> float:
-    # fromisoformat parses "Z" only on py3.11+; the gate may run under /usr/bin/python3 (3.9)
-    return time.time() - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
+def run_age(run: dict) -> float:
+    """Seconds since run's current attempt started (run_started_at, else created_at); 0.0 when neither parses:
+    an unknown age is young (wait), never old (which would let a later commit cover the checks)."""
+    for key in ("run_started_at", "created_at"):
+        stamp = run.get(key)
+        if isinstance(stamp, str):
+            try:
+                # fromisoformat parses "Z" only on py3.11+; the gate may run under /usr/bin/python3 (3.9)
+                started = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))  # noqa: FURB162
+            except ValueError:
+                continue
+            return time.time() - started.timestamp()
+    return 0.0
 
 
 def workflow_of(check: str) -> str:
@@ -614,7 +624,7 @@ def own_workflow_result(gate: Gate, sha: str, workflow: str, listed: list[dict] 
             jobs = body.get("total_count") if status == 200 and isinstance(body, dict) else None
         # run_started_at is the current attempt: a re-run or re-queue gets its own 20 min to start jobs
         runs.append({"status": run.get("status"), "conclusion": run.get("conclusion"), "jobs": jobs,
-                     "age": seconds_since(str(run.get("run_started_at")))})
+                     "age": run_age(run)})
     return own_result(runs, time.time() - int(landed))
 
 
@@ -1548,6 +1558,12 @@ def main(argv: list[str]) -> int:
             error = GateExit(error.code, f"{error}; no merge started")
         say(f"exit {error.code}: {error}")
         return error.code
+    except Exception as error:  # a bug after the merge must not report the merged PR as refused
+        if gate is None or not gate.merged:
+            raise
+        print(f"merge-gate: unexpected {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        say(f"exit {PENDING}: unexpected error; merged, main not verified yet: run verify")
+        return PENDING
 
 
 if __name__ == "__main__":
