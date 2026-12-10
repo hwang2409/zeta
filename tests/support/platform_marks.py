@@ -1,0 +1,528 @@
+"""Select the platform-sensitive tests for the labeled-PR macOS run (ZETA-470).
+
+With ``--platform-subset`` this plugin keeps the tests marked ``platform`` plus every
+test under a ``--platform-include`` path, and deselects the rest before
+``pytest_shard`` divides the shards. Without the option it does nothing.
+
+A test is platform when it carries ``@pytest.mark.platform`` or when the source of its
+function, of the repo test helpers it reaches, or of its fixtures uses one of
+``CATEGORIES``. The classifier reads test code only: a test that reaches platform
+behavior through ``src/zeta`` alone (store locks, product subprocesses) needs the
+explicit marker. Plain file reads and writes are not platform.
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+PROCESSES, PTY, SIGNALS, FILE_LOCKS, SOCKETS, FILESYSTEM, EVENT_LOOP = CATEGORIES = (
+    "processes",
+    "pty",
+    "signals",
+    "file-locks",
+    "sockets",
+    "filesystem",
+    "event-loop",
+)
+
+# Any use of these modules (or a name imported from them) is platform.
+_MODULES = {
+    "subprocess": PROCESSES,
+    "multiprocessing": PROCESSES,
+    "resource": PROCESSES,
+    "asyncio.subprocess": PROCESSES,
+    "pty": PTY,
+    "tty": PTY,
+    "termios": PTY,
+    "signal": SIGNALS,
+    "fcntl": FILE_LOCKS,
+    "socket": SOCKETS,
+    "socketserver": SOCKETS,
+    "http.server": SOCKETS,
+    "select": EVENT_LOOP,
+    "selectors": EVENT_LOOP,
+}
+_OS = {
+    PROCESSES: "fork system popen setsid setpgid setpgrp getpgid waitpid wait wait4"
+    " posix_spawn posix_spawnp execv execve execvp spawnv spawnvp",
+    PTY: "openpty forkpty",
+    SIGNALS: "kill killpg",
+    FILE_LOCKS: "lockf",
+    FILESYSTEM: "link symlink chmod fchmod lchmod chown fchown lchown fsync fdatasync"
+    " utime mkfifo mknod umask",
+    EVENT_LOOP: "pipe pipe2 dup2 set_blocking",
+}
+_QUALNAMES = {f"os.{name}": category for category, names in _OS.items() for name in names.split()} | {
+    "asyncio.create_subprocess_exec": PROCESSES,
+    "asyncio.create_subprocess_shell": PROCESSES,
+    "asyncio.open_connection": SOCKETS,
+    "asyncio.start_server": SOCKETS,
+    "asyncio.open_unix_connection": SOCKETS,
+    "asyncio.start_unix_server": SOCKETS,
+    "prompt_toolkit.input.create_pipe_input": EVENT_LOOP,
+    # Repo helpers whose callers reach the platform only through product code.
+    "tests.support.sockets.short_socket_path": SOCKETS,
+}
+# Method names that mean the platform on whatever object they are called.
+_METHODS = {
+    "subprocess_exec": PROCESSES,
+    "subprocess_shell": PROCESSES,
+    "add_signal_handler": SIGNALS,
+    "remove_signal_handler": SIGNALS,
+    "create_connection": SOCKETS,
+    "create_unix_connection": SOCKETS,
+    "create_server": SOCKETS,
+    "create_unix_server": SOCKETS,
+    "create_datagram_endpoint": SOCKETS,
+    "sock_connect": SOCKETS,
+    "sock_accept": SOCKETS,
+    "sock_recv": SOCKETS,
+    "sock_sendall": SOCKETS,
+    "symlink_to": FILESYSTEM,
+    "hardlink_to": FILESYSTEM,
+    "chmod": FILESYSTEM,
+    "lchmod": FILESYSTEM,
+    "is_fifo": FILESYSTEM,
+    "add_reader": EVENT_LOOP,
+    "add_writer": EVENT_LOOP,
+    "remove_reader": EVENT_LOOP,
+    "connect_read_pipe": EVENT_LOOP,
+    "connect_write_pipe": EVENT_LOOP,
+}
+# Modules with both platform and plain functions: getattr() with a computed name on them
+# hides which one runs. Computed imports hide it for these and the platform modules.
+_MIXED = {"os", "asyncio"}
+_OPAQUE_ROOTS = _MIXED | {name.split(".")[0] for name in _MODULES}
+_SETUP_METHODS = (
+    "setup_method", "setup_class", "teardown_method", "teardown_class",
+    "setUp", "setUpClass", "asyncSetUp", "tearDown", "tearDownClass", "asyncTearDown",
+)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def category_of(qualname: str) -> str | None:
+    """Platform category of a dotted name such as ``os.kill`` or ``subprocess.run``."""
+    if qualname in _QUALNAMES:
+        return _QUALNAMES[qualname]
+    parts = qualname.split(".")
+    for end in range(len(parts), 0, -1):
+        category = _MODULES.get(".".join(parts[:end]))
+        if category is not None:
+            return category
+    return None
+
+
+@dataclass
+class _Module:
+    path: Path
+    dotted: str
+    tree: ast.Module
+    bindings: dict[str, str]  # module-level name -> dotted name it imports
+    defs: dict[str, list[ast.stmt]] = field(default_factory=dict)
+    starts: dict[int, tuple[ast.AST, ast.ClassDef | None]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    path: Path
+    line: int
+    form: str
+    owner: ast.stmt | None  # top-level statement holding the form
+
+
+class PlatformClassifier:
+    """Classify test functions under ``root`` by the platform behavior their source reaches."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root.resolve()
+        self._modules: dict[Path, _Module | None] = {}
+        self._files: dict[str, Path | None] = {}
+        self._done: dict[tuple[Path, int], str | None] = {}
+        self._active: set[tuple[Path, int]] = set()
+
+    def reason_at(self, path: Path, line: int) -> str | None:
+        """Why the function starting at ``line`` of ``path`` is platform, or ``None``."""
+        module = self._module(path)
+        if module is None or line not in module.starts:
+            return None
+        node, owner = module.starts[line]
+        return self._reason(module, node, owner)
+
+    def function_reason(self, function: object) -> str | None:
+        code = getattr(inspect.unwrap(function), "__code__", None)
+        if code is None:
+            return None
+        return self.reason_at(Path(code.co_filename), code.co_firstlineno)
+
+    def is_autouse(self, function: object) -> bool:
+        code = getattr(inspect.unwrap(function), "__code__", None)
+        module = self._module(Path(code.co_filename)) if code else None
+        if module is None or code.co_firstlineno not in module.starts:
+            return False
+        node = module.starts[code.co_firstlineno][0]
+        return any(
+            keyword.arg == "autouse" and isinstance(keyword.value, ast.Constant) and keyword.value.value
+            for decorator in node.decorator_list
+            if isinstance(decorator, ast.Call)
+            for keyword in decorator.keywords
+        )
+
+    def module_reason(self, path: Path) -> str | None:
+        """Why anything in ``path`` is platform: the blind-spot check's file rule."""
+        module = self._module(path)
+        return None if module is None else self._reason(module, module.tree, None)
+
+    def unreadable(self, path: Path) -> list[Unreadable]:
+        """Calls whose target the classifier cannot name: computed getattr or import."""
+        module = self._module(path)
+        if module is None:
+            return []
+        found = []
+        for statement in module.tree.body:
+            local = self._bindings([statement], module.dotted, module.path.name == "__init__.py")
+            constants, forwarded = _loop_constants(statement), _forwarded_calls(statement)
+            for node in ast.walk(statement):
+                if id(node) in forwarded:
+                    continue
+                form = self._opaque_call(module, node, local, constants)
+                if form is not None:
+                    found.append(Unreadable(path, node.lineno, form, statement))
+        return found
+
+    # -- module index ------------------------------------------------------------------
+
+    def _dotted(self, path: Path) -> str:
+        parts = path.relative_to(self._root).with_suffix("").parts
+        if parts[0] == "src":
+            parts = parts[1:]
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        return ".".join(parts)
+
+    def _readable(self, path: Path) -> bool:
+        # Test code only: product modules are the explicit-marker case.
+        if not path.is_relative_to(self._root) or path.suffix != ".py":
+            return False
+        relative = path.relative_to(self._root)
+        return (
+            relative.parts[0] == "tests"
+            or "tests" in relative.parts[:-1]
+            or path.name.startswith("test_")
+            or path.name == "conftest.py"
+        )
+
+    def _module(self, path: Path) -> _Module | None:
+        path = path.resolve()
+        if path not in self._modules:
+            self._modules[path] = self._parse(path) if self._readable(path) else None
+        return self._modules[path]
+
+    def _parse(self, path: Path) -> _Module | None:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return None
+        dotted = self._dotted(path)
+        module = _Module(path, dotted, tree, self._bindings(tree.body, dotted, path.name == "__init__.py"))
+        for statement in tree.body:
+            for name in _bound_names(statement):
+                module.defs.setdefault(name, []).append(statement)
+        for node, owner in _functions(tree):
+            module.starts[node.lineno] = (node, owner)
+            for decorator in node.decorator_list:
+                module.starts.setdefault(decorator.lineno, (node, owner))
+        return module
+
+    @staticmethod
+    def _bindings(statements: list[ast.stmt], dotted: str, package: bool) -> dict[str, str]:
+        bindings = {}
+        for statement in statements:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.asname:
+                            bindings[alias.asname] = alias.name
+                        else:
+                            top = alias.name.split(".")[0]
+                            bindings[top] = top
+                elif isinstance(node, ast.ImportFrom):
+                    base = node.module or ""
+                    if node.level:
+                        anchor = dotted.split(".")[: len(dotted.split(".")) - node.level + package]
+                        base = ".".join([*anchor, *([base] if base else [])])
+                    for alias in node.names:
+                        bindings[alias.asname or alias.name] = f"{base}.{alias.name}"
+        return bindings
+
+    def _file(self, dotted: str) -> Path | None:
+        if dotted not in self._files:
+            parts = dotted.split(".")
+            self._files[dotted] = next(
+                (
+                    candidate
+                    for base in (self._root, self._root / "src")
+                    for candidate in (base.joinpath(*parts).with_suffix(".py"), base.joinpath(*parts, "__init__.py"))
+                    if candidate.is_file()
+                ),
+                None,
+            )
+        return self._files[dotted]
+
+    def _symbol(self, qualname: str) -> tuple[_Module, str] | None:
+        """Repo test module and top-level name that a dotted name refers to."""
+        parts = qualname.split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            path = self._file(".".join(parts[:end]))
+            if path is not None:
+                module = self._module(path)
+                return (module, parts[end]) if module is not None else None
+        return None
+
+    # -- reachability --------------------------------------------------------------------
+
+    def _reason(self, module: _Module, node: ast.AST, owner: ast.ClassDef | None) -> str | None:
+        key = (module.path, id(node))
+        if key in self._done:
+            return self._done[key]
+        if key in self._active:
+            return None
+        self._active.add(key)
+        try:
+            reason = self._scan(module, node, owner)
+        finally:
+            self._active.discard(key)
+        self._done[key] = reason
+        return reason
+
+    def _scan(self, module: _Module, node: ast.AST, owner: ast.ClassDef | None) -> str | None:
+        local = self._bindings(list(ast.iter_child_nodes(node)), module.dotted, module.path.name == "__init__.py")
+        constants = _loop_constants(node)
+        if isinstance(node, _FUNCTIONS) and owner is not None:
+            for method in _methods(owner, _SETUP_METHODS):
+                if method is not node and (reason := self._reason(module, method, owner)):
+                    return reason
+        for child in ast.walk(node):
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                for alias in child.names:
+                    name = alias.name if isinstance(child, ast.Import) else f"{child.module}.{alias.name}"
+                    if category := category_of(name):
+                        return f"{category}: import {name}"
+            elif isinstance(child, ast.Attribute) and child.attr in _METHODS:
+                return f"{_METHODS[child.attr]}: .{child.attr}()"
+            elif (
+                owner is not None
+                and isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Name)
+                and child.value.id in ("self", "cls")
+            ):
+                for method in _methods(owner, (child.attr,)):
+                    if reason := self._reason(module, method, owner):
+                        return reason
+            if _is_call(child, "getattr") and len(child.args) >= 2 and isinstance(child.args[1], ast.Name):
+                base = self._qualname(module, child.args[0], local)
+                for name in constants.get(child.args[1].id, ()) if base else ():
+                    if category := category_of(f"{base}.{name}"):
+                        return f"{category}: {base}.{name}"
+            qualname = self._qualname(module, child, local)
+            if qualname is None:
+                if isinstance(child, ast.Name) and child.id in module.defs and child.id not in local:
+                    for statement in module.defs[child.id]:
+                        if statement is not node and (reason := self._reason(module, statement, None)):
+                            return f"{child.id} -> {reason}"
+                continue
+            if category := category_of(qualname):
+                return f"{category}: {qualname}"
+            target = self._symbol(qualname)
+            if target is not None:
+                found, name = target
+                for statement in found.defs.get(name, ()):
+                    if reason := self._reason(found, statement, None):
+                        return f"{found.dotted}.{name} -> {reason}"
+        return None
+
+    def _qualname(self, module: _Module, node: ast.AST, local: dict[str, str]) -> str | None:
+        """Dotted name of an imported name, attribute chain, or ``getattr(x, "name")``."""
+        if isinstance(node, ast.Name):
+            return local.get(node.id) or module.bindings.get(node.id)
+        if isinstance(node, ast.Attribute):
+            base = self._qualname(module, node.value, local)
+            return None if base is None else f"{base}.{node.attr}"
+        if _is_call(node, "getattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+            base = self._qualname(module, node.args[0], local)
+            return None if base is None else f"{base}.{node.args[1].value}"
+        if (
+            isinstance(node, ast.Call)
+            and self._import_call(module, node, local)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            return str(node.args[0].value)
+        return None
+
+    def _import_call(self, module: _Module, node: ast.Call, local: dict[str, str]) -> bool:
+        name = self._qualname(module, node.func, local) or getattr(node.func, "id", None)
+        return name in ("__import__", "importlib.import_module", "importlib.__import__")
+
+    def _opaque_call(
+        self, module: _Module, node: ast.AST, local: dict[str, str], constants: dict[str, tuple[str, ...]]
+    ) -> str | None:
+        if not isinstance(node, ast.Call):
+            return None
+        if _is_call(node, "getattr") and len(node.args) >= 2 and not isinstance(node.args[1], ast.Constant):
+            name = node.args[1]
+            if isinstance(name, ast.Name) and name.id in constants:
+                return None
+            base = self._qualname(module, node.args[0], local)
+            if base is not None and base in _MIXED:
+                return f"getattr({base}, {ast.unparse(node.args[1])})"
+            return None
+        if node.args and not isinstance(node.args[0], ast.Constant) and self._import_call(module, node, local):
+            # f"zeta.{name}" still names its package; only a computed package is opaque.
+            argument = node.args[0]
+            head = argument.values[0] if isinstance(argument, ast.JoinedStr) and argument.values else None
+            if isinstance(head, ast.Constant) and "." in head.value and head.value.split(".")[0] not in _OPAQUE_ROOTS:
+                return None
+            return f"{ast.unparse(node.func)}({ast.unparse(argument)})"
+        return None
+
+def _is_call(node: ast.AST, name: str) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+
+def _loop_constants(node: ast.AST) -> dict[str, tuple[str, ...]]:
+    """Names bound by ``for name in ("a", "b")`` loops, with the strings they take."""
+    constants: dict[str, tuple[str, ...]] = {}
+    for loop in ast.walk(node):
+        if (
+            isinstance(loop, (ast.For, ast.AsyncFor, ast.comprehension))
+            and isinstance(loop.target, ast.Name)
+            and isinstance(loop.iter, (ast.Tuple, ast.List, ast.Set))
+            and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in loop.iter.elts)
+        ):
+            constants[loop.target.id] = (
+                *constants.get(loop.target.id, ()), *(item.value for item in loop.iter.elts)
+            )
+    return constants
+
+
+def _forwarded_calls(node: ast.AST) -> set[int]:
+    """``getattr(x, name)`` calls inside a ``__getattr__(self, name)`` proxy. They forward
+    the product's own lookups: product-level platform use, not the test's."""
+    return {
+        id(call)
+        for function in ast.walk(node)
+        if isinstance(function, _FUNCTIONS) and function.name == "__getattr__" and function.args.args
+        for call in ast.walk(function)
+        if _is_call(call, "getattr")
+        and len(call.args) >= 2
+        and isinstance(call.args[1], ast.Name)
+        and call.args[1].id == function.args.args[-1].arg
+    }
+
+
+def _bound_names(statement: ast.stmt) -> Iterator[str]:
+    if isinstance(statement, (*_FUNCTIONS, ast.ClassDef)):
+        yield statement.name
+    elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        for target in targets:
+            for node in ast.walk(target):
+                if isinstance(node, ast.Name):
+                    yield node.id
+
+
+def _functions(
+    node: ast.AST, owner: ast.ClassDef | None = None
+) -> Iterator[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.ClassDef | None]]:
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, _FUNCTIONS):
+            yield child, owner
+            yield from _functions(child, None)
+        elif isinstance(child, ast.ClassDef):
+            yield from _functions(child, child)
+        else:
+            yield from _functions(child, owner)
+
+
+def _methods(owner: ast.ClassDef, names: tuple[str, ...]) -> Iterator[ast.stmt]:
+    return (node for node in owner.body if isinstance(node, _FUNCTIONS) and node.name in names)
+
+
+def has_explicit_mark(decorated: ast.stmt) -> bool:
+    """Whether a def/class carries ``@pytest.mark.platform`` (or a module ``pytestmark`` does)."""
+    if isinstance(decorated, ast.Assign):
+        expressions = [decorated.value] if any(
+            isinstance(target, ast.Name) and target.id == "pytestmark" for target in decorated.targets
+        ) else []
+    else:
+        expressions = getattr(decorated, "decorator_list", [])
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "platform"
+        and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"
+        for expression in expressions
+        for node in ast.walk(expression)
+    )
+
+
+# -- pytest plugin ----------------------------------------------------------------------
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--platform-subset",
+        action="store_true",
+        help="keep only tests marked `platform` (explicitly or by tests/support/platform_marks.py)",
+    )
+    parser.addoption(
+        "--platform-include",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="with --platform-subset, also keep every test under PATH (repeatable)",
+    )
+
+
+def item_reason(classifier: PlatformClassifier, item: pytest.Item) -> str | None:
+    """Why ``item`` is platform through its own function or a fixture it uses."""
+    function = getattr(item, "function", None)
+    if function is not None and (reason := classifier.function_reason(function)):
+        return reason
+    fixtureinfo = getattr(item, "_fixtureinfo", None)
+    for name, definitions in (fixtureinfo.name2fixturedefs.items() if fixtureinfo else ()):
+        fixture = definitions[-1].func
+        # An autouse fixture from a conftest or plugin applies to every test, so it tells
+        # nothing about this one; one defined in the test's own file does.
+        code = getattr(inspect.unwrap(fixture), "__code__", None)
+        if code is None or (
+            Path(code.co_filename).resolve() != item.path.resolve() and classifier.is_autouse(fixture)
+        ):
+            continue
+        if reason := classifier.function_reason(fixture):
+            return f"fixture {name} -> {reason}"
+    return None
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    # Runs before pytest_shard's trylast hook, so every shard divides the same subset.
+    if not config.getoption("--platform-subset"):
+        return
+    classifier = PlatformClassifier(config.rootpath)
+    includes = [(config.invocation_params.dir / path).resolve() for path in config.getoption("--platform-include")]
+    selected, deselected = [], []
+    for item in items:
+        if item.get_closest_marker("platform") is None and (reason := item_reason(classifier, item)):
+            item.add_marker(pytest.mark.platform(reason=reason))
+        path = item.path.resolve()
+        keep = item.get_closest_marker("platform") is not None or any(
+            path == include or path.is_relative_to(include) for include in includes
+        )
+        (selected if keep else deselected).append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
