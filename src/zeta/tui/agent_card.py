@@ -726,9 +726,7 @@ class AgentTranscriptControl(UIControl):
         if self.approval_cards is None or path is None or not self.shows_child_tail():
             return
         for call_id, card in self.approval_cards(path):
-            # A call waiting for its approval does not run: its approval card is its row.
-            self.transcript.drop_tool(call_id)
-            unit = self.presenter.print_unit(card)
+            unit = self.presenter.print_approval_card(call_id, card)
             if unit is not None:
                 self.approval_units.append(unit)
 

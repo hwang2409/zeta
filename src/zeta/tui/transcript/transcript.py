@@ -685,19 +685,6 @@ class TranscriptWidget(
         self._virtual_start = None
         self._bump_revision()
 
-    def drop_tool(self, call_id: str | ToolLifecycleKey) -> None:
-        """Remove the live card of a call that does not run yet."""
-
-        lifecycle_key = _tool_lifecycle_key(call_id)
-        tool = self._tools.pop(lifecycle_key, None)
-        if tool is None:
-            return
-        self._card_units.pop(lifecycle_key, None)
-        tool.card.release_transcript_source()
-        unit = next((unit for unit in self._units if unit.value is tool), None)
-        if unit is not None:
-            self.remove(unit, leading_blank=True)
-
     def discard_tools(self) -> None:
         if not self._tools:
             return
