@@ -354,7 +354,6 @@ class AgentLoop(
         self._plan_mode_prior_prompt: str | Message | None = None
         if "agent" in self.tool_registry.definitions_by_name:
             self.tool_registry.set_agent_runner(self._run_agent_tool)
-        self.tool_registry.set_delivery_flow(self._ensure_step_delivery)
     @property
     def conversation_id(self) -> str:
         """The trace conversation id: a child's instance id, else the session id."""

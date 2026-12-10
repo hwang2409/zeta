@@ -105,7 +105,6 @@ from .code import inner_text_limit
 from .wire_schema import wire_parameters
 
 if TYPE_CHECKING:
-    from ..agent.pending_delivery import StepDeliveryFlow
     from ..runtime.project_registry_state import ProjectRegistryState
     from ..skills.agent_catalog import AgentCatalog
     from ..telemetry import SpanHandle
@@ -182,8 +181,7 @@ class ToolDefinition:
     approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
-    # Callable only inside `code` scripts; never offered in the top-level tool list.
-    code_only: bool = False
+    code_only: bool = False  # callable only inside `code`; never in the top-level tool list
     def schema(self) -> ToolSchema:
         return {
             "name": self.name,
@@ -308,7 +306,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._todo_store = session_store
         self.sent_message_tracker: Any = None
         self._agent_runner: Callable[..., Awaitable[ToolHandlerResult]] | None = None
-        self._delivery_flow: Callable[[], Awaitable[StepDeliveryFlow]] | None = None
+        self.delivery_flow: Callable[[], Awaitable[Any]] | None = None  # set by AgentLoop: its StepDeliveryFlow
         self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
@@ -728,16 +726,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     ) -> None:
         self._agent_runner = runner
 
-    @property
-    def delivery_flow(self) -> Callable[[], Awaitable[StepDeliveryFlow]] | None:
-        """The owning loop's step-delivery flow, for tools that wait on its notifications."""
-        return self._delivery_flow
-
-    def set_delivery_flow(
-        self, flow: Callable[[], Awaitable[StepDeliveryFlow]] | None
-    ) -> None:
-        self._delivery_flow = flow
-
     def set_execution_guard(
         self, guard: Callable[[str], str | None] | None
     ) -> None:
@@ -834,7 +822,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             clone.pre_execute_hook,
         )
         clone._agent_runner = None
-        clone._delivery_flow = None
+        clone.delivery_flow = None
         clone.agent_catalog = self.agent_catalog
         clone.project_id = self.project_id
         clone.inbox_target_ids = self.inbox_target_ids
