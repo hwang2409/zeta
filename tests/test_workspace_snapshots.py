@@ -494,10 +494,13 @@ def test_undo_redo_stack_navigation(git_repo: Path, tmp_path: Path) -> None:
 def test_dirty_paths_detects_workspace_drift(git_repo: Path, tmp_path: Path) -> None:
     session_dir = tmp_path / "session"
     store = WorkspaceSnapshotStore(session_dir, "session-1")
-    store.take(git_repo, label="base")
-    assert store.dirty_paths(git_repo) is None
-    (git_repo / "tracked.txt").write_text("drift\n")
-    assert store.dirty_paths(git_repo) is not None
+    try:
+        store.take(git_repo, label="base")
+        assert store.dirty_paths(git_repo) is None
+        (git_repo / "tracked.txt").write_text("drift\n")
+        assert store.dirty_paths(git_repo) is not None
+    finally:
+        store.close()
 
 
 def test_dirty_guard_names_the_changed_paths(git_repo: Path, tmp_path: Path) -> None:
