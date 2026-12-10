@@ -803,6 +803,7 @@ async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_app
             await _send(pipe, "y")
             # The live reply can paint before the periodic page refresh brings the
             # stored second result row (a running row can also come and go first).
+            await _wait_for_screen(app, "bash printf par-one", "the first result row")
             await _wait_for_screen(app, "bash printf par-two · exit 0", "the second result row")
             await _wait_for_screen(app, "caller done", "the child's final reply")
             screen = await _terminal_text(app)
