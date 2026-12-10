@@ -34,6 +34,7 @@ from ..cards.agent_sync import AgentTranscriptSource, refresh_agent_cards
 from ..render import render_tool_progress
 from ..theme import RICH_THEME
 from ..user import mark_band, mark_bands
+from .root_history_source import shown_entry_id
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
 from .transcript_fold import TranscriptFoldMixin
@@ -641,14 +642,12 @@ class TranscriptWidget(
 
         if not self._follow_tail or self._search_active or self.finder_active:
             return
-        ids = {(unit.entry_id, unit.unit_ordinal) for unit in front_units}
+        # A dependency unit matches the widget row of the entry it shows (ZETA-366).
+        ids = {(shown_entry_id(unit.entry_id), unit.unit_ordinal) for unit in front_units}
         values = {id(unit.value) for unit in front_units if unit.value is not None}
         start = next(
-            (
-                index
-                for index, unit in enumerate(self._units)
-                if unit.pager_identity in ids or id(unit.value) in values
-            ),
+            (index for index, unit in enumerate(self._units)
+             if unit.pager_identity in ids or id(unit.value) in values),
             0,
         )
         if not start:

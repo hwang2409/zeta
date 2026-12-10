@@ -1994,3 +1994,31 @@ def test_raw_serve_requests_must_use_the_shared_client(
         and "'# test-contract: transport <reason>'" in f.message
         for f in findings
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "flagged"),
+    [
+        ("tests/test_x.py", "s = ThreadingHTTPServer(('127.0.0.1', 0), H)\n", True),
+        ("tests/test_x.py", "s = http.server.HTTPServer(('127.0.0.1', 0), H)\n", True),
+        ("tests/test_x.py", "class S(ThreadingHTTPServer):\n    pass\n", True),
+        ("tests/test_x.py", "s = LoopbackHTTPServer(('127.0.0.1', 0), H)\n", False),
+        ("tests/test_x.py", "class S(LoopbackHTTPServer):\n    pass\n", False),
+        (
+            "tests/support/http_servers.py",
+            "class LoopbackHTTPServer(ThreadingHTTPServer):\n    pass\n",
+            False,
+        ),
+    ],
+)
+def test_stdlib_http_servers_must_skip_the_getfqdn_bind(
+    tmp_path: Path, path: str, source: str, flagged: bool
+) -> None:
+    findings = [
+        finding
+        for finding in _lint(tmp_path, source, path=path)
+        if finding.code == "TQ010"
+    ]
+
+    assert bool(findings) is flagged
+    assert all("tests/support/http_servers.py" in f.message for f in findings)
