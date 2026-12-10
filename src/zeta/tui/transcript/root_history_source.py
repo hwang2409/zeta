@@ -176,7 +176,10 @@ class RootTUIHistorySource:
             elif entry.type == "approval_resolution":
                 call = self._store.tui_approval_call(entry.data["request_id"], entry.seq)
                 if call is not None:
-                    entry = replace(entry, data={**entry.data, "tool_name": call["name"]})
+                    entry = replace(entry, data={
+                        **entry.data, "tool_name": call["name"],
+                        "tool_arguments": call.get("arguments"),
+                    })
             projected.append((entry.id, entry))
             units: list[TUIHistoryUnit] = []
             decoded_bytes = 0

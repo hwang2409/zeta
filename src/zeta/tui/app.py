@@ -1269,6 +1269,12 @@ class TUIApp(
         )
         self._invalidate_prompt()
 
+    def _echo_in_child_view(self, text: str) -> None:
+        """A child view hides the root transcript: show a reply printed there in the bar too."""
+
+        if self._agent_navigation.child_view_active:
+            self.show_status_notice(text)
+
     def clear_status_notice(self) -> None:
         if self._status_notice_handle is not None:
             self._status_notice_handle.cancel()

@@ -770,7 +770,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     )
     receipt_text = receipt["content"][0]["text"]
     assert "2 turns" in receipt_text
-    assert "1 tool calls" in receipt_text
+    assert "1 tool call · " in receipt_text
     assert "error=false" in receipt_text
     assert "canceled=false" in receipt_text
 
@@ -782,7 +782,7 @@ async def test_agent_stats_are_in_provider_visible_receipt_and_status_text(
     ).tool_registry.execute(ToolCall("status-call", "agent_status", {"handle": handle}))
     status_text = status["content"][0]["text"]
     assert "2 turns" in status_text
-    assert "1 tool calls" in status_text
+    assert "1 tool call · " in status_text
     assert "error=false" in status_text
     assert "canceled=false" in status_text
 

@@ -625,12 +625,10 @@ class AgentCard:
         )
         tool_calls = lifecycle.get("tool_calls") if lifecycle else None
         if type(tool_calls) is not int or tool_calls < 0:
-            tool_calls_text = receipt_parts[3] if canonical_receipt else ""
-            tool_calls = (
-                int(tool_calls_text.removesuffix(" tool calls"))
-                if tool_calls_text.removesuffix(" tool calls").isdigit()
-                else None
+            tool_calls_match = (
+                re.fullmatch(r"(\d+) tool calls?", receipt_parts[3]) if canonical_receipt else None
             )
+            tool_calls = int(tool_calls_match[1]) if tool_calls_match else None
         agent_type = cls._agent_type(call) or structured.get("agent_type")
         description = Text(str(structured.get("description", cls._description(call))))
         description.truncate(MAX_RECEIPT_DESCRIPTION, overflow="ellipsis")

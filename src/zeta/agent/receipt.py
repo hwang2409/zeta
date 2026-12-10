@@ -141,8 +141,9 @@ _REPORT_TRUNCATION_NOTE = "[earlier report truncated]\n"
 _PERSISTED_ENTRY_ID = "0" * 32
 _PERSISTED_ENTRY_SEQ = 10**100
 _SUFFIX_RE = re.compile(
-    r" · (?P<turns>\d+) turns · (?P<elapsed>\d+\.\d+)s"
-    r" · (?P<tool_calls>\d+) tool calls"
+    # Receipts written before the singular nouns say "1 turns" and "1 tool calls".
+    r" · (?P<turns>\d+) turns? · (?P<elapsed>\d+\.\d+)s"
+    r" · (?P<tool_calls>\d+) tool calls?"
     r" · error=(?P<error>true|false) · canceled=(?P<canceled>true|false)$"
 )
 
@@ -240,8 +241,10 @@ def format_agent_stats(stats: object, *, state: TerminalState | None = None) -> 
         canceled = stats_state == "canceled"
     elif type(error) is not bool or type(canceled) is not bool:
         return ""
+    turns_noun = "turn" if turns == 1 else "turns"
+    calls_noun = "tool call" if tool_calls == 1 else "tool calls"
     return (
-        f" · {turns} turns · {elapsed:.1f}s · {tool_calls} tool calls"
+        f" · {turns} {turns_noun} · {elapsed:.1f}s · {tool_calls} {calls_noun}"
         f" · error={str(error).lower()} · canceled={str(canceled).lower()}"
     )
 

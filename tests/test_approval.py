@@ -2223,6 +2223,7 @@ async def _abort_resumed_tool(tmp_path: Path, tool: _StopTool) -> list[list[str]
         _approval_policy=policy,
         _print_system=lambda _text: None,
         _print_unit=lambda _row: None,
+        _echo_in_child_view=lambda _text: None,
         _present_pending_approvals=lambda: None,
         _invalidate_prompt=lambda: None,
         _handle_tool_event=lambda _event: None,
