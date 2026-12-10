@@ -1235,6 +1235,8 @@ async def test_nested_read_and_bash_get_the_frame_budget_while_direct_calls_keep
         for call in calls:
             text = store.tool_result(call.id).content
             assert len(text) < 11000 and re.search(r"\[truncated: 10000 of 400\d\d bytes\]$", text), (call.name, text[-300:])
+        # the tool itself must stop at the direct cap: a leaked budget would make finalize add a spill note
+        assert store.tool_result("direct-read").content == "r" * 10000 + "\n[truncated: 10000 of 40000 bytes]"
     finally:
         await await_or_fail(loop.close(), what="close direct loop")
         store.close()
