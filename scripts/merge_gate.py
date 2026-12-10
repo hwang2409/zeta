@@ -15,6 +15,22 @@ with main, waits for the required checks (and macOS when the PR has the
 `gh pr merge --merge --match-head-commit`. Ownership is a kernel flock on an
 open file: a killed process frees it, and nothing takes over a live holder.
 
+Gate trains: the run that takes the merge lock (the captain) merges itself and
+the ready `run --head` entries queued after it (at most MAX_TRAIN; a hold or a
+run without --head never rides) as one PR, train/gate-<n>: a --no-ff merge of
+each head onto origin/main made with git merge-tree and commit-tree, so no
+checkout is touched. Ready: open at the queued head, required checks green on
+it, not held by red main macOS; a labeled member also needs macos_covers to
+accept the train head against its macOS-green head, else it stays queued for a
+solo turn (the reason lands in its receipt). A member that needs a hand merge
+exits 4; a second WRITER_EPOCH bumper stays queued. The captain waits for the
+required checks and `merge resolution` on the train, re-reads every member,
+merges the train PR, comments on each source PR and closes it. Members wait
+for the captain's outcome file and exit like the captain (0, 5, or 6). Any
+failure before the merge fails closed: the train PR is closed, a member whose
+head moved exits 1, every other member exits 3 with its queue place kept, and a
+red train marks them all solo. No bisect yet.
+
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
