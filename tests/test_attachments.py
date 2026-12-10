@@ -16,7 +16,7 @@ from prompt_toolkit.output import DummyOutput
 
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     ImageContent,
@@ -85,13 +85,14 @@ async def run_ctrl_v(app: TUIApp, value: str) -> list[str]:
         pipe.send_text(chunks[0])
         for chunk in chunks[1:]:
             pipe.send_text("\x16")
-            while not app._paste_runtime.tasks:
-                await asyncio.sleep(0)
-            while app._paste_runtime.tasks:
-                await asyncio.sleep(0)
+            async with asyncio.timeout(hang_guard()):
+                while not app._paste_runtime.tasks:
+                    await asyncio.sleep(0)
+                while app._paste_runtime.tasks:
+                    await asyncio.sleep(0)
             pipe.send_text(chunk)
         pipe.send_text("\r")
-        await task
+        await await_or_fail(task, what="submit")
     return submitted
 
 

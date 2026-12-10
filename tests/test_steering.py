@@ -291,7 +291,7 @@ async def _await(event: asyncio.Event) -> None:
 async def wait_until(check: Callable[[], bool]) -> None:
     async with asyncio.timeout(hang_guard()):
         while not check():
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
 
 
 # test-contract: seam TUIApp has no public task-draining close method
@@ -1029,7 +1029,7 @@ async def test_enter_queues_and_shift_enter_steers_while_a_turn_runs(
             assert len(backend.calls) == (2 if steers else 3)
         finally:
             pipe.send_text("\x04")
-            await asyncio.wait_for(run_task, 10)
+            await await_or_fail(run_task, what="app exit")
 
 
 @pytest.mark.asyncio

@@ -9257,7 +9257,7 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
     with create_pipe_input() as pipe:
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
         pipe.send_text("first\r")
-        await backend.started.wait()
+        await await_or_fail(backend.started.wait(), what="first turn start")
         pipe.send_text("second\r")
         await wait_until(lambda: app.queued_messages == ("second",))
         assert "› second" in "".join(
@@ -9267,7 +9267,7 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
         await wait_until(lambda: len(backend.calls) == 2)
         assert app.queued_messages == ()
         pipe.send_text("\x04")
-        await run_task
+        await await_or_fail(run_task, what="app exit")
 
     rendered = output.getvalue()
     assert rendered.index("name") < rendered.index("second")
@@ -9377,16 +9377,17 @@ async def test_modify_other_keys_is_on_only_while_zeta_owns_the_terminal() -> No
         )
         ready = asyncio.Event()
         prompt = asyncio.create_task(session.prompt_async(pre_run=ready.set))
-        await asyncio.wait_for(ready.wait(), 10)
+        await await_or_fail(ready.wait(), what="prompt start")
         await wait_until(lambda: "\x1b[>4;1m" in stream.getvalue())
         # Ctrl+Z and $EDITOR hand the terminal over through run_in_terminal.
-        await asyncio.wait_for(
-            run_in_terminal(lambda: stream.write("<other program>")), 10
+        await await_or_fail(
+            run_in_terminal(lambda: stream.write("<other program>")),
+            what="run_in_terminal",
         )
         await wait_until(lambda: stream.getvalue().count("\x1b[>4;1m") == 2)
         pipe.send_text("\x04")
         with pytest.raises(EOFError):
-            await asyncio.wait_for(prompt, 10)
+            await await_or_fail(prompt, what="prompt exit")
         session.restore_terminal()
 
     written = stream.getvalue()
@@ -13676,7 +13677,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
             )
         )
         pipe.send_text("\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["keep this buffer"]
 
@@ -13745,7 +13746,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
         pipe.send_text("line one\x1b\rline two\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["line one\nline two"]
 
@@ -13899,7 +13900,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
             )
         )
         pipe.send_text("\x1b[200~\n" + long_line + "\x1b[201~\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["pasted line 1\npasted line 2\n" + long_line]
 
@@ -14025,7 +14026,7 @@ async def _vi_composer_submissions(keys: str) -> list[tuple[str, bool]]:
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
         pipe.send_text(keys)
-        await asyncio.wait_for(task, 10)
+        await await_or_fail(task, what="submit")
     return submitted
 
 
