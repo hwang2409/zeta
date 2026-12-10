@@ -588,6 +588,38 @@ async def test_refused_fork_restore_writes_no_fork(
         await close_owned_app(app)
 
 
+@pytest.mark.parametrize("selector", ["1 --force", "baseline --force"])
+async def test_git_error_forks_conversation_only(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    app = _make_tui(store)
+    try:
+        app.slash_checkpoint("baseline")
+        app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+        (git_repo / "tracked.txt").write_text("post-checkpoint edit")
+
+        def ls_files_fails(repo_root: str) -> list[str]:
+            raise workspace_module.WorkspaceSnapshotError("git ls-files failed: broken index")
+
+        # test-contract: seam a git failure is hard to cause portably.
+        monkeypatch.setattr(workspace_module, "_tracked_and_untracked", ls_files_fails)
+        result = await app.slash_fork(selector)
+
+        # A git error is no refusal: the fork goes on conversation-only and says why.
+        assert "forked to" in result
+        assert "workspace restore failed: git ls-files failed" in result
+        assert "run the command again" not in result
+        assert [entry.type for entry in branch_entries(store)].count("fork") == 1
+        assert (git_repo / "tracked.txt").read_text() == "post-checkpoint edit"
+    finally:
+        await close_owned_app(app)
+
+
 def test_unreadable_path_refuses_restore(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
