@@ -54,7 +54,6 @@ class TranscriptRows:
     path: Path
     refs: tuple[RowRef, ...]
     source_identity: tuple[int, int]
-    relative_offsets: bool
 
     def read(self) -> tuple[ConversationEntry, ...]:
         fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -64,17 +63,9 @@ class TranscriptRows:
                 from ._history_index import StaleHistorySnapshot
 
                 raise StaleHistorySnapshot("conversation row source changed")
-            header_size = 0
-            if self.relative_offsets:
-                header = os.pread(fd, 4096, 0)
-                header_size = header.find(b"\n") + 1
-                if header_size <= 0:
-                    from ._history_index import StaleHistorySnapshot
-
-                    raise StaleHistorySnapshot("conversation header is incomplete")
             entries = []
             for ref in self.refs:
-                raw = os.pread(fd, ref.length, ref.offset + header_size)
+                raw = os.pread(fd, ref.length, ref.offset)
                 if len(raw) != ref.length:
                     from ._history_index import StaleHistorySnapshot
 
@@ -323,7 +314,6 @@ class ResidentRows:
         self._source_identity: tuple[int, int] | None = None
         self._source_generation = 0
         self._generation_reader: Callable[[], int] | None = None
-        self._relative_offsets = False
         self.extend(entries)
         self._rebuild_branch()
         self._rebalance_resident()
@@ -397,10 +387,6 @@ class ResidentRows:
     ) -> tuple[RowRef | None, RowRef]:
         previous = self.rows[-1] if self.rows else None
         size = length or len(encode_json(entry.to_dict())) + 1
-        if not self.rows and offset == 0:
-            self._relative_offsets = True
-        elif self._relative_offsets and previous is not None:
-            offset = previous.offset + previous.length
         row = RowRef(
             entry.seq,
             entry.id,
@@ -493,7 +479,6 @@ class ResidentRows:
         rows._source_identity = self._source_identity
         rows._source_generation = self._source_generation
         rows._generation_reader = self._generation_reader
-        rows._relative_offsets = self._relative_offsets
         return rows
 
     def replace(self, entries: Iterable[ConversationEntry]) -> None:
@@ -542,10 +527,6 @@ class ResidentRows:
 
     def row_by_id(self, entry_id: str) -> RowRef | None:
         return self._rows_by_id.get(entry_id)
-
-    @property
-    def relative_offsets(self) -> bool:
-        return self._relative_offsets
 
     def context_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._context_refs)
@@ -686,15 +667,7 @@ class ResidentRows:
         return fd
 
     def _raw(self, fd: int, ref: RowRef) -> bytes:
-        offset = ref.offset
-        if self._relative_offsets:
-            header = os.pread(fd, 4096, 0)
-            header_end = header.find(b"\n") + 1
-            if header_end <= 0:
-                from ._history_index import StaleHistorySnapshot
-                raise StaleHistorySnapshot("conversation header is incomplete")
-            offset += header_end
-        raw = os.pread(fd, ref.length, offset)
+        raw = os.pread(fd, ref.length, ref.offset)
         if len(raw) != ref.length:
             from ._history_index import StaleHistorySnapshot
             raise StaleHistorySnapshot("conversation row offset is stale")

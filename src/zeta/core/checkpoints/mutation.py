@@ -394,7 +394,7 @@ def _install_appended_entries(
     for entry in entries:
         store._resident_rows.append(
             entry,
-            offset=0 if store._resident_rows.relative_offsets else offset,
+            offset=offset,
         )
         offset += store._resident_rows.rows[-1].length
         store._record_entry_prefix(entry)
