@@ -17,7 +17,7 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
-from zeta.agent.pending_delivery import send_to_run
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -276,10 +276,10 @@ async def test_running_child_refreshes_selected_profile_before_next_request(
         _write_agent(home / "agents" / "delegate.md", "delegate", "delegated specialist")
         handle, = loop.store.agent_children()
         owner = loop._background_owner
-        assert await send_to_run(
+        assert isinstance(await send_to_run(
             loop.store, handle, "also check the tests",
             owner=owner, channel=owner.conversation_channel,
-        ) is None
+        ), FollowUpQueued)
         backend.release_children.set()
         await wait_background_owner(loop)
 

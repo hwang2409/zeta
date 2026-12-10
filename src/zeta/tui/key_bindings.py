@@ -858,18 +858,29 @@ def build_key_bindings(
             if leaves_child_view and on_agent_navigation_exit is not None:
                 on_agent_navigation_exit()
 
-    # Not eager, so Emacs meta chords (Escape then a key) still match first.
+    @Condition
+    def lone_escape() -> bool:
+        # A terminal sends Alt+key as Escape and the key in one read, so that key
+        # is already queued here; an Escape typed on its own has nothing behind it.
+        return not get_app().key_processor.input_queue
+
+    # Eager, so an Emacs Escape typed on its own acts at once instead of waiting
+    # timeoutlen as a meta prefix that turns the next typed key into Alt+key
+    # (Escape then "/help" ran Alt+/ and left "help"). Alt chords still match.
     @bindings.add(
         Keys.Escape,
         filter=full_screen_mode
         & ~panel_mode
         & emacs_mode
-        & composer_in_child_view
-        & ~has_completions,
+        & composer_focused
+        & ~has_completions
+        & ~transcript_search_mode
+        & lone_escape,
+        eager=True,
     )
-    def escape_child_view_composer(event: KeyPressEvent) -> None:
+    def emacs_escape(event: KeyPressEvent) -> None:
         del event
-        if on_agent_navigation_exit is not None:
+        if composer_in_child_view() and on_agent_navigation_exit is not None:
             on_agent_navigation_exit()
 
     if uncancellable_step is not None and on_uncancellable_key is not None:
@@ -939,15 +950,28 @@ def build_key_bindings(
             del event
             on_agent_list_back()
 
-    # Typing from the child transcript goes to the composer, as in vim.
-    @bindings.add("/", filter=child_view_mode & ~panel_mode, eager=True)
-    @bindings.add("i", filter=child_view_mode & ~panel_mode, eager=True)
-    @bindings.add("a", filter=child_view_mode & ~panel_mode, eager=True)
-    def compose_from_child_view(event: KeyPressEvent) -> None:
+    @Condition
+    def printable_key() -> bool:
+        keys = get_app().key_processor.key_buffer
+        if len(keys) != 1 or isinstance(keys[0].key, Keys):
+            return False
+        key = keys[0].key
+        # y and n stay approval keys: typed into the composer while a card is off
+        # the screen, they would keep the next y from answering it.
+        return len(key) == 1 and key.isprintable() and key not in ("y", "n")
+
+    # A printable key the child transcript or the agent list does not bind is
+    # typed into the composer, never dropped. Vim i and a only enter INSERT.
+    @bindings.add(
+        Keys.Any,
+        filter=(child_view_mode | agent_list_mode) & ~panel_mode & printable_key,
+        eager=True,
+    )
+    def compose_from_navigation(event: KeyPressEvent) -> None:
         event.app.layout.focus(DEFAULT_BUFFER)
         event.app.vi_state.input_mode = InputMode.INSERT
-        if event.data == "/":
-            event.app.current_buffer.insert_text("/")
+        if not (event.app.editing_mode is EditingMode.VI and event.data in ("i", "a")):
+            event.app.current_buffer.insert_text(event.data)
 
     if on_child_view_back is not None:
 
