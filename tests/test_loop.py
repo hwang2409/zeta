@@ -18,7 +18,11 @@ import zeta.agent.runner as agent_runner_module
 import zeta.providers.anthropic as anthropic_module
 import zeta.providers.codex as codex_module
 import zeta.providers.completion as completion_module
-from tests.support.branch_reads import branch_messages, resident_entries
+from tests.support.branch_reads import (
+    branch_messages,
+    ends_between_turns,
+    resident_entries,
+)
 from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
@@ -3228,7 +3232,7 @@ async def test_no_output_failure_closes_turn_and_persists_marker(tmp_path: Path)
     messages = branch_messages(store)
     assert messages[-1].content == []
     assert messages[-1].metadata["turn_failed"] is True
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
 
 
 @pytest.mark.asyncio
@@ -3305,7 +3309,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
     assert backend.model_result_ids == ["child-dies", "child-lives"]
     child_path = Path(results["child-dies"].structured_content["child_session_path"])
     child_store = ConversationStore(child_path.parent, session_id=child_path.name)
-    assert child_store.turn_in_flight() is False
+    assert ends_between_turns(child_store)
 
 
 @pytest.mark.asyncio
@@ -3329,7 +3333,7 @@ async def test_thinking_only_nudge_runs_even_at_max_turns(tmp_path: Path) -> Non
 
     assert len(backend.calls) == 2
     assert events[-1].type is StreamEventType.AGENT_END
-    assert store.turn_in_flight() is False
+    assert ends_between_turns(store)
     messages = branch_messages(store)
     nudge_index = next(
         index
@@ -3362,7 +3366,7 @@ async def test_thinking_only_nudge_runs_even_at_max_turns(tmp_path: Path) -> Non
 
     assert len(still_empty.calls) == 2
     assert empty_events[-1].type is StreamEventType.AGENT_END
-    assert empty_store.turn_in_flight() is False
+    assert ends_between_turns(empty_store)
 
 
 @pytest.mark.asyncio

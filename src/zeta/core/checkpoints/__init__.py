@@ -305,14 +305,20 @@ class CheckpointForkMixin:
             )
 
     def append_checkpoint(self, label: str | None = None) -> ConversationEntry:
-        """Append a checkpoint at the active turn boundary."""
+        """Append a checkpoint at the branch tip.
+
+        An unanswered user message at the tip is a valid checkpoint (a fork
+        back to it leaves the prompt for the next turn, as a message fork
+        does); an open tool call is not, because a fork back to it would
+        leave a tool call with no result.
+        """
 
         with self._append_lock():
             self._load()
             self._load_session_state_file()  # another store instance may have changed todo_dismissed
-            if not self.is_turn_boundary():
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot create a checkpoint while a turn is in flight"
+                    "cannot create a checkpoint while a tool call is pending"
                 )
             resolved_label = label.strip() if label is not None else ""
             if not resolved_label:
@@ -343,9 +349,9 @@ class CheckpointForkMixin:
         with self._append_lock():
             self._load()
             self._load_session_state_file()  # another store instance may have changed session_state
-            if not self.is_turn_boundary():
+            if self.has_outstanding_tool_calls():
                 raise ConversationIntegrityError(
-                    "cannot fork while a turn is in flight"
+                    "cannot fork while a tool call is pending"
                 )
             checkpoint = self.resolve_checkpoint(selector)
             entry = self._append_row_unlocked(
@@ -361,21 +367,6 @@ class CheckpointForkMixin:
             self._todo_dismissed = checkpoint.data.get("todo_dismissed", False)
             self._write_session_state(self.bash_cwd, self._todo_items)
             return self._snapshot_entry(entry)
-
-    def is_turn_boundary(self) -> bool:
-        """Return whether the active branch ends between complete turns."""
-
-        last = self.last_message_ref()
-        if last is None:
-            return True
-        message = Message.from_dict(self.entry(last).data["message"])
-        return (
-            message.role is not MessageRole.USER
-            and not self._delivery_fold.open_tool_calls
-        )
-
-    def turn_in_flight(self) -> bool:
-        return not self.is_turn_boundary()
 
     def has_outstanding_tool_calls(self) -> bool:
         """Return whether any tool_call lacks a matching tool_result (O(1))."""
