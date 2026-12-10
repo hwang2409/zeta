@@ -404,4 +404,3 @@ class TallFallback:
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         yield self.fits
-

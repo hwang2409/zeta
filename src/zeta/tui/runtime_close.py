@@ -92,7 +92,9 @@ class RuntimeCloseMixin:
                 attempt(self._stop_child_activity_watch)
                 self._stop_child_activity_watch = None
             attempt(self._cancel_background_invalidation)
-            attempt(self.clear_status_notice)
+            clear_status_notice = getattr(self, "clear_status_notice", None)
+            if clear_status_notice is not None:
+                attempt(clear_status_notice)
             await attempt_async(self.stop_decisions_poll)
             await attempt_async(self._cancel_account_switch)
             await attempt_async(self._cancel_model_catalog_load)
