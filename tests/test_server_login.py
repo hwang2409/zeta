@@ -26,8 +26,7 @@ from tests.test_server import _connect, _request
 from tests.test_server_observers import _observer
 from zeta.accounts import AccountStore
 from zeta.core import login_flow
-from zeta.core.login_callback import SubmitOutcome
-from zeta.core.login_flow import LoginPortInUseError
+from zeta.core.login_flow import LoginPortInUseError, SubmitOutcome
 from zeta.oauth import OAuthTokens
 from zeta.providers import anthropic
 from zeta.providers import login as providers

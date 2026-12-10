@@ -18,16 +18,14 @@ from ..accounts import (
     AccountRegistryMissingError,
     AccountStore,
 )
-from ..core.login_callback import (
+from ..core.login_flow import (
     MAX_CALLBACK_URL_LENGTH,
     CallbackSlot,
-    Rejected,
-    SubmitOutcome,
-)
-from ..core.login_flow import (
     LoginError,
     LoginPortInUseError,
     LoginPublicationError,
+    Rejected,
+    SubmitOutcome,
     _wait_bounded_work,
     run_login,
 )
