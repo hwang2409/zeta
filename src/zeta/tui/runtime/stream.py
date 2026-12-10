@@ -42,7 +42,8 @@ class StreamEventMixin:
             # The viewed child's own request shows in its view; any other leaves for the root card.
             if self._agent_navigation.child_view_active and not any(
                 event.tool_call is not None
-                and item.request.tool_call.id == event.tool_call.id
+                and (item.request.child_instance_id, item.request.tool_call.id)
+                == (event.data.get("agent_instance_id"), event.tool_call.id)
                 for item in self.viewed_child_approvals
             ):
                 self._agent_navigation.exit_navigation()

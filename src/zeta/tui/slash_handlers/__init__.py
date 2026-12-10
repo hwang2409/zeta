@@ -93,18 +93,16 @@ class SlashHandlerMixin:
         )
 
     async def slash_approve(self, args: str) -> str:
-        """Approve the first pending request, or the request with this key."""
+        """Approve the request whose card shows y/n on the screen, or the request with this key."""
 
-        await self._resolve_approval(ApprovalDecision.ALLOW, args.strip() or None)
-        return ""
+        return await self._resolve_approval(ApprovalDecision.ALLOW, args.strip() or None)
 
     async def slash_always(self, args: str) -> str:
         """Allow this tool/action, with any arguments, for the running session."""
 
-        await self._resolve_approval(
+        return await self._resolve_approval(
             ApprovalDecision.ALLOW, args.strip() or None, always=True
         )
-        return ""
 
     def prepare_slash_permissions(self, args: str) -> PermissionsInput:
         registry = self.loop.tool_registry
@@ -121,10 +119,9 @@ class SlashHandlerMixin:
         return publish_permissions(result, self.loop.tool_registry.approval_policy)
 
     async def slash_deny(self, args: str) -> str:
-        """Deny the first pending request, or the request with this key."""
+        """Deny the request whose card shows y/n on the screen, or the request with this key."""
 
-        await self._resolve_approval(ApprovalDecision.DENY, args.strip() or None)
-        return ""
+        return await self._resolve_approval(ApprovalDecision.DENY, args.strip() or None)
 
     async def _resolve_approval(
         self,
@@ -132,12 +129,20 @@ class SlashHandlerMixin:
         requested_key: str | None,
         *,
         always: bool = False,
-    ) -> None:
+    ) -> str:
+        if requested_key is None:
+            # With no key, answer the card that shows the y/n hint on the screen, never another.
+            requested_key = self.first_pending_approval_key
+            if requested_key is None:
+                if not self.pending_approvals:
+                    return "approval · no matching request"
+                return "approval · no approval on screen; scroll to its card or name its key"
         controller = self._fork_controller
         if controller is None:
             await self.resolve_local_approval(decision, requested_key, always=always)
-            return
-        await controller.resolve_approval(decision, requested_key, always=always)
+        else:
+            await controller.resolve_approval(decision, requested_key, always=always)
+        return ""
 
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]:
         card = not args.strip() and self._full_screen_active()

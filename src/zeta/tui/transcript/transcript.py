@@ -757,6 +757,32 @@ class TranscriptWidget(
     def follow_tail(self) -> bool:
         return self._follow_tail
 
+    def shows_unit(self, unit: _TranscriptUnit) -> bool:
+        """Whether a row of ``unit`` is on the screen, reading no more than one screen of rows."""
+
+        height = self._viewport_height
+        if self._follow_tail:
+            # The screen is the last rows: count rows below ``unit`` up to one screen.
+            rows = 0
+            for shown in reversed(self._units):
+                if shown is unit:
+                    return True
+                rows += 1 if shown is None else len(
+                    self._unit_parsed_lines(shown, self._content_width)
+                )
+                if rows >= height:
+                    return False
+            return False
+        if self._uses_virtual_history():
+            # A scroll not drawn yet moves the last frame: nothing counts as shown until it is.
+            if self._pending_virtual_scroll or self._virtual_start_needs_clamp:
+                return False
+            locations = self._virtual_locations[:height]
+        else:
+            start = self._scroll_offset
+            locations = self._locations(self._content_width)[start : start + height]
+        return any(shown is unit for shown, _offset in locations)
+
     @property
     def scroll_offset(self) -> int:
         return self._scroll_offset

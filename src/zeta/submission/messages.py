@@ -76,7 +76,7 @@ class _ApprovalLifecycle:
 @dataclass(frozen=True, slots=True)
 class _ApprovalAction:
     decision: ApprovalDecision
-    requested_key: str | None
+    requested_key: str
     acknowledged: asyncio.Future[None] | None = None
     always: bool = False
 

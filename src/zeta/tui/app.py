@@ -799,16 +799,26 @@ class TUIApp(
             # The resident pages end before the session tail: read the tail page as a rebuild does.
             self._rebuild_transcript()
 
-    def _approvals_in_view(
-        self, approvals: tuple[OwnedApproval, ...]
-    ) -> tuple[OwnedApproval, ...]:
-        navigation = self._agent_navigation
-        if not navigation.child_view_active:
+    @property
+    def approvals_in_view(self) -> tuple[OwnedApproval, ...]:
+        """The requests y/n and a bare /approve answer: none unless the y/n card is on the screen."""
+
+        approvals = self._owned_pending_approvals()
+        if not approvals or not self._full_screen_active():
+            # Without the full screen, cards print straight to the terminal: each is shown.
             return approvals
-        # Paged above the child's tail, its cards are not rendered: y/n answer nothing.
-        if not navigation.transcript_control.shows_child_tail():
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            approvals = own_approvals(approvals, navigation.child_instance_id())
+            shortcut = navigation.transcript_control.approval_shortcut_unit
+        else:
+            shortcut = next(
+                (unit for unit, has_shortcut in self._approval_units.values() if has_shortcut),
+                None,
+            )
+        if shortcut is None or not self._viewed_transcript().shows_unit(shortcut):
             return ()
-        return own_approvals(approvals, navigation.child_instance_id())
+        return approvals
 
     @property
     def viewed_child_approvals(self) -> tuple[OwnedApproval, ...]:

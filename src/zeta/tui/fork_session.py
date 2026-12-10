@@ -46,7 +46,7 @@ class ForkHost(Protocol):
     async def resolve_local_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None: ...
@@ -108,23 +108,8 @@ class ForkRuntimeMixin:
         )
 
     @property
-    def approvals_in_view(self) -> tuple[OwnedApproval, ...]:
-        """The pending requests the viewed transcript shows a card for."""
-
-        return self._approvals_in_view(self._owned_pending_approvals())
-
-    def _approvals_in_view(
-        self, approvals: tuple[OwnedApproval, ...]
-    ) -> tuple[OwnedApproval, ...]:
-        # The root view shows every card; TUIApp narrows a child view to its own.
-        return approvals
-
-    def _approval_cards_changed(self) -> None:
-        """Repaint the cards a view other than the root transcript shows."""
-
-    @property
     def first_pending_approval_key(self) -> str | None:
-        """The request y/n answer: the first card the viewed transcript shows."""
+        """The request y/n answer: the one whose card shows the y/n hint on the screen."""
 
         approvals = self.approvals_in_view
         if not approvals:
@@ -150,7 +135,7 @@ class ForkRuntimeMixin:
     async def resolve_local_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -381,7 +366,7 @@ class ForkStackController:
     async def resolve_approval(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -463,14 +448,12 @@ class ForkStackController:
         self._owner_tokens[identity] = (owner, token)
         return token
 
-    def _find_approval(self, requested_key: str | None) -> OwnedApproval | None:
+    def _find_approval(self, requested_key: str) -> OwnedApproval | None:
         approvals = self.pending_approvals
-        if requested_key is None:
-            return approvals[0] if approvals else None
         for approval in approvals:
             if approval.handle == requested_key:
                 return approval
-        if requested_key is not None and requested_key.startswith("approval-"):
+        if requested_key.startswith("approval-"):
             number = requested_key.removeprefix("approval-")
             if (
                 number.isdecimal()

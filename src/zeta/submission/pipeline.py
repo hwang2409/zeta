@@ -255,7 +255,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     async def approval_command(
         self,
         decision: ApprovalDecision,
-        requested_key: str | None,
+        requested_key: str,
         *,
         always: bool = False,
     ) -> None:
@@ -266,7 +266,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         )
 
     async def approval_action_wait(
-        self, decision: ApprovalDecision, requested_key: str | None
+        self, decision: ApprovalDecision, requested_key: str
     ) -> None:
         self._ensure_open()
         acknowledged = asyncio.get_running_loop().create_future()

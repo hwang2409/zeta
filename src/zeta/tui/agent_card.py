@@ -716,6 +716,12 @@ class AgentTranscriptControl(UIControl):
             and not self.history_pager.can_load_newer
         )
 
+    @property
+    def approval_shortcut_unit(self) -> Any:
+        """The card that shows the y/n hint in this view, if any."""
+
+        return self._approval_units[0] if self._approval_units else None
+
     def render_approval_cards(self) -> None:
         """Show the viewed child's pending approval cards below its tail."""
 
