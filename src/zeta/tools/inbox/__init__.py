@@ -308,8 +308,6 @@ async def _inbox(
         return _error(str(exc))
 
 
-
-
 async def _prepare_call(registry: ToolRegistry, tool_call: ToolCall) -> ToolCall:
     project = tool_call.arguments.get("project")
     if not isinstance(project, str) or PROJECT_ID_PATTERN.fullmatch(project):
