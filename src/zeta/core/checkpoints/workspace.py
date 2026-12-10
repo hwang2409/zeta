@@ -963,16 +963,16 @@ class WorkspaceSnapshotStore:
         self._current_id = snapshot_id
         self._persist()
 
-    def is_dirty(self, cwd: str | Path) -> bool:
-        """Return True when the working tree differs or cannot be verified clean.
+    def dirty_paths(self, cwd: str | Path) -> tuple[str, ...] | None:
+        """Return the paths changed since the reference snapshot, or None when clean.
 
         Falls back to the latest git snapshot when ``current_id`` is missing
         or stale. An absent reference or failed comparison must not bypass
-        the dirty guard.
+        the dirty guard: it is dirty with no known paths (an empty tuple).
         """
 
         if self._is_corrupt:
-            return True
+            return ()
         reference = self.current()
         if reference is None or reference.mode != SNAPSHOT_MODE_GIT:
             reference = next(
@@ -984,16 +984,23 @@ class WorkspaceSnapshotStore:
                 None,
             )
         if reference is None or reference.tree_sha is None:
-            return True
+            return ()
         repo_root = reference.repo_root or git_repo_root(cwd)
         if repo_root is None:
-            return True
+            return ()
         try:
             with self._shadow_workspace(write=True) as scratch:
                 current_tree = _current_tree_sha(scratch, repo_root)
+                if current_tree == reference.tree_sha:
+                    return None
+                changed = _run_git(
+                    ["diff-tree", "-r", "--name-only", "-z", reference.tree_sha, current_tree],
+                    cwd=repo_root,
+                    env=_shadow_ref_env(scratch),
+                )
         except WorkspaceSnapshotError:
-            return True
-        return current_tree != reference.tree_sha
+            return ()
+        return tuple(entry for entry in changed.stdout.split("\x00") if entry)
 
     def undo_target(self) -> WorkspaceSnapshot | None:
         if self._current_id is None:

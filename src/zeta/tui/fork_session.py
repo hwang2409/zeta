@@ -80,6 +80,7 @@ class ForkRuntimeMixin:
     def _init_fork_runtime(self) -> None:
         self._fork_controller: ForkStackController | None = None
         self._approval_units: dict[str, tuple[object, bool]] = {}
+        self._approval_handles_seen: frozenset[str] = frozenset()
         self._approval_label_tasks: set[asyncio.Task[None]] = set()
         self._run_result = RuntimeResult.EXIT
 
@@ -135,6 +136,7 @@ class ForkRuntimeMixin:
                 continue
             self._approval_units.pop(handle)
             self._transcript.remove(unit, leading_blank=True)
+        arrived = False
         for index, item in enumerate(approvals):
             request = item.request
             handle = item.handle or str(request.key)
@@ -146,6 +148,7 @@ class ForkRuntimeMixin:
             )
             if unit is not None:
                 self._approval_units[handle] = (unit, shortcut)
+                arrived = arrived or handle not in self._approval_handles_seen
                 if request.label is None and self._approval_policy is not None:
                     task = asyncio.create_task(
                         self._fill_approval_label(
@@ -154,6 +157,10 @@ class ForkRuntimeMixin:
                     )
                     self._approval_label_tasks.add(task)
                     task.add_done_callback(self._approval_label_tasks.discard)
+        # A repaint or a moved y/n shortcut reprints a card; only a new request moves the view.
+        self._approval_handles_seen = frozenset(current)
+        if arrived:
+            self._show_arrived_approval()
         self._invalidate_prompt()
 
     async def _fill_approval_label(

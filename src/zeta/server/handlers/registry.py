@@ -199,6 +199,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_management_v1", "mcp_auth_cancel"): _O,
     ("mcp_management_v1", "mcp_auth_logout"): _O,
     ("process_status_v1", "process_status"): _N,
+    # login_callback_submit_v1
+    ("login_callback_submit_v1", "login_complete"): _O,
 
     # project_init_v1
     ("project_init_v1", "project_init"): _O,
@@ -396,18 +398,20 @@ async def _mutable_store(controller, params):
 
 
 async def switch_branch(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     head = validation.required_string(params, "head_id")
     if store.active_branch_head_id() != head:
         await store.switch_to_branch_async(head)
+        runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 
 async def fork_message(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     await store.append_message_fork_async(
         validation.required_string(params, "message_id")
     )
+    runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 
