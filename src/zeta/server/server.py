@@ -18,7 +18,6 @@ from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
-from ..tools.code._guest import missing_runtime_notice
 from ..core.session import SessionError
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
@@ -34,6 +33,7 @@ from ..storage_format import (
     pending_releases,
 )
 from ..telemetry import Telemetry, TelemetryError
+from ..tools.code._guest import missing_runtime_notice
 from . import (
     accounts,
     login,

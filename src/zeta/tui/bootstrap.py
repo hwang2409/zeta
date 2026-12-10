@@ -44,7 +44,6 @@ from ..providers.factory import build_backend as build_network_backend
 from ..runtime import compose_runtime
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
-from ..tools.code._guest import missing_runtime_notice
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -55,6 +54,7 @@ from ..tools._shared.process import (
     BackgroundTaskNotice,
     BackgroundTaskShutdownNotice,
 )
+from ..tools.code._guest import missing_runtime_notice
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
 from .layout import content_width, resume_picker_line
