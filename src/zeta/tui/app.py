@@ -810,7 +810,8 @@ class TUIApp(
         navigation = self._agent_navigation
         if navigation.child_view_active:
             approvals = own_approvals(approvals, navigation.child_instance_id())
-            shortcut = navigation.transcript_control.approval_shortcut_unit
+            # The child's first card carries the y/n hint.
+            shortcut = next(iter(navigation.transcript_control.approval_units), None)
         else:
             shortcut = next(
                 (unit for unit, has_shortcut in self._approval_units.values() if has_shortcut),

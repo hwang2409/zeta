@@ -1007,7 +1007,8 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
         try:
             if mode != "parent-grant":
                 await await_or_fail(ask.wait(), what="inner write approval")
-                await await_or_fail(pipeline.approval_command(ApprovalDecision.ALLOW, None, always=True),
+                key = str(pipeline.pending_approvals[0].key)
+                await await_or_fail(pipeline.approval_command(ApprovalDecision.ALLOW, key, always=True),
                                     what="resolve the /always command")
                 if ordinary:
                     assert policy.session_allow == {ApprovalRule("write")}, messages

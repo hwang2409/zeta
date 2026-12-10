@@ -152,7 +152,7 @@ class AgentTranscriptControl(UIControl):
         self._live_text = ""
         self._live_unit = None
         self.approval_cards: Callable[[Path], tuple[RenderableType, ...]] | None = None
-        self._approval_units: list[Any] = []
+        self.approval_units: list[Any] = []
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -684,7 +684,7 @@ class AgentTranscriptControl(UIControl):
         self.presenter.clear()
         self._live_text = ""
         self._live_unit = None
-        self._approval_units = []
+        self.approval_units = []
         units = tuple(unit for page in pages for unit in page.units)
         renderer = HistoryEntryRenderer(
             tuple(unit.value for unit in units),
@@ -716,25 +716,19 @@ class AgentTranscriptControl(UIControl):
             and not self.history_pager.can_load_newer
         )
 
-    @property
-    def approval_shortcut_unit(self) -> Any:
-        """The card that shows the y/n hint in this view, if any."""
-
-        return self._approval_units[0] if self._approval_units else None
-
     def render_approval_cards(self) -> None:
         """Show the viewed child's pending approval cards below its tail."""
 
-        for unit in self._approval_units:
+        for unit in self.approval_units:
             self.transcript.remove(unit, leading_blank=True)
-        self._approval_units = []
+        self.approval_units = []
         path = self._path
         if self.approval_cards is None or path is None or not self.shows_child_tail():
             return
         for card in self.approval_cards(path):
             unit = self.presenter.print_unit(card)
             if unit is not None:
-                self._approval_units.append(unit)
+                self.approval_units.append(unit)
 
     def render_live_text(self) -> None:
         """Update the transient tail without rebuilding the durable pages."""
@@ -747,7 +741,7 @@ class AgentTranscriptControl(UIControl):
             rendered = Text(strip_terminal_controls(text), style=theme.BODY)
             if self._live_unit is None:
                 self._live_unit = self.transcript.append(rendered)
-                if self._approval_units:
+                if self.approval_units:
                     # Approval cards stay the last rows of the view.
                     self.render_approval_cards()
             else:
