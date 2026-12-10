@@ -2209,7 +2209,8 @@ async def test_drain_bounds_attempts_when_retry_key_stays_due(
     async def invoke(prompt: str, budget) -> str:
         nonlocal calls
         calls += 1
-        return _proposal(prompt)
+        # publish nothing, so no attempt reconciles the range key and each one calls the model.
+        return _no_op_proposal(prompt)
 
     runner, _, _, _ = await asyncio.to_thread(
         _runner,
