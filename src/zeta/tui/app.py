@@ -633,6 +633,8 @@ class TUIApp(
             on_picker_refresh=lambda: app.accounts_picker_refresh(),
             picker_active=lambda: app._picker_active,
             picker_loading=lambda: app._picker_loading is not None,
+            uncancellable_step=lambda: app._uncancellable_step is not None,
+            on_uncancellable_key=lambda: app.note_uncancellable_step(),
             on_agent_list_down=lambda: app._focus_agent_list(),
             agent_list_active=lambda: app._agent_navigation.list_focused(),
             on_agent_list_move=lambda delta: (
@@ -739,7 +741,7 @@ class TUIApp(
 
     def _render_root_resident_history(self) -> None:
         self._render_resident_history()
-        if self._loop_state == "approval":
+        if self.pending_approvals:
             self._approval_units.clear()
             self._present_pending_approvals()
 

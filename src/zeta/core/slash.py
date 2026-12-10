@@ -341,11 +341,16 @@ def render_context_gauge(
     return f"[{'#' * filled}{'-' * (width - filled)}] {percent}%"
 
 
-def compaction_row_text(marker: ConversationEntry) -> str:
-    """The one row a compaction marker shows: live, after /compact, and on reload."""
+def compaction_row_text(marker: ConversationEntry) -> str | None:
+    """The one row a compaction marker shows: live, after /compact, and on reload.
+
+    A marker that saved no tokens shows no row (None): it changed nothing the user can see.
+    """
 
     row = f"compacted entries {marker.data['source_seq_start']}–{marker.data['source_seq_end']}"
     saved = compaction_tokens_saved(marker)
+    if saved == 0:
+        return None
     return row if saved is None else f"{row} · {saved} tokens saved"
 
 
