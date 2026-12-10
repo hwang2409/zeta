@@ -1448,6 +1448,9 @@ MAC_ONLY = runs_reply((MAC, "completed", "success"))
     ("own red from a dispatched run is never covered", runs_reply(
         ("ruff", "completed", "failure"), (MAC, "completed", "success"), (PY312, "completed", "success")),
      [*STARTUP, listed("CI", 601, "completed", "failure", event="workflow_dispatch")], [GREEN, GREEN], 6, None),
+    ("queued run with no run_started_at yet ages from created_at and waits", MAC_ONLY,
+     [lambda: {**listed("CI", 601, "queued", None, 60)(), "run_started_at": None}, STARTUP[1]], [GREEN, GREEN], 5,
+     None),
     ("re-queued attempt with no jobs under 20 min since its start waits", MAC_ONLY,
      [listed("CI", 601, "queued", None, 60, created_age=105 * 60), STARTUP[1]], [GREEN, GREEN], 5, None),
     # the later green fills only the missing checks: ruff stays red
