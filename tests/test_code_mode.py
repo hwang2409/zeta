@@ -956,6 +956,7 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
         messages = []
         host = SimpleNamespace(loop=loop, _approval_policy=policy, _print_system=messages.append,
                                _print_unit=lambda row: messages.append(row.plain),
+                               _echo_in_child_view=lambda _text: None,
                                _present_pending_approvals=lambda: None, _invalidate_prompt=lambda: None,
                                _agent_label=lambda handle: f"child {handle}")
         pipeline = SubmissionPipeline(host)

@@ -905,7 +905,7 @@ class HistoryEntryRenderer:
         provider: str | None,
         offer_retry: bool,
         replay_tool_results: bool = False,
-        replay_tool_starts: bool = False,
+        replay_tool_start: Callable[[str], bool] = lambda _call_id: False,
         checkpoint_snapshot: Callable[[str], WorkspaceSnapshot | None] = lambda _: None,
     ) -> None:
         self._presenter = presenter
@@ -916,7 +916,7 @@ class HistoryEntryRenderer:
         self._provider = provider
         self._offer_retry = offer_retry
         self._replay_tool_results = replay_tool_results
-        self._replay_tool_starts = replay_tool_starts
+        self._replay_tool_start = replay_tool_start
         self._tool_calls: dict[str, ToolCall] = {}
         # A card first shown at its notification row is not shown again at its marker.
         self._shown_notifications: set[str] = set()
@@ -979,7 +979,9 @@ class HistoryEntryRenderer:
             self._shown_notifications.add(entry.data["notification_id"])
             self._render_notification(entry.data["notification_id"], entry.data["notification"])
         elif entry.type == "approval_resolution" and "tool_name" in entry.data:
-            text = approval_row_text(entry.data["decision"], entry.data["tool_name"])
+            text = approval_row_text(
+                entry.data["decision"], entry.data["tool_name"], entry.data.get("tool_arguments")
+            )
             if text is not None:
                 self._print_system(text)
         return None
@@ -1029,7 +1031,7 @@ class HistoryEntryRenderer:
             tool_calls=self._tool_calls,
             include_thoughts=True,
             replay_tool_results=self._replay_tool_results,
-            replay_tool_starts=self._replay_tool_starts,
+            replay_tool_start=self._replay_tool_start,
             provider=self._provider,
             entry_id=entry.id,
         )
@@ -1064,7 +1066,7 @@ def render_replayed_message(
     tool_calls: dict[str, ToolCall],
     include_thoughts: bool = False,
     replay_tool_results: bool = False,
-    replay_tool_starts: bool = False,
+    replay_tool_start: Callable[[str], bool] = lambda _call_id: False,
     provider: str | None = None,
     entry_id: str | None,
 ) -> None:
@@ -1098,7 +1100,7 @@ def render_replayed_message(
         for block in message.content:
             if isinstance(block, ToolUseContent):
                 tool_calls[block.tool_call.id] = block.tool_call
-                if replay_tool_starts:
+                if replay_tool_start(block.tool_call.id):
                     replay_start = getattr(presenter, "replay_tool_start", None)
                     if callable(replay_start):
                         replay_start(

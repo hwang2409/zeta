@@ -74,6 +74,14 @@ def command(arguments: dict[str, Any]) -> str | None:
     return None
 
 
+def call_detail(values: dict[str, Any]) -> str:
+    """A call's command, else its arguments, on one safe line."""
+    shell = command(values)
+    if shell is None:
+        return arguments(values)
+    return strip_terminal_controls(truncate(readable_argument(shell), 140))
+
+
 def shell_syntax(value: str) -> Syntax:
     return Syntax(
         strip_terminal_controls(value),

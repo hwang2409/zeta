@@ -47,6 +47,9 @@ from .cards.base import (
     arguments as _arguments,
 )
 from .cards.base import (
+    call_detail as _call_detail,
+)
+from .cards.base import (
     render_tool_output as _render_tool_output,
 )
 from .cards.base import (
@@ -100,6 +103,7 @@ MAX_ERROR_REASON = 400
 MAX_AGENT_NOTIFICATION_NAME = 64
 MAX_AGENT_NOTIFICATION_REASON = 80
 MAX_AGENT_NOTIFICATION_LINE = 78
+MAX_APPROVAL_ROW_DETAIL = 60
 _NOTIFICATION_SGR_RE = re.compile(r"\x1b\[[0-?]*[ -/]*m")
 SPINNER_FRAMES = ("·", "•", "●", "•")
 RECEIPT_TOOLS = frozenset(
@@ -721,10 +725,20 @@ def _project_notification(
     )
 
 
-def approval_row_text(decision: str, tool_name: str) -> str | None:
-    """The settled approval row, live and from its stored resolution; None for an abort."""
+def approval_row_text(
+    decision: str, tool_name: str, tool_arguments: object = None
+) -> str | None:
+    """The settled approval row, live and from its stored resolution; None for an abort.
+
+    The row names the call's command or arguments, so two answers to calls of
+    one tool are told apart.
+    """
     verb = {"allow": "approved", "deny": "denied"}.get(decision)
-    return None if verb is None else f"approval · {verb} {tool_name}"
+    if verb is None:
+        return None
+    detail = _call_detail(tool_arguments) if isinstance(tool_arguments, dict) else ""
+    detail = _truncate(detail, MAX_APPROVAL_ROW_DETAIL)
+    return f"approval · {verb} {tool_name}" + (f" · {detail}" if detail else "")
 
 
 def system_row(output: str) -> Text:

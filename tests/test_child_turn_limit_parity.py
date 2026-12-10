@@ -328,7 +328,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
             "system",
             "assistant",
         ],
-        "messages_sha256": "9eb3d26667b4ca6808272241a4a6b15acb8f7094b64e71af71b338b376b690fe",
+        "messages_sha256": "b1d4d93951f78d94e24816a25e71bbaf500c2b8f07936d4ea4f27865e6f6c036",
         "notice_count": 0,
         "result": {
             "content": "settled final · 6 turns · <ELAPSED> · 2 tool calls · error=false · canceled=false",
@@ -340,7 +340,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
                 "turns_used": 6,
             },
         },
-        "serve_sha256": "61ce7f17e74b9c6febb4a1e4d15f21fecf264405d33a3c93c62175290532554c",
+        "serve_sha256": "2f23529f40cd4acb3016728e860035310940b82fd463cd7ba93696961deb4c8f",
         "status": {
             "agent_type": "unset",
             "current_step": "turn 6: thinking",

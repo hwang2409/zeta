@@ -20,7 +20,7 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from rich.console import Console, RenderableType
 from rich.text import Text
 
-from ..agent.child_stream import live_child_text
+from ..agent.child_stream import live_child_text, started_child_calls
 from ..core.agent_progress import (
     live_agent_lifecycle,
     overlay_agent_progress,
@@ -153,6 +153,7 @@ class AgentTranscriptControl(UIControl):
         self._live_unit = None
         self.approval_cards: Callable[[Path], tuple[tuple[str, RenderableType], ...]] | None = None
         self.approval_units: list[Any] = []
+        self._started_calls: frozenset[str] = frozenset()
         self._path: Path | None = None
         self._source: Any = None
         self._load_task: asyncio.Task[None] | None = None
@@ -685,6 +686,8 @@ class AgentTranscriptControl(UIControl):
         self._live_text = ""
         self._live_unit = None
         self.approval_units = []
+        # Only a call that began to run shows a running row; a queued call has no row yet.
+        self._started_calls = started_child_calls(self._path) if self._path is not None else frozenset()
         units = tuple(unit for page in pages for unit in page.units)
         renderer = HistoryEntryRenderer(
             tuple(unit.value for unit in units),
@@ -696,7 +699,7 @@ class AgentTranscriptControl(UIControl):
             # ctrl+y retries the root's failed turn, so the child card offers no retry.
             offer_retry=False,
             replay_tool_results=True,
-            replay_tool_starts=True,
+            replay_tool_start=self._started_calls.__contains__,
         )
         for unit in units:
             self.transcript.begin_history_entry(unit.entry_id)
@@ -718,22 +721,19 @@ class AgentTranscriptControl(UIControl):
 
     def render_approval_cards(self) -> None:
         """Show the viewed child's pending approval cards below its tail."""
-
         for unit in self.approval_units:
             self.transcript.remove(unit, leading_blank=True)
-        self.approval_units = []
         path = self._path
-        if self.approval_cards is None or path is None or not self.shows_child_tail():
-            return
-        for call_id, card in self.approval_cards(path):
-            unit = self.presenter.print_approval_card(call_id, card)
-            if unit is not None:
-                self.approval_units.append(unit)
+        cards = self.approval_cards(path) if self.approval_cards and path and self.shows_child_tail() else ()
+        self.approval_units = [u for _id, card in cards if (u := self.presenter.print_unit(card)) is not None]
 
     def render_live_text(self) -> None:
-        """Update the transient tail without rebuilding the durable pages."""
+        """Update the transient tail; a call that began to run since the last paint replays the pages."""
         path = self._path
-        text = live_child_text(path) if path is not None and self.shows_child_tail() else ""
+        tail = path is not None and self.shows_child_tail()
+        if tail and started_child_calls(path) != self._started_calls:
+            return self.render_pages(self.history_pager.pages)
+        text = live_child_text(path) if tail else ""
         if text == self._live_text:
             return
         self._live_text = text
