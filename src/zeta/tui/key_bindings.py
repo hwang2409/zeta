@@ -955,7 +955,10 @@ def build_key_bindings(
         keys = get_app().key_processor.key_buffer
         if len(keys) != 1 or isinstance(keys[0].key, Keys):
             return False
-        return len(keys[0].key) == 1 and keys[0].key.isprintable()
+        key = keys[0].key
+        # y and n stay approval keys: typed into the composer while a card is off
+        # the screen, they would keep the next y from answering it.
+        return len(key) == 1 and key.isprintable() and key not in ("y", "n")
 
     # A printable key the child transcript or the agent list does not bind is
     # typed into the composer, never dropped. Vim i and a only enter INSERT.
