@@ -23,6 +23,7 @@ from prompt_toolkit.filters import (
     has_focus,
     to_filter,
     vi_insert_mode,
+    vi_navigation_mode,
 )
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.vi import load_vi_bindings
@@ -843,7 +844,10 @@ def build_key_bindings(
             if on_search_end is not None:
                 on_search_end()
             return
-        leaves_child_view = composer_in_child_view() and composer_vi_navigation_mode()
+        # Plain NORMAL only: VISUAL or a pending operator first only clears itself.
+        leaves_child_view = (
+            composer_in_child_view() and composer_vi_navigation_mode() and vi_navigation_mode()
+        )
         escape_chord_cursor_position = event.current_buffer.cursor_position
         native_escape.call(event)
         next_key = next(iter(event.key_processor.input_queue), None)
@@ -857,7 +861,11 @@ def build_key_bindings(
     # Not eager, so Emacs meta chords (Escape then a key) still match first.
     @bindings.add(
         Keys.Escape,
-        filter=full_screen_mode & ~panel_mode & emacs_mode & composer_in_child_view,
+        filter=full_screen_mode
+        & ~panel_mode
+        & emacs_mode
+        & composer_in_child_view
+        & ~has_completions,
     )
     def escape_child_view_composer(event: KeyPressEvent) -> None:
         del event

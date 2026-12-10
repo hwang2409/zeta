@@ -1527,6 +1527,16 @@ async def test_child_view_keyboard_reaches_the_composer_and_escape_returns(
                         what="vim NORMAL mode after the first Escape",
                     )
                     assert navigation.child_view_active, "Escape in vim INSERT must only leave INSERT"
+                    # The exit is requested inside the Escape handler and lands later,
+                    # so count the requests made by the key that clears the selection.
+                    exits: list[None] = []
+                    exit_navigation = navigation.exit_navigation
+                    navigation.exit_navigation = lambda: (exits.append(None), exit_navigation())[-1]
+                    await _send(pipe, "v")
+                    await _wait_until(lambda: buffer.selection_state is not None, what="vim VISUAL selection")
+                    await _send(pipe, "\x1b")
+                    await _wait_until(lambda: buffer.selection_state is None, what="VISUAL cleared by Escape")
+                    assert exits == [], "Escape in vim VISUAL must only clear the selection"
                 await _send(pipe, "\x1b")
                 await _wait_until(
                     lambda: not navigation.child_view_active,
