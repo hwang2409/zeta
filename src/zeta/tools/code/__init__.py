@@ -131,9 +131,10 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         return ToolResult(call.id, "code mode needs an owning AgentLoop", is_error=True)
     summaries = []
 
-    async def dispatch(name, arguments, index):
+    async def dispatch(name, arguments, index, approval_wait):
         inner_id = f"{call.id}:code:{index}"
-        result = await execute(ToolCall(inner_id, name, arguments), NestedToolParent(call.id, index))
+        parent = NestedToolParent(call.id, index, approval_wait)
+        result = await execute(ToolCall(inner_id, name, arguments), parent)
         structured = result.structured_content or {}
         error = structured.get("error") or {}
         state = "canceled" if result.is_canceled else "error" if result.is_error else "completed"

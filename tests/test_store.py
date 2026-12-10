@@ -3795,6 +3795,29 @@ def test_replay_detects_a_parent_cycle(tmp_path: Path) -> None:
         ResidentRows.prepared([first, second])
 
 
+def test_batch_first_write_reads_old_rows_from_disk_at_their_offsets(
+    tmp_path: Path,
+) -> None:
+    # ZETA-436: a new session whose first write is a validated batch (durable
+    # serve send) read rows evicted from the resident window at shifted offsets.
+    store = ConversationStore(tmp_path)
+    try:
+        for index in range(34):
+            store.append_client_delivery(
+                f"d{index}",
+                "send",
+                "delivered",
+                {"accepted": True, "session_id": store.session_id},
+                message=with_message_origin(
+                    message(MessageRole.USER, f"m{index}"), MessageOrigin.USER
+                ),
+            )
+        texts = [item.content[0].text for item in branch_messages(store)]
+        assert texts == [f"m{index}" for index in range(34)]
+    finally:
+        store.close()
+
+
 def test_duplicate_ids_are_rejected_on_load(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     first = store.append_message(

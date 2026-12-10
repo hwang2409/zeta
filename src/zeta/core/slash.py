@@ -349,6 +349,16 @@ def compaction_summary(
 ) -> CompactionSummary:
     """Build display data from one durable compaction marker."""
 
+    telemetry = marker.data.get("telemetry") or {}
+    evicted, before, after = (
+        telemetry.get(key) for key in ("items_evicted", "tokens_before", "tokens_after")
+    )
+    if all(type(value) is int for value in (evicted, before, after)):
+        # An eviction marker replaces the whole earlier view, so its source
+        # range says nothing about this step. Its own accounting does.
+        return CompactionSummary(
+            turn=turn, entries_folded=evicted, tokens_saved=max(0, before - after)
+        )
     source_messages, entries_folded = _compaction_source(marker, entries)
     marker_message, summary = _compaction_replacements(marker)
     source_tokens = sum(token_counter(message) for message in source_messages)
@@ -812,7 +822,7 @@ def _format_status(status: SlashStatus) -> str:
     )
     if status.relay_status is not None:
         lines.append(f"relay: {status.relay_status}")
-    lines.append(f"relay authority: {status.relay_authority}")
+    lines.append(f"relay_authority: {status.relay_authority}")
     if status.todo_counts is not None:
         pending, in_progress, completed, canceled = status.todo_counts
         lines.append(

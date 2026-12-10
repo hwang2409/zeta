@@ -200,23 +200,35 @@ class CheckpointTranscriptMixin:
             )
         return self._workspace_snapshot_store
 
-    def slash_checkpoint(self, args: str) -> str:
+    async def slash_checkpoint(self, args: str) -> str:
         if self.active or self.loop.store.turn_in_flight():
             return "checkpoint unavailable while a turn is running"
         if args.strip() == "--reset":
-            try:
-                self._snapshots().reset_corruption()
-            except (WorkspaceSnapshotError, OSError) as exc:
-                return f"snapshot state reset failed: {exc}"
-            return "workspace snapshot state reset; valid snapshots retained"
+            return await self._await_committed_branch_operation(
+                self._reset_snapshot_state()
+            )
         try:
             entry = self.loop.store.append_checkpoint(args.strip() or None)
         except ValueError as exc:
             return f"checkpoint failed: {exc}"
+        return await self._await_committed_branch_operation(
+            self._snapshot_checkpoint(entry)
+        )
+
+    async def _reset_snapshot_state(self) -> str:
+        try:
+            await asyncio.to_thread(self._snapshots().reset_corruption)
+        except (WorkspaceSnapshotError, OSError) as exc:
+            return f"snapshot state reset failed: {exc}"
+        return "workspace snapshot state reset; valid snapshots retained"
+
+    async def _snapshot_checkpoint(self, entry) -> str:
+        # The checkpoint row is written on the loop; only the Git capture runs in a thread.
         label = entry.data["label"]
         try:
             snapshots = self._snapshots()
-            snapshot = snapshots.take(
+            snapshot = await asyncio.to_thread(
+                snapshots.take,
                 self.loop.store.bash_cwd,
                 label=label,
                 checkpoint_entry_id=entry.id,
@@ -262,7 +274,7 @@ class CheckpointTranscriptMixin:
             return self._render_fork_picker()
         if selector.isdigit():
             return self._fork_from_message_index(int(selector), forced)
-        return self._fork_from_checkpoint_label(selector, forced)
+        return self._complete_checkpoint_fork(selector, self._snapshots(), forced)
 
     def _render_fork_picker(self) -> str:
         forkpoints = self.loop.store.list_user_message_forkpoints()
@@ -304,10 +316,6 @@ class CheckpointTranscriptMixin:
         _, source, _ = forkpoints[index - 1]
         snapshots = self._snapshots()
         target_snapshot = snapshots.by_checkpoint(source.id)
-        if target_snapshot is not None:
-            dirty_warning = _dirty_guard(snapshots, self.loop.store.bash_cwd, forced)
-            if dirty_warning is not None:
-                return dirty_warning
         return self._complete_message_fork(
             index, source, snapshots, target_snapshot, forced
         )
@@ -316,15 +324,27 @@ class CheckpointTranscriptMixin:
         self, index, source, snapshots, target_snapshot, forced
     ) -> str:
         async def commit_and_rebuild() -> str:
-            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            if target_snapshot is not None:
+                dirty_warning = await asyncio.to_thread(
+                    _dirty_guard, snapshots, self.loop.store.bash_cwd, forced
+                )
+                if dirty_warning is not None:
+                    return dirty_warning
+            refusal = await asyncio.to_thread(
+                _restore_refusal, snapshots, target_snapshot, forced
+            )
             if refusal is not None:
                 return refusal
             try:
                 entry = await self.loop.store.append_message_fork_async(source.id)
             except (ValueError, ConversationIntegrityError) as exc:
                 return f"fork failed: {exc}"
-            _, restore_note = _restore_workspace(
-                snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
+            _, restore_note = await asyncio.to_thread(
+                _restore_workspace,
+                snapshots,
+                target_snapshot,
+                self.loop.store.bash_cwd,
+                forced=forced,
             )
             await self._rebuild_transcript_async()
             self._fork_rebuilt = True
@@ -338,33 +358,35 @@ class CheckpointTranscriptMixin:
 
         return await self._await_committed_branch_operation(commit_and_rebuild())
 
-    def _fork_from_checkpoint_label(
-        self, selector: str, forced: bool
-    ) -> str | Awaitable[str]:
-        snapshots = self._snapshots()
-        # With no snapshots this fork only changes the conversation.
-        if snapshots.snapshots:
-            dirty_warning = _dirty_guard(snapshots, self.loop.store.bash_cwd, forced)
-            if dirty_warning is not None:
-                return dirty_warning
-        return self._complete_checkpoint_fork(selector, snapshots, forced)
-
     async def _complete_checkpoint_fork(self, selector, snapshots, forced) -> str:
         async def commit_and_rebuild() -> str:
+            # With no snapshots this fork only changes the conversation.
+            if snapshots.snapshots:
+                dirty_warning = await asyncio.to_thread(
+                    _dirty_guard, snapshots, self.loop.store.bash_cwd, forced
+                )
+                if dirty_warning is not None:
+                    return dirty_warning
             try:
                 checkpoint = self.loop.store.resolve_checkpoint(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
             target_snapshot = snapshots.by_checkpoint(checkpoint.id)
-            refusal = _restore_refusal(snapshots, target_snapshot, forced)
+            refusal = await asyncio.to_thread(
+                _restore_refusal, snapshots, target_snapshot, forced
+            )
             if refusal is not None:
                 return refusal
             try:
                 entry = await self.loop.store.append_fork_async(selector)
             except ValueError as exc:
                 return f"fork failed: {exc}"
-            _, restore_note = _restore_workspace(
-                snapshots, target_snapshot, self.loop.store.bash_cwd, forced=forced
+            _, restore_note = await asyncio.to_thread(
+                _restore_workspace,
+                snapshots,
+                target_snapshot,
+                self.loop.store.bash_cwd,
+                forced=forced,
             )
             await self._rebuild_transcript_async()
             self._fork_rebuilt = True
@@ -425,13 +447,13 @@ class CheckpointTranscriptMixin:
             raise asyncio.CancelledError
         return task.result()
 
-    def slash_undo(self, args: str) -> str:
-        return self._navigate_snapshot(args, verb="undo", past="undone")
+    async def slash_undo(self, args: str) -> str:
+        return await self._navigate_snapshot(args, verb="undo", past="undone")
 
-    def slash_redo(self, args: str) -> str:
-        return self._navigate_snapshot(args, verb="redo", past="redone")
+    async def slash_redo(self, args: str) -> str:
+        return await self._navigate_snapshot(args, verb="redo", past="redone")
 
-    def _navigate_snapshot(self, args: str, *, verb: str, past: str) -> str:
+    async def _navigate_snapshot(self, args: str, *, verb: str, past: str) -> str:
         remainder, forced = _parse_force(args)
         if remainder.strip():
             return f"{verb} unchanged: /{verb} accepts only --force"
@@ -440,27 +462,16 @@ class CheckpointTranscriptMixin:
         if self.loop.background_children_running:
             return f"{verb} unavailable while background agents are running"
         snapshots = self._snapshots()
-        if snapshots.is_corrupt and not forced:
-            return snapshots.corruption_message
-        target = snapshots.undo_target() if verb == "undo" else snapshots.redo_target()
-        if target is None:
-            if snapshots.is_corrupt:
-                return snapshots.corruption_message
-            direction = "earlier" if verb == "undo" else "later"
-            return f"{verb} unavailable: no {direction} workspace snapshot"
-        dirty_warning = _dirty_guard(snapshots, self.loop.store.bash_cwd, forced)
-        if dirty_warning is not None:
-            return dirty_warning
-        restored, restore_note = _restore_workspace(
-            snapshots, target, self.loop.store.bash_cwd, forced=forced
+        return await self._await_committed_branch_operation(
+            asyncio.to_thread(
+                _navigate_workspace,
+                snapshots,
+                self.loop.store.bash_cwd,
+                verb=verb,
+                past=past,
+                forced=forced,
+            )
         )
-        if not restored:
-            return f"{verb} failed: {restore_note}"
-        label = target.label or target.id[:8]
-        message = f"{past} to workspace snapshot '{label}'"
-        if restore_note:
-            return f"{message} ({restore_note})"
-        return message
 
     def retry_available(self) -> bool:
         """Return whether the last failed turn can be retried."""
@@ -1157,14 +1168,20 @@ def _restore_refusal(
     target: WorkspaceSnapshot | None,
     forced: bool,
 ) -> str | None:
-    """Return why a fork must not start, checked before anything is written."""
+    """Return why a fork must not start, checked before anything is written.
+
+    Only a refusal stops the fork. Any other snapshot error lets the fork go
+    on conversation-only; the restore after it reports the failure.
+    """
 
     if target is None:
         return None
     try:
         snapshots.check_restore(target)
-    except WorkspaceSnapshotError as exc:
+    except WorkspaceRestoreRefused as exc:
         return f"fork refused: {exc}, then run the command again{' with --force' if forced else ''}"
+    except WorkspaceSnapshotError:
+        return None
     return None
 
 
@@ -1183,6 +1200,37 @@ def _dirty_guard(
         "workspace has uncommitted edits since the last snapshot; "
         "re-run with --force to overwrite"
     )
+
+
+def _navigate_workspace(
+    snapshots: WorkspaceSnapshotStore,
+    cwd: str,
+    *,
+    verb: str,
+    past: str,
+    forced: bool,
+) -> str:
+    """Run one /undo or /redo; every step can call Git, so it runs off the loop."""
+
+    if snapshots.is_corrupt and not forced:
+        return snapshots.corruption_message
+    target = snapshots.undo_target() if verb == "undo" else snapshots.redo_target()
+    if target is None:
+        if snapshots.is_corrupt:
+            return snapshots.corruption_message
+        direction = "earlier" if verb == "undo" else "later"
+        return f"{verb} unavailable: no {direction} workspace snapshot"
+    dirty_warning = _dirty_guard(snapshots, cwd, forced)
+    if dirty_warning is not None:
+        return dirty_warning
+    restored, restore_note = _restore_workspace(snapshots, target, cwd, forced=forced)
+    if not restored:
+        return f"{verb} failed: {restore_note}"
+    label = target.label or target.id[:8]
+    message = f"{past} to workspace snapshot '{label}'"
+    if restore_note:
+        return f"{message} ({restore_note})"
+    return message
 
 
 def _restore_workspace(

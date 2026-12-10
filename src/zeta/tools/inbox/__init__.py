@@ -125,9 +125,20 @@ def _model_visible(action: str, project_id: str, result: dict[str, Any]) -> str:
     )
 
 
+def _labeled(message: dict[str, Any]) -> dict[str, Any]:
+    return {**message, "trust": "trusted_assignment" if is_trusted(message) else "untrusted"}
+
+
 def _result(
     action: str, project_id: str, structured_content: dict[str, Any]
 ) -> StructuredToolResult:
+    # The label travels with each message, so a code script that passes one on keeps it.
+    if isinstance(message := structured_content.get("message"), dict):
+        structured_content = {**structured_content, "message": _labeled(message)}
+    elif isinstance(messages := structured_content.get("messages"), list):
+        structured_content = {**structured_content, "messages": [
+            _labeled(item) if isinstance(item, dict) else item for item in messages
+        ]}
     return _success_result(
         text_block(_model_visible(action, project_id, structured_content)),
         structured_content=structured_content,
@@ -297,12 +308,6 @@ async def _inbox(
         return _error(str(exc))
 
 
-def register(registry: ToolRegistry) -> None:
-    if not registry.inbox_enabled or registry.project_id is None:
-        return
-    _register(registry, _ACTIONS)
-
-
 async def _prepare_call(registry: ToolRegistry, tool_call: ToolCall) -> ToolCall:
     project = tool_call.arguments.get("project")
     if not isinstance(project, str) or PROJECT_ID_PATTERN.fullmatch(project):
@@ -324,17 +329,20 @@ def _approval_subject(arguments: Mapping[str, object]) -> str | None:
     return project if isinstance(project, str) else None
 
 
-def _register(registry: ToolRegistry, actions: dict[str, ToolAction]) -> None:
+def register(registry: ToolRegistry) -> None:
+    # Register here, not in a helper: only a direct call from register() is a packaged built-in.
+    if not registry.inbox_enabled or registry.project_id is None:
+        return
     registry.register_session_tool(
         "inbox",
         _inbox,
         binding="shared",
-        actions=actions,
-        description="Project inbox actions: " + ", ".join(actions),
+        actions=_ACTIONS,
+        description="Project inbox actions: " + ", ".join(_ACTIONS),
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": list(actions)},
+                "action": {"type": "string", "enum": list(_ACTIONS)},
                 "project": {"type": "string"},
                 "kind": {"type": "string", "enum": sorted(KINDS)},
                 "title": {"type": "string"},

@@ -861,7 +861,7 @@ async def test_write_reports_overwrite(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_edit_replaces_unique_string_with_structured_result(tmp_path: Path) -> None:
     file_path = tmp_path / "note.txt"
-    file_path.write_text("before: old\n", encoding="utf-8")
+    file_path.write_text("head\nbefore: old\n", encoding="utf-8")
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
 
     result = await registry.execute(
@@ -872,16 +872,17 @@ async def test_edit_replaces_unique_string_with_structured_result(tmp_path: Path
         )
     )
 
-    updated = b"before: new\n"
+    updated = b"head\nbefore: new\n"
     assert result["isError"] is False
     assert result["content"][0]["text"] == (
-        f"edited {file_path}: 12 bytes → 12 bytes"
+        f"edited {file_path}: 17 bytes → 17 bytes"
     )
     assert result["structuredContent"] == {
         "path": str(file_path),
-        "bytes_before": 12,
-        "bytes_after": 12,
+        "bytes_before": 17,
+        "bytes_after": 17,
         "sha256_after": hashlib.sha256(updated).hexdigest(),
+        "start_line": 2,
     }
     assert file_path.read_bytes() == updated
 
@@ -1047,6 +1048,7 @@ async def test_edit_preserves_utf8_and_reports_byte_lengths(tmp_path: Path) -> N
         "bytes_before": len("café: 世界\n".encode()),
         "bytes_after": len(updated),
         "sha256_after": hashlib.sha256(updated).hexdigest(),
+        "start_line": 1,
     }
     assert file_path.read_bytes() == updated
 

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 import struct
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -13,6 +14,8 @@ from concurrent.futures import Future
 from functools import lru_cache
 from importlib import import_module, metadata, resources
 from typing import Any
+
+from ...core.context_parts.code_audit import MAX_NESTED_CALLS
 
 VERSION = "50.0.1"
 SHA256 = "35a481386b3bc7e6725b00e06dddeda4ea4e9e5c86330cd1f666a1d0bc0fde8b"
@@ -24,11 +27,19 @@ IMPORTS = {
 }
 FRAME = 64 * 1024
 OUTPUT_INPUT_LIMIT = 1024 * 1024
+# UTF-8 bytes of the call requests the bridge sends in one batch; it splits larger batches.
+REQUEST_LIMIT = 1024 * 1024
 MEMORY = 32 * 1024**2
 FUEL = 60 * 10**9
-MAX_CALLS = 50
 GuestCall = tuple[str, dict[str, Any], int]
-Dispatch = Callable[[str, dict[str, Any], int], Awaitable[dict[str, object]]]
+ERROR_NAMES = frozenset({
+    "Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError",
+    "InternalError", "AggregateError", "ToolError", "ToolDenied", "AbortError",
+})
+_POSITION = re.compile(r"function\.mjs:(\d+):(\d+)")
+_QUOTED = re.compile(r"'([^']{3,})'|\"([^\"]{3,})\"")
+ApprovalWait = Callable[[bool], None]
+Dispatch = Callable[[str, dict[str, Any], int, ApprovalWait], Awaitable[dict[str, object]]]
 
 
 class GuestError(ValueError):
@@ -99,14 +110,98 @@ def _json_loads(data: str | bytes) -> Any:
     return value
 
 
+def _script_position(text: str, header: int, *, column: bool = True) -> str:
+    """Map the first script frame of a Javy stack or compile error to script coordinates.
+
+    The script starts on line 1 after the loader header; Javy counts line 1 columns from 0.
+    Compile errors carry a column of the enclosing function, so they report only the line.
+    """
+    for match in _POSITION.finditer(text):
+        line, col = int(match[1]), int(match[2])
+        if not column:
+            return f" (line {line})"
+        if line > 1:
+            return f" (line {line}:{col})"
+        if col >= header:
+            return f" (line 1:{col - header + 1})"
+    return ""
+
+
+def _strings(value: object) -> list[str]:
+    stack, found = [value], []
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            found.extend(item)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
+def _holds_tool_text(message: str, replies: list[bytes]) -> bool:
+    """True when the message repeats nested result text: a script may copy it there."""
+    texts = []
+    for data in replies:
+        while data:
+            length = int.from_bytes(data[:4], "little")
+            texts.extend(_strings(json.loads(data[4:4 + length])))
+            data = data[4 + length:]
+    text = "\0".join(texts)
+    # 24 chars: shorter runs match ordinary words in read source files and hide plain engine messages.
+    parts = [message[i:i + 24] for i in range(max(1, len(message) - 23))] if len(message) >= 3 else []
+    parts += [a or b for a, b in _QUOTED.findall(message)]
+    return any(part in text for part in parts)
+
+
+def _uncaught(report: dict[str, Any], header: int, replies: list[bytes]) -> str:
+    """One bounded line for an uncaught script error; tool text never reaches the model."""
+    name = report["name"] if report["name"] in ERROR_NAMES else "Error" if report["name"] else "value"
+    where = _script_position(report["stack"], header)
+    message = report["message"][:256]
+    if name == "InternalError" and message == "out of memory":
+        return f"code mode ran out of memory (limit {MEMORY // 1024**2} MiB){where}"
+    if report["tool"]:
+        return f"uncaught {name}{where}; its message is tool output and is not shown"
+    if _holds_tool_text(message, replies):
+        return f"uncaught {name}{where}; its message repeats tool output and is not shown"
+    return f"uncaught {name}{where}: {message}"
+
+
 def _json_bytes(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode(errors="backslashreplace")
 
 
+def _framed(value: object) -> bytes:
+    data = _json_bytes(value)
+    return struct.pack("<I", len(data)) + data
+
+
+def _nested_call(text: str) -> tuple[str, dict[str, Any]] | str:
+    """One parsed call request, or the rejection only this call gets."""
+    try:
+        call = _json_loads(text)
+    except (ValueError, RecursionError):  # GuestError is a ValueError
+        return "invalid nested call"
+    if (not isinstance(call, dict) or set(call) != {"tool", "args"}
+            or not isinstance(call["tool"], str) or len(call["tool"]) > 128
+            or not isinstance(call["args"], dict)):
+        return "invalid nested call"
+    return call["tool"], call["args"]
+
+
 class _Bridge:
-    def __init__(self, request: Callable[[list[GuestCall]], bytes]) -> None:
+    def __init__(self, request: Callable[[list[GuestCall]], list[bytes]], header: int) -> None:
         self.request = request
+        self.header = header
+        self.replies: list[bytes] = []
         self.calls = 0
+        self.request_text: list[str] = []
+        self.request_bytes = 0
+        # Parsed calls of the batch being sent; a string is that call's rejection.
+        self.batch: list[tuple[str, dict[str, Any]] | str] = []
         self.incoming = memoryview(b'{"event-loop":true,"simd-json-builtins":false}')
         self.frames = bytearray()
         self.output = bytearray()
@@ -119,30 +214,64 @@ class _Bridge:
         message = _json_loads(payload)
         if not isinstance(message, dict):
             raise GuestError("invalid bridge message")
-        if message.get("op") == "output" and set(message) == {"op", "text", "end"}:
-            text, end = message["text"], message["end"]
-            if self.emitted or not isinstance(text, str) or type(end) is not bool:
-                raise GuestError("invalid output message")
-            self.output.extend(text.encode())
-            if len(self.output) > OUTPUT_INPUT_LIMIT:
-                raise GuestError("output exceeds 1 MiB")
-            self.emitted = end
+        op = message.get("op")
+        if op == "output" and set(message) == {"op", "text", "end"}:
+            self._output(message["text"], message["end"])
             return
-        calls = message.get("calls")
-        if (message.get("op") != "call" or set(message) != {"op", "calls"}
-                or not isinstance(calls, list) or not calls or self.incoming):
+        if op == "error":
+            if (set(message) != {"op", "name", "message", "stack", "tool"} or type(message["tool"]) is not bool
+                    or not all(isinstance(message[key], str) for key in ("name", "message", "stack"))):
+                raise GuestError("invalid error report")
+            raise GuestError(_uncaught(message, self.header, self.replies))
+        if self.incoming:
             raise GuestError("invalid call frame")
-        if self.calls + len(calls) > MAX_CALLS:
-            raise GuestError("code mode allows at most 50 tool calls")
-        batch: list[GuestCall] = []
-        for index, call in enumerate(calls, self.calls + 1):
-            if (not isinstance(call, dict) or set(call) != {"tool", "args"}
-                    or not isinstance(call["tool"], str) or len(call["tool"]) > 128
-                    or not isinstance(call["args"], dict)):
-                raise GuestError("invalid nested call")
-            batch.append((call["tool"], call["args"], index))
-        self.calls += len(batch)
-        self.incoming = memoryview(self.request(batch))
+        if op == "call" and set(message) == {"op", "text", "end"}:
+            self._call_part(message["text"], message["end"])
+            return
+        if message != {"op": "run"} or not self.batch or self.request_text:
+            raise GuestError("invalid call frame")
+        self._run()
+
+    def _output(self, text: object, end: object) -> None:
+        if self.emitted or not isinstance(text, str) or type(end) is not bool:
+            raise GuestError("invalid output message")
+        self.output.extend(text.encode())
+        if len(self.output) > OUTPUT_INPUT_LIMIT:
+            raise GuestError("output exceeds 1 MiB")
+        self.emitted = end
+
+    def _call_part(self, text: object, end: object) -> None:
+        if not isinstance(text, str) or type(end) is not bool:
+            raise GuestError("invalid call frame")
+        self.request_bytes += len(text.encode(errors="surrogatepass"))
+        if self.request_bytes > REQUEST_LIMIT:
+            raise GuestError("tool requests exceed 1 MiB in one batch")
+        self.request_text.append(text)
+        if end:
+            self.batch.append(_nested_call("".join(self.request_text)))
+            self.request_text.clear()
+
+    def _run(self) -> None:
+        batch, self.batch, self.request_bytes = self.batch, [], 0
+        calls: list[GuestCall] = []
+        rejections: list[str | None] = []
+        for call in batch:
+            if isinstance(call, str):
+                rejections.append(call)
+            elif self.calls >= MAX_NESTED_CALLS:
+                rejections.append(f"code mode allows at most {MAX_NESTED_CALLS} tool calls")
+            else:
+                self.calls += 1
+                calls.append((*call, self.calls))
+                rejections.append(None)
+        results = self.request(calls) if calls else []
+        # Rejections are host text, so only tool replies count as tool output.
+        self.replies.append(b"".join(results))
+        dispatched = iter(results)
+        self.incoming = memoryview(b"".join(
+            next(dispatched) if rejection is None else _framed({"ok": False, "rejected": rejection})
+            for rejection in rejections
+        ))
 
     def empty_environment(self, caller: Any, count: int, size: int) -> int:
         # Rust checks the environment before it prints a Javy exception to stderr.
@@ -237,7 +366,8 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
         ret = api["compile-src"](store, ptr, len(source))
         tag, ptr, length = struct.unpack("<III", mem.read(store, ret, ret + 12))
         if tag:
-            raise GuestError(mem.read(store, ptr, ptr + min(length, 4096)).decode(errors="replace"))
+            text = mem.read(store, ptr, ptr + min(length, 4096)).decode(errors="replace")
+            raise GuestError(text.partition("\n")[0].rstrip() + _script_position(text, bridge.header, column=False))
         bridge.running = True
         try:
             api["invoke"](store, ptr, length, 0, 0, 0)
@@ -245,6 +375,8 @@ def _invoke(wasm: Any, engine: Any, module: Any, source: bytes, bridge: _Bridge,
             # After a tool call, guest stderr may contain private tool output.
             diagnostic = "" if bridge.calls else bridge.stderr.decode(errors="replace").partition("\n")[0].rstrip()
             reason = exc.trap_code
+            if reason is not None and reason.name == "OUT_OF_FUEL":
+                diagnostic = "code mode used up its CPU budget for JavaScript; do heavy work in a tool such as bash"
             if not diagnostic:
                 diagnostic = "script execution stopped" if reason is None else f"script execution stopped: {reason.name}"
             raise GuestError(diagnostic) from exc
@@ -279,6 +411,9 @@ async def run_guest(
     pending = None
     timer = None
     started = loop.time()
+    deadline: asyncio.Timeout | None = None
+    waiting = 0
+    wall_left = wall
     active_timeout = f"code mode exceeded {active:g} seconds of active JavaScript"
 
     def interrupt(message: str) -> None:
@@ -302,8 +437,20 @@ async def run_guest(
         started = loop.time()
         timer = loop.call_later(active, interrupt, active_timeout)
 
-    async def run_batch(batch: list[GuestCall]) -> bytes:
-        tasks = [loop.create_task(dispatch(*call)) for call in batch]
+    def approval_wait(begins: bool) -> None:
+        # The wall stops while at least one nested call waits for approval.
+        nonlocal waiting, wall_left
+        waiting += 1 if begins else -1
+        if deadline is None or deadline.expired():
+            return
+        if begins and waiting == 1:
+            wall_left = deadline.when() - loop.time()
+            deadline.reschedule(None)
+        elif waiting == 0:
+            deadline.reschedule(loop.time() + wall_left)
+
+    async def run_batch(batch: list[GuestCall]) -> list[bytes]:
+        tasks = [loop.create_task(dispatch(*call, approval_wait)) for call in batch]
         replies = asyncio.gather(*tasks)
         try:
             results = await asyncio.shield(replies)
@@ -313,7 +460,7 @@ async def run_guest(
             await asyncio.gather(replies, *tasks, return_exceptions=True)
             raise
 
-        frames = bytearray()
+        frames = []
         for (name, _, index), result in zip(batch, results, strict=True):
             try:
                 data = _json_bytes(result)
@@ -327,11 +474,10 @@ async def run_guest(
                 data = _json_bytes({"ok": False, "error": {"name": "ToolError", "tool": name,
                                    "callId": index, "content": error,
                                    "structuredContent": None, "canceled": False}})
-            frames.extend(struct.pack("<I", len(data)))
-            frames.extend(data)
-        return bytes(frames)
+            frames.append(struct.pack("<I", len(data)) + data)
+        return frames
 
-    def start_batch(batch: list[GuestCall], reply: Future[bytes]) -> None:
+    def start_batch(batch: list[GuestCall], reply: Future[list[bytes]]) -> None:
         nonlocal task, pending, active
         if stop.is_set():
             reply.cancel()
@@ -345,7 +491,7 @@ async def run_guest(
             return
         task = loop.create_task(run_batch(batch))
 
-        def transfer(completed: asyncio.Task[bytes]) -> None:
+        def transfer(completed: asyncio.Task[list[bytes]]) -> None:
             if completed.cancelled():
                 reply.cancel()
                 return
@@ -359,10 +505,10 @@ async def run_guest(
 
         task.add_done_callback(transfer)
 
-    def request(batch: list[GuestCall]) -> bytes:
+    def request(batch: list[GuestCall]) -> list[bytes]:
         if stop.is_set():
             raise GuestError("code mode stopped")
-        reply: Future[bytes] = Future()
+        reply: Future[list[bytes]] = Future()
         loop.call_soon_threadsafe(start_batch, batch, reply)
         return reply.result()
 
@@ -376,8 +522,10 @@ async def run_guest(
                 try:
                     if stop.is_set():
                         raise GuestError("code mode stopped")
-                    prefix = f"((()=>{{}}).constructor)({json.dumps('return (' + bootstrap + ')')})()({json.dumps(names)});\n"
-                    value = _invoke(wasm, owned_engine, module, prefix.encode() + source, _Bridge(request), stop)
+                    # The script starts on line 1 so engine line numbers are script line numbers.
+                    header = f"((()=>{{}}).constructor)({json.dumps('return (' + bootstrap + ')')})()({json.dumps(names)})(async()=>{{"
+                    bridge = _Bridge(request, len(header))
+                    value = _invoke(wasm, owned_engine, module, header.encode() + source + b"\n});", bridge, stop)
                 finally:
                     with engine_lock:
                         engine = None
@@ -390,8 +538,11 @@ async def run_guest(
     resume_timer()
     thread.start()
     try:
-        async with asyncio.timeout(wall):
-            value, error = await asyncio.shield(done)
+        try:
+            async with asyncio.timeout(wall) as deadline:
+                value, error = await asyncio.shield(done)
+        finally:
+            deadline = None
         if timeout_reason[0]:
             raise GuestError(timeout_reason[0]) from error
         if error is not None:

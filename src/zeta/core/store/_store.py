@@ -1320,7 +1320,6 @@ class ConversationStore(
             path=self.path,
             refs=tuple(refs),
             source_identity=(stat.st_dev, stat.st_ino),
-            relative_offsets=self._resident_rows.relative_offsets,
         )
 
     def stream_rows(self, refs, *, batch=256):

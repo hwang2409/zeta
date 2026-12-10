@@ -68,6 +68,7 @@ from .composer import (
     TurnConsumerMixin,
     UndoCandidate,
     build_key_bindings,
+    parse_submission,
 )
 from .fork_session import ForkRuntimeMixin
 from .hyperlinks import link_wrapped
@@ -795,6 +796,11 @@ class TUIApp(
             # The resident pages end before the session tail: read the tail page as a rebuild does.
             self._rebuild_transcript()
 
+    def _show_arrived_approval(self) -> None:
+        # A new approval card prints at the root tail; a child view keeps its place.
+        if not self._agent_navigation.child_view_active:
+            self._history_bottom()
+
     def _navigate_history_user(self, direction: str) -> None:
         self._agent_navigation.transcript_control.cancel_finder_return()
         # Presses wait for the reveal before them, so each moves one prompt.
@@ -1140,6 +1146,15 @@ class TUIApp(
             self._picker_cancel()
         if self._agent_navigation.child_view_active and not value.lstrip().startswith("/"):
             return self._send_to_child(value)
+        text = parse_submission(value)[0]
+        if (
+            not internal
+            and self._remote_view is None
+            and text is not None
+            and (not text.lstrip().startswith("/") or text.lstrip().startswith("//"))
+        ):
+            # A sent prompt goes to the tail and follows its reply, also when scrolled up.
+            self._history_bottom()
         self._paste_runtime.advance_buffer_generation()
         super()._submit_input(value, internal=internal)
         return True
