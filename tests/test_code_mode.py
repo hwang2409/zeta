@@ -58,6 +58,7 @@ from zeta.tools import ToolRegistry
 from zeta.tools import code as code_tool
 from zeta.tools import registry as registry_module
 from zeta.tools.agent.approval import ChildApprovalPolicy
+from zeta.tools.code import _guest as code_guest
 from zeta.tools.code._guest import FRAME, run_guest
 from zeta.tools.registry import ToolOrigin
 from zeta.tui.checkpoints import render_replayed_message
@@ -198,6 +199,41 @@ async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
         "spill_id": spill_path.rsplit("-", 1)[1].removesuffix(".txt"),
     }
     assert completed["state"] == "completed" and "error" not in completed
+
+
+@pytest.mark.parametrize(("script", "expected"), [
+    ("await tools.read({path: 'input'});\nnull.x;",
+     "uncaught TypeError (line 2:1): cannot read property 'x' of null"),
+    ("await tools.read({path: 'input'});\nmissingName;",
+     "uncaught ReferenceError (line 2:1): missingName is not defined"),
+    ("const a = 1;\nconst = ;", "Error: variable name expected (line 2)"),
+    ("while (true) {}", "code mode used up its CPU budget for JavaScript; do heavy work in a tool such as bash"),
+], ids=["after-call", "after-call-reference", "syntax-line", "fuel"])
+async def test_uncaught_script_error_names_cause_and_script_line(tmp_path, monkeypatch, script, expected):
+    monkeypatch.setattr(code_guest, "FUEL", 10**9)  # a busy loop stops in about 0.1 s
+    # Ordinary source text: its words must not hide a plain engine message.
+    (tmp_path / "input").write_text(Path(code_guest.__file__).read_text())
+    result, _, _ = await run_script(tmp_path, script)
+    assert result.is_error
+    assert result.content == expected
+
+
+@pytest.mark.parametrize(("handler", "expected"), [
+    ("throw e;", "uncaught ToolError (line 2:15); its message is tool output and is not shown"),
+    ("throw new Error(e.message);", "uncaught Error (line 4:13); its message repeats tool output and is not shown"),
+], ids=["rethrow", "copied-message"])
+async def test_uncaught_error_never_adds_tool_text(tmp_path, handler, expected):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    script = "try {\n  await tools.bash({command: \"printf 'sk-%s' live-canary-7f3a; exit 3\"});\n} catch (e) {\n  "
+    result, _, _ = await run_script(tmp_path, script + handler + "\n}", policy=policy, on_event=approve)
+    assert result.is_error
+    assert "live-canary" not in json.dumps(result.to_dict())
+    assert result.content == expected + "\nNested call 1: bash (exit_nonzero, exit 3)."
 
 
 async def test_trapped_call_projection_respects_frame_budget(tmp_path):

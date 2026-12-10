@@ -5,7 +5,8 @@
   const encode = new TextEncoder().encode.bind(new TextEncoder());
   const decode = new TextDecoder().decode.bind(new TextDecoder());
   const stringify = JSON.stringify, parse = JSON.parse, assign = Object.assign;
-  const Bytes = Uint8Array, Err = Error, P = Promise, enqueue = P.prototype.then.bind(P.resolve());
+  const Bytes = Uint8Array, Err = Error, P = Promise, then = P.prototype.then, apply = Reflect.apply;
+  const enqueue = then.bind(P.resolve());
   const max = 65536;
   for (const name of ['Javy', 'console', 'Date', 'performance', 'Intl']) {
     if (!Reflect.deleteProperty(globalThis, name)) throw new Err(`cannot remove ${name}`);
@@ -40,6 +41,7 @@
   }
 
   let queue = [], emitted = false;
+  const fromTool = new WeakSet(), has = fromTool.has.bind(fromTool), add = fromTool.add.bind(fromTool);
   function flush() {
     const batch = queue;
     queue = [];
@@ -50,7 +52,10 @@
       for (let i = 0; i < batch.length; i++) {
         const item = batch[i], reply = replies[i];
         if (reply.ok) item.resolve(reply.value);
-        else item.reject(assign(new Err(reply.error.content), reply.error));
+        else {
+          add(item.failure);
+          item.reject(assign(item.failure, {message: reply.error.content}, reply.error));
+        }
       }
     } catch (error) {
       for (const item of batch) item.reject(error);
@@ -59,7 +64,8 @@
   function call(tool, args) {
     return new P((resolve, reject) => {
       const request = parse(json({tool, args}));
-      queue.push({request, resolve, reject});
+      // Created here so its stack names the script line of the call.
+      queue.push({request, resolve, reject, failure: new Err()});
       if (queue.length === 1) enqueue(flush);
     });
   }
@@ -82,4 +88,17 @@
       }
     }},
   });
+  // The host formats the report and decides whether the message may reach the model.
+  function report(error) {
+    const text = value => typeof value === 'string' ? value.slice(0, 1024) : '';
+    const thrown = error !== null && (typeof error === 'object' || typeof error === 'function');
+    // A thrown primitive is shown as its text; symbols have no implicit text.
+    let name = '', message = thrown ? '' : text(typeof error === 'symbol' ? 'symbol' : `${error}`), stack = '';
+    try {
+      if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
+    } catch (_) { /* getters may throw; report what was read */ }
+    send({op: 'error', name, message, stack, tool: thrown && has(error)});
+  }
+  // Captured `then`: the script cannot replace the handler that reports its failure.
+  return main => { apply(then, main(), [undefined, report]); };
 })
