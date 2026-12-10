@@ -396,18 +396,20 @@ async def _mutable_store(controller, params):
 
 
 async def switch_branch(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     head = validation.required_string(params, "head_id")
     if store.active_branch_head_id() != head:
         await store.switch_to_branch_async(head)
+        runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 
 async def fork_message(client, request_id, params, controller):
-    _runtime, store = await _mutable_store(controller, params)
+    runtime, store = await _mutable_store(controller, params)
     await store.append_message_fork_async(
         validation.required_string(params, "message_id")
     )
+    runtime.loop.context_assembler.reset_display_to_active_branch()
     return await client.connections.read_tree(client, params, controller)
 
 

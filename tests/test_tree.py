@@ -242,6 +242,53 @@ async def test_slash_fork_by_index_returns_dim_notice(tmp_path: Path) -> None:
     await close_owned_app(app)
 
 
+async def test_fork_drops_the_abandoned_branch_context_count(tmp_path: Path) -> None:
+    from zeta.tui.layout import viewed_session_status
+
+    def reply(text: str, estimate: int) -> Message:
+        return Message(
+            MessageRole.ASSISTANT,
+            [TextContent(text)],
+            metadata={"context_calibration_ratio": 1.0, "context_estimate_tokens": estimate},
+        )
+
+    store = ConversationStore(tmp_path)
+    store.append_message(with_message_origin(_msg(MessageRole.USER, "prompt one"), MessageOrigin.USER))
+    store.append_message(reply("reply one", 1000))
+    store.append_message(with_message_origin(_msg(MessageRole.USER, "prompt two"), MessageOrigin.USER))
+    store.append_message(reply("reply two", 7100))
+    app = _make_tui(store)
+    try:
+        app._usage["input_tokens"] = 7100
+        assert viewed_session_status(app)["token_count"] == 7100
+
+        await app.slash_fork("2")
+        assert viewed_session_status(app)["token_count"] == 1000
+
+        await app.slash_fork("1")
+        status = viewed_session_status(app)
+        assert status["token_count"] is None
+        assert "input_tokens" not in status["usage"]
+    finally:
+        await close_owned_app(app)
+
+
+def test_message_fork_label_marks_a_cut_with_an_ellipsis(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    first = store.append_message(
+        with_message_origin(
+            _msg(MessageRole.USER, "think step by step: is 221 prime? answer in two sentences."),
+            MessageOrigin.USER,
+        )
+    )
+    store.append_message(_msg(MessageRole.ASSISTANT, "reply"))
+    try:
+        label = store.append_message_fork(first.id).data["label"]
+        assert label == "think step by step: is 221 prime? answer in two…"
+    finally:
+        store.close()
+
+
 def test_slash_fork_by_index_out_of_range(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     store.append_message(with_message_origin(_msg(MessageRole.USER, "only one"), MessageOrigin.USER))
@@ -530,7 +577,9 @@ def test_fork_rebuild_banner_names_the_source(tmp_path: Path) -> None:
         data={"label": "saved", "from_seq": 2},
     )
     assert _fork_banner(checkpoint_entry) == "forked to checkpoint 'saved' at seq 2"
-    assert _fork_banner(message_entry) == "forked to user message 'hello' at seq 1"
+    assert _fork_banner(message_entry) == (
+        "forked to user message 'hello' at seq 1 · the next turn answers this prompt"
+    )
     assert _fork_banner(branch_entry) == "switched to branch 'hello' at seq 2"
     # Legacy entries (no source_type) fall back to the original label.
     assert _fork_banner(legacy_entry) == "forked to checkpoint 'saved' at seq 2"
