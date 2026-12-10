@@ -71,7 +71,7 @@ pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
 
 
 async def run_script(tmp_path, script, *, policy=None, delegated=False, configure=None, on_event=None, outer_id="outer",
-                     tool_deny=(), registry_options=None, session_id="test"):
+                     tool_deny=(), registry_options=None, session_id="test", loop_setup=None):
     skills = SkillCatalog.empty()
     store = ConversationStore(tmp_path / "session", session_id=session_id, cwd=tmp_path)
     if delegated:
@@ -84,6 +84,8 @@ async def run_script(tmp_path, script, *, policy=None, delegated=False, configur
         ScriptedTurn(content=[TextContent("finished")]),
     ])
     loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills, skip_mcp_mount=True)
+    if loop_setup is not None:
+        loop_setup(loop)
     events = []
 
     async def collect():
@@ -419,11 +421,12 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 1170, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 1310, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     # `wait` is code-only: the script can call it, the model's top-level list never has it.
     assert "wait" not in {tool["name"] for tool in on}
-    assert full["description"].endswith(nested_tools.STALLED_CHILDREN_EXAMPLE + nested_tools.WAIT_SIGNATURE)
+    assert full["description"].endswith(
+        nested_tools.STALLED_CHILDREN_EXAMPLE + nested_tools.WAIT_SIGNATURE + nested_tools.SPAWN_SIGNATURE)
 
     limited = await wire_tools(True, allow=["code", "read", "mcp_discover"])
     restricted, = (tool for tool in limited if tool["name"] == "code")
@@ -545,7 +548,7 @@ async def test_inner_deny_is_catchable(tmp_path, delegated):
 
 
 async def test_unexposed_controls(tmp_path):
-    names = ["finish", "ask_parent", "agent", "agent_handoff", "session_push",
+    names = ["finish", "ask_parent", "agent_handoff", "session_push",
              "mcp_discover", "code", "request_attention", "unknown", "read"]
 
     def configure(registry):

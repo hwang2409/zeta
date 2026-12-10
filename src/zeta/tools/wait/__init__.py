@@ -53,6 +53,28 @@ def _line(event: dict[str, Any]) -> str:
     return " ".join(filter(None, (event["kind"], target, seq, details)))
 
 
+def _all_ended(registry: ToolRegistry, records: dict[str, Any], task_ids: frozenset[str],
+               handles: frozenset[str]) -> bool:
+    owner = registry._agent_owner
+    running = owner.active_instance_ids if owner is not None else frozenset()
+    tasks = registry.background_tasks
+    return not handles & running and not any(
+        records[task_id].running or tasks.exit_delivery_pending_for(task_id) for task_id in task_ids
+    )
+
+
+def _wait_result(events: list[dict[str, Any]], after: int, outcome: str | None) -> StructuredToolResult:
+    cursor = max((event["seq"] for event in events if "seq" in event), default=after)
+    structured: dict[str, Any] = {"events": events, "cursor": cursor, "timed_out": outcome == "timeout"}
+    lines = [_line(event) for event in events]
+    if outcome == "input":
+        structured["interrupted"] = "input"
+        lines.append("interrupted: new user input")
+    elif outcome == "timeout":
+        lines.append("timed out")
+    return _success_result(text_block("\n".join(lines)), structured_content=structured)
+
+
 async def _wait(
     registry: ToolRegistry,
     arguments: WaitArguments,
@@ -71,8 +93,7 @@ async def _wait(
     if len(task_ids) + len(handles) > MAX_TARGETS:
         raise ValueError(f"wait takes at most {MAX_TARGETS} targets")
     after = arguments.get("after", 0)
-    tasks = registry.background_tasks
-    records = {record.task_id: record for record in tasks.records}
+    records = {record.task_id: record for record in registry.background_tasks.records}
     if unknown := sorted(task_ids - records.keys()):
         raise ValueError(f"unknown background task: {unknown[0]}")
 
@@ -88,30 +109,15 @@ async def _wait(
     flow = await flow_of()
     # From here to the wait nothing yields, so no event can land unseen.
     events = [_event(entry) for entry in flow.undelivered_notifications(match)]
-    interrupted = None
-    timed_out = False
-    owner = registry._agent_owner
-    running = owner.active_instance_ids if owner is not None else frozenset()
-    if not events and not handles & running and not any(
-        records[task_id].running or tasks.exit_delivery_pending_for(task_id) for task_id in task_ids
-    ):
+    outcome = None
+    if not events and _all_ended(registry, records, task_ids, handles):
         # Every target already ended and its event is behind the cursor or already delivered.
         events = [{"kind": "not_running", "task_id": task_id} for task_id in sorted(task_ids)] + [
             {"kind": "not_running", "handle": handle} for handle in sorted(handles)]
     if not events:
         outcome = await flow.wait_for_notification(match, arguments.get("timeout", DEFAULT_TIMEOUT_SECONDS))
         events = [_event(entry) for entry in flow.undelivered_notifications(match)]
-        timed_out = outcome == "timeout"
-        interrupted = "input" if outcome == "input" else None
-    cursor = max((event["seq"] for event in events if "seq" in event), default=after)
-    structured: dict[str, Any] = {"events": events, "cursor": cursor, "timed_out": timed_out}
-    lines = [_line(event) for event in events]
-    if interrupted is not None:
-        structured["interrupted"] = interrupted
-        lines.append("interrupted: new user input")
-    elif timed_out:
-        lines.append("timed out")
-    return _success_result(text_block("\n".join(lines)), structured_content=structured)
+    return _wait_result(events, after, outcome)
 
 
 def register(registry: ToolRegistry) -> None:

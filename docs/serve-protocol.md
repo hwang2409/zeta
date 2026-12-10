@@ -803,6 +803,16 @@ when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
 events add `status` and `question_id` when present. It carries no notification
 text: the model still gets each notification once, after the `code` call.
 
+Inside `code`, `agent` starts only background children (`background: true`),
+at most 10 per script; other calls get a catchable error result. Its nested
+`tool_start`/`tool_end` carry `code_parent_id` like any nested call. The
+child's later terminal `tool_end` uses the same nested `tool_call.id` and also
+carries `code_parent_id` and `code_call_index`, so a client attaches it to the
+code cell. The running receipt goes to the script only; history has no
+separate tool result row for the nested call. A child keeps running when its
+script fails; the failed `code` result text ends with
+`Started background agents: <handles>.`
+
 All four project requests work before and after session attachment. Unknown
 projects return `-32602` with structured data
 `{"code":"project_not_found","project_id":"<requested id>"}`. Invalid params,
