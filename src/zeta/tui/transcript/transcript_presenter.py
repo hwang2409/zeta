@@ -228,8 +228,7 @@ class TranscriptPresenter:
                     if candidate is not unit:
                         self.transcript.remove(candidate)
             else:
-                for candidate in self._assistant_message_region:
-                    self.transcript.remove(candidate)
+                self._drop_textless_message_rows()
         else:
             if self._assistant_live is not None:
                 self._assistant_live.stop()
@@ -242,6 +241,23 @@ class TranscriptPresenter:
         self._assistant_unit = None
         self._assistant_stream = None
 
+    def _drop_textless_message_rows(self) -> None:
+        """Drop the streamed rows of a message with no text.
+
+        A finished thought stays, with the blank row before it: its stored row paints it.
+        """
+
+        region = self._assistant_message_region
+        finished = tuple(self._finished_thoughts.values())
+
+        def thought(unit: _TranscriptUnit | None) -> bool:
+            return unit is not None and any(unit.value is value for value in finished)
+
+        for candidate, after in zip(region, [*region[1:], None], strict=False):
+            blank = candidate is not None and candidate.value is None
+            if not (thought(candidate) or (blank and thought(after))):
+                self.transcript.remove(candidate)
+
     @property
     def answer_rows(self) -> tuple[RenderableType, ...]:
         """What the in-flight assistant message printed: its text, no thought or tool rows."""
@@ -249,10 +265,10 @@ class TranscriptPresenter:
         return tuple(self._assistant_message_printed)
 
     @property
-    def thought_rows(self) -> tuple[RenderableType, ...]:
-        """The finished thoughts whose rows are still printed."""
+    def thought_rows(self) -> dict[_StreamingText, RenderableType]:
+        """The finished thoughts whose rows are still printed, and what each shows."""
 
-        return tuple(self._finished_thoughts.keys())
+        return dict(self._finished_thoughts)
 
     def adopt_repainted_unit(self, unit: _TranscriptUnit) -> None:
         """After a repaint, the message still in flight owns the rows showing it again."""

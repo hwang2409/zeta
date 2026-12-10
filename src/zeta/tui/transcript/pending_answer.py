@@ -5,10 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ...protocol.types import MessageRole
+from ..cards.base import Fold
 from .paged_history import TUIHistoryUnit
 from .root_history_source import project_entry
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ...core.store import ConversationStore
     from ...protocol.types import Message
     from .paged_history import PagedTranscriptHistory
@@ -27,10 +30,11 @@ class PendingAnswer:
     tail without its printed rows puts them back after the pages. Notices
     printed under the answer follow it, and move to its row once it is stored.
     Once the row is stored and the message ended, its printed text rows
-    collapse into the stored row in their place. The stored row paints no
-    thought: each printed thought becomes a kept notice after the row before
-    the answer, so any page holding that row shows it above the answer. Tool
-    rows stay printed; the tool result row paints them. From then on the pager's
+    collapse into the stored row in their place. The stored row paints its
+    thoughts above its text, so printed thoughts collapse into it too; a thought
+    the store did not keep (no signature) becomes a kept notice after the row
+    before the answer, so any page holding that row shows it above the answer.
+    Tool rows stay printed; the tool result row paints them. From then on the pager's
     own rule (a stored page drops the printed copy it holds) shows it once on
     any page. A stored answer with no printed copy left comes in through the
     newer edge. The prompt prints before the store writes its row: once it
@@ -50,8 +54,10 @@ class PendingAnswer:
         # The answer's printed rows and the notices under it, in print order.
         self._rows: list[TUIHistoryUnit] = []
         self._notices: list[str] = []
-        # The message's printed thoughts, kept above the answer once it is stored.
+        # The message's printed thoughts: kept above the answer if its row lacks them.
         self._thoughts: list[TUIHistoryUnit] = []
+        # What each of ``_thoughts`` shows: a Fold keeps the user's choice under its key.
+        self._thought_shown: list[Any] = []
 
     @property
     def active(self) -> bool:
@@ -70,24 +76,29 @@ class PendingAnswer:
             self._ended = False
             self._rows.clear()
             self._thoughts.clear()
+            self._thought_shown.clear()
             self._position = position
 
-    def ended(self, answer_rows: tuple[Any, ...], thought_rows: tuple[Any, ...]) -> None:
+    def ended(self, answer_rows: tuple[Any, ...], thought_rows: Mapping[Any, Any]) -> None:
         """The message ended; ``answer_rows`` and ``thought_rows`` are what its text and thoughts printed.
 
-        Only the text rows become the stored row: its replay paints no thought,
-        so the thoughts are kept apart, and a tool card comes with the tool
-        result row, so those rows stay printed.
+        ``thought_rows`` maps each printed thought row to what it shows now.
+
+        The text and thought rows become the stored row; a tool card comes with
+        the tool result row, so those rows stay printed.
         """
 
         self._ended = True
         self._thoughts = [
             row for row in self._rows if any(row.value is value for value in thought_rows)
         ]
+        self._thought_shown = [thought_rows[row.value] for row in self._thoughts]
         self._rows = [
             row
             for row in self._rows
-            if row.entry_id in self._notices or any(row.value is value for value in answer_rows)
+            if row.entry_id in self._notices
+            or row in self._thoughts
+            or any(row.value is value for value in answer_rows)
         ]
 
     def printed(self, entry_id: str, unit_ordinal: int, value: Any) -> None:
@@ -125,10 +136,19 @@ class PendingAnswer:
             return False
         for notice_id in self._notices:
             self._pager.anchor_notice(notice_id, after=answer.id)
-        if position:
-            before = store.branch_refs()[position - 1].id
-            for thought in self._thoughts:
-                self._pager.keep_notice(thought, after=before)
+        painted = _painted_thoughts(store.entry(answer).data["message"])
+        if len(painted) == len(self._thoughts):
+            # The stored row paints these thoughts: an open or folded choice made
+            # on a printed one carries to the stored row's key.
+            for shown, index in zip(self._thought_shown, painted, strict=True):
+                if isinstance(shown, Fold):
+                    self._transcript.rekey_fold(shown, ("thought", answer.id, index))
+        if self._thoughts and not painted:
+            self._rows = [row for row in self._rows if row not in self._thoughts]
+            if position:
+                before = store.branch_refs()[position - 1].id
+                for thought in self._thoughts:
+                    self._pager.keep_notice(thought, after=before)
         rows = self._ids(notices=False)
         changed = False
         if rows and self._pager.prints(rows):
@@ -143,6 +163,7 @@ class PendingAnswer:
         self._rows.clear()
         self._notices.clear()
         self._thoughts.clear()
+        self._thought_shown.clear()
         return changed
 
     def _settle_prompt(self, store: ConversationStore) -> None:
@@ -210,6 +231,7 @@ class PendingAnswer:
             self._rows.clear()
             self._notices.clear()
             self._thoughts.clear()
+            self._thought_shown.clear()
         return changed
 
 
@@ -243,3 +265,14 @@ def _stored_answer(store: ConversationStore, position: int) -> Any:
         ),
         None,
     )
+
+
+def _painted_thoughts(message: dict[str, Any]) -> list[int]:
+    """The content index of each thought the stored row's replay paints."""
+
+    return [
+        index
+        for index, block in enumerate(message["content"])
+        if block.get("type") == "redacted_thinking"
+        or (block.get("type") == "thinking" and block.get("text"))
+    ]
