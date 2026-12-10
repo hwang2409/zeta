@@ -217,6 +217,11 @@ class RemoteViewMixin:
         else:
             self._remote_view.presenter.print_unit(system_row(text))
 
+    def _echo_in_child_view(self, text: str) -> None:
+        """A child view hides the root transcript: show a reply printed there in the bar too."""
+        if self._agent_navigation.child_view_active:
+            self.show_status_notice(text)
+
     @property
     def remote_picker_active(self) -> bool:
         return self._remote_picker is not None
