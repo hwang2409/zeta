@@ -14,6 +14,7 @@ from rich.panel import Panel
 from ..core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from ..tools._shared.shell import trusted_macro_display
 from .cards.approval_card import approval_child_identity
+from .cards.base import TallFallback
 from .render import render_approval_card
 
 
@@ -116,7 +117,9 @@ class ForkRuntimeMixin:
             return None
         return approvals[0].handle or str(approvals[0].request.key)
 
-    def child_approval_cards(self, child_instance_id: str | None) -> tuple[Panel, ...]:
+    def child_approval_cards(
+        self, child_instance_id: str | None
+    ) -> tuple[Panel | TallFallback, ...]:
         """The same cards as the root's, for one child's own requests."""
 
         return tuple(
@@ -229,22 +232,27 @@ def own_approvals(
 
 def _approval_card(
     item: OwnedApproval, shortcut: bool, label: str | None, session_cwd: str
-) -> Panel:
+) -> Panel | TallFallback:
     request = item.request
     if request.child_instance_id and request.harness:
         identity = approval_child_identity(request.child_instance_id, request.harness)
         label = f"{identity} · {label}" if label else identity
-    return render_approval_card(
-        request.tool_call.name,
-        request.tool_call.arguments,
-        label=label,
-        key=item.handle or str(request.key),
-        shortcut=shortcut,
-        trusted_display=trusted_macro_display(request.tool_call.id),
-        can_remember=request.capability_resolved,
-        execution_display=(request.effective_cwd, request.resolved_path),
-        session_cwd=session_cwd,
-    )
+
+    def card(shortcut: bool) -> Panel:
+        return render_approval_card(
+            request.tool_call.name,
+            request.tool_call.arguments,
+            label=label,
+            key=item.handle or str(request.key),
+            shortcut=shortcut,
+            trusted_display=trusted_macro_display(request.tool_call.id),
+            can_remember=request.capability_resolved,
+            execution_display=(request.effective_cwd, request.resolved_path),
+            session_cwd=session_cwd,
+        )
+
+    # y/n answer only a card wholly on the screen: a taller card names its key instead.
+    return TallFallback(card(True), card(False)) if shortcut else card(False)
 
 
 class ForkStackController:

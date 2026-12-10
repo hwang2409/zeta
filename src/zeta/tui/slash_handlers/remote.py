@@ -188,7 +188,12 @@ def _approval_row(event: StreamEvent) -> Text:
 
 class RemoteViewMixin:
     def _composer_placeholder(self) -> str:
-        return "view only · /detach to return" if self._remote_view is not None else "type a message..."
+        if self._remote_view is not None:
+            return "view only · /detach to return"
+        if self._agent_navigation.child_view_active:
+            # A child view is read-only: it drops typed keys.
+            return "viewing child · esc to return"
+        return "type a message..."
 
     def _init_remote_view(self) -> None:
         self._remote_view = None

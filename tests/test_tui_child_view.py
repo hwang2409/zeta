@@ -20,6 +20,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
+import zeta
 from tests.support.approval_seed import seed_approval_request
 from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
@@ -53,6 +54,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.runtime.update_notice import process_update_monitor
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import BackgroundTaskNotice
 from zeta.tui import agent_card, theme
@@ -531,8 +533,11 @@ async def test_a_child_view_shows_and_answers_only_its_own_approval(
                 )
                 # test-contract: latency an answered approval resolves asynchronously
                 await asyncio.sleep(0.05)
-            # A bare /approve answers only a card this view shows.
+            # A bare /approve answers only a card this view shows, and says so in this view.
             assert app._submit_input("/approve")
+            await _wait_for_screen(
+                app, "no approval on screen", "the bare /approve refusal in the child view"
+            )
             for _ in range(40):
                 assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
                     "a bare /approve answered an approval the quiet child's view does not show"
@@ -541,8 +546,6 @@ async def test_a_child_view_shows_and_answers_only_its_own_approval(
                 await asyncio.sleep(0.05)
 
             await _return_to_root(app, pipe)
-            # Command replies print in the root transcript.
-            await _wait_for_screen(app, "no approval on screen", "the bare /approve refusal")
             await _enter_child(app, pipe, child_id=asker)
             await _wait_for_screen(
                 app, "command=printf child-one", "the asker's approval card in its own view"
@@ -677,6 +680,81 @@ async def test_a_root_turn_end_keeps_a_pending_child_approval_on_the_root(
             backend.release_children.set()
             app.request_exit()
             await await_or_fail(task, what="TUI shutdown")
+
+
+async def _run_root_approval(
+    tmp_path: Path, command: str, check: Callable[[TUIApp, object], object]
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store)
+    filler = "\n\n".join(f"filler paragraph {index}" for index in range(80))
+    backend = FakeBackend([
+        ScriptedTurn(
+            content=[TextContent(filler)],
+            tool_calls=[ToolCall("one", "bash", {"command": command})],
+        ),
+        ScriptedTurn(content=[TextContent("done")]),
+    ])
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("run it")
+            await _wait_until(lambda: app.pending_approvals, what="the root approval")
+            await check(app, pipe)
+        finally:
+            app.request_exit()
+            await await_or_fail(task, what="root approval TUI shutdown")
+
+
+@pytest.mark.asyncio
+async def test_a_bare_approve_refusal_shows_in_the_scrolled_up_view(tmp_path: Path) -> None:
+    async def check(app: TUIApp, pipe) -> None:
+        await _wait_for_screen(app, "command=printf root-one", "the root card at the tail")
+        await _send(pipe, "\x1b[5~\x1b[5~")
+        await _wait_until(
+            lambda: "printf root-one" not in _drawn_terminal_text(app),
+            what="the root card scrolled off the screen",
+        )
+        # The update notice holds the status bar on most long-running TUIs.
+        process_update_monitor(zeta.__file__ or "")._notice = ("old", "new")
+        app._invalidate_prompt()
+        await _wait_for_screen(app, "zeta updated · /restart", "the update notice")
+        assert app._submit_input("/approve")
+        await _wait_for_screen(
+            app, "no approval on screen", "the bare /approve refusal in the scrolled-up view"
+        )
+        assert not app._viewed_transcript().follow_tail, "the refusal moved the view"
+        assert [request.tool_call.id for request in app.pending_approvals] == ["one"]
+
+    await _run_root_approval(tmp_path, "printf root-one", check)
+
+
+@pytest.mark.asyncio
+async def test_a_card_taller_than_the_screen_names_its_key_not_y_n(tmp_path: Path) -> None:
+    command = "\n".join(f"printf tall-{index}" for index in range(60))
+
+    async def check(app: TUIApp, pipe) -> None:
+        key = str(app.pending_approvals[0].key)
+        await _wait_for_screen(app, "printf tall-59", "the tall card's last rows at the tail")
+        screen = await _terminal_text(app)
+        assert f"/approve {key}" in screen and "y approve" not in screen, screen
+        # The card cannot be wholly on the screen, so y is not an answer.
+        await _send(pipe, "y")
+        await _wait_until(
+            lambda: app._active_session.default_buffer.text == "y", what="y typed as text"
+        )
+        assert [request.tool_call.id for request in app.pending_approvals] == ["one"]
+
+    await _run_root_approval(tmp_path, command, check)
 
 
 def test_child_view_parent_state_uses_the_root_bar_state_words() -> None:

@@ -1204,7 +1204,7 @@ class TranscriptWidget(
                 or self._fold_open.get(renderable.key, renderable.default_open)
                 else renderable.summary
             )
-        console.print(renderable)
+        self._print_fitting(console, output, renderable)
         rendered = "\n".join(
             line.rstrip(" ") for line in output.getvalue().splitlines()
         )
@@ -1380,7 +1380,7 @@ class TranscriptWidget(
         width = max(1, width)
         height = max(1, height or 1)
         self._content_width = max(1, width)
-        self._viewport_height = height
+        self._set_viewport_height(height)
         if self._uses_virtual_history():
             return self._virtual_content(width, height)
         # Line-limited transcripts must apply the omission marker on their first
