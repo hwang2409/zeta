@@ -377,7 +377,7 @@ class EventDescriptor(StrEnum):
     ASSISTANT_DELTA = "assistant_delta"
     ASSISTANT_MESSAGE = "assistant_message"
     RETRY = "retry"
-    ASSISTANT_RESET = "assistant_reset"
+    ASSISTANT_RESET = "assistant_reset", _EventRoute(("assistant_reset",))
     APPROVAL_REQUEST = "approval_request"
     APPROVAL_END = "approval_end"
     TOOL_START = "tool_start"
@@ -401,7 +401,7 @@ class EventDescriptor(StrEnum):
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
     ERROR = "error"
-    DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity",))
+    DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"
     USAGE = "usage"

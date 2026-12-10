@@ -84,6 +84,15 @@ def child_note_prefix(child_instance_id: str) -> str:
     return f"child {child_instance_id} notes (no reply needed; it keeps working): "
 
 
+def child_stalled_prefix(child_instance_id: str) -> str:
+    """Start of a stalled ``child_idle`` text; the TUI reads it to label the card."""
+
+    return (
+        f"child {child_instance_id} is idle and owns no running child, task, question, "
+        "or pending delivery. it will not wake by itself. its last message: "
+    )
+
+
 @dataclass(slots=True)
 class _DeliveryTarget:
     loop: asyncio.AbstractEventLoop
@@ -545,8 +554,12 @@ class ConversationChannel:
         child_session_path: str,
         description: str,
         text: str,
+        prefix: str = "",
     ) -> ConversationEntry | None:
-        """Persist one nonterminal idle notice through recipient flows."""
+        """Persist one nonterminal idle notice through recipient flows.
+
+        ``prefix`` is harness text kept whole; only ``text`` is cut to the bound.
+        """
 
         from .pending_delivery import NotificationInput
 
@@ -557,7 +570,7 @@ class ConversationChannel:
             "child_session_path": child_session_path,
             "description": description,
             "status": "child_idle",
-            "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
+            "text": prefix + text[len(prefix) - MAX_AGENT_NOTIFICATION_TEXT:],
         })
         result, _store = await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
@@ -573,7 +586,8 @@ class ConversationChannel:
             child_instance_id=child_instance_id,
             child_session_path=child_session_path,
             description=self._owner.description(child_instance_id),
-            text=child_note_prefix(child_instance_id) + note,
+            text=note,
+            prefix=child_note_prefix(child_instance_id),
         )
 
     async def publish_hold(

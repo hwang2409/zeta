@@ -800,24 +800,29 @@ class CheckpointTranscriptMixin:
         """
 
         pager = self._root_pager
+        # Set from the reset until the caller paints: the pager is empty then.
         self._root_rebuild = rebuild = object()
-        while True:
-            generation, source = pager.generation, pager.source
-            try:
-                page = await pager.load()
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                page = None
-            if (
-                self._exit_requested
-                or source is None
-                or source is not pager.source
-                or rebuild is not self._root_rebuild
-            ):
-                return None
-            if page is not None and generation == pager.generation:
-                return page
+        try:
+            while True:
+                generation, source = pager.generation, pager.source
+                try:
+                    page = await pager.load()
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    page = None
+                if (
+                    self._exit_requested
+                    or source is None
+                    or source is not pager.source
+                    or rebuild is not self._root_rebuild
+                ):
+                    return None
+                if page is not None and generation == pager.generation:
+                    return page
+        finally:
+            if self._root_rebuild is rebuild:
+                self._root_rebuild = None
 
     def _paint_loaded_history(self, transcript, *, active: bool) -> None:
         # The place shown now, not at the read's start: a move during the read wins.
