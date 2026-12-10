@@ -20,6 +20,7 @@ from ..protocol.types import (
     harness_notice,
 )
 from ..tools.agent import agent_stats
+from .conversation_channel import child_stalled_prefix
 from .explicit_finish import IdleNudgeLifecycle, kill_tasks_after_deadline
 from .finish_gate import FinishGateState
 from .receipt import (
@@ -406,22 +407,33 @@ async def consume_run(
                     and isinstance(finish_gate_state, FinishGateState)
                 ):
 
+                    stalled_id = str(metadata["child_instance_id"])
+
+                    def can_wake_again(finish_gate_state=finish_gate_state):
+                        return finish_gate_state.can_wake_again(child_loop)
+
+                    def mark_stalled(stalled_id=stalled_id, can_wake_again=can_wake_again):
+                        # marked before the notice commits: the parent may run on it at once
+                        child_loop._background_owner.mark_stalled(stalled_id, can_wake_again)
+
                     async def publish_stalled(
-                        metadata=metadata, child_path=child_path, text=text
+                        metadata=metadata, child_path=child_path, text=text,
+                        stalled_id=stalled_id, mark_stalled=mark_stalled,
                     ):
+                        mark_stalled()
                         return await child_loop._background_owner.conversation_channel.publish_idle(
-                            child_instance_id=str(metadata["child_instance_id"]),
+                            child_instance_id=stalled_id,
                             child_session_path=child_path,
                             description=str(metadata["description"]),
                             text=text,
+                            prefix=child_stalled_prefix(stalled_id),
                         )
 
                     stalled_result = await flow.publish_stalled(
-                        lambda finish_gate_state=finish_gate_state: (
-                            finish_gate_state.can_wake_again(child_loop)
-                        ),
-                        publish_stalled,
+                        can_wake_again, publish_stalled,
                     )
+                    if stalled_result == "already_published":
+                        mark_stalled()
                     if stalled_result == "suppressed" and not ordinary_idle_presented:
                         assert owner is not None
                         child_loop._publish_background_event(
@@ -449,12 +461,17 @@ async def consume_run(
                             child_loop._background_owner.finish_gate_task_timeout,
                         )
                     )
-                action = await idle_lifecycle.wait_for_idle_action(
-                    lambda: child_loop._background_owner.conversation_channel.wait(
-                        child_loop.agent_instance_id
-                    ),
-                    child_loop._child_run_owner,
-                )
+                try:
+                    action = await idle_lifecycle.wait_for_idle_action(
+                        lambda: child_loop._background_owner.conversation_channel.wait(
+                            child_loop.agent_instance_id
+                        ),
+                        child_loop._child_run_owner,
+                    )
+                finally:
+                    child_loop._background_owner.clear_stalled(
+                        str(child_loop.agent_instance_id)
+                    )
                 if action == "external_input":
                     continue
                 if (await flow.admit_terminal("nudge")).pending:
