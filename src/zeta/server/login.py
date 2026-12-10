@@ -31,12 +31,6 @@ from ..core.login_flow import (
 )
 from ..core.session import account_home
 from ..providers.factory import credential_store
-from ..providers.google_unavailable import (
-    GOOGLE_LOGIN_HELP,
-    GOOGLE_LOGIN_LABEL,
-    GoogleIntegrationUnavailable,
-    require_login_available,
-)
 from ..providers.login import build_login_provider, pkce_values
 from ..storage_format import StorageFormatError
 from .protocol import (
@@ -107,10 +101,6 @@ class Logins:
             except (OSError, RuntimeError, ValueError):
                 present = False
             rows.append({"provider": provider, "credentials_present": present})
-        rows.append({
-            "provider": "google", "credentials_present": False,
-            "label": GOOGLE_LOGIN_LABEL, "help": GOOGLE_LOGIN_HELP,
-        })
         return {"providers": rows}
 
     async def login_providers(self, params: dict) -> dict:
@@ -125,10 +115,6 @@ class Logins:
         return provider, self.tasks.get(provider)
 
     async def login_start(self, params: dict, *, named_accounts: bool = False) -> dict:
-        try:
-            require_login_available(params.get("provider"))
-        except GoogleIntegrationUnavailable as exc:
-            return failure("google_integration_unavailable", str(exc))
         if named_accounts and params.get("provider") not in ("claude", "codex"):
             raise invalid_resource_params()
         provider, task = self._provider_task(params)

@@ -14,10 +14,6 @@ from ..core.login_flow import (
     run_login,
 )
 from ..core.session import account_home
-from ..providers.google_unavailable import (
-    GoogleIntegrationUnavailable,
-    require_login_available,
-)
 from ..providers.login import LOGIN_PROVIDER_ERRORS, build_login_provider, pkce_values
 from ..storage_format import StorageFormatError
 from .store import AccountError, AccountId, AccountStore
@@ -32,8 +28,6 @@ def no_accounts_message(provider: str | None = None) -> str:
 def login_failure_message(exc: Exception) -> str:
     """Return a credential-safe cause and recovery action for login failures."""
 
-    if isinstance(exc, GoogleIntegrationUnavailable):
-        return str(exc)
     prefix = "login failed: "
     if isinstance(exc, LoginPortInUseError | LoginPublicationError | StorageFormatError):
         return prefix + str(exc)
@@ -70,7 +64,6 @@ def login_named_account(
     replace_existing: bool = False,
     login: Callable[..., Awaitable[Any]] = run_login,
 ) -> str | None:
-    require_login_available(provider)
     store = AccountStore(account_home(home))
     with store.provider_login_lock(provider):
         store.migrate()

@@ -2620,6 +2620,14 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+A `child_idle` `data.text` that starts with
+`child <child_instance_id> notes (no reply needed; it keeps working): ` is a
+no-reply note; the child keeps running. One that starts with
+`child <child_instance_id> is idle and owns no running child, task, question, or pending delivery. it will not wake by itself. its last message: `
+is a stalled idle child: it waits for its parent and the rest of the text is
+its last message. Other `child_idle` text is the child's last message. The
+prefix is the same live and in `session_history`.
+
 Failed provider child completions can include `data.terminal_error` on
 `sub_agent_receipt`, live and on replay. `TerminalError` is an object with
 `kind: "provider"`, `code: string`, `retryable: boolean`, and `message: string`.
@@ -3135,15 +3143,9 @@ with `data.code: "invalid_params"`. This read remains controller-only; observers
 receive `-32008` with `data.code` and `data.reason` set to `observer_read_only`
 and `data.method: "account_list"`.
 
-For protocol 1.1 or later, `login_providers` also includes an informational
-row for `google`, with `credentials_present: false`, `label` set to
-`Google Antigravity (unsupported; account suspension risk)`, and `help` set to
-`Google Antigravity integration is unavailable until separately provisioned and authorized.`
-Selecting `google` in `login_start` (with or without the named-account feature)
-returns `state: "failed"`, `error.code: "google_integration_unavailable"`, and
-that same `help` text as `error.message`. No account lookup, callback, browser,
-network call, or login task is started. `login_status` and `login_cancel` do not
-accept `google`, since there can be no Google login task.
+`login_providers` lists only `claude` and `codex`. `login_start` with any other
+provider returns `-32602`. The reply has `data.code: "invalid_params"` only when
+this feature is negotiated; otherwise it has no `data`.
 
 The same feature extends the controller-only `login_start` request to
 `{provider, account?}`. `provider` is `claude` or `codex`. `account` is a named
