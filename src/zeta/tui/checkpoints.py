@@ -195,9 +195,22 @@ class CheckpointTranscriptMixin:
             )
         return self._workspace_snapshot_store
 
+    def _branch_busy_refusal(self, verb: str) -> str | None:
+        """Return why ``verb`` cannot change the branch or workspace now.
+
+        Only a running turn or an open tool call blocks; an unanswered user
+        prompt at the tip (after ``/fork <n>`` or a failed turn) does not.
+        """
+
+        if self.active:
+            return f"{verb} unavailable while a turn is running"
+        if self.loop.store.has_outstanding_tool_calls():
+            return f"{verb} unavailable while a tool call is pending"
+        return None
+
     async def slash_checkpoint(self, args: str) -> str:
-        if self.active or self.loop.store.turn_in_flight():
-            return "checkpoint unavailable while a turn is running"
+        if refusal := self._branch_busy_refusal("checkpoint"):
+            return refusal
         if args.strip() == "--reset":
             return await self._await_committed_branch_operation(
                 self._reset_snapshot_state()
@@ -257,10 +270,8 @@ class CheckpointTranscriptMixin:
         return StoredRowEcho(compaction_row_text(self.loop.store.latest_compaction_marker()))
 
     def slash_fork(self, args: str) -> str | Awaitable[str]:
-        if self.active:
-            return "fork unavailable while a turn is running"
-        if self.loop.store.has_outstanding_tool_calls():
-            return "fork unavailable while a tool call is pending"
+        if refusal := self._branch_busy_refusal("fork"):
+            return refusal
         if self.loop.background_children_running:
             return "fork unavailable while background agents are running"
         selector, forced = _parse_force(args)
@@ -402,8 +413,8 @@ class CheckpointTranscriptMixin:
             return _render_branch_tree(branches)
         if len(tokens) != 1 or not tokens[0].isdigit():
             return "tree: usage /tree [n]"
-        if self.loop.store.has_outstanding_tool_calls():
-            return "tree unavailable while a tool call is pending"
+        if refusal := self._branch_busy_refusal("tree"):
+            return refusal
         if self.loop.background_children_running:
             return "tree unavailable while background agents are running"
         index = int(tokens[0])
@@ -456,8 +467,8 @@ class CheckpointTranscriptMixin:
         remainder, forced = _parse_force(args)
         if remainder.strip():
             return f"{verb} unchanged: /{verb} accepts only --force"
-        if self.active or self.loop.store.turn_in_flight():
-            return f"{verb} unavailable while a turn is running"
+        if refusal := self._branch_busy_refusal(verb):
+            return refusal
         if self.loop.background_children_running:
             return f"{verb} unavailable while background agents are running"
         snapshots = self._snapshots()

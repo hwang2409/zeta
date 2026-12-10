@@ -1594,7 +1594,6 @@ tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[bash]::ToolReg
 tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[run_background]::BackgroundTaskRegistry=1
 tests/test_bash_cwd.py::test_shell_schema_explains_cwd_resolution[run_background]::ToolRegistry=1
 tests/test_checkpoint.py::test_agent_transcript_replay_reads_session_metadata_once::ConversationStore=1
-tests/test_checkpoint.py::test_checkpoint_and_fork_require_a_turn_boundary::ConversationStore=1
 tests/test_checkpoint.py::test_checkpoint_and_fork_switch_the_active_branch::ConversationStore=2
 tests/test_checkpoint.py::test_display_only_agent_notification_remains_visible_in_tui_replay::AgentLoop=1
 tests/test_checkpoint.py::test_display_only_agent_notification_remains_visible_in_tui_replay::BackgroundTaskRegistry=1
