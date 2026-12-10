@@ -676,7 +676,7 @@ async def test_login_provider_error_text_is_not_in_the_exception() -> None:
 
 @pytest.mark.asyncio
 async def test_run_login_accepts_a_submitted_callback() -> None:
-    from zeta.core.login_callback import CallbackSlot, SubmitOutcome
+    from zeta.core.login_flow import CallbackSlot, SubmitOutcome
 
     slot = CallbackSlot()
     announced = asyncio.Event()
@@ -723,7 +723,7 @@ async def test_run_login_accepts_a_submitted_callback() -> None:
 
 @pytest.mark.asyncio
 async def test_listener_and_submission_race_exchange_once() -> None:
-    from zeta.core.login_callback import CallbackSlot, SubmitOutcome
+    from zeta.core.login_flow import CallbackSlot, SubmitOutcome
 
     slot = CallbackSlot()
     announced = asyncio.Event()

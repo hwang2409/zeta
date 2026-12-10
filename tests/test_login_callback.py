@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from tests.support.owned import await_or_fail
-from zeta.core import login_callback
-from zeta.core.login_callback import (
+from zeta.core import login_flow
+from zeta.core.login_flow import (
     AuthorizationCode,
     CallbackContract,
     CallbackSlot,
@@ -93,13 +93,13 @@ def test_validator_length_limit_is_4096_characters() -> None:
 
 def test_validator_state_mismatch_uses_constant_time_compare(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[bytes, bytes]] = []
-    real = login_callback.hmac.compare_digest
+    real = login_flow.hmac.compare_digest
 
     def recorded(left: bytes, right: bytes) -> bool:
         calls.append((left, right))
         return real(left, right)
 
-    monkeypatch.setattr(login_callback.hmac, "compare_digest", recorded)
+    monkeypatch.setattr(login_flow.hmac, "compare_digest", recorded)
     assert validate_callback(CLAUDE, f"{BASE}?code={CODE}&state=other") is Rejected.STATE_MISMATCH
     assert calls == [(b"other", STATE.encode())]
 
