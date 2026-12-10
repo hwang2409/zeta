@@ -116,8 +116,10 @@ class ApprovalPipelineMixin:
                     _DurableToolDone(request_id, completed)
                 )
             )
-        row = approval_row_text(decision, request.tool_call.name)
-        # The stored row names only the tool; the child or target is display-only.
+        row = approval_row_text(
+            decision, request.tool_call.name, request.tool_call.arguments
+        )
+        # The stored row names the call; the child or target is display-only.
         if request.child_instance_id is not None:
             row += f" · {self._child_row_label(request, request.child_instance_id)}"
         elif request.label:
@@ -126,6 +128,7 @@ class ApprovalPipelineMixin:
             self._host._print_unit(system_row(row))
         else:
             self._host._print_system(row)
+        self._host._echo_in_child_view(row)
         if message.decision is ApprovalDecision.ALLOW and message.always:
             self._host._print_system(f"approval · always allowed {rule} for this session")
         self._host._present_pending_approvals()

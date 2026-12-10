@@ -979,7 +979,9 @@ class HistoryEntryRenderer:
             self._shown_notifications.add(entry.data["notification_id"])
             self._render_notification(entry.data["notification_id"], entry.data["notification"])
         elif entry.type == "approval_resolution" and "tool_name" in entry.data:
-            text = approval_row_text(entry.data["decision"], entry.data["tool_name"])
+            text = approval_row_text(
+                entry.data["decision"], entry.data["tool_name"], entry.data.get("tool_arguments")
+            )
             if text is not None:
                 self._print_system(text)
         return None

@@ -1746,7 +1746,7 @@ async def test_registry_preserves_terminal_agent_receipt_floor(tmp_path: Path) -
 
     text = result["content"][0]["text"]
     assert text.endswith(
-        "1 turns · 0.5s · 0 tool calls · error=false · canceled=false"
+        "1 turn · 0.5s · 0 tool calls · error=false · canceled=false"
     )
     assert receipt_message_size(result, "agent-small-limit") <= 1_000
 
