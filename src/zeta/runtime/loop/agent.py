@@ -52,6 +52,7 @@ from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
+from ...core.store._rows import MessageFacts
 from ...core.tool_dispatch import (
     ToolBatchOutcome,
     dispatch_tool_calls,
@@ -657,7 +658,14 @@ class AgentLoop(
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
     def _nested_approval_ids(self) -> dict[str, str]:
-        return nested_approval_anchors(tuple(self.store.entry(ref) for ref in self.store.branch_refs()))
+        refs = self.store.branch_refs()
+        # Only a row with a `:code:` approval request can anchor; most branches have none, so skip the full decode.
+        if not any(
+            isinstance(ref.facts, MessageFacts) and any(":code:" in request for request in ref.facts.approval_request_ids)
+            for ref in refs
+        ):
+            return {}
+        return nested_approval_anchors(tuple(self.store.entry(ref) for ref in refs))
 
     async def _recover_nested_approvals(self) -> None:
         for call_id in self._nested_approval_ids():
