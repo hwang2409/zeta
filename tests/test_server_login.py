@@ -817,30 +817,6 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
         await close_serve(server, writer)
 
 
-@pytest.mark.parametrize("features", [[], ["account_list_idle_v1"]])
-async def test_google_login_rpc_advertises_warning_and_refuses_before_account_lookup(tmp_path, monkeypatch, features):
-    label = "Google Antigravity (unsupported; account suspension risk)"
-    help_text = "Google Antigravity integration is unavailable until separately provisioned and authorized."
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("unavailable Google login reached storage or listener preparation")
-
-    # test-contract: seam trap account lookup before it reaches the registry
-    monkeypatch.setattr(server_login.Logins, "_resolve_account", forbidden)
-    monkeypatch.setattr(server_login, "run_login", forbidden)
-    server, reader, writer, _ = await connect(tmp_path, features=features)
-    try:
-        rows = (await rpc(reader, writer, "login_providers"))["result"]["providers"]
-        assert rows[-1] == {"provider": "google", "credentials_present": False, "label": label, "help": help_text}
-        response = await rpc(reader, writer, "login_start", provider="google", account="absent")
-        assert response["result"] == {
-            "state": "failed", "error": {"code": "google_integration_unavailable", "message": help_text},
-        }
-        assert (await rpc(reader, writer, "login_status", provider="google"))["error"]["code"] == -32602
-    finally:
-        await close_serve(server, writer)
-
-
 SUBMIT = "login_callback_submit_v1"
 _TOKENS = OAuthTokens("access", "refresh", 4_000_000_000)
 
@@ -952,7 +928,6 @@ async def test_login_complete_error_contract(tmp_path, monkeypatch):
         good = redirect_url(captured, code="synthetic", state=state)
         cases = [
             ({"provider": "unsupported", "callback_url": good}, _invalid()),
-            ({"provider": "google", "callback_url": good}, _invalid()),
             ({"provider": "claude"}, _invalid()),
             ({"callback_url": good}, _invalid()),
             ({"provider": "claude", "callback_url": good, "account": "work"}, _invalid()),

@@ -29,7 +29,6 @@ from .codex import (
     exchange_authorization_code as exchange_codex_authorization_code,
 )
 from .factory import credential_store
-from .google_unavailable import require_login_available
 
 LOGIN_PROVIDER_ERRORS = (
     AnthropicAuthError,
@@ -59,7 +58,6 @@ def _redirect_contract(redirect_uri: str) -> tuple[int, str]:
 def build_login_provider(
     provider: str, home: Path, account: str = "default"
 ) -> LoginProvider[OAuthTokens]:
-    require_login_available(provider)
     if provider == "anthropic":
         callback_port, callback_path = _redirect_contract(ANTHROPIC_REDIRECT_URI)
         return LoginProvider(
