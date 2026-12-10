@@ -228,8 +228,17 @@ class TranscriptPresenter:
                     if candidate is not unit:
                         self.transcript.remove(candidate)
             else:
-                for candidate in self._assistant_message_region:
-                    self.transcript.remove(candidate)
+                # No text: its streamed rows go; a finished thought stays, with the
+                # blank row before it, as its stored row paints it.
+                region = self._assistant_message_region
+                finished = tuple(self._finished_thoughts.values())
+                kept: set[int] = set()
+                for index, candidate in enumerate(region):
+                    if any(candidate.value is thought for thought in finished):
+                        kept.update((index - 1, index) if index and region[index - 1].value is None else (index,))
+                for index, candidate in enumerate(region):
+                    if index not in kept:
+                        self.transcript.remove(candidate)
         else:
             if self._assistant_live is not None:
                 self._assistant_live.stop()

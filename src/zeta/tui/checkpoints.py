@@ -840,7 +840,6 @@ class HistoryEntryRenderer:
         print_system: Callable[[str], None],
         provider: str | None,
         offer_retry: bool,
-        include_thoughts: bool = False,
         replay_tool_results: bool = False,
         replay_tool_starts: bool = False,
     ) -> None:
@@ -850,7 +849,6 @@ class HistoryEntryRenderer:
         self._print_system = print_system
         self._provider = provider
         self._offer_retry = offer_retry
-        self._include_thoughts = include_thoughts
         self._replay_tool_results = replay_tool_results
         self._replay_tool_starts = replay_tool_starts
         self._tool_calls: dict[str, ToolCall] = {}
@@ -947,7 +945,7 @@ class HistoryEntryRenderer:
             print_user=self._print_user,
             print_unit=self._print_unit,
             tool_calls=self._tool_calls,
-            include_thoughts=self._include_thoughts,
+            include_thoughts=True,
             replay_tool_results=self._replay_tool_results,
             replay_tool_starts=self._replay_tool_starts,
             provider=self._provider,
