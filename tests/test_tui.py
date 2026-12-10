@@ -3157,6 +3157,12 @@ def test_edit_card_without_a_start_line_keeps_the_bare_path() -> None:
     assert all("edit src/zeta/tui/user.py · diff" in text for text in texts)
 
 
+def test_edit_card_names_the_line_before_a_deletion_at_end_of_file() -> None:
+    # Deleting the last line leaves no line 6; the title names line 5, where the deletion is.
+    texts = _edit_line_card_texts("x\na", "x", start_line=5)
+    assert all("edit src/zeta/tui/user.py:5 · diff" in text for text in texts)
+
+
 def test_edit_card_omits_identical_input_diff() -> None:
     call = ToolCall(
         "edit-identical",

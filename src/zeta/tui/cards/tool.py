@@ -318,9 +318,14 @@ def edit_line_range(call: ToolCall, result: Any) -> str:
     if type(start) is not int or start < 1 or not isinstance(old, str) or not isinstance(new, str):
         return ""
     # The full span from the first to the last changed line, so a multi-hunk edit stays one title.
+    # shortcut: the range comes from the old/new strings, so an edit that splits or joins a line
+    # mid-line can be one line off; compute it from the whole file if that matters.
     prefix, _, new_change_end = changed_line_bounds(old, new)
+    if new_change_end == prefix:
+        # A pure deletion leaves no new line; name the line before the deletion point.
+        return f":{start + max(prefix - 1, 0)}"
     first = start + prefix
-    last = start + max(new_change_end, prefix + 1) - 1
+    last = start + new_change_end - 1
     return f":{first}" if first == last else f":{first}-{last}"
 
 
