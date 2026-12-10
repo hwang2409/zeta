@@ -339,9 +339,23 @@ class CheckpointForkMixin:
 
         if not selector.strip():
             raise ValueError("fork requires a checkpoint label or sequence")
-        return self._resolve_checkpoint(
-            selector.strip(), self.relation_payloads({"checkpoint"})
-        )
+        selector = selector.strip()
+        branch = self.relation_payloads({"checkpoint"})
+        try:
+            return self._resolve_checkpoint(selector, branch)
+        except ValueError:
+            # /fork reaches only the active branch; a miss here may still exist on another.
+            on_branch = any(
+                _names_checkpoint(entry.seq, entry.data["label"], selector)
+                for entry in branch
+            )
+            elsewhere = any(
+                ref.type == "checkpoint" and _names_checkpoint(ref.seq, ref.facts[0], selector)
+                for ref in self._resident_rows.rows
+            )
+            if on_branch or not elsewhere:
+                raise
+        raise ValueError(f"checkpoint {selector!r} is on another branch; see /tree")
 
     def append_fork(self, selector: str) -> ConversationEntry:
         """Append a fork entry whose parent is an active checkpoint."""
@@ -597,3 +611,9 @@ class CheckpointForkMixin:
         if label_matches:
             return label_matches[0]
         raise ValueError(f"checkpoint not found: {selector!r}")
+
+
+def _names_checkpoint(seq: int, label: object, selector: str) -> bool:
+    if CheckpointForkMixin._is_numeric_selector(selector):
+        return seq == int(selector)
+    return label == selector

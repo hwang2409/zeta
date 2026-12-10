@@ -771,6 +771,62 @@ async def test_snapshot_commands_run_git_off_the_event_loop(
         await close_owned_app(app)
 
 
+@pytest.mark.parametrize("interrupt", ["abort", "undo"])
+async def test_interrupted_undo_reports_its_restore_once(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from tests.support.submissions import await_submission_pipeline
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    store = _make_store(tmp_path / "session", git_repo)
+    user = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("hi")]), MessageOrigin.USER))
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent("hey")]))
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False, width=200),
+    )
+    in_restore = threading.Event()
+    release = threading.Event()
+    original_restore = WorkspaceSnapshotStore.restore
+
+    def held_restore(self, *args, **kwargs):
+        in_restore.set()
+        release.wait(hang_guard(10))
+        return original_restore(self, *args, **kwargs)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        app._session = app._make_session()
+        try:
+            await app.slash_checkpoint("baseline")
+            app._snapshots().take(git_repo, label="message", checkpoint_entry_id=user.id)
+            # test-contract: seam holds the restore thread so the test owns the window.
+            monkeypatch.setattr(WorkspaceSnapshotStore, "restore", held_restore)
+            app._submissions.submit("/undo")
+            assert await await_or_fail(
+                asyncio.to_thread(in_restore.wait, hang_guard(10)), what="undo restore thread"
+            )
+            if interrupt == "abort":
+                app.abort_active()
+            else:
+                app.undo_sent_turn()
+            release.set()
+            await await_submission_pipeline(app)
+
+            # The restore committed: its result shows once, and /undo is not offered again.
+            assert output.getvalue().count("undone to workspace snapshot 'baseline'") == 1, output.getvalue()
+            assert app._session.default_buffer.text == ""
+        finally:
+            release.set()
+            await close_owned_app(app)
+
+
 def test_unreadable_path_refuses_restore(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
