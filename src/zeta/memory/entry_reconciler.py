@@ -786,6 +786,13 @@ async def reconcile_entry_range(
             if callable(reconciliation_key)
             else reconciliation_key
         )
+        # A crash after the publish and before the cursor write repeats a range.
+        if await asyncio.to_thread(
+            registry._entry_range_reconciled, project_id, key
+        ):
+            return EntryReconciliationResult(
+                (), (), usage, selected_start, selected_end, key
+            )
         raw, first_usage, first_truncated = await _invoke(
             invoke, request.prompt, budget
         )

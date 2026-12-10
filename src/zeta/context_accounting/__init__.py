@@ -10,11 +10,8 @@ from math import ceil
 from typing import Any
 
 from ..protocol import host_context
-from ..protocol.types import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
-    Message,
-    MessageRole,
-)
+from ..protocol.harness_data import is_harness_notification, marked
+from ..protocol.types import Message, MessageRole
 
 IMAGE_TOKEN_ESTIMATE = 1024
 _JSON_STRING_CHUNK = 65_536
@@ -91,9 +88,10 @@ def message_token_count(message: Message) -> int:
     estimate that keeps images near the 4 MiB transport cap usable. Tool results
     count the union of fields sent by Anthropic, Codex, and Ollama. Metadata is
     never sent: Codex replays its output items instead of the content, and the
-    content already holds the same text, calls, and encrypted reasoning. The one
-    exception is a user message's host context, which the provider projection
-    sends as framed text after the harness marker line, so both are counted.
+    content already holds the same text, calls, and encrypted reasoning. Harness
+    data is counted as sent, with its marker line: the text of a harness system
+    message, and a user message's host context, which the provider projection
+    sends as a framed message before it.
     """
     # shortcut: uncounted: codex JSON-string args escape quotes twice (~1.2-1.5x on code-heavy args) and replayed reasoning_text (none in retained sessions); count replay items if replays undercount.
 
@@ -121,9 +119,12 @@ def message_token_count(message: Message) -> int:
         }
     image_count = 0
     content = value.get("content")
+    harness = message.role is MessageRole.SYSTEM and is_harness_notification(message)
     if isinstance(content, list):
         for index, block in enumerate(content):
-            if isinstance(block, dict) and block.get("type") == "image":
+            if harness and isinstance(block, dict) and block.get("type") == "text":
+                block["text"] = marked(block["text"])
+            elif isinstance(block, dict) and block.get("type") == "image":
                 content[index] = {
                     key: item for key, item in block.items() if key != "data"
                 }
@@ -148,9 +149,7 @@ def message_token_count(message: Message) -> int:
     context_length = (
         0
         if context is None
-        else compact_json_length(
-            f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{host_context.framed_text(context)}"
-        )
+        else compact_json_length(marked(host_context.framed_text(context)))
     )
     return max(
         1,

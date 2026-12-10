@@ -11,9 +11,9 @@ from typing import Any
 import httpx
 
 from ..core.slash import DEFAULT_OLLAMA_TOKEN_BUDGET, context_window
+from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
 from ..protocol.types import (
-    HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER,
     CompletionBackend,
     Message,
     MessageRole,
@@ -38,10 +38,7 @@ from .completion import (
 from .completion import (
     complete as own_completion,
 )
-from .payload_common import (
-    is_harness_notification,
-    provider_messages,
-)
+from .payload_common import provider_messages
 from .transport import (
     HTTPClientLease,
     cleanup_transport,
@@ -115,15 +112,18 @@ def _messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     messages = provider_messages(complete_tool_batches(messages))
     result: list[dict[str, Any]] = []
     prior_calls: dict[str, ToolCall] = {}
+    system_at_head = True
     for message in messages:
         if message.role is MessageRole.SYSTEM:
             content = _content(message)
-            if is_harness_notification(message):
-                content = f"{HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER}\n{content}"
-                result.append({"role": "user", "content": content})
-            else:
+            if in_system_prompt(message, at_head=system_at_head):
                 result.append({"role": "system", "content": content})
-        elif message.role is MessageRole.TOOL_RESULT:
+            else:
+                result.append({"role": "user", "content": marked(content)})
+                system_at_head = False
+            continue
+        system_at_head = False
+        if message.role is MessageRole.TOOL_RESULT:
             if message.tool_result is None:
                 raise OllamaError("tool result message is missing its result")
             call_id = message.tool_result.tool_call_id
