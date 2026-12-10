@@ -7595,11 +7595,15 @@ def test_agent_card_binding_preserves_native_ctrl_o_in_both_edit_modes() -> None
         on_exit=lambda: None,
         on_toggle_agent=lambda: None,
     )
-    assert not bindings.get_bindings_for_keys((Keys.ControlO,))
+    # The navigation Keys.Any binding takes printable keys only, never ctrl+o.
+    def own(found: list) -> list:
+        return [binding for binding in found if binding.keys != (Keys.Any,)]
+
+    assert not own(bindings.get_bindings_for_keys((Keys.ControlO,)))
     assert bindings.get_bindings_for_keys((Keys.ControlX, Keys.ControlO))
     for mode in (EditingMode.EMACS, EditingMode.VI):
         session = PromptSession(key_bindings=bindings, editing_mode=mode)
-        assert not session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,))
+        assert not own(session.app.key_bindings.get_bindings_for_keys((Keys.ControlO,)))
 
 
 def test_transcript_navigation_bindings_are_full_screen_only() -> None:
