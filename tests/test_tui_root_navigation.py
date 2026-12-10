@@ -1174,7 +1174,7 @@ async def test_keys_typed_right_after_an_overlay_opener_belong_to_the_overlay(
             # Slash commands are not prompts: the opener's own command may queue.
             return [
                 value
-                for value, _internal in app._startup_submissions
+                for value, _internal, _steer in app._startup_submissions
                 if not value.startswith("/")
             ] + [str(messages[-1].content) for messages, _tools in backend.calls]
 
@@ -1326,7 +1326,7 @@ async def test_a_prompt_queued_before_a_panel_command_is_still_sent(
             assert app._startup_replay_active, "startup finished before the keys"
             driver.pipe.send_bytes(("hello" + ENTER + "/tasks" + ENTER + "zz" + ENTER).encode())
             await await_or_fail(panel_drawn.wait(), what="draw the tasks panel during startup")
-            assert app._startup_submissions == [("hello", False)]
+            assert app._startup_submissions == [("hello", False, False)]
             assert not prompts, "the prompt was sent before startup ended"
             startup.set()
             await await_or_fail(persisted.wait(), what="store the sent prompt")

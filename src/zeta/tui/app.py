@@ -263,7 +263,7 @@ class TUIApp(
         self._init_runtime_close()
         self._init_fork_runtime()
         self._startup_replay_active = False
-        self._startup_submissions: list[tuple[str, bool]] = []
+        self._startup_submissions: list[tuple[str, bool, bool]] = []
         self._pending_attachments: list[Path] = []
         self._pending_attachment_tokens: dict[str, Path] = {}
         self._next_image_token = 1
@@ -1176,7 +1176,7 @@ class TUIApp(
         if not internal and self._open_panel_command(value):
             return True
         if self._startup_replay_active and self._input_loop_active:
-            self._startup_submissions.append((value, internal))
+            self._startup_submissions.append((value, internal, steer))
             return True
         action = value.strip().split(maxsplit=1)[0] if value.strip() else "submission"
         if self._reject_during_startup_replay(action):

@@ -10186,16 +10186,18 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     async def delayed_replay(*, batch_size: int = 1) -> bool:
         del batch_size
         replay_started.set()
-        await replay_release.wait()
+        await await_or_fail(replay_release.wait(), what="replay release")
         return True
 
     async def delayed_mcp() -> None:
         mcp_started.set()
-        await mcp_release.wait()
+        await await_or_fail(mcp_release.wait(), what="mcp release")
 
-    def observed_submit(value: str, *, internal: bool = False) -> bool:
+    def observed_submit(
+        value: str, *, internal: bool = False, steer: bool = False
+    ) -> bool:
         if app._startup_replay_active and app._input_loop_active:
-            return submit_input(value, internal=internal)
+            return submit_input(value, internal=internal, steer=steer)
         submitted.append(value)
         return True
 
@@ -10206,14 +10208,14 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     app._begin_startup_replay()
 
     preparation = asyncio.create_task(app._prepare_prompt(resume_ui=False))
-    await replay_started.wait()
+    await await_or_fail(replay_started.wait(), what="replay start")
     app._submit_input("first")
     replay_release.set()
-    await mcp_started.wait()
+    await await_or_fail(mcp_started.wait(), what="mcp start")
     app._submit_input("second")
     assert submitted == [], "startup input reached the pipeline before setup completed"
     mcp_release.set()
-    assert await preparation
+    assert await await_or_fail(preparation, what="prompt preparation")
 
     assert submitted == ["first", "second"], "startup input order changed"
     await app.close()
