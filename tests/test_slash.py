@@ -657,6 +657,8 @@ async def test_manual_compact_avoids_summarization_cost(tmp_path: Path) -> None:
 async def test_resumed_status_shows_stored_request_estimate_until_compact(
     tmp_path: Path,
 ) -> None:
+    from tests.support.owned import await_or_fail
+
     def assembler(store: ConversationStore, backend: FakeBackend) -> ContextAssembler:
         return ContextAssembler(
             store,
@@ -737,7 +739,7 @@ async def test_resumed_status_shows_stored_request_estimate_until_compact(
         )
         assert f" {compacted.token_count} (0%) " in toolbar(again)
     finally:
-        await asyncio.wait_for(again.close(), 10)
+        await await_or_fail(again.close(), what="second resumed app close")
         again_store.close()
 
 
