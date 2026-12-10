@@ -57,14 +57,17 @@ def readable_argument(value: Any) -> str:
     return str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
 
-def arguments(arguments: dict[str, Any]) -> str:
-    parts = [f"{key}={readable_argument(arguments[key])}" for key in sorted(arguments)]
-    value = " ".join(parts)
+def _safe_line(value: str, limit: int) -> str:
     # Cut before stripping (the strip loop is slow on huge arguments), and drop
     # an escape sequence the cut split before the "..." hides its end.
-    if len(value) > 140:
-        value = PARTIAL_ESC_RE.sub("", value[:137]) + "..."
+    if len(value) > limit:
+        value = PARTIAL_ESC_RE.sub("", value[: limit - 3]) + "..."
     return strip_terminal_controls(value)
+
+
+def arguments(arguments: dict[str, Any], limit: int = 140) -> str:
+    parts = [f"{key}={readable_argument(arguments[key])}" for key in sorted(arguments)]
+    return _safe_line(" ".join(parts), limit)
 
 
 def command(arguments: dict[str, Any]) -> str | None:
@@ -74,12 +77,12 @@ def command(arguments: dict[str, Any]) -> str | None:
     return None
 
 
-def call_detail(values: dict[str, Any]) -> str:
-    """A call's command, else its arguments, on one safe line."""
+def call_detail(values: dict[str, Any], limit: int = 140) -> str:
+    """A call's command, else its arguments, on one safe line of at most ``limit``."""
     shell = command(values)
     if shell is None:
-        return arguments(values)
-    return strip_terminal_controls(truncate(readable_argument(shell), 140))
+        return arguments(values, limit)
+    return _safe_line(readable_argument(shell), limit)
 
 
 def shell_syntax(value: str) -> Syntax:

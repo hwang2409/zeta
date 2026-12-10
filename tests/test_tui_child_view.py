@@ -688,6 +688,56 @@ async def test_a_child_view_shows_one_row_per_tool_call(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grants", "reply"),
+    [(True, "approval · always allowed"), (False, "approval · cannot always allow")],
+)
+async def test_an_always_answer_in_a_child_view_shows_its_reply_there(
+    tmp_path: Path, grants: bool, reply: str
+) -> None:
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store, persistent_grants_allowed=grants)
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "one call", "description": "caller", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+        ],
+        {"one call": [
+            ScriptedTurn(tool_calls=[ToolCall("one", "bash", {"command": "printf child-one"})]),
+            ScriptedTurn(content=[TextContent("caller done")]),
+        ]},
+        parent_prompt="start child", parent_waits_for_children=False,
+        gated_child_prompts=(),
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the child's approval")
+            await _enter_child(app, pipe, child_id="1")
+            await _wait_for_screen(app, "y approve", "the approval card in the child view")
+            assert app._submit_input("/always")
+            # The root transcript the reply is printed to is hidden in this view.
+            await _wait_for_screen(app, reply, "the /always reply in the child view")
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="child always TUI shutdown")
+
+
+@pytest.mark.asyncio
 async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_approval(
     tmp_path: Path,
 ) -> None:
