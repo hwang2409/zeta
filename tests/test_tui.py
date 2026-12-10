@@ -12034,6 +12034,7 @@ def test_status_toolbar_preserves_live_state_at_production_widths(
     assert cell_len(meta) <= composer_content_width(terminal_width)
     assert all(value in meta for value in required)
     assert all(value not in meta for value in omitted)
+    assert not meta.rstrip().endswith("·"), "footer ends in a dangling separator"
 
 
 def test_full_screen_layout_pins_composer_and_footer(tmp_path: Path) -> None:
