@@ -102,7 +102,7 @@ class _RecoveryBackend(_AttemptBackend):
 async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, scenario):
     from datetime import UTC, datetime, timedelta
 
-    from zeta.agent.pending_delivery import send_to_run
+    from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
     from zeta.agent.recovery_lease import activate_agent_children
     from zeta.core.child_runs import child_run_rows
     from zeta.core.store._async_writes import (
@@ -241,7 +241,7 @@ async def test_retained_provider_episode_controls_replay(tmp_path, monkeypatch, 
                             assert len([row for row in store.agent_notifications(pending_only=False) if row.data.get("kind") == "child_suspended"]) == 1
                         else:
                             backend.offline = False
-                            assert await send_to_run(store, run_id, "queued", owner=tree, channel=tree.conversation_channel) is None
+                            assert isinstance(await send_to_run(store, run_id, "queued", owner=tree, channel=tree.conversation_channel), FollowUpQueued)
                             probe_release.set()
                             _, terminal = await await_or_fail(ended.get(), what="one terminal child fact")
                             assert terminal["status"] == "completed"

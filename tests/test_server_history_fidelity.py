@@ -206,6 +206,41 @@ async def test_session_history_fidelity_projects_bounded_tool_data_over_socket(
 
 
 @pytest.mark.asyncio
+async def test_serve_history_carries_follow_up_receipts(tmp_path: Path) -> None:
+    server, reader, writer, session_id = await _open(tmp_path)
+    follow_ups = {
+        "counts": {"settled": 1, "queued": 1},
+        "recent": [
+            {"prompt_id": "p-1", "state": "settled"},
+            {"prompt_id": "p-2", "state": "queued"},
+        ],
+    }
+    try:
+        store = server.controllers.attached().runtime.opened.store
+        for name, structured in (
+            ("agent_send", {"child_instance_id": "root:1", "prompt_id": "p-2"}),
+            ("agent_status", {"children": [{"handle": "root:1", "follow_ups": follow_ups}]}),
+        ):
+            store.append_message(
+                Message(MessageRole.ASSISTANT, [ToolUseContent(ToolCall(name, name, {}))])
+            )
+            store.append_message(
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    [TextContent("ok")],
+                    tool_result=ToolResult(name, "ok", structured_content=structured),
+                )
+            )
+
+        rows = await _history(reader, writer, session_id)
+        assert rows[1]["tool_result"]["structured_content"]["prompt_id"] == "p-2"
+        child = rows[3]["tool_result"]["structured_content"]["children"][0]
+        assert child["follow_ups"] == follow_ups
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_serve_replay_maps_turn_limit_receipt(tmp_path: Path) -> None:
     server, reader, writer, session_id = await _open(tmp_path)
     try:

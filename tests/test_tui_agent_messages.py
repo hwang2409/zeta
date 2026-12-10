@@ -1388,6 +1388,32 @@ def test_agent_status_handle_query_shows_result_and_error_card() -> None:
     assert "handle=" not in error_output
 
 
+def test_follow_up_receipts_render_in_send_and_status_cards() -> None:
+    send = _tool_result_event(
+        "agent_send",
+        {"child_instance_id": HANDLE, "message": "check the writer"},
+        f"queued follow-up p-41 for {HANDLE}",
+        {"child_instance_id": HANDLE, "prompt_id": "p-41"},
+    )
+    status = _tool_result_event(
+        "agent_status",
+        {"handle": HANDLE},
+        "raw",
+        {"children": [{
+            "handle": HANDLE, "state": "running",
+            "follow_ups": {
+                "counts": {"settled": 2, "queued": 1},
+                "recent": [{"prompt_id": "p-41", "state": "queued"}],
+            },
+        }]},
+    )
+
+    send_output = _render(send, 120, markers=_markers())
+    assert "send → " in send_output and "queued" in send_output
+    assert "prompt p-41" in send_output
+    assert "follow-ups: 2 settled · 1 queued" in _render(status, 120, markers=_markers())
+
+
 def test_agent_output_page_end_uses_next_offset() -> None:
     page = _tool_result_event(
         "agent_output",

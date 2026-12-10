@@ -46,6 +46,7 @@ from zeta.accounts.usage import UsageState
 from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
+    FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
     CompletionBackend,
     ErrorInfo,
@@ -2304,6 +2305,46 @@ async def test_a_long_live_burst_keeps_the_widget_bounded_and_pages_back_without
             await driver.settle("idle after PageUp")
         assert sorted(seen) == list(range(min(seen), rows)) and 0 in seen, (
             f"PageUp to the top missed rows: {sorted(set(range(rows)) - seen)[:20]}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_eviction_keeps_the_prompt_the_new_front_shows_above_its_failed_turn(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    store = ConversationStore(home / "sessions")
+    try:
+        for turn in range(300):
+            store.append_message(Message(
+                MessageRole.USER, [TextContent(f"prompt {turn}")],
+                metadata={MESSAGE_ORIGIN_METADATA: MessageOrigin.USER.value},
+            ))
+            store.append_message(Message(
+                MessageRole.ASSISTANT, [TextContent(f"answer {turn}")],
+                metadata={FAILED_TURN_MARKER: True},
+            ))
+        failed_home = RootHome(home, store.root_dir, store.session_id)
+    finally:
+        store.close()
+    async with running_tui(failed_home, painted=False) as driver:
+        app = driver.app
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        pager = app._agent_navigation.transcript_control.history_pager
+        for _load in range(pager.max_pages - len(pager.descriptors)):
+            await pager.load("older")
+        app._render_active_resident_history()
+        await driver.settle("idle at the tail of four stored pages")
+        # The second stored page starts with a failed turn: its prompt is the
+        # dependency row in front of it, shown in the widget by the first page.
+        dependency = pager.descriptors[1].page.units[0]
+        assert ":dependency:" in dependency.entry_id, pager.descriptors[1].page.units[:2]
+        _store_and_print(app, range(1))
+        assert pager.descriptors[0].page.units[0] is dependency, "the first stored page stayed"
+        shown = [unit.history_identity for unit in app._transcript._units]
+        assert (dependency.value.id, 0) in shown, (
+            f"the prompt row above the failed turn at the pager front left the widget: {shown[:3]}"
         )
 
 
