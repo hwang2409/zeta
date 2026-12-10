@@ -510,7 +510,10 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
         home = root
         while home.name != "sessions" and home != home.parent:
             home = home.parent
-        ensure_format(home.parent if home.name == "sessions" else root.parent)
+        # A store given a lease never opens its own home; pre-opening one here
+        # would make a snapshot's temp parent (often the temp root) a home.
+        if kwargs.get("_storage_lease") is None:
+            ensure_format(home.parent if home.name == "sessions" else root.parent)
         store_init(store, *args, **kwargs)
         caller = Path(sys._getframe(1).f_code.co_filename).resolve()
         if _is_repository_test_path(caller):
@@ -560,7 +563,8 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
         home = session_dir.parent
         while home.name != "sessions" and home != home.parent:
             home = home.parent
-        ensure_format(home.parent if home.name == "sessions" else session_dir.parent)
+        if kwargs.get("storage_lease") is None:
+            ensure_format(home.parent if home.name == "sessions" else session_dir.parent)
         workspace_init(workspace, *args, **kwargs)
         workspaces.append(workspace)
 
@@ -894,22 +898,3 @@ def system_temp_root_is_not_a_zeta_home() -> Generator[None, None, None]:
         f"a test used the temp root {root} as a zeta home and wrote {added}; "
         "put the store under its own home, e.g. Path(d) / 'home' / 'sessions'"
     )
-
-
-
-def _diag53_hook():
-    import sys
-    import tempfile
-    import traceback
-
-    root = str(Path(tempfile.gettempdir()))
-    names = {root + "/.storage-format.lock", root + "/storage-format.json"}
-
-    def hook(event, args):
-        if event == "open" and args and str(args[0]) in names:
-            raise RuntimeError("DIAG53 " + "".join(traceback.format_stack(limit=25)))
-
-    sys.addaudithook(hook)
-
-
-_diag53_hook()
