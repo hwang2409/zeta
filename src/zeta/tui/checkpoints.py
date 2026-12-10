@@ -1011,7 +1011,14 @@ class HistoryEntryRenderer:
         # A dependency row repeats a message for a later row on its page: a failed
         # turn's prompt for retry, a result's tool call. It shows only where the
         # message is not shown already, so a live tool card is not started twice.
+        # A root dependency row holds one call of its owner, so a repeat still
+        # records its calls for the results that follow.
         if entry.id in self._rendered_messages:
+            self._tool_calls.update(
+                (block.tool_call.id, block.tool_call)
+                for block in message.content
+                if isinstance(block, ToolUseContent)
+            )
             return
         self._rendered_messages.add(entry.id)
         render_replayed_message(
