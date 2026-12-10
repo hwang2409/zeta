@@ -1937,6 +1937,7 @@ async def test_commit_failure_writes_no_success_diagnostic(
     def fail_commit(*_args, **_kwargs) -> None:
         raise ProjectRegistryError("disk write failed")
 
+    # test-contract: seam the format-2 commit is the only memory write; fail it directly
     monkeypatch.setattr(registry, "_compare_and_swap_entries", fail_commit)
     runner.before_eviction(1, 1)
     await runner.drain()
