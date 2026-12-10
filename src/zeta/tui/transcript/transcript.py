@@ -753,13 +753,6 @@ class TranscriptWidget(
             self._request_visible_child_tail(value)
         self._render_cache.pop(unit.key, None)
 
-    def rekey_fold(self, fold: Fold, key: Hashable) -> None:
-        """``fold`` now keeps the user's choice under ``key``, the choice made so far included."""
-
-        if fold.key in self._fold_open:
-            self._fold_open[key] = self._fold_open.pop(fold.key)
-        fold.key = key
-
     @property
     def follow_tail(self) -> bool:
         return self._follow_tail

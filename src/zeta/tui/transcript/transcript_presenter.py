@@ -253,8 +253,9 @@ class TranscriptPresenter:
         def thought(unit: _TranscriptUnit | None) -> bool:
             return unit is not None and any(unit.value is value for value in finished)
 
-        for candidate, after in zip(region, [*region[1:], None], strict=True):
-            if not (thought(candidate) or (candidate.value is None and thought(after))):
+        for candidate, after in zip(region, [*region[1:], None], strict=False):
+            blank = candidate is not None and candidate.value is None
+            if not (thought(candidate) or (blank and thought(after))):
                 self.transcript.remove(candidate)
 
     @property
