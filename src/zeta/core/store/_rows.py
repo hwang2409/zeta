@@ -163,8 +163,9 @@ class StartupFactsMixin:
         """Return the context size shown to the user, in whole-request units
         (tool schemas included): the newest stored request estimate minus what
         each newer compaction marker saved. A newer marker without its own
-        accounting (a model summary) leaves it unknown: None. With no stored
-        request, the newest eviction's own after-count is the only number."""
+        accounting (a model summary) hides every older request: the newest
+        newer eviction's own after-count is then the only number, else None.
+        With no stored request, that after-count is also the only number."""
         saved = 0
         newest_after: int | None = None
         for ref in reversed(self._resident_rows.branch_refs()):
@@ -172,7 +173,7 @@ class StartupFactsMixin:
                 marker = self._resident_rows.entry(ref)
                 marker_saved = compaction_tokens_saved(marker)
                 if marker_saved is None:
-                    return None
+                    return newest_after
                 if newest_after is None:
                     newest_after = marker.data["telemetry"]["tokens_after"]
                 saved += marker_saved
