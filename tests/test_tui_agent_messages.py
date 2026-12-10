@@ -1552,6 +1552,31 @@ def test_finished_agent_card_folds_and_its_completion_keeps_the_reply_once() -> 
     assert ONE_LINE in opened and opened.count(REPLY) == 1, "the open card shows it; the completion is one line"
 
 
+@pytest.mark.parametrize("full_screen", [True, False], ids=["full-screen", "scrollback"])
+def test_untracked_finished_agent_card_leaves_the_reply_to_its_completion(full_screen: bool) -> None:
+    """ZETA-480: a terminal event for a spawn card the view no longer tracks adds no row."""
+    transcript = TranscriptWidget()
+    scrollback = StringIO()
+    console = Console(file=scrollback, width=120, force_terminal=True, theme=theme.RICH_THEME)
+    presenter = TranscriptPresenter(
+        transcript, console, lambda: full_screen,
+        transcript.append if full_screen else console.print, _markers,
+    )
+    _finish_agent_card(presenter, failed=False)
+    shown = Text.from_ansi(transcript.render(120)).plain + Text.from_ansi(scrollback.getvalue()).plain
+
+    assert REPLY not in shown and DESCRIPTION not in shown, shown
+
+
+@pytest.mark.parametrize("full_screen", [True, False], ids=["full-screen", "scrollback"])
+def test_tracked_finished_agent_card_finishes_in_place(full_screen: bool) -> None:
+    transcript, presenter, scrollback = _agent_card([_said("assistant", REPLY)], full_screen=full_screen)
+    _finish_agent_card(presenter, failed=False)
+    shown = Text.from_ansi(transcript.render(120) if full_screen else scrollback.getvalue()).plain
+
+    assert f"{DESCRIPTION} · completed" in shown.splitlines()[-1], shown
+
+
 def test_finished_agent_row_and_its_completion_show_one_duration() -> None:
     transcript, presenter, _ = _agent_card([_said("assistant", REPLY)])
     call = ToolCall("spawn-1", "agent", {"prompt": "reply", "description": DESCRIPTION})
