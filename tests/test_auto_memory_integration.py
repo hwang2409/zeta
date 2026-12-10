@@ -19,6 +19,7 @@ from zeta.core.commands.slash_registry import SlashLock
 from zeta.core.project_context import ProjectContext
 from zeta.core.session import OpenedSession, SessionManager
 from zeta.core.slash import create_slash_registry
+from zeta.memory.profiles import memory_profile
 from zeta.memory.reconciler import ReconciliationResponse
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import (
@@ -62,21 +63,16 @@ class _MemoryScriptBackend(CompletionBackend):
         )
         self.prompts.append(prompt)
         rows = json.loads(prompt.split("Completed transcript rows:", 1)[1].strip())
-        session_id = prompt.split("from session\n", 1)[1].split(".", 1)[0].strip()
         start, end = rows[0]["seq"], rows[-1]["seq"]
         proposal = json.dumps(
             {
-                "changes": [
+                "operations": [
                     {
-                        "file": "decisions.md",
-                        "content": f"# Decisions\n\ncomposed range {start}-{end}\n",
-                        "sources": [
-                            {
-                                "session_id": session_id,
-                                "seq_start": start,
-                                "seq_end": end,
-                            }
-                        ],
+                        "op": "add",
+                        "kind": "decisions",
+                        "text": f"Composed range {start}-{end} is recorded.",
+                        "sources": [{"seq_start": start, "seq_end": end}],
+                        "reason": "durable evidence",
                     }
                 ]
             }
@@ -139,6 +135,9 @@ async def _login_required_composition(
     manager = SessionManager(home)
     project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "scope", workspace)
     await asyncio.to_thread(manager.project_registry.initialize_memory, project.project_id)
+    await asyncio.to_thread(
+        manager.project_registry._create_entry_memory_for_test, project.project_id, memory_profile("zeta")
+    )
     memory_backend = _LoginRequiredBackend()
 
     def backend_builder(provider: str, model: str | None, **kwargs: object):
@@ -221,9 +220,12 @@ async def test_memory_reconciliation_builds_backend_off_event_loop(
     manager = SessionManager(home)
     project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "scope", workspace)
     await asyncio.to_thread(manager.project_registry.initialize_memory, project.project_id)
+    await asyncio.to_thread(
+        manager.project_registry._create_entry_memory_for_test, project.project_id, memory_profile("zeta")
+    )
 
     async def no_network(*_args: object, **_kwargs: object) -> ReconciliationResponse:
-        return ReconciliationResponse('{"changes": []}', {})
+        return ReconciliationResponse('{"operations": []}', {})
 
     monkeypatch.setattr(
         "zeta.runtime.composition.complete_reconciliation", no_network
@@ -266,6 +268,9 @@ async def test_composed_runtime_reconciles_real_persisted_trigger_and_notices(
     manager = SessionManager(home)
     project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "scope", workspace)
     await asyncio.to_thread(manager.project_registry.initialize_memory, project.project_id)
+    await asyncio.to_thread(
+        manager.project_registry._create_entry_memory_for_test, project.project_id, memory_profile("zeta")
+    )
     memory_backend = _MemoryScriptBackend()
     notices: list[str] = []
 
@@ -308,14 +313,11 @@ async def test_composed_runtime_reconciles_real_persisted_trigger_and_notices(
 
         project_id = composition.opened.metadata.project_id
         assert project_id is not None
-        snapshot = await asyncio.to_thread(manager.project_registry.memory_snapshot, project_id)
-        assert snapshot.contents["decisions.md"].endswith(
-            f"composed range {second.seq}-{second.seq}\n"
-        )
-        records = await asyncio.to_thread(manager.project_registry.memory_log, project_id)
-        assert [record["provenance"]["seq_end"] for record in records] == [
-            first.seq,
-            second.seq,
+        state = await asyncio.to_thread(manager.project_registry._entry_memory_state, project_id)
+        entries = sorted(state.state.entries.values(), key=lambda entry: entry.sources[0].seq_end)
+        assert [(entry.text, entry.sources[0].seq_end) for entry in entries] == [
+            (f"Composed range {first.seq}-{first.seq} is recorded.", first.seq),
+            (f"Composed range {second.seq}-{second.seq} is recorded.", second.seq),
         ]
         assert len(memory_backend.prompts) == 2
         assert notices == []
@@ -490,6 +492,9 @@ async def test_attention_fork_composition_cannot_write_project_memory(
     manager = SessionManager(home)
     project = await asyncio.to_thread(manager.project_registry.create_project, "demo", "scope", workspace)
     await asyncio.to_thread(manager.project_registry.initialize_memory, project.project_id)
+    await asyncio.to_thread(
+        manager.project_registry._create_entry_memory_for_test, project.project_id, memory_profile("zeta")
+    )
     original = await asyncio.to_thread(lambda: manager.create(
         provider="codex",
         model="fake",

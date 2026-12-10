@@ -387,17 +387,19 @@ def _build_append_entries(
 def _install_appended_entries(
     store: ConversationStore,
     entries: list[ConversationEntry],
+    encoded_lines: list[bytes],
     start_offset: int,
 ) -> None:
     linear = not store._resident_rows.rows or entries[0].parent_id == store._resident_rows.rows[-1].id
     offset = start_offset
-    for entry in entries:
+    for entry, encoded_line in zip(entries, encoded_lines, strict=True):
         store._resident_rows.append(
             entry,
             offset=offset,
+            length=len(encoded_line),
         )
-        offset += store._resident_rows.rows[-1].length
-        store._record_entry_prefix(entry)
+        offset += len(encoded_line)
+        store._record_entry_prefix(encoded_line)
         store._entry_ids.add(entry.id)
         store._sent_message_receipts.extend(sent_message_receipts(entry))
         store._record_physical_entry(entry)
@@ -438,12 +440,15 @@ def _execute_append[ResultT](
         if expected_generation != generation_before:
             raise ConversationGenerationConflict(expected_generation, generation_before)
         entries = _build_append_entries(store, command.rows, deterministic_ids)
-        encoded = b"".join(store._encoded_entry_line(entry) for entry in entries)
+        encoded_lines = [store._encoded_entry_line(entry) for entry in entries]
+        encoded = b"".join(encoded_lines)
         store._write_bytes(encoded)
         if not store._resident_rows.rows or entries[0].parent_id == store._resident_rows.rows[-1].id:
             store._apply_history_index_entries(tuple(entries))
         # A fork is rebuilt by _install_appended_entries below.
-        _install_appended_entries(store, entries, store._log_offset - len(encoded))
+        _install_appended_entries(
+            store, entries, encoded_lines, store._log_offset - len(encoded)
+        )
         generation_after = store.conversation_generation
         committed = tuple(store._snapshot_entry(entry) for entry in entries)
         if store.on_persisted_activity is not None:

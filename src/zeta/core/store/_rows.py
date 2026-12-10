@@ -206,6 +206,11 @@ def _message_identity_digest(message: Mapping[str, object]) -> str:
 
 
 def _message_projection_digest(message: Mapping[str, object]) -> str:
+    return hashlib.sha256(encode_json(_delivery_projection(message))).hexdigest()
+
+
+def _delivery_projection(message: Mapping[str, object]) -> Mapping[str, object]:
+    """Return `message` itself when it has no client-delivery marker."""
     metadata = message.get("metadata", {})
     projection: Mapping[str, object] = message
     if isinstance(metadata, Mapping) and CLIENT_DELIVERY_METADATA in metadata:
@@ -217,12 +222,19 @@ def _message_projection_digest(message: Mapping[str, object]) -> str:
             projection["metadata"] = projection_metadata
         else:
             projection.pop("metadata", None)
-    return hashlib.sha256(encode_json(projection)).hexdigest()
+    return projection
 
 
 def _message_facts(entry: ConversationEntry) -> MessageFacts:
     message = entry.data["message"]
-    projection_digest = _message_projection_digest(message)
+    identity_digest = _message_identity_digest(message)
+    projection = _delivery_projection(message)
+    # Most messages carry no delivery marker: one encode serves both digests.
+    projection_digest = (
+        identity_digest
+        if projection is message
+        else hashlib.sha256(encode_json(projection)).hexdigest()
+    )
     is_user = message["role"] == "user"
     text = " ".join(
         block["text"].strip()
@@ -244,7 +256,7 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
         is_user and not is_passive_harness_message(message),
         " ".join(text.split())[:80] if text else None,
         projection_digest,
-        _message_identity_digest(message),
+        identity_digest,
     )
 
 

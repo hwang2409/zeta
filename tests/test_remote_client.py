@@ -51,7 +51,12 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import event_contract
 from zeta.server.handlers.history import replay_history
 from zeta.server.handlers.history_projection import HISTORY_GROUP_TRUNCATED
-from zeta.server.protocol import MAX_FRAME_BYTES, EventDescriptor, FrameCodec
+from zeta.server.protocol import (
+    MAX_FRAME_BYTES,
+    EventDescriptor,
+    FrameCodec,
+    negotiated_features,
+)
 from zeta.skills import SkillCatalog
 from zeta.tui.app import FullScreenPromptSession, TUIApp
 from zeta.tui.slash_handlers.remote import RemoteViewMixin, RemoteViewState
@@ -373,6 +378,22 @@ def test_live_remote_retry_drops_the_discarded_attempt() -> None:
     rendered = re.sub(r"\x1b\[[0-9;]*m", "", state.transcript.render(120))
     assert "dropped attempt" not in rendered, rendered
     assert "a bold word" in rendered and "**" not in rendered, rendered
+
+
+@pytest.mark.asyncio
+async def test_remote_viewer_hello_negotiates_assistant_reset() -> None:
+    """The view drops a retried attempt on assistant_reset, which serve sends only when negotiated."""
+    sent: list[dict[str, object]] = []
+
+    class Recording(_scripted_transport([], exit_after=False)):
+        def send(self, data: bytes) -> None:
+            sent.extend(json.loads(line) for line in data.splitlines())
+
+    client = RemoteSessionClient(Path("/tmp/remote-test"), transport_factory=Recording)
+    await client.attach("home", "abc123")
+    await client.detach()
+    hello = next(request for request in sent if request["method"] == "hello")
+    assert "assistant_reset" in negotiated_features(hello["params"]["features"]), hello
 
 
 def test_remote_view_shows_host_approval_rows() -> None:

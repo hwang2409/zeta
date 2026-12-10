@@ -11,6 +11,7 @@ from tests.support.owned import await_or_fail
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.memory.auto import AutoMemoryConfig, AutoMemoryReconciler
+from zeta.memory.profiles import memory_profile
 from zeta.memory.reconciliation_state import ReconciliationState
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop import AgentLoop
@@ -35,6 +36,7 @@ def _write_transcript(session_dir: Path, count: int) -> None:
                         "message": {
                             "role": "user",
                             "content": [{"type": "text", "text": f"fact {seq}"}],
+                            "metadata": {"zeta.origin": "user"},
                         }
                     },
                 }
@@ -53,6 +55,7 @@ def _setup(tmp_path: Path, invoke, *, transcript_count: int):
     registry = ProjectRegistry(home / "projects")
     project = registry.create_project("demo", "scope", workspace)
     registry.initialize_memory(project.project_id)
+    registry._create_entry_memory_for_test(project.project_id, memory_profile("zeta"))
     session_dir = home / "sessions" / SESSION
     _write_transcript(session_dir, transcript_count)
     runner = AutoMemoryReconciler(
@@ -82,17 +85,13 @@ def _proposal(prompt: str) -> str:
     start, end = rows[0]["seq"], rows[-1]["seq"]
     return json.dumps(
         {
-            "changes": [
+            "operations": [
                 {
-                    "file": "decisions.md",
-                    "content": f"# Decisions\n\nrange {start}-{end}\n",
-                    "sources": [
-                        {
-                            "session_id": SESSION,
-                            "seq_start": start,
-                            "seq_end": end,
-                        }
-                    ],
+                    "op": "add",
+                    "kind": "decisions",
+                    "text": f"Decision range {start}-{end} is recorded.",
+                    "sources": [{"seq_start": start, "seq_end": end}],
+                    "reason": "durable evidence",
                 }
             ]
         }
