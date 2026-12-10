@@ -306,13 +306,13 @@ async def run_guest(
         started = loop.time()
         timer = loop.call_later(active, interrupt, active_timeout)
 
-    def approval_wait(started: bool) -> None:
+    def approval_wait(begins: bool) -> None:
         # The wall stops while at least one nested call waits for approval.
         nonlocal waiting, wall_left
-        waiting += 1 if started else -1
+        waiting += 1 if begins else -1
         if deadline is None or deadline.expired():
             return
-        if started and waiting == 1:
+        if begins and waiting == 1:
             wall_left = deadline.when() - loop.time()
             deadline.reschedule(None)
         elif waiting == 0:
