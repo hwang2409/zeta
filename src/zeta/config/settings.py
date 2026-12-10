@@ -182,7 +182,7 @@ class Settings:
     ollama_base_url: str | None = None
     auto_project: bool | None = None
     inbox_enabled: bool | None = None
-    code_mode_enabled: bool = False
+    code_mode_enabled: bool = True
     anthropic_oauth_compat: bool | None = None
     agents_explicit_finish: bool | None = None
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
@@ -226,7 +226,7 @@ class ResolvedConfig:
     workspace_snapshot_cap: int | None = None
     auto_project: bool = True
     inbox_enabled: bool = True
-    code_mode_enabled: bool = False
+    code_mode_enabled: bool = True
     enforce_approvals: bool = False
     agents_explicit_finish: bool = False
     agents_max_depth: int = DEFAULT_MAX_AGENT_DEPTH
@@ -731,7 +731,7 @@ def _validate(
     code_mode = data.get("code_mode", {})
     if not isinstance(code_mode, Mapping) or set(code_mode) - {"enabled"}:
         raise SettingsError("invalid code_mode settings")
-    code_mode_enabled = code_mode.get("enabled", False)
+    code_mode_enabled = code_mode.get("enabled", True)
     if type(code_mode_enabled) is not bool:
         raise SettingsError("code_mode.enabled must be a boolean")
     memory = data.get("memory", {})

@@ -22,7 +22,6 @@ from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.agent.tool_results import validated_tool_result
-from zeta.config.settings import load_settings
 from zeta.core.approval import (
     ApprovalDecision,
     ApprovalPolicy,
@@ -318,28 +317,6 @@ async def test_one_write_of_200_kb_is_exact(tmp_path):
         ''')
     assert result.content == "true", result.content
     assert (tmp_path / "big").read_bytes() == (unit * 17000).encode()
-
-
-async def test_code_mode_is_off_by_default(tmp_path):
-    from tests.support.serve_close import close_serve
-    from tests.test_server import _connect, _request
-    from zeta.server import ZetaServer
-
-    (tmp_path / "settings.toml").write_text("[memory]\nenabled = false\n")
-    assert load_settings(home=tmp_path).settings.code_mode_enabled is False
-
-    server = ZetaServer(home=tmp_path, port=0, provider="codex",
-                        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"))
-    reader, writer = await _connect(server)
-    try:
-        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["session_cwd"]})
-        await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)})
-        registry = server.controllers.attached().runtime.loop.tool_registry
-        tools = build_responses_payload([], registry.schemas, model="gpt")["tools"]
-        assert "code" not in {tool["name"] for tool in tools}
-    finally:
-        writer.close()
-        await close_serve(server)
 
 
 @pytest.mark.parametrize(

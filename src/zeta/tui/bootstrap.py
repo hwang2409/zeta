@@ -54,6 +54,7 @@ from ..tools._shared.process import (
     BackgroundTaskNotice,
     BackgroundTaskShutdownNotice,
 )
+from ..tools.code._guest import missing_runtime_notice
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
 from .layout import content_width, resume_picker_line
@@ -642,6 +643,7 @@ def _create_app_with_root(
         + project_registry_notice
         + external_tools.notices
         + theme_notices
+        + tuple(filter(None, (missing_runtime_notice(),)))
     )
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings
