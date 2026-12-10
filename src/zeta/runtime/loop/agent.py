@@ -102,7 +102,6 @@ from ...tools.registry import (
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
-    InferenceObservation,
     _error_info,
     account_generation,
     account_safe_message,
@@ -794,6 +793,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
@@ -870,7 +870,6 @@ class AgentLoop(
         wake_start = None
         redispatch: Literal["context", "account", "provider"] | None = None
         overflow_context_tokens: int | None = None
-        self._turn_provider_retry_records = []
         recovery_state = EmptyTurnRecoveryState()
         nudge_turn_pending = False
         recovering_output_limit = False
@@ -903,13 +902,11 @@ class AgentLoop(
                 provider_retry_budget = None
                 delivery_published = False
                 delivery_announced = False
-                self._turn_provider_retry_records = []
+                self._reset_turn_annotations()
                 iteration_consuming_notifications = consuming_notifications
                 consuming_notifications = False
                 turn_number += 1
                 nudge_turn_pending = False
-                self._turn_stop_reason = None
-                self._turn_output_tokens = None
                 if reload_child_profile:
                     await self.refresh_live_config()
                     await self._flush_live_config_notices()
@@ -942,7 +939,7 @@ class AgentLoop(
             incomplete_tool_name: str | None = None
             provider_started = False
             # the one owner of this call's inference span: leaving the block ends it once
-            with InferenceObservation() as inference:
+            with self._observe_inference() as inference:
                 try:
                     if redispatch != "provider":
                         account_context = getattr(self, "account_context", None)
