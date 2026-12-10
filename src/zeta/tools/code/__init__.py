@@ -26,6 +26,11 @@ if TYPE_CHECKING:
 INNER_TEXT_BYTES = FRAME - 8 * 1024
 
 
+def output_budget(registry: ToolRegistry, context: ToolExecutionContext | None) -> int:
+    """Characters a tool may produce: one bridge frame for an inner `code` call."""
+    return INNER_TEXT_BYTES if context is not None and context.code_frame else registry.max_output_chars
+
+
 def inner_text_limit(blocks: list[ToolContentBlock]) -> int:
     """Characters of an inner result's text that fit the frame after JSON escaping."""
     text = "".join(block["text"] for block in blocks if block["type"] == "text")
