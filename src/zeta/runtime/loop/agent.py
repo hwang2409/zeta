@@ -129,7 +129,7 @@ from .empty_turn import (
 )
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
-from .nested_tools import describe_code
+from .nested_tools import LoopNestedToolExecutor, describe_code
 from .plan_mode_runtime import PlanModeRuntimeMixin
 from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
 from .project_context_recovery import ProjectContextRecoveryMixin
@@ -395,8 +395,7 @@ class AgentLoop(
                 schema["description"] = self.child_model_policy().provider_description
                 break
         # The code description names only what this loop lets a script call.
-        schemas = describe_code(self.tool_registry, schemas, headless=getattr(self, "one_shot", False))
-        return canonical_tool_schemas(schemas)
+        return canonical_tool_schemas(describe_code(self.tool_registry, schemas, headless=getattr(self, "one_shot", False)))
     async def _append_resource_notice(self) -> None:
         if (notice := await self._resource_notice.due(self)) is not None:
             await self._append_turn_message(notice)
@@ -500,8 +499,6 @@ class AgentLoop(
         )
 
     def _nested_executor_for(self, call, abort, publish, environment, coordinator):
-        from .nested_tools import LoopNestedToolExecutor
-
         return LoopNestedToolExecutor(
             self, call, abort or self.tool_registry.abort_signal, publish, environment,
             coordinator=coordinator,
