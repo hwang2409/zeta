@@ -28,7 +28,8 @@ MEMORY = 32 * 1024**2
 FUEL = 60 * 10**9
 MAX_CALLS = 50
 GuestCall = tuple[str, dict[str, Any], int]
-Dispatch = Callable[[str, dict[str, Any], int], Awaitable[dict[str, object]]]
+ApprovalWait = Callable[[bool], None]
+Dispatch = Callable[[str, dict[str, Any], int, ApprovalWait], Awaitable[dict[str, object]]]
 
 
 class GuestError(ValueError):
@@ -279,6 +280,9 @@ async def run_guest(
     pending = None
     timer = None
     started = loop.time()
+    deadline: asyncio.Timeout | None = None
+    waiting = 0
+    wall_left = wall
     active_timeout = f"code mode exceeded {active:g} seconds of active JavaScript"
 
     def interrupt(message: str) -> None:
@@ -302,8 +306,20 @@ async def run_guest(
         started = loop.time()
         timer = loop.call_later(active, interrupt, active_timeout)
 
+    def approval_wait(begins: bool) -> None:
+        # The wall stops while at least one nested call waits for approval.
+        nonlocal waiting, wall_left
+        waiting += 1 if begins else -1
+        if deadline is None or deadline.expired():
+            return
+        if begins and waiting == 1:
+            wall_left = deadline.when() - loop.time()
+            deadline.reschedule(None)
+        elif waiting == 0:
+            deadline.reschedule(loop.time() + wall_left)
+
     async def run_batch(batch: list[GuestCall]) -> bytes:
-        tasks = [loop.create_task(dispatch(*call)) for call in batch]
+        tasks = [loop.create_task(dispatch(*call, approval_wait)) for call in batch]
         replies = asyncio.gather(*tasks)
         try:
             results = await asyncio.shield(replies)
@@ -390,8 +406,11 @@ async def run_guest(
     resume_timer()
     thread.start()
     try:
-        async with asyncio.timeout(wall):
-            value, error = await asyncio.shield(done)
+        try:
+            async with asyncio.timeout(wall) as deadline:
+                value, error = await asyncio.shield(done)
+        finally:
+            deadline = None
         if timeout_reason[0]:
             raise GuestError(timeout_reason[0]) from error
         if error is not None:
