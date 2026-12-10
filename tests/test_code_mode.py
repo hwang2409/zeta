@@ -204,12 +204,15 @@ async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
 @pytest.mark.parametrize(("script", "expected"), [
     ("await tools.read({path: 'input'});\nnull.x;",
      "uncaught TypeError (line 2:1): cannot read property 'x' of null"),
+    ("await tools.read({path: 'input'});\nmissingName;",
+     "uncaught ReferenceError (line 2:1): missingName is not defined"),
     ("const a = 1;\nconst = ;", "Error: variable name expected (line 2)"),
     ("while (true) {}", "code mode used up its CPU budget for JavaScript; do heavy work in a tool such as bash"),
-], ids=["after-call", "syntax-line", "fuel"])
+], ids=["after-call", "after-call-reference", "syntax-line", "fuel"])
 async def test_uncaught_script_error_names_cause_and_script_line(tmp_path, monkeypatch, script, expected):
     monkeypatch.setattr(code_guest, "FUEL", 10**9)  # a busy loop stops in about 0.1 s
-    (tmp_path / "input").write_text("ok\n")
+    # Ordinary source text: its words must not hide a plain engine message.
+    (tmp_path / "input").write_text(Path(code_guest.__file__).read_text())
     result, _, _ = await run_script(tmp_path, script)
     assert result.is_error
     assert result.content == expected

@@ -147,7 +147,8 @@ def _holds_tool_text(message: str, replies: list[bytes]) -> bool:
             texts.extend(_strings(json.loads(data[4:4 + length])))
             data = data[4 + length:]
     text = "\0".join(texts)
-    parts = [message[i:i + 8] for i in range(max(1, len(message) - 7))] if len(message) >= 3 else []
+    # 24 chars: shorter runs match ordinary words in read source files and hide plain engine messages.
+    parts = [message[i:i + 24] for i in range(max(1, len(message) - 23))] if len(message) >= 3 else []
     parts += [a or b for a, b in _QUOTED.findall(message)]
     return any(part in text for part in parts)
 

@@ -92,7 +92,8 @@
   function report(error) {
     const text = value => typeof value === 'string' ? value.slice(0, 1024) : '';
     const thrown = error !== null && (typeof error === 'object' || typeof error === 'function');
-    let name = '', message = text(error), stack = '';
+    // A thrown primitive is shown as its text; symbols have no implicit text.
+    let name = '', message = thrown ? '' : text(typeof error === 'symbol' ? 'symbol' : `${error}`), stack = '';
     try {
       if (thrown) [name, message, stack] = [text(error.name), text(error.message), text(error.stack)];
     } catch (_) { /* getters may throw; report what was read */ }
