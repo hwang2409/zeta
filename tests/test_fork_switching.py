@@ -464,6 +464,8 @@ async def test_live_approval_handle_survives_refresh_and_submission(
     submission = asyncio.create_task(app._handle_prompt_value("run the tool"))
     try:
         await asyncio.wait_for(ready.wait(), timeout=5)
+        # One drawn frame: y/n answer only a card that fits on the screen.
+        app._viewed_transcript().create_content(120, 40)
         handle = next(iter(app._approval_units))
         # Real policy reads reconstruct requests; the displayed handle must survive.
         assert app.first_pending_approval_key == handle

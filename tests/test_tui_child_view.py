@@ -570,6 +570,26 @@ async def test_a_child_view_shows_and_answers_only_its_own_approval(
                 await asyncio.sleep(0.05)
             await _wait_for_screen(app, "command=printf child-one", "the asker's card at the tail")
 
+            # One mouse-wheel notch up cuts the card: its command and y/n hint leave the screen.
+            app._viewed_transcript().scroll_up()
+            session.app.invalidate()
+            await _wait_until(
+                lambda: "y approve" not in _drawn_terminal_text(app),
+                what="the asker's card cut by one wheel notch",
+            )
+            await _send(pipe, "y")
+            await _send(pipe, "\x1b[F")
+            await _wait_until(
+                lambda: app._viewed_transcript().follow_tail, what="the child view at its tail"
+            )
+            for _ in range(40):
+                assert [request.tool_call.id for request in app.pending_approvals] == ["one"], (
+                    "y answered an approval card cut off at the bottom of the child view"
+                )
+                # test-contract: latency an answered approval resolves asynchronously
+                await asyncio.sleep(0.05)
+            await _wait_for_screen(app, "y approve", "the asker's whole card at the tail")
+
             await _send(pipe, "y")
             await _wait_for_screen(
                 app, "command=printf child-two", "the asker's second approval card in its own view"
