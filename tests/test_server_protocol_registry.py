@@ -82,7 +82,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
-        project_init_v1:project_init
+        project_init_v1:project_init login_callback_submit_v1:login_complete
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -239,6 +239,7 @@ _OWNER_FAILURE_CASES = {
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
+    "login_complete": ("zeta.server.login.Logins.login_complete", {"provider": "claude", "callback_url": "x"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
         "project_id": "test-project", "revision": _REVISION,
         "mutation": {"format": 1, "op": "set", "file": "brief.md", "content": "test"},
@@ -1335,6 +1336,18 @@ STRUCTURED_ERROR_FIXTURES = (
         "login is already pending",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"login is already pending","data":{"code":"login_in_progress"}}}\n',
+    ),
+    (
+        ErrorDescriptor.LOGIN_NOT_PENDING,
+        "no pending login for this provider",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"no pending login for this provider","data":{"code":"login_not_pending"}}}\n',
+    ),
+    (
+        ErrorDescriptor.LOGIN_CALLBACK_ALREADY_SUBMITTED,
+        "a callback was already accepted for this login",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"a callback was already accepted for this login","data":{"code":"login_callback_already_submitted"}}}\n',
     ),
     (
         ErrorDescriptor.OBSERVER_READ_ONLY,

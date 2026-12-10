@@ -205,6 +205,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`session_interaction_join`'
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
+    FeatureDescriptor.LOGIN_CALLBACK_SUBMIT_V1: (
+        'enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) '
+        'resource family'
+    ),
     FeatureDescriptor.MULTI_CONTROLLER: (
         'enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and '
         'parked sessions, connection-local parking, and '

@@ -143,6 +143,12 @@ class ErrorDescriptor(Enum):
         "revoke_session_grants parameters are invalid",
     )
     LOGIN_IN_PROGRESS = (-32005, "login_in_progress", "a login is already pending")
+    LOGIN_NOT_PENDING = (-32005, "login_not_pending", "no pending login for this provider on this connection")
+    LOGIN_CALLBACK_ALREADY_SUBMITTED = (
+        -32005,
+        "login_callback_already_submitted",
+        "a callback was already accepted for this login",
+    )
     OBSERVER_READ_ONLY = (
         -32008,
         "observer_read_only",
@@ -319,6 +325,7 @@ class FeatureDescriptor(StrEnum):
     PROJECT_INIT_V1 = "project_init_v1"
     SHARED_SESSION_INTERACTION = "shared_session_interaction", ("multi_controller", "session_replay_seq")
     PROCESS_STATUS_V1 = "process_status_v1"
+    LOGIN_CALLBACK_SUBMIT_V1 = "login_callback_submit_v1"
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
 

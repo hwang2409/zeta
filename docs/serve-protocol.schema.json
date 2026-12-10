@@ -1548,6 +1548,22 @@
       "data_code": "invalid_params",
       "meaning": "telemetry read parameters or cursor are invalid"
     },
+    "login_callback_already_submitted": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "login_callback_already_submitted"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "login_callback_already_submitted",
+      "meaning": "a callback was already accepted for this login"
+    },
     "login_in_progress": {
       "code": -32005,
       "data": {
@@ -1563,6 +1579,22 @@
       },
       "data_code": "login_in_progress",
       "meaning": "a login is already pending"
+    },
+    "login_not_pending": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "login_not_pending"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "login_not_pending",
+      "meaning": "no pending login for this provider on this connection"
     },
     "mcp_tool_refresh_failed": {
       "code": -32005,
@@ -5319,6 +5351,10 @@
       "implies": [],
       "requires": []
     },
+    "login_callback_submit_v1": {
+      "implies": [],
+      "requires": []
+    },
     "mcp_action_revision_v1": {
       "implies": [],
       "requires": []
@@ -7463,6 +7499,39 @@
           },
           "state": {
             "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "login_complete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "login_callback_submit_v1",
+      "params": {
+        "properties": {
+          "callback_url": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "callback_url",
+          "provider"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "state": {
+            "const": "pending"
           }
         },
         "required": [
