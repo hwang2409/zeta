@@ -140,7 +140,8 @@ _zeta() {
                 otel)
                     case ${original_words[command_index+1]} in
                         receiver) _arguments '--idle-exit[exit after 15 idle minutes]' ;;
-                        *) _arguments '1:action:(receiver)' ;;
+                        reclaim) _message 'no arguments' ;;
+                        *) _arguments '1:action:(receiver reclaim)' ;;
                     esac
                     ;;
                 mcp)
@@ -289,8 +290,8 @@ def bash_script() -> str:
             ;;
         otel)
             if (( COMP_CWORD <= command_index + 1 )); then
-                COMPREPLY=( $(compgen -W "receiver" -- "$cur") )
-            else
+                COMPREPLY=( $(compgen -W "receiver reclaim" -- "$cur") )
+            elif [[ "$verb" == receiver ]]; then
                 COMPREPLY=( $(compgen -W "--idle-exit" -- "$cur") )
             fi
             ;;

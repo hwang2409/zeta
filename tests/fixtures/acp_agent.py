@@ -8,8 +8,18 @@ import sys
 import time
 from pathlib import Path
 
-SCENARIO, = sys.argv[1:]
 LEDGER = Path("wire.jsonl")
+if sys.argv[1:] == ["usage", "--json"]:
+    # agy's no-model quota report; the test writes usage.json, or usage-hang to stall.
+    with LEDGER.open("a") as stream:
+        stream.write(json.dumps({"usage": True}) + "\n")
+    if Path("usage-hang").exists():
+        signal.pause()
+    if not Path("usage.json").exists():
+        sys.exit(3)
+    sys.stdout.write(Path("usage.json").read_text())
+    sys.exit(0)
+SCENARIO = sys.argv[-1]  # an optional leading `acp` mirrors agy's launch
 Path("exec.marker").touch()  # proves exec happened, before any wire frame
 SECRET = "untrusted-wire-marker"
 SID = (
@@ -359,6 +369,16 @@ def run():
                 send(id=frame["id"], result={"stopReason": "end_turn"})
                 index += 1
             frame = receive()
+        return
+    if SCENARIO == "agent-error":
+        # The first prompt fails as agy reports a turn error; a retry in the same session answers.
+        send(id=prompt["id"], error={"code": -32603, "message": "Internal error",
+                                     "data": "RESOURCE_EXHAUSTED:\x1b[31m quota\n" + "x" * 400})
+        while (frame := receive()) is not None:
+            if frame.get("method") == "session/prompt":
+                assert frame["params"]["sessionId"] == SID
+                update(text="after reset")
+                send(id=frame["id"], result={"stopReason": "end_turn"})
         return
     if SCENARIO.startswith("output-"):
         update(text="é" * (5000 + int(SCENARIO.split("-")[1])))

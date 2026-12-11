@@ -6,6 +6,7 @@ import http.client
 import importlib.metadata
 import json
 import os
+import queue
 import signal
 import sqlite3
 import stat
@@ -278,6 +279,9 @@ def test_invalid_batch_is_rejected_whole(receiver, body):
     assert _rows(database, "spans") == []
     assert _committed_sequence(database) == 0
     assert app.state.writer.committed_sequence == 0
+    assert client.get("/health").json()["health"]["receiver"]["observations"] == [
+        {"kind": "otlp_request", "outcome": "rejected", "reason": "invalid_batch", "count": 1},
+    ]
 
 
 def test_oversize_body_is_refused_while_streaming(receiver):
@@ -346,6 +350,67 @@ def test_spans_from_another_home_are_dropped_and_counted(receiver):
     assert health["dropped"] == {"foreign_home": 3}
 
 
+def test_health_response_reaches_the_tui_status_card(receiver):
+    from zeta.core.slash import SlashStatus
+    from zeta.telemetry.health import health_view, receiver_health
+    from zeta.tui.app import _status_card_lines
+
+    client, _, database = receiver
+    initial = client.get("/health").json()["health"]["receiver"]
+    body = _body(_span(1), _span(2, start=time.time_ns() - 15 * store_module.DAY_NS))
+    assert client.post("/v1/traces", content=body, headers=PROTOBUF).status_code == 200
+    live, storage = receiver_health(client.get("/health").json())
+    assert live is not None and storage is not None
+    assert live["process_generation"] == initial["process_generation"]
+    assert live["uptime_ns"] >= initial["uptime_ns"]
+    assert live["queue_depth"] == 0
+    assert live["queue_byte_high_water"] == len(body)
+    assert live["last_ingest_ns"] <= storage["last_commit_ns"]
+    assert storage["db_bytes"] == database.stat().st_size
+    assert storage["logical_bytes"] > 0
+    assert storage["raw_cutoff_ns"] < live["last_ingest_ns"]
+    assert storage["raw_retained_ns"] >= 0
+
+    status = SlashStatus(
+        session_id="status", provider="codex", model="test", retained_tail=6,
+        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+        pending_approvals=(), otel_live={
+            "receiver": "ready", "last_export": None, "last_export_ns": None,
+            "health": health_view(receiver=live, storage=storage),
+        },
+    )
+    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=80))
+    assert f"queue byte high water: {len(body)}" in rendered
+    assert f"process generation: {live['process_generation']}" in rendered
+    assert "otlp_request accepted/ok: 1" in rendered
+    assert "span dropped/expired: 1" in rendered
+    assert "cap state: within_cap" in rendered
+    assert "raw retained:" in rendered
+    assert "otel exporter health: unavailable" in rendered
+    assert "otel content metrics" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkeypatch):
+    from tests.telemetry.test_serve_read_contract import _serve
+    from zeta.telemetry.receiver import process
+
+    client, _, _ = receiver
+    (tmp_path / "telemetry" / "home-id").write_text(HOME_ID + "\n")
+    payload = client.get("/health").json()
+    # test-contract: seam the loopback transport only; the payload comes from the actual ASGI health handler
+    monkeypatch.setattr(process, "running_health", lambda host, port: payload)
+    async with _serve(tmp_path) as serve:
+        reply = await serve.request("health", "telemetry_status")
+
+    result = reply["result"]
+    assert result["receiver"] == "ready"
+    assert result["health"]["receiver"] == payload["health"]["receiver"]
+    assert result["health"]["storage"]["raw_cutoff_ns"] == payload["storage"]["raw_cutoff_ns"]
+    assert result["health"]["storage"]["logical_bytes"] > 0
+    assert set(result["health"]) == {"receiver", "exporter", "storage"}
+
+
 def test_duplicate_batch_and_span_count_once(receiver):
     client, app, database = receiver
     event = Span.Event(name="zeta.approval.requested", time_unix_nano=150, attributes=_attributes({"decision": "ask", "scope": "once"}))
@@ -363,6 +428,21 @@ def test_duplicate_batch_and_span_count_once(receiver):
     assert len(_rows(database, "span_events")) == 1
     assert sequence == 1
     assert app.state.writer.committed_sequence == _committed_sequence(database) == 1
+
+
+def test_full_writer_queue_counts_every_refused_span(receiver, monkeypatch):
+    client, app, _ = receiver
+
+    def full(*args, **kwargs):
+        raise queue.Full
+
+    # test-contract: seam the writer admission result so overload is deterministic
+    monkeypatch.setattr(app.state.writer, "submit", full)
+    body = _body(_span(1), _span(2), _span(3))
+    assert client.post("/v1/traces", content=body, headers=PROTOBUF).status_code == 503
+    observations = client.get("/health").json()["health"]["receiver"]["observations"]
+    assert {"kind": "otlp_request", "outcome": "rejected", "reason": "queue_full", "count": 1} in observations
+    assert {"kind": "span", "outcome": "dropped", "reason": "queue_full", "count": 3} in observations
 
 
 def test_commit_failure_acknowledges_and_publishes_nothing(tmp_path, monkeypatch):
@@ -390,6 +470,11 @@ def test_commit_failure_acknowledges_and_publishes_nothing(tmp_path, monkeypatch
         assert _rows(database, "traces") == []
         assert _rows(database, "sessions") == []
         assert _committed_sequence(database) == 0
+        health = client.get("/health").json()
+        assert health["storage"]["last_commit_ns"] is None
+        observations = health["health"]["receiver"]["observations"]
+        assert {"kind": "otlp_request", "outcome": "failed", "reason": "store_failed", "count": 1} in observations
+        assert {"kind": "span", "outcome": "failed", "reason": "store_failed", "count": 2} in observations
 
         crash["armed"] = False
         retried = client.post("/v1/traces", content=body, headers=PROTOBUF)
