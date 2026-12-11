@@ -43,6 +43,16 @@ _IDLE_NUDGE_PROMPT = (
     "you have been idle for 10 minutes. call `finish` if the contract is complete, "
     "or continue the work."
 )
+# An external child has no zeta tools; it reports with a closing zeta-report block.
+_EXTERNAL_FINISH_REMINDER = (
+    "you ended your turn without a valid `zeta-report` block. if the task is done, end your "
+    "reply with the report block from your instructions; otherwise continue the work, or ask "
+    "your parent with a `QUESTION:` reply."
+)
+_EXTERNAL_IDLE_NUDGE_PROMPT = (
+    "you have been idle for 10 minutes. end your reply with the `zeta-report` block if the "
+    "task is complete, or continue the work."
+)
 
 
 async def _transition_running(child_loop: AgentLoop, child_store: ConversationStore) -> None:
@@ -215,6 +225,9 @@ async def consume_run(
             turns_used=child_turns(),
         )
 
+    external = kwargs.get("_external_turn") is not None
+    finish_reminder = _EXTERNAL_FINISH_REMINDER if external else _IMMEDIATE_FINISH_REMINDER
+    idle_nudge = _EXTERNAL_IDLE_NUDGE_PROMPT if external else _IDLE_NUDGE_PROMPT
     if callable(finish_lifecycle):
         kwargs["finish_lifecycle"] = keep_lifecycle_running
     result: dict[str, object] | None = None
@@ -376,11 +389,11 @@ async def consume_run(
                     await _transition_running(child_loop, child_store)
                     result = await consume_child(
                         child_loop,
-                        _IMMEDIATE_FINISH_REMINDER,
+                        finish_reminder,
                         origin=MessageOrigin.HARNESS_NUDGE,
                         harness_notice_message=harness_notice(
                             "finish reminder",
-                            _IMMEDIATE_FINISH_REMINDER,
+                            finish_reminder,
                             event="agent_finish_reminder",
                         ),
                         **kwargs,
@@ -479,11 +492,11 @@ async def consume_run(
                 await _transition_running(child_loop, child_store)
                 result = await consume_child(
                     child_loop,
-                    _IDLE_NUDGE_PROMPT,
+                    idle_nudge,
                     origin=MessageOrigin.HARNESS_NUDGE,
                     harness_notice_message=harness_notice(
                         "idle reminder",
-                        _IDLE_NUDGE_PROMPT,
+                        idle_nudge,
                         event="agent_idle_reminder",
                     ),
                     **kwargs,

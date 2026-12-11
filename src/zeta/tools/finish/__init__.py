@@ -18,21 +18,7 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
     if child_loop is None:
         return
 
-    owner = child_loop._child_run_owner
-    owner.bind_finish_checks(
-        notification_pending=lambda: bool(
-            child_loop.step_delivery
-            and child_loop.step_delivery.has_pending_edge
-        ),
-        persisted_notification_ids=lambda: (
-            child_loop.step_delivery.active_notification_ids
-            if child_loop.step_delivery
-            else frozenset()
-        ),
-        owned_work=lambda: owned_work_descriptions(child_loop),
-        delivering_prompt_id=lambda: getattr(child_loop, "_delivering_prompt_id", None),
-    )
-
+    bind_finish_checks(child_loop)
     registry.set_execution_guard(
         lambda _name: (
             "child is finishing"
@@ -51,40 +37,13 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
         _stream_publisher: object = None,
         _execution_context: ToolExecutionContext | None = None,
     ) -> dict[str, object]:
-        status = arguments.get("status")
-        if status not in _STATUSES:
-            return _error("status must be done, blocked, or failed")
-        fields = _report_fields(arguments, draft)
-        summary = fields.get("summary")
-        if type(summary) is not str or not summary.strip() or len(summary) > 8_000:
-            return _error("summary must be a nonempty string of at most 8000 characters")
-        head_sha = fields.get("head_sha")
-        if head_sha is not None and (
-            type(head_sha) is not str
-            or not 7 <= len(head_sha) <= 64
-            or any(char not in "0123456789abcdef" for char in head_sha)
-        ):
-            return _error("head_sha must be 7 to 64 lowercase hexadecimal characters")
-        verdict = fields.get("verdict")
-        if verdict is not None and verdict not in _VERDICTS:
-            return _error("verdict must be pass, fail, or inconclusive")
+        report = validated_report(arguments.get("status"), _report_fields(arguments, draft))
+        if isinstance(report, str):
+            return _error(report)
         if child_loop._explicit_finish_report is not None:
             return _error("child is finishing")
-        report = {"status": status, "summary": summary.strip()}
-        if head_sha is not None:
-            report["head_sha"] = head_sha
-        if verdict is not None:
-            report["verdict"] = verdict
-        refusal = owner.owned_work_refusal()
+        refusal = await submit_report(child_loop, report)
         flow = child_loop.step_delivery
-        if (
-            refusal is None
-            and flow is not None
-            and (await flow.admit_terminal("finish")).pending
-        ):
-            refusal = "pending notification must be read first"
-        if refusal is None:
-            refusal = await owner.accept_finish(report)
         if refusal is not None:
             if refusal in _ENDING_REFUSALS:
                 return _error("finish refused; " + refusal)
@@ -102,7 +61,6 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
                 + "\nyour report is kept; after this, call finish with an empty "
                 "summary to send it unchanged"
             )
-        child_loop._explicit_finish_report = report
         return {
             "content": [text_block("finish accepted; no more work or prose is needed")],
             "isError": False,
@@ -132,6 +90,66 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
         requires_approval=False,
         parallel_safe=False,
     )
+
+
+def bind_finish_checks(child_loop: Any) -> None:
+    """Give the child's run owner the checks a finish report must pass."""
+    child_loop._child_run_owner.bind_finish_checks(
+        notification_pending=lambda: bool(
+            child_loop.step_delivery
+            and child_loop.step_delivery.has_pending_edge
+        ),
+        persisted_notification_ids=lambda: (
+            child_loop.step_delivery.active_notification_ids
+            if child_loop.step_delivery
+            else frozenset()
+        ),
+        owned_work=lambda: owned_work_descriptions(child_loop),
+        delivering_prompt_id=lambda: getattr(child_loop, "_delivering_prompt_id", None),
+    )
+
+
+def validated_report(status: object, fields: dict[str, Any]) -> dict[str, object] | str:
+    """Return one finish report built from its fields, or the reason it is invalid."""
+    if status not in _STATUSES:
+        return "status must be done, blocked, or failed"
+    summary = fields.get("summary")
+    if type(summary) is not str or not summary.strip() or len(summary) > 8_000:
+        return "summary must be a nonempty string of at most 8000 characters"
+    head_sha = fields.get("head_sha")
+    if head_sha is not None and (
+        type(head_sha) is not str
+        or not 7 <= len(head_sha) <= 64
+        or any(char not in "0123456789abcdef" for char in head_sha)
+    ):
+        return "head_sha must be 7 to 64 lowercase hexadecimal characters"
+    verdict = fields.get("verdict")
+    if verdict is not None and verdict not in _VERDICTS:
+        return "verdict must be pass, fail, or inconclusive"
+    report: dict[str, object] = {"status": status, "summary": summary.strip()}
+    if head_sha is not None:
+        report["head_sha"] = head_sha
+    if verdict is not None:
+        report["verdict"] = verdict
+    return report
+
+
+async def submit_report(child_loop: Any, report: dict[str, object]) -> str | None:
+    """Accept one report as the child's durable finish, or return why it was refused."""
+    owner = child_loop._child_run_owner
+    refusal = owner.owned_work_refusal()
+    flow = child_loop.step_delivery
+    if (
+        refusal is None
+        and flow is not None
+        and (await flow.admit_terminal("finish")).pending
+    ):
+        refusal = "pending notification must be read first"
+    if refusal is None:
+        refusal = await owner.accept_finish(report)
+    if refusal is None:
+        child_loop._explicit_finish_report = report
+    return refusal
 
 
 def _report_fields(

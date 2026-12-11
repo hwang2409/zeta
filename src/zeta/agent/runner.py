@@ -59,6 +59,7 @@ from ..runtime.prompt import RuntimePrompt
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
+from ..tools.finish import bind_finish_checks
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
@@ -284,6 +285,9 @@ async def consume_child(
             await consume_events(events)
         finally:
             await events.aclose()
+        if _external_turn is not None and explicit_report is None:
+            # An external child reports with a closing zeta-report block, not a finish call.
+            explicit_report = child_loop._explicit_finish_report
         control = getattr(child_loop, "child_turn_control", None)
         owner = getattr(child_loop, "_child_run_owner", None)
         if (
@@ -434,7 +438,7 @@ async def _build_child_loop(
             else recovered_explicit_finish
         )
         runtime_tool_names = {"ask_parent"} if follow_up_loop and preset.harness is None else set()
-        if explicit_finish:
+        if explicit_finish and preset.harness is None:
             runtime_tool_names.update(("finish", "agent_handoff"))
         policy_allowed_runtime_names = frozenset(
             name
@@ -570,7 +574,10 @@ async def _build_child_loop(
         child_loop.stall_notice_minutes = loop.stall_notice_minutes
         child_loop.one_shot = getattr(loop, "one_shot", False)
         child_loop.account_context = child_registry.account_context
-        if child_loop.explicit_finish:
+        if child_loop.explicit_finish and preset.harness is not None:
+            # An external child reports with a closing zeta-report block; it has no zeta tools.
+            bind_finish_checks(child_loop)
+        elif child_loop.explicit_finish:
             register_finish(child_registry, child_loop=child_loop)
             register_handoff(child_loop)
             # Only finish is required to complete the saved contract.
