@@ -700,7 +700,11 @@ class Writer:
             if inserted: c.execute("UPDATE viewer_meta SET committed_sequence=committed_sequence+1 WHERE singleton=1")
             sequence = c.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]; c.commit()
         except BaseException: c.rollback(); raise
-        self.committed_sequence = sequence; self.maintenance_step(self._clock_ns()); return sequence
+        self.committed_sequence = sequence
+        self.maintenance_step(self._clock_ns())
+        if self._content_sweep is None:
+            self._next_sweep = self._sweep_clock()
+        return sequence
 
     def _backfill_step(self, now_ns: int) -> bool:
         """Maintenance at startup: project at most one chunk and commit its resume key with it."""
@@ -810,8 +814,6 @@ class Writer:
         no further size victim until the measured size grows past the stalled size. It is caught up once no age
         row is due, it is under the cap, and both projections had a clean sweep pass since the last deletion.
         """
-        if self._content_sweep is None:
-            self._next_sweep = self._sweep_clock()
         before = _database_bytes(self._path)
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
