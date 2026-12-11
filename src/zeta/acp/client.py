@@ -21,6 +21,7 @@ WIRE_BYTES = 16 << 20
 REPLAY_BYTES = 256 << 10
 REPLAY_FRAMES = 256
 PROGRESS_BYTES = 256 << 10
+_TRUNCATED_TITLE_CHARS = 256
 STDERR_BYTES = 256 << 10
 STDERR_CHUNK = 8192
 _MAX_ACTIVE_REQUESTS = 32
@@ -39,6 +40,17 @@ _ERROR_MESSAGES = {
     -32700: "Parse error", -32600: "Invalid Request", -32601: "Method not found",
     -32602: "Invalid params", -32603: "Internal error", -32800: "Request cancelled",
 }
+
+
+def _truncated_progress(update: dict[str, Any], size: int) -> dict[str, Any]:
+    """Keep a large progress update's identity and status; replace its display content with a marker."""
+    marker = f"[progress update truncated: {size} bytes]"
+    if update["sessionUpdate"] == "agent_thought_chunk":
+        return {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": marker}}
+    kept = {key: update[key] for key in ("sessionUpdate", "toolCallId", "status", "kind") if key in update}
+    title = update.get("title")
+    short = isinstance(title, str) and len(title) <= _TRUNCATED_TITLE_CHARS
+    return {**kept, "title": f"{title} {marker}" if short and title else marker}
 
 
 class ACPError(RuntimeError):
@@ -251,22 +263,25 @@ class BoundedACPTransport:
                 return False
             self.replay_frames += 1
             self.replay_bytes += size
-        elif size > PROGRESS_BYTES and self._is_tool_or_thought(method, message):
-            self.fail("acp_limit", "tool or thought frame")
+        elif size > PROGRESS_BYTES and method == "session/request_permission":
+            # Never ask for approval of an operation whose details were cut.
+            self.fail("acp_limit", "permission frame")
             return False
+        elif size > PROGRESS_BYTES and (update := self._progress_update(method, message)) is not None:
+            message["params"]["update"] = _truncated_progress(update, size)
         if "id" in message:
             return self._accept_request(method, message)
         return self._accept_notification(method, message)
 
     @staticmethod
-    def _is_tool_or_thought(method: str, message: dict[str, Any]) -> bool:
-        if method == "session/request_permission":
-            return True
+    def _progress_update(method: str, message: dict[str, Any]) -> dict[str, Any] | None:
         params = message.get("params")
         update = params.get("update") if isinstance(params, dict) else None
-        return method == "session/update" and isinstance(update, dict) and update.get("sessionUpdate") in (
+        if method == "session/update" and isinstance(update, dict) and update.get("sessionUpdate") in (
             "agent_thought_chunk", "tool_call", "tool_call_update",
-        )
+        ):
+            return update
+        return None
 
     def _accept_response(self, message: dict[str, Any]) -> bool:
         request_id = message["id"]

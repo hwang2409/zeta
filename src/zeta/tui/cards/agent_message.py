@@ -253,6 +253,9 @@ def _render_agent_send(
         result_content=result.content if result is not None else None,
         is_error=result.is_error if result is not None else False,
     )
+    structured = result.structured_content if result is not None else None
+    prompt_id = structured.get("prompt_id") if isinstance(structured, dict) else None
+    receipt = f"prompt {prompt_id}" if isinstance(prompt_id, str) else None
     return render_agent_message(
         agent_header(
             "send",
@@ -262,7 +265,7 @@ def _render_agent_send(
             answer_to=short_answer_id(message),
         ),
         body=message,
-        result=result.content if result is not None and result.is_error else None,
+        result=result.content if result is not None and result.is_error else receipt,
         state="error" if result is not None and result.is_error else state,
     )
 
@@ -357,6 +360,14 @@ def _agent_status_row(
     account = project_account_status(child.get("account_status"))
     if account is not None and account["held"]:
         row += "\n  " + account_status_text(account)
+    follow_ups = child.get("follow_ups")
+    counts = follow_ups.get("counts") if isinstance(follow_ups, Mapping) else None
+    if isinstance(counts, Mapping) and (parts := [
+        f"{count} {state}"
+        for state, count in counts.items()
+        if isinstance(state, str) and type(count) is int
+    ]):
+        row += "\n  follow-ups: " + " · ".join(parts)
     return row
 
 

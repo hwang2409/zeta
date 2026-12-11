@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...agent.pending_delivery import send_rejection, send_to_run
+from ...agent.pending_delivery import FollowUpQueued, send_rejection, send_to_run
 from ...core.child_runs import child_run_rows
 from ...protocol.types import MessageOrigin
 from ..protocol import ErrorDescriptor, ProtocolError
@@ -80,7 +80,7 @@ async def send(params: dict[str, Any], controller) -> dict[str, object]:
     loop = runtime.loop
     if loop is None:
         raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-    error = await send_to_run(
+    sent = await send_to_run(
         store,
         run_id,
         text,
@@ -88,6 +88,6 @@ async def send(params: dict[str, Any], controller) -> dict[str, object]:
         channel=loop._background_owner.conversation_channel,
         origin=MessageOrigin.USER,
     )
-    if error is not None:
-        raise ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, error)
+    if not isinstance(sent, FollowUpQueued):
+        raise ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, sent)
     return {"accepted": True, "run_id": run_id}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -287,6 +288,18 @@ def _rule_cases() -> Iterator[
     )
 
 
+def _append_unlocked(store: ConversationStore, rows: list[tuple[str, dict]]) -> None:
+    with store._append_lock():
+        store._append_many_unlocked(rows)
+
+
+_APPENDS = {
+    "commit": lambda store, rows: store.append_many(rows),
+    "unlocked": _append_unlocked,
+}
+
+
+@pytest.mark.parametrize("append", sorted(_APPENDS))
 @pytest.mark.parametrize(
     ("rows_for", "expected"),
     [case[1:] for case in _rule_cases()],
@@ -297,6 +310,7 @@ def test_linear_append_raises_the_full_validator_errors(
     monkeypatch: pytest.MonkeyPatch,
     rows_for: Callable[[ConversationStore], list[tuple[str, dict]]],
     expected: str,
+    append: str,
 ) -> None:
     def run(root: Path) -> tuple[str | None, bytes, bytes]:
         store = ConversationStore(root, session_id="rules")
@@ -304,7 +318,7 @@ def test_linear_append_raises_the_full_validator_errors(
             store.append_message(_user("start"))
             rows = rows_for(store)
             before = store.path.read_bytes()
-            error = _error(lambda: store.append_many(rows))
+            error = _error(lambda: _APPENDS[append](store, rows))
             return error, before, store.path.read_bytes()
         finally:
             store.close()
@@ -370,6 +384,61 @@ def test_linear_append_and_reload_decode_no_prior_rows(
     finally:
         owner.close()
         external.close()
+
+
+def test_unlocked_batch_append_decodes_no_prior_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="batch-decodes")
+    try:
+        store.append_message(_user("one"))
+        checkpoint = store.append_checkpoint("cp")
+        store.append_many(
+            [
+                ("message", {"message": _assistant(f"row {i}").to_dict()})
+                for i in range(500)
+            ]
+        )
+        # rows left behind on the old branch are not resident; a rescan reads them
+        store.append_fork(str(checkpoint.seq))
+        decodes = _count_decodes(monkeypatch)
+        _append_unlocked(
+            store,
+            [
+                ("message", {"message": _assistant("a").to_dict()}),
+                ("message", {"message": _user("b").to_dict()}),
+            ],
+        )
+        assert decodes[0] == 0, "a linear batch append must not re-read the log"
+        fresh = ConversationStore(tmp_path, session_id="batch-decodes")
+        try:
+            assert _spans(store) == _spans(fresh)
+        finally:
+            fresh.close()
+    finally:
+        store.close()
+
+
+def test_unlocked_batch_id_collision_is_rejected_before_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="unlocked-collision")
+    try:
+        prior = store.append_message(_user("one"))
+        before = store.path.read_bytes()
+        ids = iter([uuid.UUID(prior.id), uuid.UUID(int=1), uuid.UUID(int=1)])
+        # test-contract: seam a scripted id source repeats a prior id, then a batch id
+        monkeypatch.setattr(uuid, "uuid4", lambda: next(ids))
+        rows = [("message", {"message": _assistant("a").to_dict()})]
+        assert _error(lambda: _append_unlocked(store, rows)) == (
+            f"ConversationIntegrityError: duplicate conversation id: {prior.id}"
+        )
+        assert _error(lambda: _append_unlocked(store, rows * 2)) == (
+            f"ConversationIntegrityError: duplicate conversation id: {'0' * 31}1"
+        )
+        assert store.path.read_bytes() == before
+    finally:
+        store.close()
 
 
 def test_non_linear_append_keeps_the_full_validator(
