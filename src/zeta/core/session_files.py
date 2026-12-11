@@ -537,7 +537,8 @@ def session_root(path: Path, *, create: bool = False):
 
 
 def read_session_file(directory_fd: int, name: str) -> bytes:
-    with os.fdopen(open_session_file(directory_fd, name, os.O_RDONLY), "rb") as handle:
+    fd = _open_session_file(directory_fd, name, os.O_RDONLY, whole_read=True)
+    with os.fdopen(fd, "rb") as handle:
         return handle.read()
 
 
@@ -648,6 +649,10 @@ def atomic_publish_file(
 
 def open_session_file(directory_fd: int, name: str, flags: int) -> int:
     """Open one regular, unshared file without following a link or blocking on a FIFO."""
+    return _open_session_file(directory_fd, name, flags, whole_read=False)
+
+
+def _open_session_file(directory_fd: int, name: str, flags: int, *, whole_read: bool) -> int:
     _component(name)
     for attempt in range(_READ_RETRIES):
         fd = open_created(
@@ -671,6 +676,11 @@ def open_session_file(directory_fd: int, name: str, flags: int) -> int:
                 if read_only and attempt + 1 < _READ_RETRIES:
                     os.close(fd)
                     continue
+                if whole_read:
+                    # Session files are published by atomic replace, so a replaced inode is
+                    # one complete earlier version. Linux path lookup can keep returning it
+                    # until the writer's rename finishes, however often the open is retried.
+                    return fd
                 error = f"session file was replaced while opening: {name}"
                 if read_only:
                     raise SessionFileReplaced(error)

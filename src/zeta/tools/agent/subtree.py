@@ -17,7 +17,7 @@ from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
 from ...core.store._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ...core.transcript_recovery.stream import TranscriptObservation
-from ...protocol.types import ToolCall
+from ...protocol.types import StructuredContentValue, ToolCall
 
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
@@ -115,11 +115,15 @@ _DISCOVERY_ROW_TYPES = frozenset(
 )
 
 
-def _read_snapshot(store: ConversationStore) -> _Snapshot:
+def _read_snapshot(
+    store: ConversationStore, *, with_follow_ups: bool = False
+) -> _Snapshot:
+    # One transcript descriptor for every row not in the payload cache, and
+    # no change to a live caller store's cache from this worker thread.
     entries = tuple(
-        store.entry(ref)
-        for ref in store.branch_refs()
-        if ref.type in _DISCOVERY_ROW_TYPES
+        store.stream_rows(
+            ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES
+        )
     )
     return _Snapshot(
         started=tuple(entry for entry in entries if entry.type == "child_run_started"),
@@ -127,7 +131,7 @@ def _read_snapshot(store: ConversationStore) -> _Snapshot:
         receipts=store.active_agent_receipts(),
         children=tuple(store.agent_children().values()),
         parent_marker=getattr(store, "_agent_parent", None),
-        follow_ups=_follow_up_facts(entries),
+        follow_ups=_follow_up_facts(entries) if with_follow_ups else (),
     )
 
 
@@ -150,19 +154,22 @@ def _follow_up_facts(
         if entry.type == "pending_prompt_ack":
             prompt_id, slot = entry.data.get("prompt_id"), 1
         elif entry.type == "message":
-            message = entry.data.get("message")
-            metadata = message.get("metadata") if isinstance(message, dict) else None
-            prompt_id = (
-                metadata.get(PENDING_PROMPT_ID_METADATA)
-                if isinstance(metadata, dict)
-                else None
-            )
-            slot = 0
+            prompt_id, slot = _admitted_prompt_id(entry), 0
         else:
             continue
         if type(prompt_id) is str and prompt_id in facts:
             facts[prompt_id][slot] = True
     return tuple((key, admitted, acked) for key, (admitted, acked) in facts.items())
+
+
+def _admitted_prompt_id(entry: ConversationEntry) -> object:
+    message = entry.data.get("message")
+    if not isinstance(message, dict):
+        return None
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    return metadata.get(PENDING_PROMPT_ID_METADATA)
 
 
 def _follow_up_state(admitted: bool, acked: bool, *, terminal: bool) -> str:
@@ -267,7 +274,7 @@ def _observe_status_child(
                     return None, _StatusObservation(None, ValueError(str(exc)))
                 try:
                     try:
-                        snapshot = _read_snapshot(store)
+                        snapshot = _read_snapshot(store, with_follow_ups=True)
                     except (HistoryIndexError, OSError, ValueError) as exc:
                         snapshot = exc.with_traceback(None)
                     return snapshot, _StatusObservation(
@@ -301,6 +308,7 @@ class _FinishedTree:
 
     finished: dict[str, Path]
     open_ancestors: frozenset[str]
+    rows: dict[str, dict[str, StructuredContentValue]]
 
     def skippable(self, handle: str, path: Path | None) -> bool:
         return (
@@ -329,6 +337,7 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
     root_id = caller.split(":", 1)[0]
     root_path = _root_path(store, caller)
     finished: dict[str, Path] = {}
+    rows: dict[str, dict[str, StructuredContentValue]] = {}
     open_ancestors: set[str] = set()
     try:
         for handle, lifecycle, _ in read_child_run_metadata(
@@ -336,18 +345,21 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
         ):
             path = _path_for(root_path, root_id, handle)
             try:
-                done = path is not None and lifecycle is not None and _is_finished_agent_status(
+                row = (
                     _project_agent_status(lifecycle, handle, path)
+                    if path is not None and lifecycle is not None
+                    else None
                 )
             except Exception:  # noqa: BLE001 - damage takes the full path
-                done = False
-            if done:
+                row = None
+            if path is not None and row is not None and _is_finished_agent_status(row):
                 finished[handle] = path
+                rows[handle] = row
             else:
                 open_ancestors.update(_ancestors(handle))
     except (OSError, ValueError, TypeError):
         return None
-    return _FinishedTree(finished, frozenset(open_ancestors))
+    return _FinishedTree(finished, frozenset(open_ancestors), rows)
 
 
 def _read_parent_marker(path: Path) -> object:
@@ -562,6 +574,7 @@ def read_status_result(
         _lost_agent_status,
         _project_agent_status,
         _read_child_lifecycle,
+        _recent_terminal,
         _sanitize_status_reason,
         _status_response,
         _unreadable_agent_status,
@@ -639,15 +652,33 @@ def read_status_result(
     children.sort(key=lambda child: str(child["started_at"]))
 
     if requested_handle is None:
-        finished_omitted = len(omitted) + sum(
-            _is_finished_agent_status(child) for child in children
+        finished = [child for child in children if _is_finished_agent_status(child)]
+        finished_omitted = len(omitted) + len(finished)
+        # A skipped child is listed from its lifecycle row only when discovery
+        # authenticated its handle; descendants of a skipped child are only counted.
+        recent_terminal = _recent_terminal(
+            finished + [tree.rows[handle] for handle in omitted if handle in receipts]
+            if tree is not None
+            else finished
         )
         children = [child for child in children if not _is_finished_agent_status(child)]
     else:
         finished_omitted = 0
+        recent_terminal = []
     total = len(children)
     root_idle_usage = idle_resource_usage(children)
     raw_page = children[offset : offset + limit if limit is not None else None]
+    # Rows are fitted without the recent section, so leave room for it.
+    row_bytes = max_bytes - (
+        len(encode_json(_status_response(
+            [], offset=offset, total=total, truncated=False, next_offset=None,
+            finished_omitted=finished_omitted, recent_terminal=recent_terminal,
+        )))
+        - len(encode_json(_status_response(
+            [], offset=offset, total=total, truncated=False, next_offset=None,
+            finished_omitted=finished_omitted,
+        )))
+    )
     page = []
     for index, child in enumerate(raw_page):
         child_offset = offset + index
@@ -659,7 +690,7 @@ def read_status_result(
             truncated=child_truncated,
             next_offset=child_offset + 1 if child_truncated else None,
             finished_omitted=finished_omitted,
-            max_bytes=max_bytes,
+            max_bytes=row_bytes,
         )
         if fitted is None:
             break
@@ -677,6 +708,7 @@ def read_status_result(
             finished_omitted=finished_omitted,
             idle_usage=root_idle_usage,
             session_accounts=session_accounts,
+            recent_terminal=recent_terminal,
         )
         try:
             if len(encode_json(result)) <= max_bytes:
@@ -697,6 +729,7 @@ def read_status_result(
         finished_omitted=finished_omitted,
         idle_usage=root_idle_usage,
         session_accounts=session_accounts,
+        recent_terminal=recent_terminal,
     )
     if count == 1 and not session_accounts:
         result["content"] = [

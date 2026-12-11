@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from tests.support.credentials import named_account_credentials
 from zeta.accounts import AccountId, AccountStore
 from zeta.cli.main import main
 from zeta.config.settings import load_settings
+from zeta.core import session_files
 from zeta.core.session import SessionManager, env_home
 from zeta.oauth import OAuthTokens
 from zeta.project_registry import ProjectRegistry
@@ -22,6 +24,46 @@ from zeta.providers.factory import build_backend, credential_store
 
 def _tokens(access: str, refresh: str, expires_at: float = 4_000_000_000) -> OAuthTokens:
     return OAuthTokens(access, refresh, expires_at)
+
+
+def test_account_reads_return_the_old_copy_when_every_open_finds_it_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ZETA-475: Linux path lookup can keep returning a renamed-over file's old inode
+    # (link count 0) until the writer's rename finishes, however often the read retries.
+    account = AccountId("codex", "work")
+    credential = named_account_credentials(tmp_path, account.provider, account.name)
+    credential.save(_tokens("access-a", "refresh-a"))
+    store = AccountStore(tmp_path)
+    replaced: set[int] = set()
+    real_open, real_fstat = session_files.open_created, os.fstat
+
+    def open_created(name, *args, **kwargs):
+        fd = real_open(name, *args, **kwargs)
+        if name in {"accounts.json", "oauth.json"}:
+            replaced.add(fd)
+        return fd
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if fd not in replaced:
+            return info
+        replaced.discard(fd)
+        values = list(info)
+        values[3] = 0  # st_nlink
+        return os.stat_result(values, {
+            "st_atime_ns": info.st_atime_ns, "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
+        })
+
+    monkeypatch.setattr(session_files, "open_created", open_created)
+    monkeypatch.setattr(session_files.os, "fstat", fstat)
+    try:
+        registered = store.is_registered(account)
+        tokens = credential.read()
+    finally:
+        monkeypatch.undo()
+    assert registered is True
+    assert tokens is not None and tokens.access_token == "access-a"
 
 
 def test_accounts_status_uses_account_home(

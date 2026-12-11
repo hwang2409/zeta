@@ -205,7 +205,8 @@ def read_child_lifecycle(
         run_id = lifecycle.get("handle")
         if parent_fd == store.directory_fd:
             markers = store.agent_children()
-            completed = run_id in store.agent_completion_notifications_by_child()
+            # Membership only: no detached copy of every completion row.
+            completed = run_id in store.delivery_fold.completions_by_child
         else:
             try:
                 parent_state = load_session_json(read_session_file(parent_fd, "session_state.json"))

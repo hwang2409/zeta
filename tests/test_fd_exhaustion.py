@@ -126,8 +126,8 @@ def _assert_descriptor_error(error: BaseException) -> None:
     [
         # opening accounts/codex/default (_read_account_tokens)
         (session_files, "_open_child_directory", "default"),
-        # opening oauth.json inside it (_read_tokens)
-        (account_files, "open_session_file", "oauth.json"),
+        # reading oauth.json inside it (_read_tokens)
+        (account_files, "read_session_file", "oauth.json"),
     ],
 )
 def test_exhausted_account_token_read_is_not_a_login_failure(
@@ -162,7 +162,7 @@ def test_exhausted_registry_read_is_not_a_broken_registry(
     named_account_credentials(tmp_path, "codex", "default").save(
         OAuthTokens("access", "refresh", 9_999_999_999)
     )
-    monkeypatch.setattr(account_files, "open_session_file", _exhausted)
+    monkeypatch.setattr(account_files, "read_session_file", _exhausted)
 
     with pytest.raises(Exception) as caught:
         AccountStore(tmp_path).list_display()
@@ -203,14 +203,14 @@ def test_exhausted_accounts_status_reports_unknown_not_invalid_login(
     named_account_credentials(tmp_path, "codex", "default").save(
         OAuthTokens("access", "refresh", 9_999_999_999)
     )
-    real_open = account_files.open_session_file
+    real_read = account_files.read_session_file
 
-    def open_file(directory_fd: int, name: str, flags: int) -> int:
+    def read_file(directory_fd: int, name: str) -> bytes:
         if name == "oauth.json":
             return _exhausted()
-        return real_open(directory_fd, name, flags)
+        return real_read(directory_fd, name)
 
-    monkeypatch.setattr(account_files, "open_session_file", open_file)
+    monkeypatch.setattr(account_files, "read_session_file", read_file)
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
 
     assert cli_main.main(["accounts", "status"]) == 1
