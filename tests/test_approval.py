@@ -131,6 +131,69 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
     assert not called
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_during", ["evaluation", "write"])
+async def test_an_abort_during_the_always_recheck_never_runs_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abort_during: str,
+) -> None:
+    # ZETA-491: call-2's row is stored with its reply; an /always answer to call-1
+    # then covers it. An abort while that re-check runs must cancel call-2.
+    store = ConversationStore(tmp_path)
+    try:
+        await _abort_during_recheck(store, monkeypatch, abort_during)
+    finally:
+        store.close()
+
+
+async def _abort_during_recheck(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch, abort_during: str,
+) -> None:
+    policy = ApprovalPolicy(default="ask", store=store)
+    call = ToolCall("call-2", "echo", {"text": "second"})
+    capability = _capability("echo", {"text": "second"})
+    assert await policy.prepare(call, capability=capability) is not None
+    store.append_message_with_approval_requests(
+        Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [(call.id, call)]
+    )
+    policy.remember_allow(ApprovalRequest("call-1", ToolCall("call-1", "echo", {"text": "first"})))
+    registry = AbortGenerationRegistry()
+    signal = registry.new_generation()
+    if abort_during == "evaluation":
+        evaluate = policy._evaluate_now
+
+        async def abort_while_evaluating(*args: Any, **kwargs: Any) -> Any:
+            authorization = await evaluate(*args, **kwargs)
+            signal.abort()
+            return authorization
+
+        # test-contract: seam the abort lands in the re-check's evaluation hop
+        monkeypatch.setattr(policy, "_evaluate_now", abort_while_evaluating)
+    else:
+        resolve = store.resolve_approval_async
+
+        async def abort_while_writing(*args: Any, **kwargs: Any) -> Any:
+            resolved = await resolve(*args, **kwargs)
+            signal.abort()
+            return resolved
+
+        monkeypatch.setattr(store, "resolve_approval_async", abort_while_writing)
+
+    outcome = await await_or_fail(
+        ApprovalGate(policy, hook=None).authorize(
+            call, signal, lambda _aborted: registry.new_generation(), capability=capability,
+        ),
+        what="the re-checked call's authorization",
+    )
+
+    assert outcome.result == approval.canceled_result(call.id), (
+        f"a call ran after an abort that landed during the re-check {abort_during}"
+    )
+    if abort_during == "evaluation":
+        assert store.approval_state_now(call.id)[1] != "allow", (
+            "an abort before the write still stored an allow for the aborted call"
+        )
+
+
 @pytest.mark.parametrize("tier", ["deny", "ask", "allow"])
 async def test_exempt_bash_batch_deny_matching_runs_off_loop(tier, monkeypatch):
     loop_thread = get_ident()

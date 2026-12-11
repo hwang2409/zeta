@@ -3882,7 +3882,10 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
    execute until an allow decision exists. `approval_end.request_id` exactly
    matches the corresponding `approval_request.request_id` (and the `status`
    entry while it is pending). Delegated approval keys are opaque and map to
-   the full `(child_instance_id, request_id)` key.
+   the full `(child_instance_id, request_id)` key. An `approval_end` may also
+   close a request the client knows only from history or the join baseline
+   (for example a stored request that the current rules now allow); ignore an
+   `approval_end` whose id is unknown.
 5. `tool_start`, `tool_output`, and `tool_end` identify one tool call.
    `status.state` is `tool` during tool execution or approval waits,
    `running` during model streaming, and `idle` after the active task ends.
