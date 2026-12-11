@@ -3,6 +3,7 @@
 
 usage:
   merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
+                     [--queue-max-min 180]
   merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py macos-cover <pr> <head>
@@ -14,6 +15,10 @@ with main, waits for the required checks (and macOS when the PR has the
 `macos` label), verifies everything again, and merges with
 `gh pr merge --merge --match-head-commit`. Ownership is a kernel flock on an
 open file: a killed process frees it, and nothing takes over a live holder.
+If the updated head needs fresh macOS, `run` releases the merge lock and
+keeps its place in the same queue. Other entries may pass it while it waits;
+green makes it eligible for a solo turn at its original position, and a
+macOS wait deadline removes it with an `abandoned` receipt.
 
 Gate trains: the run that takes the merge lock (the captain) merges itself and
 the ready `run --head` entries queued after it (at most MAX_TRAIN; a hold or a
@@ -49,13 +54,15 @@ on the commit: no run 20 min after it landed, or every run ended
 startup_failure, completed with no jobs, or sat queued with no jobs over 20 min.
 Then the nearest later first-parent main commit with those checks all green
 covers them (`checks_covered_by`); a red or missing later result never covers.
-`run` waits in the queue with no deadline; --deadline-min starts when it takes the merge lock and bounds the
-hold (a run past it exits 3, "lock-hold bound reached"). `run` releases the merge lock first, then verifies main
-until that deadline.
+`run` has two clocks. --queue-max-min bounds its time without the merge lock (queued, or parked for macOS) and
+pauses while it holds the lock; past it the run exits 3 before taking the lock, with the reason in an `abandoned`
+receipt and its queue place kept for a re-run. --deadline-min (the lock-hold bound) restarts at each lock
+acquisition and covers the update, checks, train, and merge (past it: exit 3, "lock-hold bound reached").
+`run` releases the merge lock first, then verifies main until that lock-hold deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
 `verify` skips and names a receipt that another live process owns.
-`status` and `verify` drop green and red receipts older than 14 days.
+`status` and `verify` drop green, red, and abandoned receipts older than 14 days.
 
 exit codes: 0 merged and main green (verify: every adopted receipt green);
 1 refused (check failed, head moved, base moved, ownership lost, github 4xx);
@@ -113,7 +120,7 @@ import time
 from pathlib import Path
 
 REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
-RECEIPT_STATES = ("merging", "verifying", "green", "red")
+RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
@@ -142,13 +149,17 @@ MERGE_RESOLUTION_CHECK = "merge resolution"  # not required on main; a gate trai
 EPOCH_FILE = "src/zeta/storage_format.py"  # two PRs that each bump WRITER_EPOCH never share a train
 EPOCH_LINE = re.compile(r"^WRITER_EPOCH: Final = (\d+)$", re.MULTILINE)
 RECEIPT_KEEP_SECONDS = 14 * 86400
-TERMINAL = ("green", "red")
+TERMINAL = ("green", "red", "abandoned")
 
 
 class GateExit(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class Deadline(GateExit):
+    """A gate sleep would cross its deadline."""
 
 
 def say(message: str) -> None:
@@ -349,7 +360,13 @@ class Gate:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.pr = getattr(args, "pr", None)
-        self.deadline = time.monotonic() + getattr(args, "deadline_min", 50) * 60
+        # two clocks for `run`: deadline bounds the time without the merge lock (--queue-max-min: queued, parked for
+        # macOS, verifying), paused while it holds the lock; hold_deadline (--deadline-min) restarts at each lock
+        # acquisition and covers the hold, then the main verification after a merge. Other commands: deadline only.
+        bound = getattr(args, "queue_max_min", None) or getattr(args, "deadline_min", 50)
+        self.deadline = time.monotonic() + bound * 60
+        self.hold_deadline: float | None = None
+        self.held_since = 0.0
         self.state = State(args.state_dir, self.sleep)
         self.nonce = secrets.token_hex(16)
         self.merge_fd: int | None = None
@@ -361,14 +378,23 @@ class Gate:
     # time
 
     def remaining(self) -> float:
-        return self.deadline - time.monotonic()
+        return (self.deadline if self.hold_deadline is None else self.hold_deadline) - time.monotonic()
+
+    def start_hold(self) -> None:
+        """`run` took the merge lock: the lock-hold bound starts, and the clock without the lock pauses."""
+        self.held_since = time.monotonic()
+        self.hold_deadline = self.held_since + self.args.deadline_min * 60
 
     def sleep(self, seconds: float) -> None:
         if self.remaining() <= seconds:
             queued = self.args.command == "run" and not self.merged
-            reached = "deadline reached" if self.merge_fd is None else (
-                f"lock-hold bound reached ({self.args.deadline_min:g} min since #{self.pr} took the merge lock)")
-            raise GateExit(REQUEUE, reached + ("; re-run to keep the queue place" if queued else ""))
+            if self.hold_deadline is not None and self.merge_fd is not None:
+                reached = f"lock-hold bound reached ({self.args.deadline_min:g} min since #{self.pr} took the merge lock)"
+            elif queued and self.hold_deadline is None:
+                reached = f"queue bound reached ({self.args.queue_max_min:g} min without the merge lock)"
+            else:
+                reached = "deadline reached"
+            raise Deadline(REQUEUE, reached + ("; re-run to keep the queue place" if queued else ""))
         time.sleep(seconds)
 
     # commands
@@ -477,6 +503,9 @@ class Gate:
             os.close(self.merge_fd)
             self.merge_fd = None
             say(f"#{self.pr} released the merge lock")
+        if self.hold_deadline is not None and not self.merged:  # the clock without the lock resumes
+            self.deadline += time.monotonic() - self.held_since
+            self.hold_deadline = None
 
 
 def outcome(run: dict | None) -> str:
@@ -806,6 +835,7 @@ def join_queue(gate: Gate, mac_head: str | None = None) -> None:
         entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": now}
         queue.append(entry)
     entry["seen_at"] = now
+    entry.pop("macos_wait", None)  # a new claimant is not polling the previous run's head
     if gate.args.command == "run":
         if entry.get("head") != gate.args.head:
             entry.pop("solo", None)  # a new reviewed head earns a new chance to ride a train
@@ -830,9 +860,10 @@ def turn_once(gate: Gate) -> str | None:
     mine["seen_at"] = now
     queue = [
         e for e in queue
-        if e is mine or gate.state.live(e["pr"]) or now - e["seen_at"] <= gate.args.queue_grace_seconds
+        if e is mine or gate.state.live(e["pr"])
+        or (not e.get("macos_wait") and now - e["seen_at"] <= gate.args.queue_grace_seconds)
     ]
-    if queue[0] is mine and gate.try_take():
+    if next((e for e in queue if not e.get("macos_wait")), None) is mine and gate.try_take():
         gate.entry = mine
         gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time(),
                       **({"solo": mine["solo"]} if "solo" in mine else {})}
@@ -845,11 +876,11 @@ def turn_once(gate: Gate) -> str | None:
     return f"#{gate.pr} is #{queue.index(mine) + 1} in the queue; {holder}"
 
 
-def wait_turn(gate: Gate) -> dict | None:
+def wait_turn(gate: Gate, head: str) -> dict | None:
     """Wait for this run's turn: None once it took the merge lock, or the outcome a gate train's captain wrote
-    for this PR while it waited. The wait has no deadline: the queue is FIFO, every run ahead is bounded by its own
-    lock-hold bound, and a dead entry leaves after --queue-grace-seconds. --deadline-min starts when the wait ends."""
-    gate.deadline = math.inf
+    for this PR while it waited. The wait counts against the queue bound (--queue-max-min), never the hold bound;
+    past it the run exits 3 before it takes the lock, keeps its queue place for a re-run, and the receipt of head
+    records the reason."""
     last = None
     while True:
         with gate.state.locked():
@@ -857,17 +888,25 @@ def wait_turn(gate: Gate) -> dict | None:
             if settled and settled["code"] != 0:
                 gate.state.drop_outcome(gate.pr)  # only a merge outlives its waiting run, for a re-run to report
             waiting = None if settled else turn_once(gate)
-        if waiting is None:  # the lock-hold bound: the hold, then the main verification after it
-            gate.deadline = time.monotonic() + gate.args.deadline_min * 60
         if settled:
+            if not settled["code"]:  # merged in a train: verify main on the hold bound, like the captain
+                gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)
             return settled
         if waiting is None:
+            gate.start_hold()
             say(f"#{gate.pr} took the merge lock")
             return None
         if waiting != last:
             say(waiting)
             last = waiting
-        gate.sleep(gate.args.poll_seconds)
+        try:
+            gate.sleep(gate.args.poll_seconds)
+        except Deadline as error:
+            gate.state.write_receipt(f"{gate.pr}-{head}", {
+                "state": "abandoned", "pr": gate.pr, "head": head, "lane": gate.args.lane,
+                "reason": f"{error}; queue place kept for a re-run within --queue-grace-seconds",
+            })
+            raise
 
 
 def bring_up_to_date(gate: Gate, head: str, number: int | None = None) -> str:
@@ -951,22 +990,58 @@ def macos_covers(gate: Gate, mac_head: str, head: str, final: str | None = None)
     return not touched & set(pr_files.split())
 
 
-def wait_macos(gate: Gate, mac_head: str | None, head: str, taken: float) -> None:
-    if mac_head is None:
-        return
-    if macos_covers(gate, mac_head, head):
-        say(f"macOS green on {mac_head[:12]} covers {head[:12]}")
-        return
-    say(f"main since {mac_head[:12]} overlaps the PR; waiting for macOS on {head[:12]}")
-    while True:
-        state = macos_state(gate.check_run_list(head))
-        if state == "green":
-            return
-        if state == "red":  # cancelled is a superseded duplicate: keep waiting
-            raise GateExit(REFUSED, f"{MACOS_CHECK} failure on {head[:12]}")
-        if time.monotonic() - taken >= gate.args.macos_wait_seconds:
-            raise GateExit(REQUEUE, "macOS still queued; released the lock to requeue")
-        gate.sleep(gate.args.github_poll_seconds)
+def park_for_macos(gate: Gate, head: str) -> None:
+    """Restore the entry at its original position, but make it ineligible until fresh macOS passes."""
+    with gate.state.locked():
+        queue = gate.state.queue()
+        entry = {**gate.entry, "seen_at": time.time(), "head": head, "macos_wait": True}
+        entry.setdefault("solo", "resuming after fresh macOS")
+        # Earlier entries may also be parked. Do not move in front of them.
+        joined = entry.setdefault("joined_at", gate.entry["seen_at"])
+        index = next((i for i, other in enumerate(queue) if other.get("joined_at", other["seen_at"]) > joined),
+                     len(queue))
+        queue.insert(index, entry)
+        gate.state.write_queue(queue)
+
+
+def wait_parked_macos(gate: Gate, head: str) -> None:
+    """Poll without the merge lock. Clear the wait on green; otherwise surrender the queue place."""
+    say(f"waiting for macOS on {head[:12]} outside the merge lock; queue place kept")
+    deadline = gate.deadline
+    gate.deadline = min(deadline, time.monotonic() + gate.args.macos_wait_seconds)
+    try:
+        try:
+            while gate.remaining() > 0:
+                state = macos_state(gate.check_run_list(head))
+                if state == "green" and gate.remaining() > 0:
+                    break
+                if state == "red":  # cancelled is a superseded duplicate: keep waiting
+                    raise GateExit(REFUSED, f"{MACOS_CHECK} failure")
+                gate.sleep(gate.args.github_poll_seconds)
+            else:
+                raise Deadline(REQUEUE, "deadline reached")
+        finally:
+            gate.deadline = deadline
+    except GateExit as error:
+        why = str(error)
+        if isinstance(error, Deadline):  # the macOS wait or the queue bound, whichever ends first
+            queue_bound = deadline - time.monotonic() <= gate.args.github_poll_seconds
+            why = (f"queue bound reached ({gate.args.queue_max_min:g} min without the merge lock)" if queue_bound
+                   else "macOS wait deadline reached (macOS still queued or unfinished)")
+        reason = f"{why} on {head[:12]}; gave up its queue place"
+        gate.state.write_receipt(f"{gate.pr}-{head}", {
+            "state": "abandoned", "pr": gate.pr, "head": head, "lane": gate.args.lane, **gate.times, "reason": reason,
+        })
+        with gate.state.locked():
+            gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != gate.pr])
+        raise GateExit(error.code, reason) from error
+    with gate.state.locked():
+        queue = gate.state.queue()
+        for entry in queue:
+            if entry["pr"] == gate.pr:
+                entry.pop("macos_wait", None)
+                entry["mac_head"] = head
+        gate.state.write_queue(queue)
 
 
 def required_checks(gate: Gate) -> list[str]:
@@ -1048,16 +1123,21 @@ def verify_and_merge(gate: Gate, head: str, number: int | None = None, extra: di
     say(f"merged #{number} at head {head[:12]}")
 
 
-def hold(gate: Gate, mac_head: str | None) -> None:
-    taken = time.monotonic()
+def merge_solo(gate: Gate, expected: str | None, mac_head: str | None) -> str | None:
+    """Merge solo, or park and return the exact head that needs fresh macOS."""
     head = gate.read_pr()["head"]["sha"]
-    if gate.args.head and head != gate.args.head:
-        raise GateExit(REFUSED, f"head moved to {head[:12]}, expected {gate.args.head[:12]}")
+    if expected and head != expected:
+        raise GateExit(REFUSED, f"head moved to {head[:12]}, expected {expected[:12]}")
     head = bring_up_to_date(gate, head)
-    wait_macos(gate, mac_head, head, taken)
+    if mac_head is not None:
+        if not macos_covers(gate, mac_head, head, final=head):
+            park_for_macos(gate, head)
+            return head
+        say(f"macOS green on {mac_head[:12]} covers {head[:12]}")
     wait_required(gate, head, required_checks(gate))
     macos_hold(gate, head, mac_head)
     verify_and_merge(gate, head)
+    return None
 
 
 # gate trains
@@ -1099,7 +1179,8 @@ def train_candidates(gate: Gate) -> list[dict]:
         return []
     with gate.state.locked():
         others = [e for e in gate.state.queue()
-                  if e.get("head") and "hold_pid" not in e and "solo" not in e and gate.state.live(e["pr"])]
+                  if e.get("head") and "hold_pid" not in e and "solo" not in e and not e.get("macos_wait")
+                  and gate.state.live(e["pr"])]
     if not others:
         return []
     required, red = required_checks(gate), macos_red_tests(gate)
@@ -1681,23 +1762,29 @@ def run(gate: Gate) -> int:
         adopted = reconcile(gate, gate.pr, pr)
         if adopted:
             gate.merged = True
+            gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)  # verify like a merge
             return verify_held(gate, *adopted)
         with gate.state.locked():
             join_queue(gate, mac_head)
-        settled = wait_turn(gate)
-        if settled:
-            return train_result(gate, settled)
-        train = None
-        try:
-            formed = form_train(gate)
+        expected = gate.args.head
+        while True:
+            settled = wait_turn(gate, expected or pr["head"]["sha"])
+            if settled:
+                return train_result(gate, settled)
+            try:
+                formed = form_train(gate)
+                if formed:
+                    train = merge_train(gate, *formed)
+                else:
+                    fresh = merge_solo(gate, expected, mac_head)
+            finally:
+                gate.release()
             if formed:
-                train = merge_train(gate, *formed)
-            else:
-                hold(gate, mac_head)
-        finally:
-            gate.release()
-        if train:
-            return finish_train(gate, train)
+                return finish_train(gate, train)
+            if fresh is None:
+                break
+            wait_parked_macos(gate, fresh)
+            expected = mac_head = fresh
         gate.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
         pr = gate.read_pr()
         if merged_sha(pr) is None:
@@ -1729,7 +1816,9 @@ def status(gate: Gate) -> int:
         now = time.time()
         for index, entry in enumerate(gate.state.queue(), 1):
             liveness = "live" if gate.state.live(entry["pr"]) else "dead"
-            print(f"{index}. #{entry['pr']} ({entry.get('lane', '?')}) {liveness}, seen {now - entry['seen_at']:.0f}s ago")
+            waiting = ", waiting for macOS" if entry.get("macos_wait") else ""
+            print(f"{index}. #{entry['pr']} ({entry.get('lane', '?')}) {liveness}, "
+                  f"seen {now - entry['seen_at']:.0f}s ago{waiting}")
         if owner is not None:
             print(f"owner: {owner.get('kind', 'run')} pid {owner.get('pid', '?')}")
         print("receipts:")
@@ -1903,12 +1992,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--lane", help="default: the lane of the PR's hold it takes over")
     run_parser.add_argument("--head", help="refuse unless the PR head is this sha")
     run_parser.add_argument("--macos-head", help="an earlier head with green macOS")
+    run_parser.add_argument("--queue-max-min", type=float, default=180.0,
+                            help="bound on the time without the merge lock (queued or parked for macOS)")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
     verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
     # test-only intervals; the defaults are the shared GitHub polling rules
     for sub, flags in (
         (run_parser, (("--poll-seconds", 5.0), ("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0),
-                      ("--macos-wait-seconds", 900.0), ("--queue-grace-seconds", 900.0))),
+                      ("--macos-wait-seconds", 2400.0), ("--queue-grace-seconds", 900.0))),
         (verify_parser, (("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0))),
     ):
         sub.add_argument("--deadline-min", type=float, default=50.0)
@@ -1942,6 +2033,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("verify takes a full 40-character merge sha")
     if args.command in ("run", "verify") and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
         parser.error(f"--deadline-min must be above 0 and below {MAX_DEADLINE_SECONDS // 60}")
+    if args.command == "run" and not args.queue_max_min > 0:
+        parser.error("--queue-max-min must be above 0")
     return args
 
 
