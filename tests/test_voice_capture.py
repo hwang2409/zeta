@@ -65,17 +65,18 @@ def _fake_ffmpeg(tmp_path: Path, script: str, monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("term_handler, code", [("lambda *_: os._exit(23)", 23), ("signal.SIG_IGN", 137)])
-async def test_capture_supervisor_stops_and_reaps_ffmpeg_on_control_eof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, term_handler: str, code: int
+@pytest.mark.parametrize("quit_command, code", [(True, 23), (False, 128 + signal.SIGKILL)], ids=["quit", "eof"])
+async def test_capture_supervisor_reaps_ffmpeg_after_quit_or_control_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quit_command: bool, code: int
 ) -> None:
     probe = tmp_path / "child"
     _fake_ffmpeg(tmp_path, (
         "import os, signal\n"
-        f"signal.signal(signal.SIGTERM, {term_handler})\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         f"open({str(probe)!r}, 'w').write(f'{{os.getppid()}} {{os.getpid()}}')\n"
         "os.write(1, bytes(3200))\n"
-        "while True: signal.pause()\n"
+        "assert os.read(0, 1) == b'q'\n"
+        "os._exit(23)\n"
     ), monkeypatch)
     source = MicrophoneSource()
     try:
@@ -86,8 +87,13 @@ async def test_capture_supervisor_stops_and_reaps_ffmpeg_on_control_eof(
         assert parent == supervisor.pid
         control = supervisor._popen.stdin
         assert control is not None
-        # The same EOF the supervisor receives if zeta dies, without stop/kill or a directory sweep.
-        control.close()
+        if quit_command:
+            # Keep control open so EOF cannot start the TERM grace period before the child exits.
+            control.write(b"q")
+            control.flush()
+        else:
+            # Simulate zeta dying. The child ignores TERM, so the supervisor must escalate and reap.
+            control.close()
         assert await await_or_fail(supervisor.wait(), what="supervisor's ffmpeg exit result") == code
         assert _reaped(parent)
         assert await asyncio.to_thread(_process_state, child) == "", "supervisor left ffmpeg running or unreaped"
