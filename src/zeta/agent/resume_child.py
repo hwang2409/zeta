@@ -270,12 +270,14 @@ async def _resume_external_child(
             run_owner=owner,
         )
 
+    # A child started before external reports existed keeps its saved contract.
+    explicit_finish = marker.get("explicit_finish") is True
     task = asyncio.current_task()
     assert task is not None
     owner = tree.begin_run(
         run_id, store, call.id, task, initialize, parent_store=parent.store,
         parent_instance_id=parent.agent_instance_id, description=description,
-        explicit_finish=False, background=True,
+        explicit_finish=explicit_finish, background=True,
     )
     from .pending_delivery import StepDeliveryFlow
 
@@ -333,7 +335,7 @@ async def _resume_external_child(
                 parent, child_backend=None, child_store=store, child_instance_id=run_id,
                 child_depth=saved["depth"], preset=preset, model=identity.model, cwd_override=Path(saved["cwd"]),
                 follow_up_loop=True, description=description, child_account_context=None, run_owner=owner,
-                child_turn_control=control, recovered_explicit_finish=False,
+                child_turn_control=control, recovered_explicit_finish=explicit_finish,
             )
         except (ChildControlError, OSError, ValueError, RuntimeError):
             await tree.conversation_channel.unregister_delivery_flow(run_id)

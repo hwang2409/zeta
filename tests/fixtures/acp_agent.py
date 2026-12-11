@@ -338,10 +338,22 @@ def run():
             overflow_after_release()
         while (frame := receive()) is not None:
             if frame.get("method") == "session/prompt":
-                update(text="answer received")
+                update(text="answer received\n\n```zeta-report\nstatus: done\nsummary: answer received\n```")
                 send(id=frame["id"], result={"stopReason": "end_turn"})
         return
 
+    if SCENARIO == "script":
+        # Each prompt gets the next scripted reply; the last reply repeats.
+        replies = json.loads(task.split("\n\n")[-1])
+        frame, index = prompt, 0
+        while frame is not None:
+            if frame.get("method") == "session/prompt":
+                record(prompt=index)
+                update(text=replies[min(index, len(replies) - 1)])
+                send(id=frame["id"], result={"stopReason": "end_turn"})
+                index += 1
+            frame = receive()
+        return
     if SCENARIO.startswith("output-"):
         update(text="é" * (5000 + int(SCENARIO.split("-")[1])))
         send(id=prompt["id"], result={"stopReason": "end_turn"})
