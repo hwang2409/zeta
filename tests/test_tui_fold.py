@@ -433,6 +433,17 @@ def test_long_edit_keeps_a_short_diff_and_a_click_shows_the_whole_card(header: l
     assert "… +12 lines" not in full
 
 
+def test_folded_replace_shows_what_was_removed_and_what_was_written() -> None:
+    old = "".join(f"line {n}\n" for n in range(1, 11))
+    call = ToolCall("e", "edit", {"path": "notes.txt", "old_string": old, "new_string": old.upper()})
+    widget = _finished(call, ToolResult("e", "edited"))
+    rows = [row.strip("│ ") for row in _plain(widget).splitlines()]
+    # The 8 change rows hold the head of both sides, not 8 removed rows and no written row.
+    removed = [f"-line {n}" for n in range(1, 5)]
+    added = [f"+LINE {n}" for n in range(1, 5)]
+    assert rows[1:12] == ["edit notes.txt · diff", "@@", *removed, *added, "… +12 lines"]
+
+
 def test_short_edit_is_its_card_and_does_not_fold() -> None:
     call = ToolCall("e", "edit", {"path": "a.py", "old_string": "a\nb\nc", "new_string": "a\nB\nc"})
     result = ToolResult("e", "edited")

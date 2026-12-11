@@ -161,6 +161,10 @@ async def test_list_form_skips_finished_subtrees_with_the_full_read_result(
         agents = (root.session_dir / "agents").absolute()
 
         assert fast == full
+        # Skipped finished children are listed from their lifecycle rows.
+        assert [row["handle"] for row in fast["structuredContent"]["recent_terminal"]] == [
+            "root:3", "root:2:2", "root:1:1", "root:1",
+        ]
         rows = _rows(fast)
         assert set(rows) == {
             "root:1:2", "root:1:3", "root:2", "root:2:1", "root:3:1", "root:4", "root:5", "root:6",
