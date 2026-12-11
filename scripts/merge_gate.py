@@ -2,7 +2,8 @@
 """Fail-closed merge gate for protected main: one merge at a time per clone.
 
 usage:
-  merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
+  merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--red-main-fix]
+                    [--deadline-min 50]
   merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py macos-cover <pr> <head>
@@ -30,6 +31,14 @@ for the captain's outcome file and exit like the captain (0, 5, or 6). Any
 failure before the merge fails closed: the train PR is closed, a member whose
 head moved exits 1, every other member exits 3 with its queue place kept, and a
 red train marks them all solo. No bisect yet.
+
+Red-main fix: `run --red-main-fix` queues ahead of every entry that is not a
+red-main fix (FIFO among fixes; the lock holder keeps the lock) and takes a
+solo turn, never a train. The gate admits it only while main is red on macOS
+or a required check and the PR changes a test file that red run failed, or a
+src/zeta file that test file imports directly on origin/main; else it refuses
+(exit 1) before the queue, so a hold of the PR keeps its place. The receipt
+records priority, red_main, red_check, and matched.
 
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
@@ -94,6 +103,7 @@ Standard library only, so it runs without the zeta install.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import datetime
 import fcntl
@@ -717,30 +727,33 @@ def train_members(gate: Gate, sha: str) -> list[int]:
     members = (gate.state.receipt(sha) or {}).get("members")
     if isinstance(members, list):
         return [m["pr"] for m in members if isinstance(m, dict) and isinstance(m.get("pr"), int)]
-    code, out = gate.git("log", "--first-parent", f"-{MAX_TRAIN}", "--format=%s", f"{sha}^1..{sha}^2")
+    # no count limit: a train that bring_up_to_date updated has a main merge on top of its member merges
+    code, out = gate.git("log", "--first-parent", "--format=%s", f"{sha}^1..{sha}^2")
     found = re.findall(r"^Merge pull request #(\d+) \(\w+\) into train/gate-\d+$", out if not code else "", re.MULTILINE)
     return [int(pr) for pr in reversed(found)]
 
 
-def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
-    """The newest main commit with a completed macOS result, when that result is red."""
+def main_check_red(gate: Gate, name: str = MACOS_CHECK) -> tuple[str, dict] | None:
+    """The newest main commit with a completed result of check name (macOS: one that ran tests, macos_ran), when
+    that result is red."""
     gate.fetch()
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
     for sha in out.split() if not code else []:
-        check = gate.check_runs(sha).get(MACOS_CHECK)
-        if macos_ran(gate, sha, check):
+        check = gate.check_runs(sha).get(name)
+        if macos_ran(gate, sha, check) if name == MACOS_CHECK else outcome(check) in ("success", "failure"):
             return None if outcome(check) == "success" else (sha, check)
     return None
 
 
-def shard_jobs(gate: Gate, check: dict | None) -> list[dict] | None:
-    """The macOS shard jobs of check's run; None when the run or its jobs are unreadable."""
+def shard_jobs(gate: Gate, check: dict | None, name: str = MACOS_CHECK) -> list[dict] | None:
+    """The shard jobs of check's run (`<name minus ")">, shard ...`); None when the run or its jobs are unreadable."""
     run_number = run_id(check)
     status, body = gate.api(f"actions/runs/{run_number}/jobs?per_page=100") if run_number else (0, None)
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list):
         return None
-    return [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)]
+    prefix = f"{name.removesuffix(')')}, shard "
+    return [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(prefix)]
 
 
 def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
@@ -748,10 +761,10 @@ def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
     return macos_verdict(gate, sha, check) in ("green", "red")
 
 
-def failing_tests(gate: Gate, check: dict) -> set[str]:
-    """Test files named by `FAILED tests/...` lines in the failed macOS shard logs; empty when unreadable."""
+def failing_tests(gate: Gate, check: dict, name: str = MACOS_CHECK) -> set[str]:
+    """Test files named by `FAILED tests/...` lines in the failed shard logs of check name; empty when unreadable."""
     files: set[str] = set()
-    for job in [job for job in shard_jobs(gate, check) or [] if job.get("conclusion") in SHARD_RED]:
+    for job in [job for job in shard_jobs(gate, check, name) or [] if job.get("conclusion") in SHARD_RED]:
         # gh refuses to print a log with terminal escape sequences without this flag (gh 2.106)
         proc = gate.command(["gh", "api", "--allow-escape-sequences", f"{REPO}/actions/jobs/{job.get('id')}/logs"])
         if proc.returncode:
@@ -762,7 +775,7 @@ def failing_tests(gate: Gate, check: dict) -> set[str]:
 
 def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
     """Red main macOS as (what names it, its failing test files), or None when it holds nothing."""
-    red = main_macos_red(gate)
+    red = main_check_red(gate)
     if red is None:
         return None
     sha, check = red
@@ -794,7 +807,50 @@ def macos_hold(gate: Gate, head: str, mac_head: str | None, red: tuple[str, set[
         say(f"{named} fails {', '.join(held)}; admitted: macOS green on {mac_head[:12]}")
 
 
-def join_queue(gate: Gate, mac_head: str | None = None) -> None:
+def red_sources(gate: Gate, test: str) -> set[str]:
+    """The src/zeta files a test file imports directly on origin/main (`import zeta.a` or `from zeta.a import b`:
+    src/zeta/a.py, src/zeta/a/__init__.py, and the same for zeta.a.b). Direct imports only, not their imports."""
+    code, text = gate.git("show", f"origin/main:{test}")
+    try:
+        tree = None if code else ast.parse(text)
+    except SyntaxError:
+        tree = None
+    modules: set[str] = set()
+    for node in ast.walk(tree) if tree else []:
+        if isinstance(node, ast.Import):
+            modules |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    stems = ["src/" + module.replace(".", "/") for module in modules if module.split(".")[0] == "zeta"]
+    return {path for stem in stems for path in (f"{stem}.py", f"{stem}/__init__.py")}
+
+
+def red_main_fix(gate: Gate, head: str) -> dict:
+    """Admit `run --red-main-fix`: main is red on macOS or a required check (main_check_red), and head changes a
+    test file the red run failed (failing_tests) or a src/zeta file that test file imports (red_sources). Return
+    the record its queue entry and merge receipt keep; else refuse before the queue."""
+    gate.fetch()
+    code, base = gate.git("merge-base", head, "origin/main")
+    code, files = (code, "") if code else gate.git("diff", "--name-only", base, head)
+    changed = set(files.split()) if not code else set()
+    reds = []
+    for name in dict.fromkeys([MACOS_CHECK, *required_checks(gate)]):
+        red = main_check_red(gate, name)
+        if red is None:
+            continue
+        sha, check = red
+        tests = failing_tests(gate, check, name)
+        reds.append(f"{name} on {sha[:12]} fails {', '.join(sorted(tests)) or 'no test file read from its log'}")
+        matched = sorted(changed & {path for test in tests for path in (test, *red_sources(gate, test))})
+        if matched:
+            say(f"red-main fix: main {name} red on {sha[:12]}; #{gate.pr} changes {', '.join(matched)}")
+            return {"priority": "red-main-fix", "red_main": sha, "red_check": name, "matched": matched}
+    why = ("main red: " + "; ".join(reds) + "; this PR changes none of those test files or the src/zeta files they "
+           "import") if reds else "main is not red on macOS or a required check"
+    raise GateExit(REFUSED, f"--red-main-fix refused: {why}; re-run without it to queue in normal order")
+
+
+def join_queue(gate: Gate, mac_head: str | None = None, fix: dict | None = None) -> None:
     queue = gate.state.queue()
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
@@ -807,6 +863,14 @@ def join_queue(gate: Gate, mac_head: str | None = None) -> None:
             entry.pop("solo", None)  # a new reviewed head earns a new chance to ride a train
         entry["head"], entry["mac_head"] = gate.args.head, mac_head
         gate.state.drop_outcome(gate.pr)  # a train that requeued or dropped this PR is settled by this run
+        was_fix = entry.pop("red_main_fix", None)
+        if was_fix and entry.get("solo") == "red-main-fix":
+            entry.pop("solo")
+        if fix:  # ahead of every other entry, behind earlier red-main fixes; never in a train (solo)
+            entry["red_main_fix"], entry["solo"] = fix, "red-main-fix"
+            if not was_fix:
+                queue.remove(entry)
+                queue.insert(next((i for i, e in enumerate(queue) if "red_main_fix" not in e), len(queue)), entry)
     if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
         entry["hold_pid"] = os.getpid()
         entry.pop("head", None)
@@ -831,7 +895,7 @@ def turn_once(gate: Gate) -> str | None:
     if queue[0] is mine and gate.try_take():
         gate.entry = mine
         gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time(),
-                      **({"solo": mine["solo"]} if "solo" in mine else {})}
+                      **({"solo": mine["solo"]} if "solo" in mine else {}), **mine.get("red_main_fix", {})}
         queue.remove(mine)
         gate.state.write_queue(queue)
         return None
@@ -1664,6 +1728,7 @@ def run(gate: Gate) -> int:
     if not merged_sha(pr):
         mac_head = macos_precondition(gate, pr)
         macos_hold(gate, pr["head"]["sha"], mac_head)
+    fix = red_main_fix(gate, pr["head"]["sha"]) if gate.args.red_main_fix and not merged_sha(pr) else None
     pr_fd = claim(gate)
     gate.args.lane = gate.args.lane or "unknown"
     try:
@@ -1675,7 +1740,7 @@ def run(gate: Gate) -> int:
             gate.merged = True
             return verify_held(gate, *adopted)
         with gate.state.locked():
-            join_queue(gate, mac_head)
+            join_queue(gate, mac_head, fix)
         settled = wait_turn(gate)
         if settled:
             return train_result(gate, settled)
@@ -1835,6 +1900,12 @@ def take(gate: Gate) -> int:
             try:
                 proc = start_hold(gate, pr_fd)
                 own_pr_lock(gate, proc.pid)
+                # a hold never rides a train: drop an earlier run's head now, not when the hold starts up
+                queue = gate.state.queue()
+                for entry in [e for e in queue if e["pr"] == gate.pr]:
+                    entry.pop("head", None)
+                    entry.pop("mac_head", None)
+                gate.state.write_queue(queue)
             finally:
                 os.close(pr_fd)
     if proc is not None:
@@ -1895,6 +1966,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--lane", help="default: the lane of the PR's hold it takes over")
     run_parser.add_argument("--head", help="refuse unless the PR head is this sha")
     run_parser.add_argument("--macos-head", help="an earlier head with green macOS")
+    run_parser.add_argument("--red-main-fix", action="store_true",
+                            help="queue ahead of every non-fix entry: main is red and the PR changes a failing test")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
     verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
     # test-only intervals; the defaults are the shared GitHub polling rules
