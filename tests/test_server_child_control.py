@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import sys
@@ -20,6 +21,7 @@ from tests.support.replay_transport import connect_replay, negotiate, replay_ser
 from zeta.acp.session import NEON_CHOICES, ACPSession
 from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
+from zeta.core import session_files
 from zeta.protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -972,6 +974,49 @@ async def test_accepts_follow_ups_has_one_owner_on_every_surface(tmp_path, row):
     assert {cell: child["accepts_follow_ups"] for cell, child in live.items()} == dict.fromkeys(live, capability)
     assert {cell: child["status"] for cell, child in ended.items()} == dict.fromkeys(ended, "canceled")
     assert {cell: child["accepts_follow_ups"] for cell, child in ended.items()} == dict.fromkeys(ended, False)
+
+
+@pytest.mark.asyncio
+async def test_child_run_events_joins_while_the_lifecycle_lookup_returns_its_replaced_inode(tmp_path, monkeypatch):
+    # ZETA-475: Linux path lookup keeps returning a renamed-over file's old inode
+    # (link count 0) until the rename finishes, so every retry of a lifecycle
+    # read can open the replaced copy while the child's writer is preempted.
+    async with _held_child(tmp_path, "native-follow-up") as (server, client, scope, run_id, _output, _tui):
+        await client.event("child_progress", {"run_id": run_id, "child.current_step": "turn 1: thinking"})
+        replaced: set[int] = set()
+        real_open, real_fstat = session_files.open_created, os.fstat
+
+        def open_created(name, *args, **kwargs):
+            fd = real_open(name, *args, **kwargs)
+            if name == "agent_lifecycle.json":
+                replaced.add(fd)
+            return fd
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if fd not in replaced:
+                return info
+            replaced.discard(fd)
+            values = list(info)
+            values[3] = 0  # st_nlink
+            return os.stat_result(values, {
+                "st_atime_ns": info.st_atime_ns, "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
+            })
+
+        server.connections.child_runs._rows.pop(run_id)
+        observer = await connect_replay(server, "unix")
+        try:
+            await negotiate(observer, observer=True, extra=_FEATURES, protocol_version="1.2")
+            monkeypatch.setattr(session_files, "open_created", open_created)
+            monkeypatch.setattr(session_files.os, "fstat", fstat)
+            try:
+                joined = await observer.request(2, "child_run_events", {**scope, "run_id": run_id})
+            finally:
+                monkeypatch.undo()
+        finally:
+            await observer.close()
+        assert "result" in joined, joined
+        assert (joined["result"]["child"]["run_id"], joined["result"]["child"]["status"]) == (run_id, "running"), joined
 
 
 @pytest.mark.asyncio
