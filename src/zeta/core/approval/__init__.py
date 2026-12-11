@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import os
-import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
@@ -34,7 +33,7 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
-from ._rule import ApprovalRule, parse_approval_rule
+from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
@@ -125,7 +124,6 @@ class ApprovalRequest:
     action: str | None = None
     capability_resolved: bool = True
     harness: str | None = None
-    # A grant remembered for this request covers only this exact subject.
     subject: str | None = None
 
     @property
@@ -163,10 +161,8 @@ class ApprovalRequest:
         """Return the session grant offered for this request: its tool/action, or its exact subject."""
 
         if not self.capability_resolved:
-            raise ValueError(
-                f"cannot resolve persisted tool call: {self.tool_call.name}"
-            )
-        pattern = None if self.subject is None else re.sub(r"([*?[])", r"[\1]", self.subject)
+            raise ValueError(f"cannot resolve persisted tool call: {self.tool_call.name}")
+        pattern = None if self.subject is None else exact_pattern(self.subject)
         return ApprovalRule(self.tool_call.name, pattern, action=self.action)
 
 @dataclass(frozen=True, slots=True)
@@ -531,7 +527,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         if self._mutates_sessions(capability):
             return ApprovalDecision.DENY
-        # A shell batch from another tool (an external command) is split like bash, by its own rules.
         if capability.tool == "bash" or isinstance(capability.subject_value, BashApprovalBatch):
             decision, _ = self._decide_bash(capability)
             return decision
