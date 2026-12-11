@@ -13,7 +13,7 @@ from tests.support.owned import await_or_fail
 from zeta.agent import run_consumer, runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.explicit_finish import IdleNudgeLifecycle
-from zeta.agent.pending_delivery import send_to_run
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.agent_progress import register_child_run_sink
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -133,7 +133,7 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
                 assert f":{run_id.rsplit(':', 1)[-1]} · pending" in output.getvalue()
                 assert "harness" not in card.data
                 assert len(loop.backend.calls) == 1, "refused finish must not dispatch again before the answer"
-                assert await _answer(loop, run_id, card) is None
+                assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
                 await await_or_fail(loop._background_owner.wait(), what="one terminal answer finish")
                 assert len(loop.backend.calls) == 2
                 assert len(ended) == 1
@@ -160,12 +160,12 @@ async def test_pending_question_precedes_finish(tmp_path, monkeypatch, mode, obs
                     # test-contract: durability interrupt the charged attempt before dispatch.
                     cut.setattr(run_consumer, "_transition_running", stop_before_dispatch)
                     # test-contract: seam send through the resident child delivery flow.
-                    assert await _answer(loop, run_id, card) is None
+                    assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
                     await await_or_fail(charged.wait(), what="charge before dispatch")
                     await await_or_fail(loop.close(), what="release charged child without dispatch")
                 assert not loop.backend.calls
             else:
-                assert await _answer(loop, run_id, card) is None
+                assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
                 await await_or_fail(loop._background_owner.wait(), what="settlement ends same run")
                 assert len(loop.backend.calls) == len(ended) == 1
                 state, _ = read_child_lifecycle(store, path)
@@ -347,13 +347,13 @@ async def test_held_child_delivers_follow_ups_and_answer(tmp_path, monkeypatch, 
             card, = _cards(store)
             owner = loop._background_owner
             reached.clear()
-            assert await send_to_run(store, run_id, "plain follow-up", owner=owner,
-                                     channel=owner.conversation_channel) is None
+            assert isinstance(await send_to_run(store, run_id, "plain follow-up", owner=owner,
+                                     channel=owner.conversation_channel), FollowUpQueued)
             if mode == "separate":
                 await await_or_fail(reached.wait(), what="return to hold after follow-up")
                 assert len(loop.backend.calls) == 2, "plain delivery must wake a child held for an answer"
                 assert not ended and _cards(store) == [card]
-            assert await _answer(loop, run_id, card) is None
+            assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
             release.set()
             if mode == "queued-together":
                 await await_or_fail(checkpoint.wait(), what="process queued follow-ups")
@@ -389,7 +389,7 @@ async def test_last_turn_finish_card_matches_durable_status(tmp_path, monkeypatc
                                          what="start asking child")
             await await_or_fail(reached.wait(), what="hold for answer")
             card, = _cards(store)
-            assert await _answer(loop, run_id, card) is None
+            assert isinstance(await _answer(loop, run_id, card), FollowUpQueued)
             await await_or_fail(loop._background_owner.wait(), what="finish on last allowed turn")
             receipt = store.agent_completion_notifications_by_child()[run_id]
             assert receipt.data["status"] == "completed"
