@@ -129,6 +129,9 @@ def format_idle_resource_usage(usage: dict[str, object]) -> str:
 def eligible(*, global_enabled: bool, preset: AgentPreset, background: bool) -> bool:
     """Return whether one spawned child must finish explicitly."""
 
+    if preset.harness is not None:
+        # An external child finishes with a closing zeta-report block; there is no tool to opt into.
+        return background and preset.accepts_follow_ups
     return (
         global_enabled
         and preset.explicit_finish

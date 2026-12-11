@@ -23,6 +23,7 @@ from ..protocol.types import (
     ToolCall,
 )
 from ..runtime.offload import await_joined_offload
+from ..tools.finish import submit_report, validated_report
 from .config import ACPAgentConfig, ACPConfigError, load_acp_config
 
 if TYPE_CHECKING:
@@ -188,4 +189,50 @@ async def _turn(
     if session.question is not None and child.store.accepts_follow_ups:
         await owner._ask_external_parent(session.question)
     yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
-    yield StreamEvent(StreamEventType.TURN_END, message=reply, data={"tool_calls": 0})
+    note = None
+    report = final_report(result) if session.question is None else None
+    if isinstance(report, str):
+        note = f"zeta-report block invalid: {report}"
+    elif report is not None and not child.explicit_finish:
+        # A one-shot child ends with this turn anyway; its block only fills the report fields.
+        child._explicit_finish_report = report
+    elif report is not None and (refusal := await submit_report(child, report)) is not None:
+        note = f"zeta-report refused: {refusal}"
+    # The parent sees why a block did not end the run; the stored reply stays the vendor's text.
+    shown = reply if note is None else Message(MessageRole.ASSISTANT, [TextContent(f"{result}\n\n[{note}]")])
+    yield StreamEvent(StreamEventType.TURN_END, message=shown, data={"tool_calls": 0})
+
+
+_REPORT_KEYS = ("status", "head_sha", "verdict")
+
+
+def final_report(text: str) -> dict[str, object] | str | None:
+    """Parse a closing ``zeta-report`` fenced block.
+
+    Returns the finish report, the reason the block is invalid, or ``None`` when
+    the reply does not end with a ``zeta-report`` block.
+    """
+    lines = text.rstrip().split("\n")
+    if len(lines) < 2 or lines[-1].strip() != "```":
+        return None
+    start = next((i for i in range(len(lines) - 2, -1, -1) if lines[i].lstrip().startswith("```")), None)
+    if start is None or lines[start].strip() != "```zeta-report":
+        return None
+    fields: dict[str, str] = {}
+    body = lines[start + 1:-1]
+    for index, line in enumerate(body):
+        if not line.strip():
+            continue
+        key, colon, value = line.partition(":")
+        key = key.strip()
+        if not colon:
+            return "each line before summary must be key: value"
+        if key == "summary":
+            fields["summary"] = "\n".join([value, *body[index + 1:]]).strip()
+            break
+        if key not in _REPORT_KEYS:
+            return f"unknown key {key[:40]!r}"
+        if key in fields:
+            return f"duplicate key {key!r}"
+        fields[key] = value.strip()
+    return validated_report(fields.pop("status", None), fields)
