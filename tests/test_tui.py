@@ -13987,6 +13987,30 @@ async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("vim_mode", [False, True], ids=["emacs", "vi"])
+async def test_full_screen_alt_enter_inserts_newline_and_keeps_tui_running(
+    tmp_path: Path, vim_mode: bool
+) -> None:
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), StringIO())
+    app.vim_mode = vim_mode
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        session = app._make_session()
+        running = asyncio.create_task(app.run(session))
+        try:
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            # A terminal sends Alt+Enter as Escape and CR in one read.
+            pipe.send_text("a\x1b\rb")
+            await wait_until(
+                lambda: running.done() or session.default_buffer.text.endswith("b")
+            )
+            assert not running.done(), "Alt+Enter ended the TUI"
+            assert session.default_buffer.text == "a\nb"
+        finally:
+            app.request_exit()
+            await await_or_fail(running, what="TUI exits")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enter", "steer"),
     [
