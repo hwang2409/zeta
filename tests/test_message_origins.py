@@ -442,7 +442,7 @@ async def _audit_tui_row(path: str, tmp_path: Path) -> dict[str, object]:
         first = asyncio.create_task(app._handle_prompt_value("start"))
         assert isinstance(backend, SteerToolBackend)
         await await_or_fail(backend.turn1_streaming.wait(), what="turn1 streaming")
-        await app._handle_prompt_value(typed)
+        await app._handle_prompt_value(typed, steer=True)
         backend.release_turn1.set()
         await await_or_fail(first, what="first prompt task")
     else:

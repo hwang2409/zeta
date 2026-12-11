@@ -255,7 +255,8 @@ async def test_voice_toggle_inserts_editable_transcript_through_real_tui(tmp_pat
     app = _voice_app(tmp_path, transcriber, changed)
     submitted: list[str] = []
 
-    def submit(value: str) -> None:
+    def submit(value: str, *, steer: bool) -> None:
+        del steer
         submitted.append(value)
         changed.set()
 

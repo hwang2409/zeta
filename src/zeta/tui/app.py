@@ -263,7 +263,7 @@ class TUIApp(
         self._init_runtime_close()
         self._init_fork_runtime()
         self._startup_replay_active = False
-        self._startup_submissions: list[tuple[str, bool]] = []
+        self._startup_submissions: list[tuple[str, bool, bool]] = []
         self._pending_attachments: list[Path] = []
         self._pending_attachment_tokens: dict[str, Path] = {}
         self._next_image_token = 1
@@ -572,7 +572,7 @@ class TUIApp(
         bindings = build_key_bindings(
             on_interrupt=lambda: app.abort_active(),
             on_exit=lambda: app.request_exit(),
-            on_submit=lambda value: app._submit_input(value),
+            on_submit=lambda value, steer: app._submit_input(value, steer=steer),
             on_paste=lambda event: app._paste_from_keybinding(event),
             on_voice_toggle=lambda: app._toggle_voice(),
             on_voice_cancel=lambda: app._cancel_voice(),
@@ -1172,11 +1172,11 @@ class TUIApp(
         if key is not None:
             self._submit_input(f"/{verb} {key}", internal=True)
 
-    def _submit_input(self, value: str, *, internal: bool = False) -> bool:
+    def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
         if not internal and self._open_panel_command(value):
             return True
         if self._startup_replay_active and self._input_loop_active:
-            self._startup_submissions.append((value, internal))
+            self._startup_submissions.append((value, internal, steer))
             return True
         action = value.strip().split(maxsplit=1)[0] if value.strip() else "submission"
         if self._reject_during_startup_replay(action):
@@ -1198,7 +1198,7 @@ class TUIApp(
             # A sent prompt goes to the tail and follows its reply, also when scrolled up.
             self._history_bottom()
         self._paste_runtime.advance_buffer_generation()
-        super()._submit_input(value, internal=internal)
+        super()._submit_input(value, internal=internal, steer=steer)
         return True
 
     def _open_panel_command(self, value: str) -> bool:
