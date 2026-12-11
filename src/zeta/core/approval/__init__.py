@@ -261,6 +261,8 @@ class _ServeApprovalControl(Protocol):
         self, child_instance_id: str
     ) -> Awaitable[object] | None: ...
 
+    def request_rule_allow(self, request_id: str) -> Awaitable[dict[str, str] | None]: ...
+
 
 class ApprovalPolicy(ApprovalAbortPolicy):
     """Choose, persist, and resolve decisions for tool calls."""
@@ -637,11 +639,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target_cwd: Callable[[], str | None],
     ) -> Authorization:
         """Evaluate and capture in one worker; publish only on the event loop."""
-        def evaluate() -> Authorization:
-            return self._evaluate_capability(
-                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple)
-            )
-
         prior = self._pending.get(request_key)
         if prior is not None:
             if prior[0] != tool_call:
@@ -651,9 +648,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         ready = asyncio.get_running_loop().create_future()
         self._pending[request_key] = (call, ready)
         try:
-            authorization = (
-                evaluate() if str(capability.binding) == "none"
-                else await asyncio.to_thread(evaluate)
+            authorization = await self._evaluate_now(
+                capability, request_key=request_key, rule_cwd=rule_cwd, target_cwd=target_cwd,
             )
             if ready.cancelled() or call != tool_call:
                 raise ValueError(f"approval request changed or was canceled: {tool_call.id}")
@@ -663,6 +659,20 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if not ready.cancelled():
                 self.discard_authorization(request_key)
             raise
+
+    async def _evaluate_now(
+        self, capability: ApprovalCapability, *, request_key: ApprovalKey,
+        rule_cwd: str | None, target_cwd: Callable[[], str | None],
+    ) -> Authorization:
+        def evaluate() -> Authorization:
+            return self._evaluate_capability(
+                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple)
+            )
+
+        return (
+            evaluate() if str(capability.binding) == "none"
+            else await asyncio.to_thread(evaluate)
+        )
 
     def _mutates_sessions(self, capability: ApprovalCapability, cwd: str | None = None) -> bool:
         return self._sessions_dir is not None and capability_mutates_sessions(
@@ -1279,6 +1289,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if state is not None:
                 if state[0] != tool_call:
                     raise ValueError(f"approval request tool call mismatch: {request_id}")
+                if state[1] is None:
+                    settled, decision = await self._recheck_open_row(
+                        store, tool_call, capability, abort_signal, key=key, rule_cwd=rule_cwd,
+                        target_cwd=target_cwd, execution_token=execution_token,
+                    )
+                    if settled:
+                        return decision
+                    state = store.approval_state_now(request_id) or state
                 if state[1] is not None:
                     if on_resolved is not None:
                         on_resolved()
@@ -1300,6 +1318,35 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             finally:
                 if slot:
                     self._approval_slots.release()
+
+    async def _recheck_open_row(
+        self, store: ConversationStore, tool_call: ToolCall, capability: ApprovalCapability,
+        abort_signal: _AbortSignal, *, key: ApprovalKey, rule_cwd: str | None,
+        target_cwd: Callable[[], str | None], execution_token: str | None,
+    ) -> tuple[bool, ApprovalDecision | None]:
+        """Decide a row stored with this reply again: an /always answer to an earlier call came after its check.
+
+        A row left open by an earlier process has no retained check and asks. Unsettled rows ask, so the ask
+        settles an abort before the write; an abort during the write cancels the call, never runs it.
+        """
+        retained = self._retained(key)
+        if abort_signal.is_set() or retained is None or retained.decision is not ApprovalDecision.ASK:
+            return False, None
+        current = await self._evaluate_now(capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd)
+        if current.decision is not ApprovalDecision.ALLOW or abort_signal.is_set():
+            return False, None
+        if self._serve_control is not None and isinstance(key, str):
+            # serve settles the row, so a client that saw it pending gets its approval_end
+            await self._serve_control.request_rule_allow(key)
+        else:
+            await store.resolve_approval_async(tool_call.id, "allow")
+        if abort_signal.is_set():
+            return True, None
+        state = store.approval_state_now(tool_call.id)
+        if state is None or state[1] != "allow":
+            return False, None
+        self._publish_execution(execution_token, current.execution)
+        return True, ApprovalDecision.ALLOW
 
     @contextmanager
     def _claim_approval(self, key: ApprovalKey, tool_call: ToolCall) -> Iterator[None]:

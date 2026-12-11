@@ -790,17 +790,14 @@ class ServeControl:
         )
 
     def request_approval_abort_gate(
-        self,
-        request_id: str,
-        *,
-        child_instance_id: str | None = None,
-        reason: str = "turn_canceled",
+        self, request_id: str, *, child_instance_id: str | None = None, reason: str = "turn_canceled",
     ) -> Awaitable[object]:
         return self._approvals.request_approval_abort(
-            request_id,
-            child_instance_id=child_instance_id,
-            reason=reason,
+            request_id, child_instance_id=child_instance_id, reason=reason,
         )
+
+    def request_rule_allow(self, request_id: str) -> Awaitable[dict[str, str] | None]:
+        return self._approvals.settle_rule_allow(request_id)
 
     async def abort(
         self, scope: abort_scope.AbortScope = "session", *, use: SessionUse | None = None
