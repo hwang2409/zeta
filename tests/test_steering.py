@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import stat
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -18,6 +19,7 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
+from rich.text import Text
 
 import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.providers.completion as completion_module
@@ -27,7 +29,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
 from zeta.core.store import ConversationStore
@@ -65,14 +67,19 @@ class SteerToolBackend(CompletionBackend):
     * ``release_turn1`` — awaited before yielding turn 1's MESSAGE_END. The
       caller sets this after enqueuing steering so the drain runs at the
       boundary between the tool_result and turn 2's provider call.
+    * ``release_call1`` — with ``block_call1``, awaited before the second
+      call's MESSAGE_END, after that call already read the boundary's steers.
     """
 
-    def __init__(self, tool_call: ToolCall) -> None:
+    def __init__(self, tool_call: ToolCall, *, block_call1: bool = False) -> None:
         self.tool_call = tool_call
         self.calls: list[list[Message]] = []
         self.call_started = [asyncio.Event() for _ in range(4)]
         self.turn1_streaming = asyncio.Event()
         self.release_turn1 = asyncio.Event()
+        self.release_call1 = asyncio.Event()
+        if not block_call1:
+            self.release_call1.set()
 
     @owned_completion
     async def complete(
@@ -88,6 +95,8 @@ class SteerToolBackend(CompletionBackend):
             await _await(self.release_turn1)
             blocks = [TextContent("working"), ToolUseContent(self.tool_call)]
         else:
+            if index == 1:
+                await _await(self.release_call1)
             blocks = [TextContent(f"reply {index}")]
         yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=blocks[0])
         if len(blocks) > 1:
@@ -1032,6 +1041,273 @@ async def test_enter_queues_and_shift_enter_steers_while_a_turn_runs(
             await await_or_fail(run_task, what="app exit")
 
 
+SHIFT_ENTER = "\x1b[27;2;13~"
+
+
+def _noop_tool_app(
+    tmp_path: Path, backend: CompletionBackend
+) -> tuple[TUIApp, ConversationStore, StringIO]:
+    async def noop_tool(
+        arguments: dict[str, object],
+        abort_signal: object,
+        publisher: object,
+    ) -> str:
+        del arguments, abort_signal, publisher
+        return "ok"
+
+    store = ConversationStore(tmp_path / "sessions")
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(
+            backend,
+            store,
+            tools={"noop": noop_tool},
+            max_turns=3,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=output, force_terminal=False, width=200),
+    )
+    return app, store, output
+
+
+def _key_session(app: TUIApp, pipe: Any) -> PromptSession[str]:
+    return PromptSession(
+        input=pipe,
+        output=DummyOutput(),
+        key_bindings=build_key_bindings(
+            on_history_previous=lambda _buffer: None,
+            on_history_next=lambda _buffer: None,
+            on_interrupt=app.abort_active,
+            on_exit=app.request_exit,
+            # The same wiring as TUIApp._make_session.
+            on_submit=lambda value, steer: app._submit_input(value, steer=steer),
+        ),
+        multiline=True,
+    )
+
+
+def _user_texts(store: ConversationStore) -> list[str]:
+    return [
+        block.text
+        for message in branch_messages(store)
+        if message.role is MessageRole.USER
+        for block in message.content
+        if isinstance(block, TextContent)
+    ]
+
+
+def _call_texts(call: list[Message]) -> list[str]:
+    return [
+        block.text
+        for message in call
+        if message.role is MessageRole.USER
+        for block in message.content
+        if isinstance(block, TextContent)
+    ]
+
+
+def _main_panel_text(app: TUIApp) -> str:
+    panel = queued_panel(app._agent_navigation, app.queued_messages)
+    return "".join(text for _style, text in queued_lines(panel, 120))
+
+
+@pytest.mark.asyncio
+async def test_promoted_steer_unread_at_turn_end_starts_the_next_turn(
+    tmp_path: Path,
+    release_app_resources: Callable[..., None],
+) -> None:
+    backend = SteerToolBackend(ToolCall("call-p1", "noop", {}), block_call1=True)
+    app, store, output = _noop_tool_app(tmp_path, backend)
+    release_app_resources(app, backend.release_turn1, backend.release_call1)
+
+    with create_pipe_input() as pipe:
+        run_task = asyncio.create_task(app.run(_key_session(app, pipe)))
+        try:
+            pipe.send_text("prompt\r")
+            await _await(backend.turn1_streaming)
+            pipe.send_text("older queued\r")
+            await wait_until(lambda: app.queued_messages == ("older queued",))
+            pipe.send_text(f"direct steer{SHIFT_ENTER}")
+            await wait_until(lambda: app.loop.has_pending_steering)
+            # The tool boundary reads the direct steer; the next call then blocks.
+            backend.release_turn1.set()
+            await _await(backend.call_started[1])
+            assert "direct steer" in _call_texts(backend.calls[1])
+            assert app.loop.has_pending_steering is False
+            # The older message is promoted after that boundary, so it is unread
+            # when the turn ends and must start the next turn.
+            pipe.send_text("/steer\r")
+            await wait_until(
+                lambda: app.queued_messages == ()
+                or "unknown command /steer" in output.getvalue()
+            )
+            assert app.queued_messages == ()
+            assert app.loop.has_pending_steering
+            backend.release_call1.set()
+            await _await(backend.call_started[2])
+            await wait_until(lambda: app._submissions.provider_task is None)
+            assert _user_texts(store) == ["prompt", "direct steer", "older queued"]
+            assert len(backend.calls) == 3
+            assert _call_texts(backend.calls[2])[-1] == "older queued"
+            assert output.getvalue().count("direct steer") == 1
+            assert output.getvalue().count("older queued") == 1
+        finally:
+            pipe.send_text("\x04")
+            await await_or_fail(run_task, what="app exit")
+
+
+@pytest.mark.asyncio
+async def test_steer_and_empty_shift_enter_promote_the_oldest_queued_message(
+    tmp_path: Path,
+    release_app_resources: Callable[..., None],
+) -> None:
+    backend = SteerToolBackend(ToolCall("call-p2", "noop", {}))
+    app, store, output = _noop_tool_app(tmp_path, backend)
+    release_app_resources(app, backend.release_turn1)
+
+    with create_pipe_input() as pipe:
+        run_task = asyncio.create_task(app.run(_key_session(app, pipe)))
+        try:
+            pipe.send_text("prompt\r")
+            await _await(backend.turn1_streaming)
+            pipe.send_text("first\rsecond\r")
+            await wait_until(lambda: app.queued_messages == ("first", "second"))
+            assert "queued · main · 2 · /steer or shift+enter to steer" in (
+                _main_panel_text(app)
+            )
+
+            pipe.send_text("/steer\r")
+            await wait_until(lambda: app.queued_messages == ("second",))
+            assert "› first" not in _main_panel_text(app)
+            assert "› second" in _main_panel_text(app)
+            # An empty composer: Shift+Enter promotes the next one.
+            pipe.send_text(SHIFT_ENTER)
+            await wait_until(lambda: app.queued_messages == ())
+            assert _main_panel_text(app) == ""
+            # With nothing queued, Shift+Enter does nothing and /steer says so.
+            pipe.send_text(SHIFT_ENTER)
+            pipe.send_text("/steer\r")
+            await wait_until(
+                lambda: "nothing queued; type a message and press shift+enter"
+                in output.getvalue()
+            )
+            assert app.queued_messages == ()
+
+            backend.release_turn1.set()
+            await _await(backend.call_started[1])
+            await wait_until(lambda: app._submissions.provider_task is None)
+            # Both join turn 1 at its tool boundary, oldest first, once each.
+            assert _call_texts(backend.calls[1])[-2:] == ["first", "second"]
+            assert len(backend.calls) == 2
+            assert _user_texts(store) == ["prompt", "first", "second"]
+            assert output.getvalue().count("first") == 1
+            assert output.getvalue().count("second") == 1
+
+            pipe.send_text("/steer\r")
+            await wait_until(
+                lambda: "nothing to steer: no turn is running" in output.getvalue()
+            )
+            pipe.send_text(SHIFT_ENTER)
+
+            child_store = ConversationStore(store.session_dir / "agents", session_id="1")
+            child_store.agent_lifecycle_path.write_text(
+                json.dumps(
+                    {
+                        "description": "Worker",
+                        "agent_type": "worker",
+                        "state": "running",
+                        "handle": "root:worker",
+                    }
+                )
+            )
+            try:
+                navigation = app._agent_navigation
+                navigation.refresh(force=True)
+                await wait_until(
+                    lambda: any(
+                        entry.path == child_store.session_dir
+                        for entry in navigation.entries
+                    )
+                )
+                navigation.selected_index = next(
+                    index
+                    for index, entry in enumerate(navigation.entries)
+                    if entry.path == child_store.session_dir
+                )
+                navigation.open_selected()
+                await wait_until(lambda: navigation.child_view_active)
+                pipe.send_text("/steer\r")
+                await wait_until(
+                    lambda: "/steer applies to the main session; press esc to return"
+                    in Text.from_ansi(app._viewed_transcript().render(120)).plain
+                )
+                navigation.back_to_parent()
+                await navigation.wait_for_publication()
+            finally:
+                child_store.close()
+            assert len(backend.calls) == 2
+        finally:
+            pipe.send_text("\x04")
+            await await_or_fail(run_task, what="app exit")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("promote_first", [True, False], ids=["promote-first", "done-first"])
+async def test_promote_racing_provider_done_delivers_once(
+    tmp_path: Path,
+    promote_first: bool,
+) -> None:
+    backend = TextOnlyBackend()
+    app, store, output = _noop_tool_app(tmp_path, backend)
+    promotions: list[asyncio.Future[Any]] = []
+
+    def promote(_task: asyncio.Task[Any]) -> None:
+        promotions.append(app._submissions.promote())
+
+    # test-contract: seam provider task replacement has no public publication event
+    start_turn = app._start_turn
+
+    def start_first_turn(*args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        task = start_turn(*args, **kwargs)
+        if promote_first and not promotions and len(backend.calls) == 0:
+            # Runs before the pipeline's own done callback queues _ProviderDone.
+            task.add_done_callback(promote)
+        return task
+
+    # test-contract: seam provider task replacement has no public publication event
+    app._start_turn = start_first_turn
+
+    async with owned_app(app) as owner:
+        owner.release_with(backend.release_turn1.set)
+        owner.release_with(backend.release_turn2.set)
+        # test-contract: seam composer submission has no public acknowledgement method
+        await app._handle_prompt_value("prompt")
+        await _await(backend.turn1_streaming)
+        # test-contract: seam composer submission has no public acknowledgement method
+        await app._handle_prompt_value("queued one")
+        assert app.queued_messages == ("queued one",)
+        first_turn = app._submissions.provider_task
+        assert first_turn is not None
+        if not promote_first:
+            # Runs after the pipeline's own done callback queued _ProviderDone.
+            first_turn.add_done_callback(promote)
+        backend.release_turn1.set()
+        await _await(backend.call_started[1])
+        assert len(promotions) == 1
+        result = await await_or_fail(promotions[0], what="promotion result")
+        assert result == ("steered" if promote_first else "no_turn")
+        second_turn = app._submissions.provider_task
+        assert second_turn is not None
+        await await_or_fail(second_turn, what="second turn")
+
+        assert len(backend.calls) == 2
+        assert _call_texts(backend.calls[1])[-1] == "queued one"
+        assert _user_texts(store) == ["prompt", "queued one"]
+        assert output.getvalue().count("queued one") == 1
+
+
 @pytest.mark.asyncio
 async def test_abort_drops_pending_steering(
     tmp_path: Path,
@@ -1221,7 +1497,7 @@ async def test_steer_submitted_as_provider_finishes_is_delivered_once(
     await _await(backend.turn1_streaming)
     backend.release_turn1.set()
     # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("racing")
+    await app._handle_prompt_value("racing", steer=True)
     await _await(backend.call_started[1])
     racing_task = app._submissions.provider_task
     assert racing_task is not None
