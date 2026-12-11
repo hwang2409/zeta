@@ -746,6 +746,8 @@ async def _watched_agy_child(tmp_path, monkeypatch, scenario, settings=None):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "settings", "step"), [
     ("tool-start", None, "turn 1: tool: external_operation Held inspection"),
+    # a progress frame over the progress cap is shown cut, and the child still completes
+    ("tool-oversize", None, "turn 1: tool: external_operation Held inspection [progress update truncated: 300000 bytes]"),
     # an auto-allowed operation the vendor never announced still shows once
     ("controls-reordered", _YOLO, "turn 1: tool: external_operation Inspect workspace"),
     # an operation a deny rule rejected without a prompt still shows, marked denied
@@ -770,6 +772,7 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
         ended = await client.event("child_ended", {"run_id": run_id})
         assert ended["child"]["status"] == "completed"
         assert ended["child"]["tool_count"] == 1
+        assert "untrusted-wire-marker" not in json.dumps(list(client.buffered))
 
 
 @pytest.mark.asyncio

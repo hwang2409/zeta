@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import ClassVar
 
 import httpx
 import pytest
 
+from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail
 from zeta.mcp.config import MCPServerConfig
 from zeta.mcp.http import StreamableHTTPMCPClient
@@ -138,7 +139,7 @@ def resumable_notification_server(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport, "handle_async_request", _REAL_ASYNC_HTTP
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ResumableNotificationHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), _ResumableNotificationHandler)
     _ResumableNotificationHandler.get_headers = []
     _ResumableNotificationHandler.raw_get_headers = []
     _ResumableNotificationHandler.second_stream_open = threading.Event()

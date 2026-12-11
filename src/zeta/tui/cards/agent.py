@@ -37,7 +37,7 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
-from ...tools.agent import send_to_run
+from ...tools.agent import FollowUpQueued, send_to_run
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -1134,7 +1134,7 @@ class AgentRunCommandMixin:
         if buffer is not None:
             buffer.on_text_changed += mark_edited
 
-        def finished(done: asyncio.Task[str | None]) -> None:
+        def finished(done: asyncio.Task[FollowUpQueued | str]) -> None:
             sends.pop(child_id, None)
             if buffer is not None:
                 buffer.on_text_changed -= mark_edited
@@ -1143,16 +1143,16 @@ class AgentRunCommandMixin:
             if getattr(self, "_ui_generation", 0) != ui_generation:
                 return
             try:
-                error = done.result()
+                sent = done.result()
             except BaseException as exc:  # noqa: BLE001 - surface send failures
-                error = str(exc) or exc.__class__.__name__
-            if error is None:
+                sent = str(exc) or exc.__class__.__name__
+            if isinstance(sent, FollowUpQueued):
                 self._agent_navigation.transcript_control.prompt_history.append(history_path, value)
                 if buffer is not None and not edited:
                     buffer.reset()
                 self._print_system(f"queued message for {child_id}")
             else:
-                self._print_system(f"could not queue message for {child_id}: {error}")
+                self._print_system(f"could not queue message for {child_id}: {sent}")
 
         task.add_done_callback(finished)
         return False
@@ -1204,7 +1204,7 @@ class AgentRunCommandMixin:
         run_id, message = parts
         target = self._child_prompt_target(run_id)
         history_path = target[1] if target is not None else None
-        error = await send_to_run(
+        sent = await send_to_run(
             self.loop.store,
             run_id,
             message,
@@ -1212,8 +1212,8 @@ class AgentRunCommandMixin:
             channel=self.loop._background_owner.conversation_channel,
             origin=MessageOrigin.USER,
         )
-        if error is not None:
-            return error
+        if not isinstance(sent, FollowUpQueued):
+            return sent
         if history_path is not None:
             self._agent_navigation.transcript_control.prompt_history.append(history_path, message)
         return (
