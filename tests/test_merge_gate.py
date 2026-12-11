@@ -2041,8 +2041,8 @@ def test_red_main_fix_goes_ahead_of_the_queue_behind_the_lock_holder_and_earlier
         runs[pr].wait_for(f"#{pr} is #{place} in the queue; lock owner #12")
     assert gate.queue_prs() == [30, 31, 13]
     go.touch()
-    for pr, run in runs.items():
-        assert run.finish() == 0, (pr, run.output)
+    for pr in (12, 30, 31, 13):  # finish in merge order so one GUARD covers one turn, not three
+        assert runs[pr].finish() == 0, (pr, runs[pr].output)
     assert [argv[2] for argv in gate.merges()] == ["12", "30", "31", "13"]
     for pr, matched in ((30, ["tests/test_x.py"]), (31, ["src/zeta/foo.py"])):
         receipt = gate.receipt(merge_sha(pr))
@@ -2122,7 +2122,8 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
         fix.wait_for("#30 is #2 in the queue; lock owner #12")
     runs[30] = fix
     go.touch()
-    codes = {pr: run.finish() for pr, run in runs.items()}
+    order = (12, 30, 13) if case == "still valid" else (12, 13, 30)  # finish in merge order: one GUARD per turn
+    codes = {pr: runs[pr].finish() for pr in order}
     assert codes == {12: 0, 13: 0, 30: 1 if case == "head moved" else 0}, {pr: r.output for pr, r in runs.items()}
     merged = [argv[2] for argv in gate.merges()]
     receipt = gate.receipt(merge_sha(30)) or {}
