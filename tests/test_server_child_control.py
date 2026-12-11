@@ -1155,10 +1155,9 @@ async def test_external_quota_error_holds_until_reset_or_fails_with_reason(tmp_p
                  if row.get("notification", {}).get("kind") == "child_hold"]
         prompts = [entry for entry in _journal(tmp_path) if entry.get("frame", {}).get("method") == "session/prompt"]
         probes = [entry for entry in _journal(tmp_path) if entry.get("usage")]
-        assert len(probes) == 1, "one failed prompt runs agy usage once"
         if usage == "exhausted":
-            assert len(prompts) == 2, "the held turn runs again in the same agy session after the reset"
             assert ended["child"]["status"] == "completed", ended
+            assert len(prompts) == 2, "the held turn runs again in the same agy session after the reset"
             assert "after reset" in ended["child"]["final_result"], ended
             hold, = holds
             assert (hold["reason"], hold["provider"], hold["child_instance_id"]) == ("subscription_limit", "agy", run_id)
@@ -1170,9 +1169,10 @@ async def test_external_quota_error_holds_until_reset_or_fails_with_reason(tmp_p
             Console(file=card, width=400).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)))
             assert "subscription limit" in card.getvalue() and "agy" in card.getvalue(), card.getvalue()
         else:
-            assert len(prompts) == 1 and holds == [] and waits == []
             assert ended["child"]["status"] == "failed", ended
+            assert len(prompts) == 1 and holds == [] and waits == []
             assert "acp_agent_error: code -32603: Internal error RESOURCE_EXHAUSTED" in ended["child"]["final_result"], ended
+        assert len(probes) == 1, "one failed prompt runs agy usage once"
 
 
 def _questions(history, run_id):

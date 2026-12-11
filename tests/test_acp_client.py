@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.owned import await_or_fail
-from zeta.acp import client, quota
+from zeta.acp import client
 from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
 from zeta.acp.session import NEON_CHOICES, ACPSession
@@ -227,6 +227,8 @@ def _at(hours):
     (None, "gemini-4-neon-high", None),
 ])
 async def test_quota_reset_reads_agy_usage(tmp_path, usage, model, expected):
+    from zeta.acp import quota
+
     if usage is not None:
         (tmp_path / "usage.json").write_text(usage)
     config = ACPAgentConfig(sys.executable, (str(FAKE), "acp", "--dangerously-skip-permissions"))
@@ -235,6 +237,8 @@ async def test_quota_reset_reads_agy_usage(tmp_path, usage, model, expected):
 
 
 async def test_quota_reset_without_acp_launch_runs_nothing(tmp_path):
+    from zeta.acp import quota
+
     (tmp_path / "usage.json").write_text(_usage(gemini=(0, 0)))
     config = ACPAgentConfig(sys.executable, (str(FAKE), "normal"))
     assert await asyncio.to_thread(quota.quota_reset, config, str(tmp_path), None) is None
@@ -242,6 +246,8 @@ async def test_quota_reset_without_acp_launch_runs_nothing(tmp_path):
 
 
 async def test_hung_usage_is_killed_and_not_a_quota(tmp_path, monkeypatch):
+    from zeta.acp import quota
+
     (tmp_path / "usage.json").write_text(_usage(gemini=(0, 0)))
     (tmp_path / "usage-hang").touch()
     # test-contract: latency shrink the production usage deadline
