@@ -42,15 +42,21 @@ def load_session_json(source: Path | bytes) -> Any:
             ):
                 source = read_session_file(directory_fd, path.name)
         value = json.loads(source)
-        pending = [(value, 0)]
-        while pending:
-            item, depth = pending.pop()
-            if isinstance(item, (dict, list)):
-                depth += 1
-                if depth > MAX_SESSION_JSON_DEPTH:
-                    raise ValueError(f"JSON depth exceeds {MAX_SESSION_JSON_DEPTH}")
-                children = item.values() if isinstance(item, dict) else item
-                pending.extend((child, depth) for child in children)
+        # One level of containers at a time: json.loads makes only exact
+        # dicts and lists, and scalars never add depth, so only containers
+        # are visited.
+        level = [value] if type(value) is dict or type(value) is list else []
+        depth = 0
+        while level:
+            depth += 1
+            if depth > MAX_SESSION_JSON_DEPTH:
+                raise ValueError(f"JSON depth exceeds {MAX_SESSION_JSON_DEPTH}")
+            level = [
+                child
+                for item in level
+                for child in (item.values() if type(item) is dict else item)
+                if type(child) is dict or type(child) is list
+            ]
         return value
     except (OSError, ValueError, RecursionError) as exc:
         location = str(source) if isinstance(source, Path) else "conversation row"
