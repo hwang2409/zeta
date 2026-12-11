@@ -1,6 +1,6 @@
 """The telemetry database: its schema, forward migrations, and its one writer thread.
 
-Only the receiver's writer thread writes. ``zeta serve`` reads through ``reader.py`` with a
+While the receiver holds its lock, only its writer thread writes. ``zeta serve`` reads through ``reader.py`` with a
 read-only connection. An OTLP batch is acknowledged only after its transaction commits.
 """
 
@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 SCHEMA_VERSION = 5
@@ -375,10 +375,6 @@ def _session_candidate(span: dict[str, Any], root: str, error_count: int) -> dic
 
 
 
-def _database_bytes(path: Path) -> int:
-    return sum(p.stat().st_size for p in (path, Path(f"{path}-wal"), Path(f"{path}-shm")) if p.exists())
-
-
 def _connect(path: Path, **options: Any) -> sqlite3.Connection:
     connection = sqlite3.connect(path, check_same_thread=False, **options)
     connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
@@ -474,8 +470,10 @@ def open_database(path: Path) -> None:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if not 0 <= version <= SCHEMA_VERSION: raise RuntimeError(f"telemetry database schema {version} is not supported (expected {SCHEMA_VERSION})")
         _enable_incremental_vacuum(connection, path)
+        # An interrupted explicit reclaim may have left a valid database in rollback-journal mode.
+        if connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
+            raise RuntimeError("telemetry database could not enter WAL mode")
         if version == SCHEMA_VERSION: return
-        connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("BEGIN IMMEDIATE")
         try:
             if version == 0:
@@ -537,7 +535,7 @@ _ROLLUP_TABLES = (
     ("hourly_models", "hour_ns,model_key"), ("hourly_tools", "hour_ns,tool_key"), ("hourly_latency", "hour_ns,family,family_key,bucket"),
     ("hourly_ttft", "hour_ns,model_key,bucket"), ("hourly_errors", "hour_ns,operation,class_key"),
 )
-# (family, table, age column, oldest-first order); the same order picks age and size victims
+# (family, table, age column, oldest-first order)
 _RETENTION_ORDER = (
     ("raw", "spans", "start_ns", "start_ns,trace_id,span_id"),
     ("fingerprints", "span_fingerprints", "seen_ns", "seen_ns,trace_id,span_id"),
@@ -567,6 +565,7 @@ class Writer:
         self._clean_pass = dict.fromkeys(_SWEEP_KEY, True)
         self._swept: set[str] = set()
         self.committed_sequence = 0
+        self.storage_status: dict[str, int | str] = {}  # published as one snapshot by the writer thread
 
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
@@ -592,13 +591,16 @@ class Writer:
         deadline = time.monotonic() + STARTUP_SECONDS
         while time.monotonic() < deadline:  # leftover catch-up continues with each ingest batch
             result = self.maintenance_step(self._clock_ns())
-            if result["caught_up"] or result["stalled"]: break
+            if result["caught_up"] or (result["stalled"] and not result["age_rows"] and self._swept == set(_SWEEP_KEY)):
+                break
 
     def _run(self) -> None:
         try:
             open_database(self._path)
             self._connection = _connect(self._path)
-            try: self._catch_up()
+            try:
+                self._incremental = self._connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+                self._catch_up()
             except BaseException: self._connection.close(); raise
         except BaseException as exc:  # noqa: BLE001 - start() re-raises it to the lifespan
             self._startup_error = exc; return
@@ -665,12 +667,15 @@ class Writer:
             c.row_factory = None
         return len(rows) < PRUNE_CHUNK
 
-    def _reclaim(self) -> int:
-        """Fixed checkpoint and vacuum work; returns db+WAL+SHM bytes."""
-        self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self._connection.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})")
-        self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        return _database_bytes(self._path)
+    def _reclaim_pages(self) -> bool:
+        """Bounded incremental reclaim; return false if a reader pins the WAL."""
+        c = self._connection
+        if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            return False
+        if self._incremental:
+            c.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})")
+            return not c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        return True
 
     def _delete_chunk(self, table: str, where: str, args: tuple[Any, ...], order: str) -> int:
         """Delete up to ``PRUNE_CHUNK`` oldest rows in one transaction, with the traces and sessions they orphan."""
@@ -720,34 +725,38 @@ class Writer:
                 return family, rows
         return None, 0
 
-    def _size_step(self, measured: int) -> tuple[str | None, int, int, bool]:
-        """Over the cap, delete one oldest chunk and stall if it did not reduce the measured bytes."""
+    def _size_step(self, measured: int) -> tuple[int, bool]:
+        """Try one oldest raw chunk when physical reclaim is possible. Keep rollups and dedup history."""
         if measured <= MAX_BYTES:
-            self._stalled_bytes = None; return None, 0, measured, False
-        if self._stalled_bytes is not None and measured <= self._stalled_bytes:
-            return None, 0, measured, True
-        family, rows = None, 0
-        for family, table, _column, order in _RETENTION_ORDER:
-            if rows := self._delete_chunk(table, "1", (), order): break
-        after = self._reclaim()
-        stalled = not rows or after >= measured
+            self._stalled_bytes = None
+            return 0, False
+        if not self._incremental or (self._stalled_bytes is not None and measured <= self._stalled_bytes):
+            return 0, True
+        rows = self._delete_chunk("spans", "1", (), "start_ns,trace_id,span_id")
+        checkpointed = not rows or self._reclaim_pages()
+        after = database_size(self._path).total
+        stalled = checkpointed and (not rows or after >= measured)
         self._stalled_bytes = after if stalled else None
-        return family if rows else None, rows, after, stalled
+        return rows, stalled
 
     def maintenance_step(self, now_ns: int) -> dict[str, Any]:
-        """One bounded retention step; the only code that deletes for age or size. It never loops.
-
-        It deletes one age chunk from the oldest expired family, sweeps one chunk of orphans, then, over the cap,
-        deletes one size chunk and stalls if that did not reduce db+WAL+SHM bytes. A stalled writer deletes
-        no further size victim until the measured size grows past the stalled size. It is caught up once no age
-        row is due, it is under the cap, and both projections had a clean sweep pass since the last deletion.
-        """
-        before = _database_bytes(self._path)
+        """One bounded age, orphan, and cap pass. Cap pressure never overrides age on rollups or fingerprints."""
+        before = database_size(self._path).total
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
-        size_family, size_rows, after, stalled = self._size_step(self._reclaim())
-        if age_rows or orphans or size_rows: self._forget_sweeps()
-        over = after > MAX_BYTES
-        return {"age_family": age_family, "age_rows": age_rows, "size_family": size_family, "size_rows": size_rows,
-                "swept_keys": swept_keys, "bytes_before": before, "bytes_after": after,
-                "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over, "stalled": stalled}
+        size_rows, stalled = 0, False
+        checkpointed = self._reclaim_pages()
+        if checkpointed:
+            size_rows, stalled = self._size_step(database_size(self._path).total)
+        if age_rows or orphans or size_rows:
+            self._forget_sweeps()
+        size = database_size(self._path)
+        over = size.total > MAX_BYTES
+        cap_state = "within_cap"
+        if over:
+            cap_state = "over_cap_reclaim_required" if size.db_bytes > MAX_BYTES and (stalled or not self._incremental) else "pruning"
+        self.storage_status = {**size._asdict(), "used_bytes": size.total, "max_bytes": MAX_BYTES, "cap_state": cap_state}
+        return {"age_family": age_family, "age_rows": age_rows, "size_family": "raw" if size_rows else None, "size_rows": size_rows,
+                "swept_keys": swept_keys, "bytes_before": before, "bytes_after": size.total, "cap_state": cap_state,
+                "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over,
+                "stalled": over and (stalled or not checkpointed)}
