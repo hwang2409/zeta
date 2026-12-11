@@ -62,6 +62,7 @@ _MODULES = {
     "zeta.tools._shared.background_spawn": PROCESSES,
     "zeta.tools._shared.tool_process_record": PROCESSES,
     "zeta.mcp.stdio": PROCESSES,
+    "zeta.acp.quota": PROCESSES,
     "zeta.remote.transport": PROCESSES,
     "zeta.remote.update": PROCESSES,
     "zeta.remote_sync.ssh": PROCESSES,
