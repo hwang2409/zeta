@@ -145,13 +145,12 @@ class _ExternalChild:
                             quota_reset, self.config, str(child_store.cwd), self.selected_model,
                         )
                         if until is not None:
-                            raise QuotaHold(until, exc.reason) from exc
+                            raise QuotaHold(self.harness, until, exc.reason) from exc
                     raise
 
             if self.ready is not None and not self.ready.done():
                 self.ready.set_result(None)
-            turn = partial(_turn, session, owner, prompt, checkpoint, self.harness)
-            yield turn, {"idle_wait": session.wait_for_idle_wake}
+            yield partial(_turn, session, owner, prompt, checkpoint), {"idle_wait": session.wait_for_idle_wake}
         finally:
             cleanup = asyncio.create_task(close())
             if await _complete_despite_cancellation(cleanup):
@@ -161,7 +160,7 @@ class _ExternalChild:
 async def _turn(
     session: ACPSession, owner: ChildRunTransitionOwner,
     send_prompt: Callable[[str, Callable[[str], None], Callable[[str], None]], Awaitable[str]],
-    checkpoint: Callable[..., Awaitable[None]], harness: str,
+    checkpoint: Callable[..., Awaitable[None]],
     child: AgentLoop, prompt: str, origin: MessageOrigin,
     tool_step: Callable[[str, str], None], observe: Callable[[StreamEvent], None],
 ) -> AsyncIterator[StreamEvent]:
@@ -199,9 +198,9 @@ async def _turn(
         # same turn runs again in the same vendor session after the reset.
         wait = subscription_limit_wait(hold.until, time.time())
         yield StreamEvent(StreamEventType.RETRY, data={
-            "kind": "provider_rate_limit_hold", "limit": "subscription", "provider": harness,
+            "kind": "provider_rate_limit_hold", "limit": "subscription", "provider": hold.harness,
             "until": hold.until, "retry_after": wait, "delay": wait, "reason": hold.reason,
-            "text": f"{harness} quota exhausted ({hold.reason}); retrying this turn after the reset",
+            "text": f"{hold.harness} quota exhausted ({hold.reason}); retrying this turn after the reset",
         })
         await asyncio.sleep(wait)
     reply = Message(MessageRole.ASSISTANT, [TextContent(result)])

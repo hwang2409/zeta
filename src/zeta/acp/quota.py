@@ -22,10 +22,11 @@ _USAGE_BYTES = 64 << 10
 
 
 class QuotaHold(Exception):
-    """A prompt failed on an exhausted quota that resets at ``until`` (epoch seconds)."""
+    """A ``harness`` prompt failed on an exhausted quota that resets at ``until`` (epoch seconds)."""
 
-    def __init__(self, until: float, reason: str) -> None:
+    def __init__(self, harness: str, until: float, reason: str) -> None:
         super().__init__(reason)
+        self.harness = harness
         self.until = until
         self.reason = reason
 
