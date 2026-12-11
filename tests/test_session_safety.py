@@ -18,6 +18,12 @@ import pytest
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, readline_ready
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp, request, tcp_token
+from tests.support.telemetry_deletion import (
+    STATES,
+    assert_observations,
+    deletion_environment,
+    seed_observation,
+)
 from zeta.cli.main import main
 from zeta.core import session as session_module
 from zeta.core.session import SessionError, SessionInUseError, SessionManager
@@ -100,8 +106,10 @@ def locked_index(self, session_id):
     raise sqlite3.OperationalError("database is locked")
 
 
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
 def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, telemetry_state
 ):
     home = tmp_path / "home"
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -113,7 +121,12 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
         raise OSError("registry unwritable")
 
     monkeypatch.setattr(ProjectRegistry, "remove_session_links", unlink_fails)
-    index_repair = manager.delete(sid)
+    original = seed_observation(home, sid)
+    unrelated = seed_observation(home, kept)
+    with deletion_environment(home, telemetry_state, monkeypatch):
+        index_repair = manager.delete(sid)
+    assert_observations(home, original, deleted=True)
+    assert_observations(home, unrelated, deleted=False)
     assert not (manager.sessions_dir / sid).exists()
     assert index_repair is not None, "derived index failure must be reported"
     assert f"project {project_id} still links deleted session {sid}" in index_repair
@@ -123,7 +136,9 @@ def test_delete_commits_at_directory_removal_when_index_cleanup_fails(
         manager.delete(sid)
     assert (manager.sessions_dir / kept).exists()
     # The CLI reports success, then the repair warning.
-    assert main(["session", "delete", kept, "--force"]) == 0
+    with deletion_environment(home, telemetry_state, monkeypatch):
+        assert main(["session", "delete", kept, "--force"]) == 0
+    assert_observations(home, unrelated, deleted=True)
     out, err = capsys.readouterr()
     assert f"deleted {kept}" in out
     assert "warning:" in err and "rebuild" in err
@@ -156,16 +171,20 @@ def test_index_rebuild_skips_linked_session_whose_directory_is_gone(
 
 
 @pytest.mark.asyncio
-async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("telemetry_state", STATES)
+async def test_serve_delete_reports_index_repair_after_commit(tmp_path, monkeypatch, telemetry_state):
     home = tmp_path / "home"
     project_id, (sid,) = await asyncio.to_thread(project_sessions, home, tmp_path, 1)
+    original = await asyncio.to_thread(seed_observation, home, sid)
     monkeypatch.setattr(TranscriptIndex, "delete_session", locked_index)
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     await asyncio.wait_for(server.start(), 10)
     reader, writer = await asyncio.wait_for(open_serve_tcp(server), 10)
     try:
         await request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
-        result = (await request(reader, writer, 2, "delete_session", {"session_id": sid}))[-1]["result"]
+        with deletion_environment(home, telemetry_state, monkeypatch):
+            result = (await request(reader, writer, 2, "delete_session", {"session_id": sid}))[-1]["result"]
+        await asyncio.to_thread(assert_observations, home, original, deleted=True)
         assert result["session_id"] == sid
         assert "rebuild" in result["index_repair"]
         assert not (home / "sessions" / sid).exists()
@@ -933,3 +952,57 @@ def test_child_transcript_reads_use_parent_descriptor(tmp_path):
         assert list(outside.iterdir()) == []
     finally:
         store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
+def test_failed_create_deletes_claimed_session(tmp_path, monkeypatch, telemetry_state):
+    manager = SessionManager(tmp_path)
+    claimed = []
+
+    def fail_publication(opened):
+        claimed.append(opened.metadata.session_id)
+        assert (manager.sessions_dir / claimed[-1]).is_dir()
+        raise OSError("create publication failed")
+
+    with (
+        deletion_environment(tmp_path, telemetry_state, monkeypatch),
+        pytest.raises(OSError, match="^create publication failed$"),
+    ):
+        manager.create(
+            provider="codex", model="offline", cwd=tmp_path,
+            auto_project=False, _before_reference_publication=fail_publication,
+        )
+    assert len(claimed) == 1
+    assert not (manager.sessions_dir / claimed[0]).exists()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("failure", ["matching", "partial-matching", "partial-absent", "absent"])
+def test_removal_failure_follows_exact_owner_not_delete_result(tmp_path, monkeypatch, failure):
+    from zeta.session_incarnation import SIDECAR
+
+    manager, sid = closed_session(tmp_path)
+    original = seed_observation(manager.home, sid)
+    root = manager.sessions_dir / sid
+    sibling = root / "fixture-child"
+    sibling.write_text("payload")
+    remove = shutil.rmtree
+
+    def interrupted(path, *args, **kwargs):
+        if path != sid:
+            return remove(path, *args, **kwargs)
+        if failure.startswith("partial"):
+            sibling.unlink()
+            if failure == "partial-absent":
+                (root / SIDECAR).unlink()
+        if failure == "absent":
+            remove(path, *args, **kwargs)
+        raise OSError("injected remove failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted)
+        with pytest.raises(SessionError, match=f"session {sid} could not be deleted: injected remove failure"):
+            manager.delete(sid)
+    assert root.exists() == (failure != "absent")
+    assert_observations(manager.home, original, deleted=failure.endswith("absent"))
