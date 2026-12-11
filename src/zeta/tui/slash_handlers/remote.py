@@ -190,6 +190,8 @@ class RemoteViewMixin:
             return "view only · /detach to return"
         if self._agent_navigation.child_view_active:
             return "viewing child · esc to return"
+        if self._submissions.active_submission_id is not None:
+            return "enter queues · shift+enter steers"
         return "type a message..."
 
     def _init_remote_view(self) -> None:

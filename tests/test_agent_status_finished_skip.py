@@ -188,6 +188,10 @@ async def test_list_form_skips_finished_subtrees_with_the_full_read_result(
         assert full["structuredContent"]["finished_omitted"] == 4
         assert fast["structuredContent"]["finished_omitted"] == 5
         assert fast["structuredContent"]["children"] == full["structuredContent"]["children"]
+        # A slot with a finished lifecycle but no link is counted, never listed.
+        assert [row["handle"] for row in fast["structuredContent"]["recent_terminal"]] == [
+            "root:3", "root:2:2", "root:1:1", "root:1",
+        ]
 
         _damage_finished_transcript(root)
         fast, full, _ = await _list_both_ways(root, monkeypatch)
@@ -219,3 +223,156 @@ async def test_a_non_object_session_state_falls_back_to_the_full_read(
         assert fast == full
     finally:
         root.close()
+
+
+
+def _plain_tree(tmp_path: Path, plan: tuple[tuple[str, str, bool], ...]) -> ConversationStore:
+    root = ConversationStore(tmp_path, session_id="root")
+    stores = {"root": root}
+    try:
+        for index, (parent, handle, finished) in enumerate(plan, start=1):
+            stores[handle] = _spawn(stores[parent], handle, finished=finished, index=index)
+    finally:
+        for handle, store in stores.items():
+            if handle != "root":
+                store.close()
+    return root
+
+
+@pytest.mark.asyncio
+async def test_a_finished_grandchild_of_a_skipped_child_is_counted_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _plain_tree(tmp_path, (("root", "root:1", True), ("root:1", "root:1:1", True)))
+    try:
+        fast, _, opened = await _list_both_ways(root, monkeypatch)
+        assert (root.session_dir / "agents" / "1").absolute() not in opened
+        assert fast["structuredContent"]["finished_omitted"] == 2
+        assert [row["handle"] for row in fast["structuredContent"]["recent_terminal"]] == ["root:1"]
+    finally:
+        root.close()
+
+
+def _read(root: ConversationStore, *, offset: int, max_bytes: int) -> dict:
+    from zeta.tools.agent.subtree import read_status_result
+
+    return read_status_result(
+        root, report_statuses={}, requested_handle=None, offset=offset, limit=None,
+        max_bytes=max_bytes,
+    )
+
+
+def _stable_rows(result: dict) -> list[dict]:
+    return [
+        {key: value for key, value in row.items() if key not in {"elapsed", "seconds_since_progress"}}
+        for row in result["structuredContent"]["children"]
+    ]
+
+
+_ONE_ACTIVE_FOUR_FINISHED = (("root", "root:1", False),) + tuple(
+    ("root", f"root:{index}", True) for index in range(2, 6)
+)
+
+
+def test_active_rows_keep_their_space_and_recent_rows_use_what_is_left(tmp_path: Path) -> None:
+    from zeta.agent.receipt import encode_json
+
+    root = _plain_tree(tmp_path, _ONE_ACTIVE_FOUR_FINISHED)
+    try:
+        full = _read(root, offset=0, max_bytes=1_000_000)
+        assert len(full["structuredContent"]["recent_terminal"]) == 4
+        # Less than one recent row short; the margin absorbs elapsed-time digits.
+        tight = _read(root, offset=0, max_bytes=len(encode_json(full)) - 40)
+        assert tight["isError"] is False, tight
+        assert _stable_rows(tight) == _stable_rows(full)
+        assert tight["structuredContent"]["recent_terminal"] == full["structuredContent"]["recent_terminal"][:3]
+    finally:
+        root.close()
+
+
+def test_an_empty_page_for_one_child_keeps_the_recent_lines(tmp_path: Path) -> None:
+    root = _plain_tree(tmp_path, _ONE_ACTIVE_FOUR_FINISHED)
+    try:
+        result = _read(root, offset=1, max_bytes=1_000_000)
+        text = result["content"][0]["text"]
+        assert text.startswith("agent status: 1 child\n4 finished children omitted"), text
+        assert "recent finished children (newest first):\nfinished root:5:" in text, text
+    finally:
+        root.close()
+
+
+def test_child_lifecycle_tests_completion_without_copying_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.agent_state import LoadedAgentLifecycle
+    from zeta.core.child_runs import read_child_lifecycle
+    from zeta.core.store._notifications import AGENT_COMPLETION_NOTIFICATION_KIND
+
+    store = ConversationStore(tmp_path, session_id="root")
+    try:
+        done, open_ = "root:1", "root:2"
+        for index, handle in enumerate((done, open_), start=1):
+            child = ConversationStore(store.session_dir / "agents", session_id=str(index))
+            child.close()
+        store.append_many([(
+            "notification",
+            {
+                "origin": "notification", "kind": AGENT_COMPLETION_NOTIFICATION_KIND,
+                "child_instance_id": done, "child_session_path": "/x", "description": "d",
+                "status": "completed", "text": "done",
+            },
+        )])
+        copies = 0
+        original = ConversationStore._snapshot_entry
+
+        def counted(entry):  # type: ignore[no-untyped-def]
+            nonlocal copies
+            copies += 1
+            return original(entry)
+
+        # test-contract: seam counts detached notification copies
+        monkeypatch.setattr(ConversationStore, "_snapshot_entry", staticmethod(counted))
+        for index, handle in enumerate((done, open_), start=1):
+            lifecycle = {"state": "idle", "handle": handle}
+            result, owner = read_child_lifecycle(
+                store,
+                store.session_dir.absolute() / "agents" / str(index),
+                read_state=lambda _fd, _path, value=lifecycle: LoadedAgentLifecycle(value),
+                recovery=lambda: True,
+            )
+            assert owner is None
+            assert result == LoadedAgentLifecycle(lifecycle)
+        assert copies == 0, f"{copies} notification rows were copied"
+    finally:
+        store.close()
+
+
+def test_caller_snapshot_reads_uncached_rows_through_one_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.core.store._rows import ResidentRows
+    from zeta.tools.agent import subtree
+
+    store = ConversationStore(tmp_path, session_id="root")
+    try:
+        for index in range(200):
+            call = ToolCall(f"call-{index}", "agent", {"prompt": str(index)})
+            store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store._resident_rows.payload_cache_bytes = 0
+        store._resident_rows._trim_payload_cache()
+        assert len(store._resident_rows.payloads) < 100
+        opens = 0
+        original = ResidentRows._open_source
+
+        def counted(self: ResidentRows) -> int:
+            nonlocal opens
+            opens += 1
+            return original(self)
+
+        # test-contract: seam counts transcript opens of the row reader
+        monkeypatch.setattr(ResidentRows, "_open_source", counted)
+        snapshot = subtree._read_snapshot(store)
+        assert sorted(snapshot.calls) == sorted(f"call-{index}" for index in range(200))
+        assert opens == 1, f"the transcript was opened {opens} times"
+    finally:
+        store.close()
