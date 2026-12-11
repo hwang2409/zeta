@@ -24,6 +24,7 @@ from .core.session_files import (
     atomic_publish_file,
     child_directory,
     open_session_file,
+    read_session_file,
     reference_publication,
     write_session_file_if_absent,
 )
@@ -1204,11 +1205,8 @@ class ProjectInbox:
     def _publish_once(directory_fd: int, name: str, data: bytes) -> None:
         if write_session_file_if_absent(directory_fd, name, data):
             return
-        with os.fdopen(
-            open_session_file(directory_fd, name, os.O_RDONLY), "rb"
-        ) as stream:
-            if stream.read() != data:
-                raise InboxError("existing inbox file has different content")
+        if read_session_file(directory_fd, name) != data:
+            raise InboxError("existing inbox file has different content")
 
     def _read_record(
         self,
