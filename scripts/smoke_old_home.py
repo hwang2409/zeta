@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -71,13 +72,77 @@ AccountCredentials(
 
 EPOCH = "from zeta.storage_format import WRITER_EPOCH; print(WRITER_EPOCH)"
 
-ALIGNED_START = """
-import sys, time
+# Reports ready on one pipe after the imports, then blocks on a second pipe until
+# the parent closes its write end, which wakes every waiting start at once.
+BARRIER_START = """
+import os, sys
 from zeta.cli.main import main
-while time.time() < float(sys.argv[1]):
-    pass
+ready, release = int(sys.argv[1]), int(sys.argv[2])
+os.write(ready, b"r")
+os.close(ready)
+os.read(release, 1)
 sys.exit(main(["session", "list"]))
 """
+READY_TIMEOUT = 60.0
+
+
+def release_together(
+    python: Path, env: dict[str, str], count: int
+) -> list[subprocess.Popen[str]]:
+    """Start count processes and let them run past the barrier only once all are ready."""
+    ready_read, ready_write = os.pipe()
+    release_read, release_write = os.pipe()
+    starts: list[subprocess.Popen[str]] = []
+    try:
+        for _ in range(count):
+            starts.append(
+                subprocess.Popen(
+                    [
+                        str(python),
+                        "-c",
+                        BARRIER_START,
+                        str(ready_write),
+                        str(release_read),
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    pass_fds=(ready_write, release_read),
+                )
+            )
+        os.close(ready_write)
+        ready_write = -1
+        deadline = time.monotonic() + READY_TIMEOUT
+        reported = 0
+        while reported < count:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([ready_read], [], [], left)[0]:
+                raise AssertionError(
+                    f"concurrent first start: {reported} of {count} processes "
+                    f"ready after {READY_TIMEOUT:.0f} s"
+                )
+            chunk = os.read(ready_read, count)
+            if not chunk:
+                raise AssertionError(
+                    f"concurrent first start: a process exited before the barrier "
+                    f"({reported} of {count} ready)"
+                )
+            reported += len(chunk)
+        os.close(release_write)  # every start reads EOF and runs at once
+        release_write = -1
+    except BaseException:
+        for started in starts:
+            started.kill()
+            _, stderr = started.communicate()
+            if stderr:
+                print(stderr, file=sys.stderr)
+        raise
+    finally:
+        for fd in (ready_read, ready_write, release_read, release_write):
+            if fd >= 0:
+                os.close(fd)
+    return starts
 
 
 def start_fresh(binary: Path, home: Path, label: str) -> None:
@@ -103,7 +168,8 @@ def smoke_fresh_homes(binary: Path, python: Path, root: Path) -> None:
     start_fresh(binary, missing, "missing home")
 
     # cold starts spread over ~100 ms of imports and miss the one-fsync bootstrap window,
-    # so each start imports first and calls the real entry point at one shared instant
+    # so each start imports first, waits at a barrier, and calls the real entry point
+    # at one shared instant
     epoch = json.loads(
         subprocess.run(
             [str(python), "-c", EPOCH], text=True, capture_output=True, check=True
@@ -117,17 +183,7 @@ def smoke_fresh_homes(binary: Path, python: Path, root: Path) -> None:
             "ZETA_HOME": str(concurrent / "zeta"),
             "PATH": os.environ["PATH"],
         }
-        go = str(time.time() + 3)
-        starts = [
-            subprocess.Popen(
-                [str(python), "-c", ALIGNED_START, go],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            for _ in range(4)
-        ]
+        starts = release_together(python, env, 4)
         for started in starts:
             stdout, stderr = started.communicate(timeout=120)
             if started.returncode != 0:
