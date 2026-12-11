@@ -188,6 +188,10 @@ async def _abort_during_recheck(
     assert outcome.result == approval.canceled_result(call.id), (
         f"a call ran after an abort that landed during the re-check {abort_during}"
     )
+    if abort_during == "evaluation":
+        assert store.approval_state_now(call.id)[1] != "allow", (
+            "an abort before the write still stored an allow for the aborted call"
+        )
 
 
 @pytest.mark.parametrize("tier", ["deny", "ask", "allow"])

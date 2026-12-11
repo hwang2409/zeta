@@ -932,7 +932,8 @@ class ApprovalLifecycle:
         """
         policy = self._policy()
         record = None if policy is None else await self._record_for_decision(request_id, policy)
-        record = None if record is None else self._reserve(record, "allow")
+        # a record still starting belongs to its start owner; the core asks instead
+        record = None if record is None or record.phase != "pending" else self._reserve(record, "allow")
         if record is None:
             return None
         settlement = self._start_settlement(record, self._settle_record(record, "allow"))
