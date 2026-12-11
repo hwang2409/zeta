@@ -247,6 +247,7 @@ def _approval_card(
             shortcut=shortcut,
             trusted_display=trusted_macro_display(request.tool_call.id),
             can_remember=request.capability_resolved,
+            remember_subject=request.subject,
             execution_display=(request.effective_cwd, request.resolved_path),
             session_cwd=session_cwd,
         )

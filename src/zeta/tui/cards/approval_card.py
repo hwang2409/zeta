@@ -30,6 +30,7 @@ def render_approval_card(
     shortcut: bool = True,
     trusted_display: MacroDisplay | None = None,
     can_remember: bool = True,
+    remember_subject: str | None = None,
     execution_display: tuple[str | None, str | None],
     session_cwd: str | None = None,
 ) -> Panel:
@@ -40,7 +41,8 @@ def render_approval_card(
     Display strings (``trusted_display``) are harness-side only; the arguments
     dict is provider-visible and can never override what the card shows.
     ``execution_display`` lines are hidden only when they repeat what the user
-    already reads against ``session_cwd``.
+    already reads against ``session_cwd``. ``remember_subject`` is the one subject a
+    remembered grant covers; without it a grant covers the whole tool.
     """
 
     header = Text.assemble(
@@ -56,7 +58,7 @@ def render_approval_card(
         arguments, change = _edit_change(arguments)
     details, controls = _capability_presentation(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
-        can_remember=can_remember,
+        can_remember=can_remember, remember_subject=remember_subject,
     )
     return Panel(
         Group(header, *before, *details, *change, *after, *controls),
@@ -127,7 +129,7 @@ def _plain_target(resolved: str, requested: object, session_cwd: str | None) -> 
 
 def _capability_presentation(
     arguments: dict[str, object], *, key: str | None, shortcut: bool,
-    trusted_display: MacroDisplay | None, can_remember: bool,
+    trusted_display: MacroDisplay | None, can_remember: bool, remember_subject: str | None,
 ) -> tuple[list[Text], list[Text]]:
     details: list[Text] = []
     if trusted_display is not None:
@@ -145,7 +147,7 @@ def _capability_presentation(
                 details.append(
                     Text(f"  [{index}] {value}", style=theme.DIM, overflow="fold")
                 )
-    elif not can_remember:
+    elif not can_remember or remember_subject is not None:
         for name, value in arguments.items():
             if isinstance(value, list):
                 details.append(Text(f"{name}:", style=theme.DIM))
@@ -161,7 +163,10 @@ def _capability_presentation(
     if not can_remember:
         affordance = "y approve · n deny" if shortcut else f"/approve {key} · /deny {key}"
         return details, [Text(affordance, style=theme.AFFORDANCE)]
-    always = "(this tool, any arguments, this session)"
+    always = (
+        "(this tool, any arguments, this session)" if remember_subject is None
+        else f"(only {strip_terminal_controls(remember_subject)}, this session)"
+    )
     if shortcut:
         affordance = f"y approve · n deny · /always {always} · /permissions"
     elif key:
