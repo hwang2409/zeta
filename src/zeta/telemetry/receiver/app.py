@@ -152,6 +152,7 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             "protocol": "http/protobuf",
             "otlp_url": OTLP_URL,
             "ready": True,
+            "storage": writer.storage_status,
             "dropped": {"foreign_home": dropped_foreign_home},
         })
 
