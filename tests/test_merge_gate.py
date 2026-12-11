@@ -1829,11 +1829,16 @@ def test_main_macos_verify_settles_from_the_commit_that_ran_it(
 def test_red_main_macos_names_the_members_of_a_gate_train_in_its_range(gate: Harness, source: str) -> None:
     main_macos(gate, ["success", None, None, None, None], USED)
     repo = gate.repo
-    heads = {pr: repo.pull(pr, {f"pr{pr}.txt": "x"}) for pr in (31, 32)}
+    heads = {pr: repo.pull(pr, {f"pr{pr}.txt": "x"}) for pr in range(31, 37)}  # a full train: MAX_TRAIN members
     git(repo.work, "checkout", "-q", "--detach", repo.main)  # train/gate-1: a --no-ff merge of each member
     for pr, head in heads.items():
         git(repo.work, "merge", "-q", "--no-ff", "-m", f"Merge pull request #{pr} ({head[:12]}) into train/gate-1", head)
     train = git(repo.work, "rev-parse", "HEAD")
+    side = repo.advance_main({"moved.txt": "x"})  # main moved: the gate updated the train branch once
+    git(repo.work, "checkout", "-q", "--detach", train)
+    git(repo.work, "merge", "-q", "--no-ff", "-m", "Merge branch 'main' into train/gate-1", side)
+    train = git(repo.work, "rev-parse", "HEAD")
+    gate.set(f"GET commits/{side}/check-runs", ci(None))
     git(repo.work, "checkout", "-q", "main")
     git(repo.work, "merge", "-q", "--no-ff", "-m", "Merge pull request #900 from o/train/gate-1", train)
     git(repo.work, "push", "-q", "origin", "main")
@@ -1841,14 +1846,16 @@ def test_red_main_macos_names_the_members_of_a_gate_train_in_its_range(gate: Har
     red = land(gate, 26)
     gate.set(f"GET commits/{train_merge}/check-runs", ci(None))
     gate.set(f"GET commits/{red}/check-runs", ci("failure"))
+    # git lists the members in merge order, the captain first; the receipt's list, which git cannot give, wins
+    members = [31, 32, 33, 34, 35, 36] if source == "git" else [40, 32]
     if source == "receipt":  # the gate's train receipt lists the members in queue order; git is the fallback
         put_receipt(gate, train_merge, "green", 900)
         path = gate.state / "receipts" / f"{train_merge}.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "members": [{"pr": 31}, {"pr": 32}]}))
+        path.write_text(json.dumps({**json.loads(path.read_text()), "members": [{"pr": pr} for pr in members]}))
     put_receipt(gate, red, "verifying", 26)
     code, output = gate.run("verify", red, "--deadline-min", SETTLES)
     assert code == 6, output
-    assert gate.receipt(red)["suspects"] == [26, 900, 31, 32, 25, 24, 23, 22], gate.receipt(red)
+    assert gate.receipt(red)["suspects"] == [26, 900, *members, 25, 24, 23, 22], gate.receipt(red)
 
 
 def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
@@ -1995,3 +2002,176 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
         assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
     if not code:
         assert len(gate.merges()) == 1, output
+
+
+def red_main(gate: Harness, red: str) -> str:
+    """Main with tests/test_x.py importing zeta.foo, then #21..#25; red is "macos" (macOS red on c4, as in
+    main_macos), "required" (pytest (ubuntu-latest, py3.14) red on c5 with FAILED tests/test_x.py), or "green".
+    Return the red commit."""
+    for folder in ("tests", "src/zeta"):
+        (gate.repo.work / folder).mkdir(parents=True, exist_ok=True)
+    gate.repo.advance_main({"tests/test_x.py": "from zeta.foo import bar\n", "src/zeta/foo.py": "bar = 1\n"})
+    commits = main_macos(gate, ["success", None, None, "failure" if red == "macos" else None, None], USED)
+    if red != "required":
+        return commits[3]
+    checks = runs_reply((REQUIRED[0], "completed", "failure"), (REQUIRED[1], "completed", "success"),
+                        (MAC, "completed", "success"), (PY312, "completed", "success"))
+    gate.set(f"GET commits/{commits[4]}/check-runs", checks)
+    gate.set("GET actions/runs/501/jobs", {"body": {"jobs": [
+        {"id": 911, "name": "pytest (ubuntu-latest, py3.14, shard 1/8)", "conclusion": "success"},
+        {"id": 912, "name": "pytest (ubuntu-latest, py3.14, shard 2/8)", "conclusion": "failure"},
+    ]}})
+    gate.set("LOG actions/jobs/912/logs", {"text": FAILED_LOG})
+    return commits[4]
+
+
+def test_red_main_fix_goes_ahead_of_the_queue_behind_the_lock_holder_and_earlier_fixes(gate: Harness) -> None:
+    red = red_main(gate, "macos")
+    heads = {12: gate.repo.pull(12, {"b.txt": "b"}), 13: gate.repo.pull(13, {"c.txt": "c"}),
+             30: gate.repo.pull(30, {"tests/test_x.py": "fixed\n"}), 31: gate.repo.pull(31, {"src/zeta/foo.py": "2\n"})}
+    for pr, head in heads.items():
+        gate.set(f"GET pulls/{pr}", pr_reply(head, ("macos",) if pr == 30 else ()))
+    go = hold_pending(gate, 12, heads[12])
+    runs = {12: gate.start("run", "12", "--lane", "a")}
+    runs[12].wait_for("#12 took the merge lock")
+    runs[13] = gate.start("run", "13", "--lane", "b", "--head", heads[13])
+    runs[13].wait_for("#13 is #1 in the queue; lock owner #12")
+    for pr, place in ((30, 1), (31, 2)):  # two fixes keep FIFO between themselves
+        runs[pr] = gate.start("run", str(pr), "--lane", "c", "--head", heads[pr], "--red-main-fix")
+        runs[pr].wait_for(f"#{pr} is #{place} in the queue; lock owner #12")
+    assert gate.queue_prs() == [30, 31, 13]
+    go.touch()
+    for pr, run in runs.items():
+        assert run.finish() == 0, (pr, run.output)
+    assert [argv[2] for argv in gate.merges()] == ["12", "30", "31", "13"]
+    for pr, matched in ((30, ["tests/test_x.py"]), (31, ["src/zeta/foo.py"])):
+        receipt = gate.receipt(merge_sha(pr))
+        assert receipt["priority"] == "red-main-fix" and receipt["red_main"] == red, receipt
+        assert receipt["red_check"] == MAC and receipt["matched"] == matched and receipt["solo"] == "red-main-fix"
+    assert "priority" not in gate.receipt(merge_sha(13))
+
+
+@pytest.mark.parametrize("case, red, change, refusal", [
+    ("main green", "green", "tests/test_x.py", "main is not red on macOS or a required check"),
+    ("no failing test file or its import changed", "macos", "other.txt",
+     "main red: pytest (macos-latest) on {red} fails tests/test_x.py; this PR changes none of those test files"),
+    ("required check red, imported source changed", "required", "src/zeta/foo.py", None),
+])
+def test_red_main_fix_is_admitted_only_for_a_red_main_it_fixes(
+    gate: Harness, case: str, red: str, change: str, refusal: str | None
+) -> None:
+    sha = red_main(gate, red)
+    head = gate.repo.pull(30, {change: "fixed\n"})
+    gate.set("GET pulls/30", pr_reply(head, ("macos",)))
+    code, output = gate.run("run", "30", "--lane", "a", "--head", head, "--red-main-fix")
+    if refusal:
+        assert code == 7 and f"--red-main-fix refused: {refusal.format(red=sha[:12])}" in output, output
+        assert "re-run without it to queue in normal order" in output and gate.merges() == [], output
+        assert "took the merge lock" not in output, output  # refused before the queue
+        return
+    assert code == 0, output
+    receipt = gate.receipt(merge_sha(30))
+    assert receipt["priority"] == "red-main-fix" and receipt["red_main"] == sha, receipt
+    assert receipt["red_check"] == REQUIRED[0] and receipt["matched"] == [change], receipt
+
+
+def test_a_refused_red_main_fix_keeps_the_hold_of_its_pr_in_place(gate: Harness) -> None:
+    red_main(gate, "green")
+    heads = {12: gate.repo.pull(12, {"b.txt": "b"}), 30: gate.repo.pull(30, {"tests/test_x.py": "fixed\n"})}
+    for pr, head in heads.items():
+        gate.set(f"GET pulls/{pr}", pr_reply(head, ("macos",) if pr == 30 else ()))
+    go = hold_pending(gate, 12, heads[12])
+    holder = gate.start("run", "12", "--lane", "a")
+    holder.wait_for("#12 took the merge lock")
+    gate.until("take", "30", "c", done=lambda out: "you are #1 in the queue" in out)
+    hold = gate.hold_pid(30)
+    code, output = gate.run("run", "30", "--lane", "c", "--head", heads[30], "--red-main-fix")
+    # its own exit code: the caller (merge-when-green.sh) maps it to 1 and must not release the hold
+    assert code == 7 and "main is not red" in output, output
+    os.kill(hold, 0)  # the hold lives on, in the same queue place
+    assert gate.queue_prs() == [30] and gate.hold_pid(30) == hold
+    go.touch()
+    assert holder.finish() == 0, holder.output
+
+
+@pytest.mark.parametrize("case", ["still valid", "re-run without the flag", "head moved", "main turned green"])
+def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harness, case: str) -> None:
+    """#12 holds the lock, #13 waits, fix #30 queues ahead of #13; then the case changes its facts."""
+    red_main(gate, "macos")
+    heads = {12: gate.repo.pull(12, {"b.txt": "b"}), 13: gate.repo.pull(13, {"c.txt": "c"}),
+             30: gate.repo.pull(30, {"tests/test_x.py": "fixed\n"})}
+    go = hold_pending(gate, 12, heads[12])  # the case's change lands with go, before #30's turn
+    for pr, head in heads.items():
+        gate.set(f"GET pulls/{pr}", pr_reply(head, ("macos",) if pr == 30 else ()))
+    if case == "head moved":
+        moved = gate.repo.pull(30, {"tests/test_x.py": "other\n"})
+        gate.set("GET pulls/30", {**pr_reply(heads[30], ("macos",)), "until": str(go)}, pr_reply(moved, ("macos",)))
+        gate.repo.publish(30, heads[30])
+    if case == "main turned green":  # the newest main commit c5 gets its own green macOS
+        gate.set(f"GET commits/{gate.repo.main}/check-runs", {**ci(None), "until": str(go)}, ci("success"))
+    runs = {12: gate.start("run", "12", "--lane", "a")}
+    runs[12].wait_for("#12 took the merge lock")
+    runs[13] = gate.start("run", "13", "--lane", "b")  # no --head: a demoted #30 forms no gate train with it
+    runs[13].wait_for("#13 is #1 in the queue; lock owner #12")
+    fix = gate.start("run", "30", "--lane", "c", "--head", heads[30], "--red-main-fix")
+    fix.wait_for("#30 is #1 in the queue; lock owner #12")
+    if case == "re-run without the flag":
+        fix.proc.kill()
+        fix.finish()
+        fix = gate.start("run", "30", "--lane", "c", "--head", heads[30])
+        fix.wait_for("#30 is #2 in the queue; lock owner #12")
+    runs[30] = fix
+    go.touch()
+    codes = {pr: run.finish() for pr, run in runs.items()}
+    assert codes == {12: 0, 13: 0, 30: 1 if case == "head moved" else 0}, {pr: r.output for pr, r in runs.items()}
+    merged = [argv[2] for argv in gate.merges()]
+    receipt = gate.receipt(merge_sha(30)) or {}
+    if case == "still valid":
+        assert merged == ["12", "30", "13"] and receipt["priority"] == "red-main-fix", (merged, receipt)
+        return
+    assert merged == (["12", "13"] if case == "head moved" else ["12", "13", "30"]), merged
+    assert "lock owner #13" in fix.output, fix.output  # it waited behind #13 after losing the front
+    if case == "head moved":  # refused at its normal turn; the demotion names the moved head
+        assert f"#30 lost its red-main-fix priority (head moved to {moved[:12]}" in fix.output, fix.output
+        return
+    reason = {"re-run without the flag": "re-run without --red-main-fix",
+              "main turned green": "main is not red on macOS or a required check"}[case]
+    assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
+
+
+def test_parked_red_main_fix_loses_priority_when_main_turns_green(gate: Harness) -> None:
+    red_main(gate, "macos")
+    old = gate.repo.pull(30, {"tests/test_x.py": "fixed\n"})
+    main = gate.repo.advance_main({"pyproject.toml": "x"})
+    fresh = gate.repo.merge_main_into(30, old)
+    other = gate.repo.pull(13, {"c.txt": "c"})
+    main_green = gate.tmp / "main-green"
+    pr_green = gate.tmp / "pr-green"
+    labeled = ("macos",)
+    gate.set("GET pulls/30", *[pr_reply(old, labeled)] * 4, pr_reply(fresh, labeled))
+    gate.set("PUT pulls/30/update-branch", {"status": 202})
+    gate.set("GET pulls/13", pr_reply(other))
+    gate.set(f"GET commits/{main}/check-runs", {**ci(None), "until": str(main_green)}, ci("success"))
+    gate.set(f"GET commits/{old}/check-runs", GREEN)
+    gate.set(f"GET commits/{fresh}/check-runs", {
+        **runs_reply((MAC, "queued", None)), "until": str(pr_green),
+    }, GREEN)
+
+    fix = gate.start("run", "30", "--head", old, "--red-main-fix", fake_clock=True, macos_wait_seconds=2400)
+    fix.wait_for(f"waiting for macOS on {fresh[:12]} outside the merge lock")
+    assert gate.lock_free("merge.lock")
+    assert gate.queue_prs() == [30]
+    code, output = gate.run("run", "13", "--head", other, fake_clock=True)
+    assert code == 0, output
+    assert [args[2] for args in gate.merges()] == ["13"]
+
+    main_green.touch()
+    pr_green.touch()
+    assert fix.finish() == 0, fix.output
+    reason = "main is not red on macOS or a required check"
+    assert f"#30 lost its red-main-fix priority ({reason})" in fix.output, fix.output
+    assert fix.output.count("#30 took the merge lock") == 3, fix.output
+    assert [(args[2], args[5]) for args in gate.merges()] == [("13", other), ("30", fresh)]
+    receipt = gate.receipt(merge_sha(30))
+    assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
+    assert receipt["solo"] == "resuming after fresh macOS", receipt

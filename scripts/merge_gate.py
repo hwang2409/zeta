@@ -2,8 +2,8 @@
 """Fail-closed merge gate for protected main: one merge at a time per clone.
 
 usage:
-  merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--deadline-min 50]
-                     [--queue-max-min 180]
+  merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--macos-head <sha>] [--red-main-fix]
+                     [--deadline-min 50] [--queue-max-min 180]
   merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py macos-cover <pr> <head>
@@ -35,6 +35,21 @@ for the captain's outcome file and exit like the captain (0, 5, or 6). Any
 failure before the merge fails closed: the train PR is closed, a member whose
 head moved exits 1, every other member exits 3 with its queue place kept, and a
 red train marks them all solo. No bisect yet.
+
+Red-main fix: `run --red-main-fix` queues ahead of every entry that is not a
+red-main fix (FIFO among fixes; the lock holder keeps the lock) and takes a
+solo turn, never a train. The gate admits it only while main is red on macOS
+or a required check and the PR changes a test file that red run failed, or a
+src/zeta file that test file imports directly on origin/main; else it exits 7
+before the queue, so a hold of the PR keeps its place (a caller must not
+release it). The run admits it again when it takes the lock: a moved head or a
+main no longer red in those files gives the lock back, and a re-run without
+the flag does the same at once; the entry returns to its FIFO place by
+joined_at with the reason in `priority_dropped`. The receipt records priority,
+red_main, red_check, matched, and fix_head. A fix parks for fresh macOS like
+any labeled PR; parked fixes do not block the queue. On resume the gate
+rechecks admission on the head it parked; a demoted fix resumes solo in FIFO
+order.
 
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
@@ -72,6 +87,8 @@ no parseable reply or a 5xx); 4 update-branch hit a conflict that needs a
 merge by hand; 5 merged, main not verified yet (deadline, github error,
 another verifier, or an unexpected error, named on stderr): re-run verify; 6 merged and main red (red wins: 6 even when
 a deadline, github error, or signal stops the wait for other receipts);
+7 --red-main-fix not admitted, before the queue: the PR's hold, if any, keeps
+its place, so the caller must not release it;
 128+N stopped by signal N (5 once merged). Exits 1, 3, and 128+N merge nothing unless the
 message says the merge call had started: then it may have landed, and the
 next run or verify settles its receipt from the PR state.
@@ -105,6 +122,7 @@ Standard library only, so it runs without the zeta install.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import datetime
 import fcntl
@@ -121,7 +139,7 @@ import sys
 import time
 from pathlib import Path
 
-REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED = 1, 2, 3, 4, 5, 6
+REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED, NOT_ADMITTED = 1, 2, 3, 4, 5, 6, 7
 RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
@@ -376,6 +394,7 @@ class Gate:
         self.merged = False
         self.times: dict[str, object] = {}  # queued_at, lock_at, and a solo reason of this turn, for the merge receipt
         self.entry: dict = {}  # this run's queue entry when it took the merge lock
+        self.priority_ahead: set[int] = set()  # earlier parked fixes passed on this turn
 
     # time
 
@@ -752,30 +771,33 @@ def train_members(gate: Gate, sha: str) -> list[int]:
     members = (gate.state.receipt(sha) or {}).get("members")
     if isinstance(members, list):
         return [m["pr"] for m in members if isinstance(m, dict) and isinstance(m.get("pr"), int)]
-    code, out = gate.git("log", "--first-parent", f"-{MAX_TRAIN}", "--format=%s", f"{sha}^1..{sha}^2")
+    # no count limit: a train that bring_up_to_date updated has a main merge on top of its member merges
+    code, out = gate.git("log", "--first-parent", "--format=%s", f"{sha}^1..{sha}^2")
     found = re.findall(r"^Merge pull request #(\d+) \(\w+\) into train/gate-\d+$", out if not code else "", re.MULTILINE)
     return [int(pr) for pr in reversed(found)]
 
 
-def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
-    """The newest main commit with a completed macOS result, when that result is red."""
+def main_check_red(gate: Gate, name: str = MACOS_CHECK) -> tuple[str, dict] | None:
+    """The newest main commit with a completed result of check name (macOS: one that ran tests, macos_ran), when
+    that result is red."""
     gate.fetch()
     code, out = gate.git("rev-list", "--first-parent", f"-{MAIN_WALK}", "origin/main")
     for sha in out.split() if not code else []:
-        check = gate.check_runs(sha).get(MACOS_CHECK)
-        if macos_ran(gate, sha, check):
+        check = gate.check_runs(sha).get(name)
+        if macos_ran(gate, sha, check) if name == MACOS_CHECK else outcome(check) in ("success", "failure"):
             return None if outcome(check) == "success" else (sha, check)
     return None
 
 
-def shard_jobs(gate: Gate, check: dict | None) -> list[dict] | None:
-    """The macOS shard jobs of check's run; None when the run or its jobs are unreadable."""
+def shard_jobs(gate: Gate, check: dict | None, name: str = MACOS_CHECK) -> list[dict] | None:
+    """The shard jobs of check's run (`<name minus ")">, shard ...`); None when the run or its jobs are unreadable."""
     run_number = run_id(check)
     status, body = gate.api(f"actions/runs/{run_number}/jobs?per_page=100") if run_number else (0, None)
     jobs = body.get("jobs") if status == 200 and isinstance(body, dict) else None
     if not isinstance(jobs, list):
         return None
-    return [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(MACOS_SHARD_PREFIX)]
+    prefix = f"{name.removesuffix(')')}, shard "
+    return [job for job in jobs if isinstance(job, dict) and str(job.get("name", "")).startswith(prefix)]
 
 
 def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
@@ -783,10 +805,10 @@ def macos_ran(gate: Gate, sha: str, check: dict | None) -> bool:
     return macos_verdict(gate, sha, check) in ("green", "red")
 
 
-def failing_tests(gate: Gate, check: dict) -> set[str]:
-    """Test files named by `FAILED tests/...` lines in the failed macOS shard logs; empty when unreadable."""
+def failing_tests(gate: Gate, check: dict, name: str = MACOS_CHECK) -> set[str]:
+    """Test files named by `FAILED tests/...` lines in the failed shard logs of check name; empty when unreadable."""
     files: set[str] = set()
-    for job in [job for job in shard_jobs(gate, check) or [] if job.get("conclusion") in SHARD_RED]:
+    for job in [job for job in shard_jobs(gate, check, name) or [] if job.get("conclusion") in SHARD_RED]:
         # gh refuses to print a log with terminal escape sequences without this flag (gh 2.106)
         proc = gate.command(["gh", "api", "--allow-escape-sequences", f"{REPO}/actions/jobs/{job.get('id')}/logs"])
         if proc.returncode:
@@ -797,7 +819,7 @@ def failing_tests(gate: Gate, check: dict) -> set[str]:
 
 def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
     """Red main macOS as (what names it, its failing test files), or None when it holds nothing."""
-    red = main_macos_red(gate)
+    red = main_check_red(gate)
     if red is None:
         return None
     sha, check = red
@@ -829,7 +851,112 @@ def macos_hold(gate: Gate, head: str, mac_head: str | None, red: tuple[str, set[
         say(f"{named} fails {', '.join(held)}; admitted: macOS green on {mac_head[:12]}")
 
 
-def join_queue(gate: Gate, mac_head: str | None = None) -> None:
+def imported_modules(source: str) -> set[str]:
+    """The absolute module names python source imports: `import a.b` gives a.b; `from a import b` gives a and a.b
+    (b may be a module). Empty when it does not parse."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    return modules
+
+
+def red_sources(gate: Gate, test: str) -> set[str]:
+    """The src/zeta files a test file imports directly on origin/main: zeta.a is src/zeta/a.py or
+    src/zeta/a/__init__.py. Direct imports only, not their imports."""
+    code, text = gate.git("show", f"origin/main:{test}")
+    stems = ["src/" + m.replace(".", "/") for m in (set() if code else imported_modules(text)) if m.split(".")[0] == "zeta"]
+    return {path for stem in stems for path in (f"{stem}.py", f"{stem}/__init__.py")}
+
+
+def red_main_fix(gate: Gate, head: str) -> dict:
+    """Admit `run --red-main-fix`: main is red on macOS or a required check (main_check_red), and head changes a
+    test file the red run failed (failing_tests) or a src/zeta file that test file imports (red_sources). Return
+    the record its queue entry and merge receipt keep; else refuse before the queue."""
+    gate.fetch()
+    code, base = gate.git("merge-base", head, "origin/main")
+    code, files = (code, "") if code else gate.git("diff", "--name-only", base, head)
+    changed = set(files.split()) if not code else set()
+    reds = []
+    for name in dict.fromkeys([MACOS_CHECK, *required_checks(gate)]):
+        red = main_check_red(gate, name)
+        if red is None:
+            continue
+        sha, check = red
+        tests = failing_tests(gate, check, name)
+        reds.append(f"{name} on {sha[:12]} fails {', '.join(sorted(tests)) or 'no test file read from its log'}")
+        matched = sorted(changed & {path for test in tests for path in (test, *red_sources(gate, test))})
+        if matched:
+            say(f"red-main fix: main {name} red on {sha[:12]}; #{gate.pr} changes {', '.join(matched)}")
+            return {"priority": "red-main-fix", "red_main": sha, "red_check": name, "matched": matched,
+                    "fix_head": head}
+    why = ("main red: " + "; ".join(reds) + "; this PR changes none of those test files or the src/zeta files they "
+           "import") if reds else "main is not red on macOS or a required check"
+    raise GateExit(REFUSED, why)
+
+
+def prioritize(queue: list[dict], entry: dict, fix: dict | None, dropped: str) -> None:
+    """The one priority transition of a queue entry. With fix: ahead of every entry but earlier red-main fixes
+    (FIFO among them), solo, so never in a gate train. Without: a former fix goes back to its FIFO place by
+    joined_at, with the reason (dropped) kept for its receipt. entry may be out of the queue (it took the lock)."""
+    was = entry.pop("red_main_fix", None)
+    if fix:
+        entry["red_main_fix"], entry["solo"] = fix, "red-main-fix"
+        entry.pop("priority_dropped", None)
+        if was:
+            return  # a re-admitted fix keeps its place among the fixes
+    elif not was:
+        return
+    else:
+        entry["priority_dropped"] = dropped
+        if entry.get("solo") == "red-main-fix":
+            del entry["solo"]
+    queue[:] = [e for e in queue if e is not entry]
+
+    def ahead(e: dict) -> bool:
+        return "red_main_fix" in e or (not fix and e.get("joined_at", 0) <= entry.get("joined_at", 0))
+
+    queue.insert(next((i for i, e in enumerate(queue) if not ahead(e)), len(queue)), entry)
+
+
+def lost_priority(gate: Gate, resumed_head: str | None) -> bool:
+    """Re-admit a fix on its original head or the exact head the gate parked for macOS.
+    Return True after giving up a stale priority turn and going back to FIFO."""
+    fix = gate.entry.get("red_main_fix")
+    if not fix:
+        return False
+    try:
+        head = gate.read_pr()["head"]["sha"]
+        expected = resumed_head or fix["fix_head"]
+        if head != expected:
+            raise GateExit(REFUSED, f"head moved to {head[:12]} since its admission on {expected[:12]}")
+        current = red_main_fix(gate, head)
+        gate.entry["red_main_fix"] = current
+        gate.times.update(current)  # the facts this turn merges on
+        return False
+    except GateExit as error:
+        if error.code != REFUSED:
+            raise
+        reason = str(error)
+    gate.release()
+    with gate.state.locked():
+        queue = gate.state.queue()
+        gate.entry["seen_at"] = time.time()
+        prioritize(queue, gate.entry, None, reason)
+        if resumed_head is not None:
+            gate.entry.setdefault("solo", "resuming after fresh macOS")
+        gate.state.write_queue(queue)
+    say(f"#{gate.pr} lost its red-main-fix priority ({reason}); back to its queue place")
+    return True
+
+
+def join_queue(gate: Gate, mac_head: str | None = None, fix: dict | None = None) -> None:
     queue = gate.state.queue()
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
@@ -843,7 +970,9 @@ def join_queue(gate: Gate, mac_head: str | None = None) -> None:
             entry.pop("solo", None)  # a new reviewed head earns a new chance to ride a train
         entry["head"], entry["mac_head"] = gate.args.head, mac_head
         gate.state.drop_outcome(gate.pr)  # a train that requeued or dropped this PR is settled by this run
+        prioritize(queue, entry, fix, "re-run without --red-main-fix")
     if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
+        prioritize(queue, entry, None, "a hold took the queue place")
         entry["hold_pid"] = os.getpid()
         entry.pop("head", None)
         entry.pop("mac_head", None)
@@ -867,8 +996,10 @@ def turn_once(gate: Gate) -> str | None:
     ]
     if next((e for e in queue if not e.get("macos_wait")), None) is mine and gate.try_take():
         gate.entry = mine
+        gate.priority_ahead = {e["pr"] for e in queue[:queue.index(mine)] if "red_main_fix" in e}
         gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time(),
-                      **({"solo": mine["solo"]} if "solo" in mine else {})}
+                      **{key: mine[key] for key in ("solo", "priority_dropped") if key in mine},
+                      **mine.get("red_main_fix", {})}
         queue.remove(mine)
         gate.state.write_queue(queue)
         return None
@@ -996,10 +1127,14 @@ def park_for_macos(gate: Gate, head: str) -> None:
         queue = gate.state.queue()
         entry = {**gate.entry, "seen_at": time.time(), "head": head, "macos_wait": True}
         entry.setdefault("solo", "resuming after fresh macOS")
-        # Earlier entries may also be parked. Do not move in front of them.
-        joined = entry.setdefault("joined_at", gate.entry["seen_at"])
-        index = next((i for i, other in enumerate(queue) if other.get("joined_at", other["seen_at"]) > joined),
-                     len(queue))
+        # Restore the fix after the earlier fixes it passed, even if they resumed meanwhile.
+        if "red_main_fix" in entry:
+            index = next((i for i, other in enumerate(queue) if "red_main_fix" not in other
+                          or other["pr"] not in gate.priority_ahead), len(queue))
+        else:
+            joined = entry.setdefault("joined_at", gate.entry["seen_at"])
+            index = next((i for i, other in enumerate(queue) if "red_main_fix" not in other
+                          and other.get("joined_at", other["seen_at"]) > joined), len(queue))
         queue.insert(index, entry)
         gate.state.write_queue(queue)
 
@@ -1754,6 +1889,15 @@ def run(gate: Gate) -> int:
     if not merged_sha(pr):
         mac_head = macos_precondition(gate, pr)
         macos_hold(gate, pr["head"]["sha"], mac_head)
+    fix = None
+    if gate.args.red_main_fix and not merged_sha(pr):
+        try:
+            fix = red_main_fix(gate, pr["head"]["sha"])
+        except GateExit as error:  # before claim: a hold of this PR keeps its place, and the caller must keep it
+            if error.code != REFUSED:
+                raise
+            raise GateExit(NOT_ADMITTED, f"--red-main-fix refused: {error}; re-run without it to queue in normal "
+                                         "order") from error
     pr_fd = claim(gate)
     gate.args.lane = gate.args.lane or "unknown"
     try:
@@ -1766,18 +1910,22 @@ def run(gate: Gate) -> int:
             gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)  # verify like a merge
             return verify_held(gate, *adopted)
         with gate.state.locked():
-            join_queue(gate, mac_head)
+            join_queue(gate, mac_head, fix)
         expected = gate.args.head
+        fresh = None
         while True:
             settled = wait_turn(gate, expected or pr["head"]["sha"])
             if settled:
                 return train_result(gate, settled)
             try:
+                if lost_priority(gate, fresh):
+                    continue
                 formed = form_train(gate)
                 if formed:
                     train = merge_train(gate, *formed)
                 else:
-                    fresh = merge_solo(gate, expected, mac_head)
+                    fix_head = gate.entry.get("red_main_fix", {}).get("fix_head")
+                    fresh = merge_solo(gate, expected or fix_head, mac_head)
             finally:
                 gate.release()
             if formed:
@@ -1933,6 +2081,9 @@ def take(gate: Gate) -> int:
             try:
                 proc = start_hold(gate, pr_fd)
                 own_pr_lock(gate, proc.pid)
+                # a hold never rides a train: drop an earlier run's head now, not when the hold starts up
+                gate.state.write_queue([{**e, "head": None, "mac_head": None} if e["pr"] == gate.pr else e
+                                        for e in gate.state.queue()])
             finally:
                 os.close(pr_fd)
     if proc is not None:
@@ -1993,6 +2144,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--lane", help="default: the lane of the PR's hold it takes over")
     run_parser.add_argument("--head", help="refuse unless the PR head is this sha")
     run_parser.add_argument("--macos-head", help="an earlier head with green macOS")
+    run_parser.add_argument("--red-main-fix", action="store_true",
+                            help="queue ahead of every non-fix entry: main is red and the PR changes a failing test")
     run_parser.add_argument("--queue-max-min", type=float, default=180.0,
                             help="bound on the time without the merge lock (queued or parked for macOS)")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
