@@ -139,6 +139,15 @@ async def test_an_abort_during_the_always_recheck_never_runs_the_call(
     # ZETA-491: call-2's row is stored with its reply; an /always answer to call-1
     # then covers it. An abort while that re-check runs must cancel call-2.
     store = ConversationStore(tmp_path)
+    try:
+        await _abort_during_recheck(store, monkeypatch, abort_during)
+    finally:
+        store.close()
+
+
+async def _abort_during_recheck(
+    store: ConversationStore, monkeypatch: pytest.MonkeyPatch, abort_during: str,
+) -> None:
     policy = ApprovalPolicy(default="ask", store=store)
     call = ToolCall("call-2", "echo", {"text": "second"})
     capability = _capability("echo", {"text": "second"})
