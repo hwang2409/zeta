@@ -49,7 +49,9 @@ on the commit: no run 20 min after it landed, or every run ended
 startup_failure, completed with no jobs, or sat queued with no jobs over 20 min.
 Then the nearest later first-parent main commit with those checks all green
 covers them (`checks_covered_by`); a red or missing later result never covers.
-`run` releases the merge lock first, then verifies main until its deadline.
+`run` waits in the queue with no deadline; --deadline-min starts when it takes the merge lock and bounds the
+hold (a run past it exits 3, "lock-hold bound reached"). `run` releases the merge lock first, then verifies main
+until that deadline.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
 `verify` skips and names a receipt that another live process owns.
@@ -364,7 +366,9 @@ class Gate:
     def sleep(self, seconds: float) -> None:
         if self.remaining() <= seconds:
             queued = self.args.command == "run" and not self.merged
-            raise GateExit(REQUEUE, "deadline reached" + ("; re-run to keep the queue place" if queued else ""))
+            reached = "deadline reached" if self.merge_fd is None else (
+                f"lock-hold bound reached ({self.args.deadline_min:g} min since #{self.pr} took the merge lock)")
+            raise GateExit(REQUEUE, reached + ("; re-run to keep the queue place" if queued else ""))
         time.sleep(seconds)
 
     # commands
@@ -843,7 +847,9 @@ def turn_once(gate: Gate) -> str | None:
 
 def wait_turn(gate: Gate) -> dict | None:
     """Wait for this run's turn: None once it took the merge lock, or the outcome a gate train's captain wrote
-    for this PR while it waited."""
+    for this PR while it waited. The wait has no deadline: the queue is FIFO, every run ahead is bounded by its own
+    lock-hold bound, and a dead entry leaves after --queue-grace-seconds. --deadline-min starts when the wait ends."""
+    gate.deadline = math.inf
     last = None
     while True:
         with gate.state.locked():
@@ -851,6 +857,8 @@ def wait_turn(gate: Gate) -> dict | None:
             if settled and settled["code"] != 0:
                 gate.state.drop_outcome(gate.pr)  # only a merge outlives its waiting run, for a re-run to report
             waiting = None if settled else turn_once(gate)
+        if waiting is None:  # the lock-hold bound: the hold, then the main verification after it
+            gate.deadline = time.monotonic() + gate.args.deadline_min * 60
         if settled:
             return settled
         if waiting is None:

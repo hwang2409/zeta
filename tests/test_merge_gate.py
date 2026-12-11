@@ -279,7 +279,7 @@ class Harness:
     def set(self, key: str, *replies: dict) -> None:
         self.scenario[key] = list(replies)
 
-    def start(self, *args: str, **intervals: float) -> Run:
+    def start(self, *args: str, fake_clock: bool = False, **intervals: float) -> Run:
         # atomic: the fake gh of a live run may be reading it; a torn read is an HTTP 0 refusal
         tmp = self.scenario_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.scenario))
@@ -287,7 +287,7 @@ class Harness:
         github = 20 if args[0] == "verify" else 0.02  # fake-clock seconds for verify: 20 ms of real time
         flags = {"poll_seconds": 0.02, "github_poll_seconds": github, "rate_limit_seconds": github,
                  "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
-        clock = ["-c", FAKE_CLOCK] if args[0] == "verify" else []
+        clock = ["-c", FAKE_CLOCK] if args[0] == "verify" or fake_clock else []
         command = [sys.executable, *clock, str(SCRIPT), "--state-dir", str(self.state), *args]
         if args[0] in ("run", "verify"):
             command += [f"--{k.replace('_', '-')}={v}" for k, v in flags.items()
@@ -300,8 +300,8 @@ class Harness:
         self.runs.append(run)
         return run
 
-    def run(self, *args: str, **intervals: float) -> tuple[int, str]:
-        run = self.start(*args, **intervals)
+    def run(self, *args: str, fake_clock: bool = False, **intervals: float) -> tuple[int, str]:
+        run = self.start(*args, fake_clock=fake_clock, **intervals)
         return run.finish(), run.output
 
     def calls(self) -> list[dict]:
@@ -540,9 +540,11 @@ def test_a_hold_never_rides_a_train_even_on_the_entry_of_a_run_that_left_a_head(
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 13, 12)}
     train_scenario(gate, heads)
     first, go, (a,) = queue_behind_11(gate, {11: heads[11], 13: heads[13]})
-    # #12's run hits its deadline in the queue (exit 3, place kept), then its lead takes a hold on the same entry
-    code, output = gate.run("run", "12", "--lane", "l12", "--head", heads[12], deadline_min=0.02)
-    assert code == 3 and "deadline reached" in output, output
+    # #12's run is stopped in the queue (place kept), then its lead takes a hold on the same entry
+    stopped = gate.start("run", "12", "--lane", "l12", "--head", heads[12])
+    stopped.wait_for("#12 is #2 in the queue")
+    stopped.proc.send_signal(signal.SIGTERM)
+    assert stopped.finish() == 128 + signal.SIGTERM, stopped.output
     assert "you are #2 in the queue" in gate.run("take", "12", "l12")[1]
     assert [(e["pr"], e.get("head")) for e in json.loads((gate.state / "queue.json").read_text())] == [
         (13, heads[13]), (12, None)]
@@ -736,6 +738,45 @@ def test_behind_head_is_updated_and_the_new_head_is_merged(gate: Harness) -> Non
     update = next(call["argv"] for call in gate.calls() if call["key"] == "PUT pulls/12/update-branch")
     assert update[-2:] == ["-f", f"expected_head_sha={old}"]
     assert [argv[5] for argv in gate.merges()] == [new]
+
+
+def test_a_long_queue_wait_does_not_count_against_the_lock_hold_bound(gate: Harness) -> None:
+    """ZETA-488: the deadline starts at the merge lock, so a PR queued past it still updates, passes, and merges."""
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"c.txt": "c"})
+    new = gate.repo.merge_main_into(12, old)
+    h11 = gate.repo.pull(11, {"d.txt": "d"})
+    gate.set("GET pulls/11", pr_reply(h11))
+    gate.set("GET pulls/12", pr_reply(old), pr_reply(old), pr_reply(new))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    go = hold_pending(gate, 11, h11)
+    first = gate.start("run", "11", "--lane", "a")
+    first.wait_for("#11 took the merge lock")
+    # fake clock: one queue poll (200 s) outlasts the 2 min deadline, and the merge still needs 90 s left
+    queued = gate.start("run", "12", "--lane", "b", "--deadline-min", "2", fake_clock=True, poll_seconds=200)
+    queued.wait_for("#12 is #1 in the queue; lock owner #11")
+    go.touch()
+    assert first.finish() == 0, first.output
+    assert queued.finish() == 0, queued.output
+    assert "head moved to" in queued.output
+    assert [argv[5] for argv in gate.merges()] == [h11, new]
+
+
+def test_a_hold_past_the_lock_hold_bound_gives_up_with_the_reason(gate: Harness) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"c.txt": "c"})
+    new = gate.repo.merge_main_into(12, old)
+    gate.set("GET pulls/12", pr_reply(old), pr_reply(old), pr_reply(new))
+    gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+    gate.set(f"GET commits/{new}/check-runs", PENDING)
+    # fake clock: 50 s github polls; the third poll after the lock would pass the 2 min bound
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "2", fake_clock=True,
+                            github_poll_seconds=50)
+    assert code == 3, output
+    assert "head moved to" in output
+    assert "lock-hold bound reached (2 min since #12 took the merge lock)" in output, output
+    assert gate.merges() == []
+    assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock")
 
 
 def test_update_branch_conflict_exits_4(gate: Harness) -> None:
