@@ -30,7 +30,7 @@ PY312 = "pytest (ubuntu-latest)"  # main only, not required
 GH_AUTH_ENV = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO",
                "https_proxy", "http_proxy", "all_proxy", "no_proxy"}
 
-# verify runs the gate on a fake clock that moves only while the gate sleeps, and a gate second of sleep takes 1 ms:
+# run and verify can use a fake clock that moves only while the gate sleeps, and a gate second of sleep takes 1 ms:
 # its deadline counts polls, so how fast a loaded runner answers the fake gh cannot change a verify's outcome
 FAKE_CLOCK = """\
 import importlib.util, sys, time
@@ -279,15 +279,16 @@ class Harness:
     def set(self, key: str, *replies: dict) -> None:
         self.scenario[key] = list(replies)
 
-    def start(self, *args: str, **intervals: float) -> Run:
+    def start(self, *args: str, fake_clock: bool = False, **intervals: float) -> Run:
         # atomic: the fake gh of a live run may be reading it; a torn read is an HTTP 0 refusal
         tmp = self.scenario_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.scenario))
         os.replace(tmp, self.scenario_path)
-        github = 20 if args[0] == "verify" else 0.02  # fake-clock seconds for verify: 20 ms of real time
+        fake_clock = fake_clock or args[0] == "verify"
+        github = 20 if fake_clock else 0.02  # 20 fake-clock seconds take 20 ms of real time
         flags = {"poll_seconds": 0.02, "github_poll_seconds": github, "rate_limit_seconds": github,
                  "macos_wait_seconds": 0.3, "queue_grace_seconds": 900, **intervals}
-        clock = ["-c", FAKE_CLOCK] if args[0] == "verify" else []
+        clock = ["-c", FAKE_CLOCK] if fake_clock else []
         command = [sys.executable, *clock, str(SCRIPT), "--state-dir", str(self.state), *args]
         if args[0] in ("run", "verify"):
             command += [f"--{k.replace('_', '-')}={v}" for k, v in flags.items()
@@ -990,6 +991,79 @@ def test_covered_skip_head_behind_an_environment_change_on_main_updates_and_wait
     assert code == 0, output
     assert f"waiting for macOS on {new[:12]}" in output, output
     assert [argv[5] for argv in gate.merges()] == [new]
+
+
+@pytest.mark.parametrize("next_delta", [None, "disjoint", "overlap"])
+def test_fresh_macos_keeps_its_queue_place_without_holding_the_merge_lock(
+    gate: Harness, next_delta: str | None,
+) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"pyproject.toml": "x"})
+    fresh = gate.repo.merge_main_into(12, old)
+    other = gate.repo.pull(13, {"c.txt": "c"})
+    green = gate.tmp / "macos-green"
+    after = fresh
+    if next_delta:
+        # Prepare the next update without moving main until the other PR has merged.
+        git(gate.repo.work, "checkout", "-q", "main")
+        next_main = gate.repo.commit("merge 13", {"c.txt": "c", **(
+            {"pyproject.toml": "y"} if next_delta == "overlap" else {})})
+        after = gate.repo.merge_main_into(12, fresh)
+    labeled = ("macos",)
+    gate.set("GET pulls/12", *[pr_reply(old, labeled)] * 3, pr_reply(fresh, labeled),
+             {**pr_reply(fresh, labeled), "until": str(green)},
+             *[pr_reply(fresh, labeled)] * 2, pr_reply(after, labeled))
+    gate.set("PUT pulls/12/update-branch", {"status": 202})
+    gate.set("GET pulls/13", pr_reply(other))
+    required_green = [(name, "completed", "success") for name in REQUIRED]
+    mac_green = runs_reply(*required_green, *MAC_GREEN)
+    gate.set(f"GET commits/{old}/check-runs", mac_green)
+    gate.set(f"GET commits/{fresh}/check-runs", {**runs_reply(
+        *required_green, (MAC, "queued", None)), "until": str(green)}, mac_green)
+    if next_delta:
+        gate.set(f"GET commits/{after}/check-runs", runs_reply(
+            *required_green, (MAC, "queued", None)), mac_green if next_delta == "overlap" else GREEN)
+
+    a = gate.start("run", "12", "--head", old, fake_clock=True, macos_wait_seconds=2400)
+    a.wait_for(f"waiting for macOS on {fresh[:12]}")
+    assert gate.lock_free("merge.lock"), "queued macOS still holds the merge lock"
+    assert gate.queue_prs() == [12]
+    joined_at = json.loads((gate.state / "queue.json").read_text())[0]["joined_at"]
+    b = gate.start("run", "13", "--head", other)
+    assert b.finish() == 0, b.output
+    assert gate.queue_prs() == [12]
+    assert [args[2] for args in gate.merges()] == ["13"]
+    if next_delta:
+        git(gate.repo.work, "push", "-q", "origin", f"{next_main}:refs/heads/main")
+    green.touch()
+    assert a.finish() == 0, a.output
+    assert [(args[2], args[5]) for args in gate.merges()] == [("13", other), ("12", after)]
+    assert gate.receipt(merge_sha(12))["queued_at"] == joined_at
+    assert gate.call_keys().count("PUT pulls/12/update-branch") == (2 if next_delta else 1)
+    if next_delta:
+        assert (f"waiting for macOS on {after[:12]}" in a.output) == (next_delta == "overlap")
+
+
+@pytest.mark.parametrize("macos_wait,deadline", [(60, "50"), (2400, "1.5")])
+def test_stuck_fresh_macos_gives_up_its_queue_place_and_records_why(
+    gate: Harness, macos_wait: int, deadline: str,
+) -> None:
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    gate.repo.advance_main({"pyproject.toml": "x"})
+    fresh = gate.repo.merge_main_into(12, old)
+    gate.set("GET pulls/12", *[pr_reply(old, ("macos",))] * 3, pr_reply(fresh, ("macos",)))
+    gate.set("PUT pulls/12/update-branch", {"status": 202})
+    gate.set(f"GET commits/{old}/check-runs", runs_reply(*MAC_GREEN))
+    gate.set(f"GET commits/{fresh}/check-runs", runs_reply((MAC, "queued", None)))
+    a = gate.start("run", "12", "--head", old, "--deadline-min", deadline, fake_clock=True,
+                   macos_wait_seconds=macos_wait)
+    assert a.finish() == 3, a.output
+    assert gate.lock_free("merge.lock") and gate.queue_prs() == []
+    assert gate.merges() == []
+    receipt = gate.receipt(f"12-{fresh}")
+    assert receipt is not None, "macOS deadline left no receipt"
+    assert receipt["state"] == "abandoned"
+    assert "macOS wait deadline" in receipt["reason"] and "gave up its queue place" in receipt["reason"]
 
 
 def test_rate_limit_waits_the_full_interval_before_the_next_call(gate: Harness) -> None:
