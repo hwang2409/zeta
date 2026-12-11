@@ -637,11 +637,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target_cwd: Callable[[], str | None],
     ) -> Authorization:
         """Evaluate and capture in one worker; publish only on the event loop."""
-        def evaluate() -> Authorization:
-            return self._evaluate_capability(
-                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple)
-            )
-
         prior = self._pending.get(request_key)
         if prior is not None:
             if prior[0] != tool_call:
@@ -651,9 +646,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         ready = asyncio.get_running_loop().create_future()
         self._pending[request_key] = (call, ready)
         try:
-            authorization = (
-                evaluate() if str(capability.binding) == "none"
-                else await asyncio.to_thread(evaluate)
+            authorization = await self._evaluate_now(
+                capability, request_key=request_key, rule_cwd=rule_cwd, target_cwd=target_cwd,
             )
             if ready.cancelled() or call != tool_call:
                 raise ValueError(f"approval request changed or was canceled: {tool_call.id}")
@@ -663,6 +657,20 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if not ready.cancelled():
                 self.discard_authorization(request_key)
             raise
+
+    async def _evaluate_now(
+        self, capability: ApprovalCapability, *, request_key: ApprovalKey,
+        rule_cwd: str | None, target_cwd: Callable[[], str | None],
+    ) -> Authorization:
+        def evaluate() -> Authorization:
+            return self._evaluate_capability(
+                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple)
+            )
+
+        return (
+            evaluate() if str(capability.binding) == "none"
+            else await asyncio.to_thread(evaluate)
+        )
 
     def _mutates_sessions(self, capability: ApprovalCapability, cwd: str | None = None) -> bool:
         return self._sessions_dir is not None and capability_mutates_sessions(
@@ -1279,6 +1287,19 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if state is not None:
                 if state[0] != tool_call:
                     raise ValueError(f"approval request tool call mismatch: {request_id}")
+                if state[1] is None and not abort_signal.is_set():
+                    # The row was stored with its model reply, so an /always answer
+                    # to an earlier call of that reply came after this call's check.
+                    # Decide again with the current rules, as for a call made now.
+                    current = await self._evaluate_now(
+                        capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
+                    )
+                    if current.decision is ApprovalDecision.ALLOW:
+                        await store.resolve_approval_async(request_id, "allow")
+                        state = store.approval_state_now(request_id) or state
+                        if state[1] == "allow":
+                            self._publish_execution(execution_token, current.execution)
+                            return ApprovalDecision.ALLOW
                 if state[1] is not None:
                     if on_resolved is not None:
                         on_resolved()

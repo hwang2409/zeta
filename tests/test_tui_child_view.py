@@ -738,6 +738,66 @@ async def test_an_always_answer_in_a_child_view_shows_its_reply_there(
 
 
 @pytest.mark.asyncio
+async def test_an_always_answer_covers_a_later_call_from_the_same_child_reply(
+    tmp_path: Path,
+) -> None:
+    # ZETA-491: all calls come in one model reply, so the request rows of calls
+    # two and three are stored before the user answers call one with /always.
+    store = ConversationStore(tmp_path / "sessions")
+    policy = ApprovalPolicy(default="ask", store=store, always_ask={"bash(git push*)"})
+    backend = PerActorFakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("spawn-a", "agent", {
+                "prompt": "three calls", "description": "caller", "background": True,
+            })]),
+            ScriptedTurn(content=[TextContent("delegated")]),
+        ],
+        {"three calls": [
+            ScriptedTurn(tool_calls=[
+                ToolCall("one", "bash", {"command": "printf always-one"}),
+                ToolCall("two", "bash", {"command": "printf always-two"}),
+                # An ask rule outranks the grant: this call still asks.
+                ToolCall("three", "bash", {"command": "git push nowhere"}),
+            ]),
+            ScriptedTurn(content=[TextContent("caller done")]),
+        ]},
+        parent_prompt="start child", parent_waits_for_children=False,
+        gated_child_prompts=(),
+    )
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), approval_policy=policy),
+        provider="codex", model="offline", zeta_home=tmp_path, approval_policy=policy,
+    )
+    output = Vt100_Output(StringIO(), lambda: Size(rows=42, columns=120), enable_cpr=False)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        session = app._make_session()
+        task = asyncio.create_task(app.run(session))
+        try:
+            await _wait_until(
+                lambda: session.app.is_running and app.interaction_ready(), what="ready TUI"
+            )
+            assert app._submit_input("start child")
+            await _wait_for_screen(app, "delegated", "parent reply")
+            await _wait_until(lambda: app.pending_approvals, what="the child's first approval")
+            await _enter_child(app, pipe, child_id="1")
+            await _wait_for_screen(app, "command=printf always-one", "the first approval card")
+            assert app._submit_input("/always")
+            await _wait_until(
+                lambda: [r.tool_call.id for r in app.pending_approvals] not in ([], ["one"]),
+                what="the next approval after /always",
+            )
+            asked = [r.tool_call.id for r in app.pending_approvals]
+            assert asked == ["three"], f"a call covered by the /always grant asked again: {asked}"
+            await _wait_for_screen(app, "bash printf always-two · exit 0", "the second result row")
+            assert app._submit_input("/deny")
+            await _wait_for_screen(app, "caller done", "the child's final reply")
+        finally:
+            backend.release_children.set()
+            app.request_exit()
+            await await_or_fail(task, what="child always batch TUI shutdown")
+
+
+@pytest.mark.asyncio
 async def test_a_child_view_shows_no_running_row_for_a_call_queued_behind_an_approval(
     tmp_path: Path,
 ) -> None:
