@@ -22,6 +22,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.runtime.loop import AgentLoop
+from zeta.server.event_contract import tool_end
 from zeta.server.handlers.history_projection import _history_entry_rows
 from zeta.skills import SkillCatalog
 from zeta.tui import theme
@@ -1320,6 +1321,70 @@ async def test_subtree_status_and_output_render_through_transcript_presenter(
         finally:
             with ExitStack() as closes:
                 for store in (grandchild, child, root):
+                    closes.callback(store.close)
+
+
+@pytest.mark.asyncio
+async def test_recent_terminal_children_reach_tui_and_serve(tmp_path: Path) -> None:
+    root = ConversationStore(tmp_path, session_id="root")
+    child = ConversationStore(root.session_dir / "agents", session_id="1")
+    call = ToolCall("child", "agent", {"prompt": "child"})
+    child.start_agent_lifecycle(
+        model="offline", handle="root:1",
+        started_at="2026-11-08T00:00:00+00:00",
+        depth=1,
+        agent_type="general",
+        description="finished verifier",
+    )
+    child.finish_agent_lifecycle(
+        "completed", final_result="done", finished_at="2026-11-08T00:01:00+00:00"
+    )
+    root.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+    root.append_message(
+        Message(
+            MessageRole.TOOL_RESULT,
+            [TextContent("done")],
+            tool_result=ToolResult(
+                call.id,
+                "done",
+                structured_content={
+                    "child_instance_id": "root:1",
+                    "child_session_path": str(child.session_dir),
+                },
+            ),
+        )
+    )
+    loop = AgentLoop(
+        FakeBackend([]), root, max_turns=1, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        status = await loop.tool_registry.execute(ToolCall("status", "agent_status", {}))
+        event = _tool_result_event(
+            "agent_status", {}, status["content"][0]["text"], status["structuredContent"]
+        )
+
+        rendered = _render_sequence([event], 120)
+        assert "recent finished (newest first):" in rendered
+        assert (
+            "root:1 · completed · 2026-11-08T00:01:00+00:00 · finished verifier"
+            in rendered
+        )
+        assert tool_end(event, fidelity=True)["tool_result"]["structured_content"][
+            "recent_terminal"
+        ] == [
+            {
+                "handle": "root:1",
+                "state": "completed",
+                "finished_at": "2026-11-08T00:01:00+00:00",
+                "description": "finished verifier",
+            }
+        ]
+    finally:
+        try:
+            await loop.close()
+        finally:
+            with ExitStack() as closes:
+                for store in (child, root):
                     closes.callback(store.close)
 
 
