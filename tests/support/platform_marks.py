@@ -9,8 +9,9 @@ function, of the repo test helpers it reaches, or of its fixtures uses one of
 ``CATEGORIES``. The classifier reads test code only. Product code counts through a
 curated list of product modules whose job is a category (``_MODULES``: the bash tool,
 stdio MCP, serve sockets, lock modules, ...); a test that reaches platform behavior
-through other product code (store locks) needs the explicit marker. Plain file reads
-and writes are not platform, and importing ``zeta`` alone is not.
+through other product code (store locks, ``PRODUCT_NEUTRAL``) needs the explicit marker.
+A test that reads ``sys.platform`` is platform. Plain file reads and writes are not
+platform, and importing ``zeta`` alone is not.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-PROCESSES, PTY, SIGNALS, FILE_LOCKS, SOCKETS, FILESYSTEM, EVENT_LOOP = CATEGORIES = (
+PROCESSES, PTY, SIGNALS, FILE_LOCKS, SOCKETS, FILESYSTEM, EVENT_LOOP, OS_CHECK = CATEGORIES = (
     "processes",
     "pty",
     "signals",
@@ -33,6 +34,7 @@ PROCESSES, PTY, SIGNALS, FILE_LOCKS, SOCKETS, FILESYSTEM, EVENT_LOOP = CATEGORIE
     "sockets",
     "filesystem",
     "event-loop",
+    "os-check",
 )
 
 # Any use of these modules (or a name imported from them) is platform.
@@ -74,6 +76,49 @@ _MODULES = {
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
     "zeta.project_locking": FILE_LOCKS,
+    "zeta.core.hooks": PROCESSES,
+    "zeta.core.checkpoints.workspace": PROCESSES,
+    "zeta.worktrees": PROCESSES,
+    "zeta.media.image_normalization": PROCESSES,
+    "zeta.tui._attachments": PROCESSES,
+    "zeta.voice.audio": PROCESSES,
+    "zeta.subscription_proxy.codex_command": SIGNALS,
+    "zeta.subscription_proxy.runtime": SIGNALS,
+    "zeta.core.login_flow": SOCKETS,
+    "zeta.remote.descriptor": SOCKETS,
+    "zeta.server.diagnostics": SOCKETS,
+    "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tui.stderr_capture": EVENT_LOOP,
+}
+# Product modules that use a platform primitive but whose tests need no macOS run, each
+# with why. tests/test_platform_marks.py fails for a product module that uses one and is
+# in neither this list nor _MODULES.
+PRODUCT_NEUTRAL = {
+    # A private lock file under every store, session, or record write: the same flock as
+    # zeta.locking. Listing them would select most of the suite; contention tests use
+    # zeta.locking or carry @pytest.mark.platform.
+    **dict.fromkeys(
+        (
+            "zeta.accounts.store", "zeta.attention_forks", "zeta.attention_records",
+            "zeta.attention_replies", "zeta.core.session", "zeta.core.session_execution",
+            "zeta.core.session_execution.retention_access", "zeta.core.session_files",
+            "zeta.core.session_links", "zeta.core.store._execution_owner", "zeta.core.store._observer",
+            "zeta.core.store._store", "zeta.diagnostics.tui_stalls", "zeta.mcp.management",
+            "zeta.mcp.oauth_store", "zeta.mcp.stderr_log", "zeta.oauth", "zeta.relay.credential",
+            "zeta.remote_sync.memory", "zeta.session_liveness", "zeta.session_retention._helpers",
+            "zeta.session_retention.handshake", "zeta.storage_format", "zeta.subscription_proxy.status",
+            "zeta.tools._shared.background_output_archive", "zeta.tools._spill",
+            "zeta.transcript_search.index",
+        ),
+        "store lock file",
+    ),
+    "zeta.core.project_context": "git discovery at every session start; its tests stub git",
+    "zeta.providers.anthropic": "darwin-gated keychain read; its tests set sys.platform",
+    "zeta.remote_sync": "one git query and a lock file; the ssh transport is zeta.remote_sync.ssh",
+    "zeta.tools._shared.background_task_owner": "reads signal numbers from exit codes only",
+    "zeta.tools.fetch": "getaddrinfo for the address check; its tests stub resolution",
+    "zeta.tui.app": "the `!` shell escape only; every TUI test imports the app",
+    "zeta.tui.composer": "imports subprocess only so tests can patch paste",
 }
 _OS = {
     PROCESSES: "fork system popen setsid setpgid setpgrp getpgid waitpid wait wait4"
@@ -93,6 +138,8 @@ _QUALNAMES = {f"os.{name}": category for category, names in _OS.items() for name
     "asyncio.open_unix_connection": SOCKETS,
     "asyncio.start_unix_server": SOCKETS,
     "prompt_toolkit.input.create_pipe_input": EVENT_LOOP,
+    # A test that branches on the OS behaves differently on macOS by construction.
+    "sys.platform": OS_CHECK,
     # Repo helpers whose callers reach the platform only through product code.
     "tests.support.sockets.short_socket_path": SOCKETS,
     # Package re-exports of the product modules in _MODULES.

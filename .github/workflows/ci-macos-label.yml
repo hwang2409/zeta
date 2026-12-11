@@ -64,31 +64,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The PR runs the platform subset plus every test file it changes (ZETA-470); main
+      # runs the full macOS suite. The checkout is the PR's merge ref: HEAD^1 is the base
+      # and HEAD^2 the PR head. Anything else runs the full suite.
+      - id: changed
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse -q --verify HEAD^2)" == "$PR_HEAD" ]] && ! git rev-parse -q --verify HEAD^3 >/dev/null; then
+            echo "merge ref: base HEAD^1=$(git rev-parse HEAD^1) head HEAD^2=$PR_HEAD"
+            changed=$(git diff --name-only --diff-filter=d HEAD^1...HEAD^2)
+            echo "subset=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "files<<EOF"
+              grep -E '(^|/)test_[^/]*\.py$' <<< "$changed" || true
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=macOS full suite::the checkout is not the merge ref of $PR_HEAD"
+          fi
       - uses: ./.github/workflows/pytest
         with:
           python-version: "3.12"
           shard: ${{ matrix.shard }}
           shard-count: 2
-      - name: Start fresh zeta on old home
-        id: fresh-old-home
+          platform-subset: ${{ steps.changed.outputs.subset }}
+          platform-include: ${{ steps.changed.outputs.files }}
+      - name: Check old homes and stored format
+        uses: ./.github/workflows/stored-format
         if: ${{ !cancelled() && matrix.shard == 2 }}
-        run: python scripts/smoke_old_home.py
-      - name: Compare stored-format predecessor
-        id: storage-format
-        if: ${{ !cancelled() && matrix.shard == 2 && steps.fresh-old-home.outcome == 'success' }}
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
-      - name: Archive stored-format selection and probes
-        if: ${{ !cancelled() && matrix.shard == 2 && steps.storage-format.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
         with:
-          name: storage-format-macos-latest-${{ github.sha }}
-          path: |
-            storage-format-artifacts/storage-format-predecessor-sha
-            storage-format-artifacts/storage-format-predecessor.json
-            storage-format-artifacts/storage-format-candidate.json
-            storage-format-artifacts/uv.lock
+          platform: macos-latest
 
   macos:
     name: pytest (macos-latest)
