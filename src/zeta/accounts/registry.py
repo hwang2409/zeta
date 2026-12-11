@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
 
-from ..core.session_files import SessionFileReplaced, child_directory
+from ..core.session_files import child_directory
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -310,13 +310,7 @@ class _AccountRegistry:
             "labels": {},
         }
         try:
-            for attempt in range(5):
-                try:
-                    raw = _read_optional(home_fd, "accounts.json")
-                    break
-                except SessionFileReplaced:
-                    if attempt == 4:
-                        raise
+            raw = _read_optional(home_fd, "accounts.json")
             if raw is None:
                 return _Registry.MISSING, empty
             value = json.loads(raw)
