@@ -245,7 +245,6 @@ async def test_serve_status_and_telemetry_status_show_the_same_receiver(tmp_path
     assert exporter["queue_byte_high_water"] is None
     assert exporter["version"]
     assert read["health"]["receiver"] is None
-    assert read["health"]["unlinked_attempts"] is None
 
 
 def test_a_foreign_home_receiver_is_reported_and_gets_no_spans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

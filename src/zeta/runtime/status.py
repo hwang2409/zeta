@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -30,7 +31,8 @@ def capture_slash_status(
     project_context_health: str | None,
     transcript_session_id: str | None = None,
     otel_status: str = "off",
-    otel_live: dict[str, Any] | None = None,
+    otel_receiver: str | None = None,
+    otel_live: Mapping[str, Any] | None = None,
     telemetry_home: Path | None = None,
     codex_proxy_configured: bool | None = None,
 ) -> SlashStatusSnapshot:
@@ -108,6 +110,7 @@ def capture_slash_status(
                 if relay is not None else None
             ),
             otel_status=otel_status,
+            otel_receiver=otel_receiver,
             otel_live=otel_live,
             codex_proxy_configured=codex_proxy_configured,
             parent_status=transcript_session_id is not None and transcript_session_id != session_id,

@@ -75,6 +75,11 @@ class _Guard:
         self.app = app
         self.health = health
 
+    def _reject(self, scope: Any, reason: Reason, status: int, message: str) -> JSONResponse:
+        if scope["path"] == "/v1/traces" and scope["method"] == "POST":
+            self.health.counts.add(Kind.REQUEST, Outcome.REJECTED, reason)
+        return _error(status, message)
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -88,13 +93,9 @@ class _Guard:
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
         if headers.getlist("host") != [AUTHORITY]:
-            if scope["path"] == "/v1/traces" and scope["method"] == "POST":
-                self.health.counts.add(Kind.REQUEST, Outcome.REJECTED, Reason.INVALID_HOST)
-            await _error(400, "invalid host")(scope, receive, send_with_headers)
+            await self._reject(scope, Reason.INVALID_HOST, 400, "invalid host")(scope, receive, send_with_headers)
         elif origins and origins != [URL.rstrip("/")]:
-            if scope["path"] == "/v1/traces" and scope["method"] == "POST":
-                self.health.counts.add(Kind.REQUEST, Outcome.REJECTED, Reason.INVALID_ORIGIN)
-            await _error(403, "invalid origin")(scope, receive, send_with_headers)
+            await self._reject(scope, Reason.INVALID_ORIGIN, 403, "invalid origin")(scope, receive, send_with_headers)
         else:
             await self.app(scope, receive, send_with_headers)
 
@@ -147,10 +148,11 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
         try:
             committed = writer.submit(rows, wire_bytes=len(body))
         except queue.Full:
+            process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.QUEUE_FULL, len(rows))
             return reject(Reason.QUEUE_FULL, 503, "receiver busy")
         try:
             await committed
-        except Exception:  # noqa: BLE001 - any write failure is a retryable refusal; nothing was committed
+        except Exception:  # noqa: BLE001 - writer failure is a retryable refusal
             process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
         process_health.counts.add(Kind.REQUEST, Outcome.ACCEPTED, Reason.OK)

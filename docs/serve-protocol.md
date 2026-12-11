@@ -1283,7 +1283,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null,"unlinked_attempts":null,"open_attempt_repairs":null,"last_source_sweep_ns":null,"source_backlog_count":null,"source_backlog_bytes":null,"source_backlog_oldest_age_ns":null,"redaction_failures":null,"seven_day_volume_percentiles":null}}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1335,7 +1335,9 @@ stats. An external collector does not expose its own health through zeta.
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
   acceptance is the SDK's successful batch result; foreign-home and expired
-  spans are counted at the receiver. Counts never carry raw errors, IDs,
+  spans are counted at the receiver. Queue admission failures and ingest
+  transaction failures count every projected span in the affected batch.
+  Counts never carry raw errors, IDs,
   URLs, or span names.
 - `storage`: `null` without a database sample. `db_bytes`, `wal_bytes`,
   and `shm_bytes` are physical file sizes; absent sidecars count as zero.
@@ -1353,11 +1355,6 @@ stats. An external collector does not expose its own health through zeta.
   `over_cap_reclaim_required` when size maintenance stalled, or `over_cap`
   when usage exceeds the cap but current writer progress is unknown. This
   does not imply that admission stopped or that future content reserves apply.
-- `unlinked_attempts`, `open_attempt_repairs`, `last_source_sweep_ns`,
-  `source_backlog_count`, `source_backlog_bytes`, `source_backlog_oldest_age_ns`,
-  `redaction_failures`, and `seven_day_volume_percentiles` are `null`: there
-  is no provider-attempt ledger, source-incarnation sweep, content redaction
-  pipeline, or seven-day volume sampler yet.
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.

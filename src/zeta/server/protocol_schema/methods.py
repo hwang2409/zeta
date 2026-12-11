@@ -10,7 +10,6 @@ from __future__ import annotations
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...project_inbox import KINDS
 from ...telemetry.health import (
-    CONTENT_FIELDS,
     STORAGE_NUMBERS,
     CapState,
     Kind,
@@ -258,7 +257,6 @@ _PROCESS_HEALTH = _object({
 DEFS["telemetry_health"] = _object({
     "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),
     "storage": _nullable(_object({**dict.fromkeys(STORAGE_NUMBERS, _NS), "cap_state": _nullable(_enum(*CapState))})),
-    **{key: {"type": "null"} for key in CONTENT_FIELDS},
 })
 _TELEMETRY_LIVE = {
     "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),

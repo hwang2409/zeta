@@ -659,8 +659,9 @@ class Writer:
         finally: self._connection.close()
 
     def _commit(self, rows: list[dict[str, Any]]) -> int:
-        c = self._connection; c.execute("BEGIN IMMEDIATE")
+        c = self._connection
         try:
+            c.execute("BEGIN IMMEDIATE")
             inserted = expired = 0
             # a span older than the fingerprint window may be a duplicate whose fingerprint already expired
             fingerprint_cutoff = self._clock_ns() - RAW_DAYS * DAY_NS
@@ -679,7 +680,13 @@ class Writer:
                 _project_v5(c, row)
             if inserted: c.execute("UPDATE viewer_meta SET committed_sequence=committed_sequence+1 WHERE singleton=1")
             sequence = c.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]; c.commit()
-        except BaseException: c.rollback(); raise
+        except Exception:
+            self._counts.add(Kind.SPAN, Outcome.FAILED, Reason.STORE_FAILED, len(rows))
+            c.rollback()
+            raise
+        except BaseException:
+            c.rollback()
+            raise
         self._last_commit_ns = self._clock_ns()
         self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.EXPIRED, expired)
         self._counts.add(Kind.SPAN, Outcome.ACCEPTED, Reason.OK, len(rows) - expired)
@@ -803,13 +810,19 @@ class Writer:
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
         size_family, size_rows, after, stalled = self._size_step(self._reclaim())
-        if age_rows or orphans or size_rows: self._forget_sweeps()
-        over = after > MAX_BYTES
-        if age_rows or size_rows or orphans:
+        if age_rows or orphans or size_rows:
+            self._forget_sweeps()
             self._last_prune_ns = self._clock_ns()
+        over = after > MAX_BYTES
+        self.storage_health = self._storage_snapshot(now_ns, over=over, stalled=stalled)
+        return {"age_family": age_family, "age_rows": age_rows, "size_family": size_family, "size_rows": size_rows,
+                "swept_keys": swept_keys, "bytes_before": before, "bytes_after": after,
+                "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over, "stalled": stalled}
+
+    def _storage_snapshot(self, now_ns: int, *, over: bool, stalled: bool) -> dict[str, Any]:
         c = self._connection
         oldest = c.execute("SELECT MIN(start_ns) FROM spans").fetchone()[0]
-        self.storage_health = {
+        return {
             **storage_sizes(c, self._path, oldest, self._clock_ns()),
             "last_commit_ns": self._last_commit_ns,
             "last_prune_ns": self._last_prune_ns,
@@ -819,6 +832,3 @@ class Writer:
                           CapState.RECLAIM_REQUIRED if stalled else CapState.PRUNING),
             "orphan_count": 0 if self._swept == set(_SWEEP_KEY) else None,
         }
-        return {"age_family": age_family, "age_rows": age_rows, "size_family": size_family, "size_rows": size_rows,
-                "swept_keys": swept_keys, "bytes_before": before, "bytes_after": after,
-                "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over, "stalled": stalled}

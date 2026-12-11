@@ -9,11 +9,13 @@ import subprocess
 import time
 import uuid
 from collections import Counter
+from collections.abc import Mapping
 from enum import StrEnum
 from functools import lru_cache
 from importlib.metadata import distribution
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -122,15 +124,52 @@ STORAGE_NUMBERS = (
     "db_bytes", "wal_bytes", "shm_bytes", "logical_bytes", "raw_cutoff_ns", "raw_retained_ns",
     "last_commit_ns", "last_prune_ns", "last_reclaim_ns", "orphan_count",
 )
-# No provider attempt ledger, source-incarnation sweep, redactor, or volume sampling yet.
-CONTENT_FIELDS = (
-    "unlinked_attempts", "open_attempt_repairs", "last_source_sweep_ns", "source_backlog_count",
-    "source_backlog_bytes", "source_backlog_oldest_age_ns", "redaction_failures", "seven_day_volume_percentiles",
-)
-
-
 def _number(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < (1 << 63) else None
+
+
+def _storage_health(storage: object) -> dict[str, Any] | None:
+    if not isinstance(storage, dict):
+        return None
+    cap = storage.get("cap_state")
+    return {
+        **{key: _number(storage.get(key)) for key in STORAGE_NUMBERS},
+        "cap_state": cap if isinstance(cap, str) and cap in set(CapState) else None,
+    }
+
+
+def _process_health(receiver: object) -> dict[str, Any] | None:
+    if not isinstance(receiver, dict):
+        return None
+    for name, pattern in (("version", _VERSION), ("process_generation", _GENERATION)):
+        value = receiver.get(name)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return None
+    observations = _observations(receiver.get("observations"))
+    if observations is None:
+        return None
+    sha = receiver.get("build_sha")
+    return {
+        "version": receiver["version"], "process_generation": receiver["process_generation"],
+        "build_sha": sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None,
+        **{key: _number(receiver.get(key)) for key in ("uptime_ns", "queue_depth", "queue_byte_high_water", "last_ingest_ns")},
+        "observations": observations,
+    }
+
+
+def _observations(rows: object) -> list[dict[str, Any]] | None:
+    if not isinstance(rows, list) or len(rows) > len(Kind) * len(Outcome) * len(Reason):
+        return None
+    counts = Counts()
+    try:
+        for row in rows:
+            count = _number(row["count"])
+            if count is None:
+                return None
+            counts.add(Kind(row["kind"]), Outcome(row["outcome"]), Reason(row["reason"]), count)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return counts.view()
 
 
 def receiver_health(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -138,45 +177,24 @@ def receiver_health(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dic
     health = payload.get("health")
     if not isinstance(health, dict):
         return None, None
-    storage = health.get("storage")
-    if isinstance(storage, dict):
-        cap = storage.get("cap_state")
-        storage = {
-            **{key: _number(storage.get(key)) for key in STORAGE_NUMBERS},
-            "cap_state": cap if isinstance(cap, str) and cap in set(CapState) else None,
-        }
-    else:
-        storage = None
-    receiver = health.get("receiver")
-    if not isinstance(receiver, dict):
-        return None, storage
-    for name, pattern in (("version", _VERSION), ("process_generation", _GENERATION)):
-        value = receiver.get(name)
-        if not isinstance(value, str) or not pattern.fullmatch(value):
-            return None, storage
-    rows = receiver.get("observations")
-    if not isinstance(rows, list) or len(rows) > len(Kind) * len(Outcome) * len(Reason):
-        return None, storage
-    counts = Counts()
-    try:
-        for row in rows:
-            count = _number(row["count"])
-            if count is None:
-                return None, storage
-            counts.add(Kind(row["kind"]), Outcome(row["outcome"]), Reason(row["reason"]), count)
-    except (KeyError, TypeError, ValueError):
-        return None, storage
-    sha = receiver.get("build_sha")
-    return {
-        "version": receiver["version"], "process_generation": receiver["process_generation"],
-        "build_sha": sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None,
-        **{key: _number(receiver.get(key)) for key in ("uptime_ns", "queue_depth", "queue_byte_high_water", "last_ingest_ns")},
-        "observations": counts.view(),
-    }, storage
+    return _process_health(health.get("receiver")), _storage_health(health.get("storage"))
 
 
 def health_view(receiver=None, exporter=None, storage=None) -> dict[str, Any]:
-    return dict(receiver=receiver, exporter=exporter, storage=storage, **dict.fromkeys(CONTENT_FIELDS))
+    return {"receiver": receiver, "exporter": exporter, "storage": storage}
+
+
+def freeze_live(live: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Copy the bounded JSON-shaped view into immutable slash worker inputs."""
+    return MappingProxyType({key: _freeze(value) for key, value in live.items()})
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return freeze_live(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
 
 
 def live_view(telemetry: Telemetry) -> dict[str, Any]:

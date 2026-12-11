@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +97,7 @@ class SchemaMismatch(Exception):
 Fits = Callable[[dict[str, Any]], bool]
 
 
-def status(home: Path, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def status(home: Path, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """``TelemetryStatus``; ``endpoint`` is the configured ``[otel].endpoint``, ``live`` the serve process's
     receiver and export snapshot. Without a supervised receiver, this checks the receiver's health itself.
 
@@ -183,7 +183,7 @@ def trace(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
     return _snapshot(home, read)
 
 
-def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """Status, range totals, model/tool key counts, and one page of ``bucket`` points ordered by start."""
     _only(params, {"start_ns", "end_ns", "bucket", "limit", "cursor"})
     bucket = params.get("bucket", "hour")
@@ -553,7 +553,7 @@ def _oldest(connection: sqlite3.Connection) -> tuple[int | None, int | None]:
     )
 
 
-def with_receiver_health(home: Path, live: dict[str, Any]) -> dict[str, Any]:
+def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
     if live["receiver"] is not None:
         return live
     receiver = home_health(home)
@@ -564,7 +564,7 @@ def with_receiver_health(home: Path, live: dict[str, Any]) -> dict[str, Any]:
     }}
 
 
-def _storage(home: Path, live: dict[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
+def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
     path = database_path(home)
     sizes = physical_bytes(path) if connection is None else storage_sizes(connection, path, oldest_raw_ns, time.time_ns())
     if not sizes["db_bytes"] and connection is None:
@@ -577,7 +577,7 @@ def _storage(home: Path, live: dict[str, Any], connection: sqlite3.Connection | 
     return {**dict.fromkeys(STORAGE_NUMBERS), **(sample or {}), **sizes, "cap_state": cap}
 
 
-def tui_health(home: Path, live: dict[str, Any]) -> dict[str, Any]:
+def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
     """Enrich a /status snapshot on its worker; a locked or old DB cannot break the card."""
     live = with_receiver_health(home, live)
     if live["health"]["storage"] is not None:
@@ -589,7 +589,7 @@ def tui_health(home: Path, live: dict[str, Any]) -> dict[str, Any]:
     return {**live, "health": {**live["health"], "storage": storage}}
 
 
-def _status(home: Path, endpoint: str | None, live: dict[str, Any], connection: sqlite3.Connection | None) -> dict[str, Any]:
+def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connection: sqlite3.Connection | None) -> dict[str, Any]:
     oldest_raw, oldest_rollup = (None, None) if connection is None else _oldest(connection)
     storage = _storage(home, live, connection, oldest_raw)
     used = 0 if storage is None else sum(storage[key] for key in ("db_bytes", "wal_bytes", "shm_bytes"))

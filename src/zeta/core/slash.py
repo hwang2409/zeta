@@ -576,7 +576,8 @@ class SlashStatus:
     enforce_approvals: bool = False
     approval_mode: str = "ask"
     otel_status: str = "off"
-    otel_live: dict[str, Any] | None = None
+    otel_receiver: str | None = None
+    otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
 
@@ -714,45 +715,49 @@ class SlashSession(Protocol):
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
 
 
-def _format_otel_health(live: dict[str, Any] | None) -> list[str]:
-    if live is None:
-        return []
+def _display_health_value(key: str, value: Any) -> str:
     from datetime import UTC, datetime
 
-    def display(key: str, value: Any) -> str:
-        if value is None:
-            return "unavailable"
-        if key in ("uptime_ns", "raw_retained_ns"):
-            unit, scale = ("s", 1) if key == "uptime_ns" else ("h", 3600)
-            return f"{value / (1e9 * scale):.2f} {unit}"
-        if key.endswith("_ns"):
-            return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
-        return str(value)
+    if value is None:
+        return "unavailable"
+    if key == "uptime_ns":
+        return f"{value / 1e9:.2f} s"
+    if key == "raw_retained_ns":
+        return f"{value / 3.6e12:.2f} h"
+    if key.endswith("_ns"):
+        return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
+    return str(value)
 
-    health = live["health"]
-    result = [f"otel receiver state: {live['receiver'] or 'unavailable'}"]
-    result.append(f"otel last export: {live['last_export'] or 'unavailable'} · {display('last_export_ns', live['last_export_ns'])}")
-    for section in ("receiver", "exporter", "storage"):
-        data = health[section]
-        if data is None:
-            result.append(f"otel {section} health: unavailable")
-            continue
-        result.append(f"otel {section} health:")
-        for key, value in data.items():
-            if key == "observations":
-                if not value:
-                    result.append("  observations: none recorded")
-                for row in value:
-                    result.append(f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}")
-            else:
-                label = key.removesuffix("_ns").replace("_", " ")
-                result.append(f"  {label}: {display(key, value)}")
-    result.append("otel content metrics:")
-    for key in health:
-        if key in ("receiver", "exporter", "storage"):
-            continue
-        result.append(f"  {key.removesuffix('_ns').replace('_', ' ')}: {display(key, health[key])}")
-    return result
+
+def _format_observation_counts(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    return [f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}" for row in rows] or [
+        "  observations: none recorded"
+    ]
+
+
+def _format_health_section(section: str, values: Mapping[str, Any] | None) -> list[str]:
+    heading = f"otel {section} health:"
+    if values is None:
+        return [f"{heading} unavailable"]
+    lines = [heading]
+    for key, value in values.items():
+        if key == "observations":
+            lines.extend(_format_observation_counts(value))
+        else:
+            label = key.removesuffix("_ns").replace("_", " ")
+            lines.append(f"  {label}: {_display_health_value(key, value)}")
+    return lines
+
+
+def _format_otel_health(live: Mapping[str, Any] | None) -> list[str]:
+    if live is None:
+        return []
+    last_export = _display_health_value("last_export_ns", live["last_export_ns"])
+    return [
+        f"otel receiver state: {live['receiver'] or 'unavailable'}",
+        f"otel last export: {live['last_export'] or 'unavailable'} · {last_export}",
+        *(line for section, values in live["health"].items() for line in _format_health_section(section, values)),
+    ]
 
 
 def _format_status(status: SlashStatus) -> str:
@@ -812,6 +817,7 @@ def _format_status(status: SlashStatus) -> str:
         f"provider: {status.provider}",
         f"model: {status.model}",
         f"otel: {status.otel_status}",
+        *(() if status.otel_receiver is None else (f"otel receiver: {status.otel_receiver}",)),
         "completion_client_setups: "
         + (
             ", ".join(
@@ -934,9 +940,10 @@ def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, Slash
     card, snapshot = inputs
     status = build_slash_status(snapshot)
     if snapshot.telemetry_home is not None and status.otel_live is not None:
+        from ..telemetry.health import freeze_live
         from ..telemetry.receiver.reader import tui_health
 
-        status = replace(status, otel_live=tui_health(snapshot.telemetry_home, status.otel_live))
+        status = replace(status, otel_live=freeze_live(tui_health(snapshot.telemetry_home, status.otel_live)))
     return card, status
 
 

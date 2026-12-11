@@ -6,6 +6,7 @@ import http.client
 import importlib.metadata
 import json
 import os
+import queue
 import signal
 import sqlite3
 import stat
@@ -386,8 +387,7 @@ def test_health_response_reaches_the_tui_status_card(receiver):
     assert "cap state: within_cap" in rendered
     assert "raw retained:" in rendered
     assert "otel exporter health: unavailable" in rendered
-    assert "open attempt repairs: unavailable" in rendered
-    assert "seven day volume percentiles: unavailable" in rendered
+    assert "otel content metrics" not in rendered
 
 
 @pytest.mark.asyncio
@@ -408,7 +408,7 @@ async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkey
     assert result["health"]["receiver"] == payload["health"]["receiver"]
     assert result["health"]["storage"]["raw_cutoff_ns"] == payload["health"]["storage"]["raw_cutoff_ns"]
     assert result["health"]["storage"]["logical_bytes"] > 0
-    assert result["health"]["last_source_sweep_ns"] is None
+    assert set(result["health"]) == {"receiver", "exporter", "storage"}
 
 
 def test_duplicate_batch_and_span_count_once(receiver):
@@ -428,6 +428,21 @@ def test_duplicate_batch_and_span_count_once(receiver):
     assert len(_rows(database, "span_events")) == 1
     assert sequence == 1
     assert app.state.writer.committed_sequence == _committed_sequence(database) == 1
+
+
+def test_full_writer_queue_counts_every_refused_span(receiver, monkeypatch):
+    client, app, _ = receiver
+
+    def full(*args, **kwargs):
+        raise queue.Full
+
+    # test-contract: seam the writer admission result so overload is deterministic
+    monkeypatch.setattr(app.state.writer, "submit", full)
+    body = _body(_span(1), _span(2), _span(3))
+    assert client.post("/v1/traces", content=body, headers=PROTOBUF).status_code == 503
+    observations = client.get("/health").json()["health"]["receiver"]["observations"]
+    assert {"kind": "otlp_request", "outcome": "rejected", "reason": "queue_full", "count": 1} in observations
+    assert {"kind": "span", "outcome": "dropped", "reason": "queue_full", "count": 3} in observations
 
 
 def test_commit_failure_acknowledges_and_publishes_nothing(tmp_path, monkeypatch):
@@ -457,9 +472,9 @@ def test_commit_failure_acknowledges_and_publishes_nothing(tmp_path, monkeypatch
         assert _committed_sequence(database) == 0
         health = client.get("/health").json()["health"]
         assert health["storage"]["last_commit_ns"] is None
-        assert health["receiver"]["observations"] == [
-            {"kind": "otlp_request", "outcome": "failed", "reason": "store_failed", "count": 1},
-        ]
+        observations = health["receiver"]["observations"]
+        assert {"kind": "otlp_request", "outcome": "failed", "reason": "store_failed", "count": 1} in observations
+        assert {"kind": "span", "outcome": "failed", "reason": "store_failed", "count": 2} in observations
 
         crash["armed"] = False
         retried = client.post("/v1/traces", content=body, headers=PROTOBUF)

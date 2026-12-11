@@ -1255,12 +1255,6 @@
             }
           ]
         },
-        "last_source_sweep_ns": {
-          "type": "null"
-        },
-        "open_attempt_repairs": {
-          "type": "null"
-        },
         "receiver": {
           "anyOf": [
             {
@@ -1397,21 +1391,6 @@
               "type": "null"
             }
           ]
-        },
-        "redaction_failures": {
-          "type": "null"
-        },
-        "seven_day_volume_percentiles": {
-          "type": "null"
-        },
-        "source_backlog_bytes": {
-          "type": "null"
-        },
-        "source_backlog_count": {
-          "type": "null"
-        },
-        "source_backlog_oldest_age_ns": {
-          "type": "null"
         },
         "storage": {
           "anyOf": [
@@ -1562,23 +1541,12 @@
               "type": "null"
             }
           ]
-        },
-        "unlinked_attempts": {
-          "type": "null"
         }
       },
       "required": [
         "exporter",
-        "last_source_sweep_ns",
-        "open_attempt_repairs",
         "receiver",
-        "redaction_failures",
-        "seven_day_volume_percentiles",
-        "source_backlog_bytes",
-        "source_backlog_count",
-        "source_backlog_oldest_age_ns",
-        "storage",
-        "unlinked_attempts"
+        "storage"
       ],
       "type": "object"
     }

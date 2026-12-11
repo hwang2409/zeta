@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -62,7 +63,8 @@ from ...session_retention import (
     retention_status,
 )
 from ...session_retention.pin import set_retention_pin
-from ...telemetry.health import live_view
+from ...telemetry.health import freeze_live, live_view
+from ...telemetry.receiver.process import OTLP_URL
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
@@ -171,6 +173,7 @@ class SlashHandlerMixin:
             viewed_health = (
                 viewed_loop.project_context_health if viewed_loop is not None else None
             )
+        telemetry = live_view(self.telemetry)
         return capture_slash_status(
             self.loop,
             session_id=self.loop.store.session_id,
@@ -185,7 +188,8 @@ class SlashHandlerMixin:
             ),
             transcript_session_id=viewed_path.name,
             otel_status=self._otel_status(),
-            otel_live=live_view(self.telemetry),
+            otel_receiver=self._otel_receiver(telemetry),
+            otel_live=freeze_live(telemetry),
             telemetry_home=self._zeta_home or env_home(),
             codex_proxy_configured=self._codex_proxy_configured,
         )
@@ -198,6 +202,16 @@ class SlashHandlerMixin:
         if status.reason is not None:
             return f"{status.state} ({status.reason.replace('_', ' ')})"
         return status.state
+
+    def _otel_receiver(self, live: dict) -> str | None:
+        receiver = self.telemetry.receiver()
+        if receiver is None:
+            return None
+        state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        if live["last_export_ns"] is None:
+            return f"{OTLP_URL} {state}, no export yet"
+        age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)
+        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago"
 
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
