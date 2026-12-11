@@ -58,6 +58,24 @@ def update(tag="agent_message_chunk", text="hello ", sid=SID, **fields):
     }})
 
 
+OVERSIZE = 300_000
+
+
+def oversized(tag, **fields):
+    """Send one progress update padded with SECRET to exactly OVERSIZE bytes."""
+    def frame(pad):
+        update = {"sessionUpdate": tag, **fields}
+        if tag == "tool_call":
+            update["content"] = [{"type": "content", "content": {"type": "text", "text": pad}}]
+        elif tag == "tool_call_update":
+            update["rawOutput"] = pad
+        else:
+            update["content"] = {"type": "text", "text": pad}
+        return encode(method="session/update", params={"sessionId": SID, "update": update})
+    short = len(frame(""))
+    raw(frame((SECRET * OVERSIZE)[:OVERSIZE - short]))
+
+
 def wait_release(name):
     until = time.monotonic() + 10
     while not Path(name).exists() and time.monotonic() < until:
@@ -227,6 +245,17 @@ def run():
     if SCENARIO == "tool-start":
         update("tool_call", content=[], toolCallId="held-tool", title="Held\ninspection", status="in_progress")
         wait_release("release-step")
+        update(text="tool finished")
+        send(id=prompt["id"], result={"stopReason": "end_turn"})
+        while receive() is not None:
+            pass
+        return
+    if SCENARIO == "tool-oversize":
+        # Each progress frame is exactly OVERSIZE bytes, over the 256 KiB progress cap and under the frame cap.
+        oversized("tool_call", toolCallId="big-tool", title="Held inspection", status="in_progress")
+        wait_release("release-step")
+        oversized("tool_call_update", toolCallId="big-tool", status="completed")
+        oversized("agent_thought_chunk")
         update(text="tool finished")
         send(id=prompt["id"], result={"stopReason": "end_turn"})
         while receive() is not None:

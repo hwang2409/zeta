@@ -20,6 +20,7 @@ from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, Scripte
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_readable
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
+from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.agent.receipt import encode_json
 from zeta.agent.tool_results import validated_tool_result
@@ -1739,3 +1740,130 @@ async def test_last_progress_moves_on_progress_round_trips_and_old_records_repor
             assert f"last_progress: {items[handle]['seconds_since_progress']:.1f}s ago; " in text
         finally:
             await loop.close()
+
+
+class _FollowUpRig:
+    """A parent loop and one live background child that takes follow-ups."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.prompt_ids: list[str] = []
+        self.parent = ConversationStore(tmp_path, session_id="root")
+        child, self.handle = _new_live_child(self.parent, 1)
+        child.close()
+        _persist_finished_receipt(self.parent, child, "agent-1", self.handle)
+        call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "agent-1"})
+        self.parent.register_agent_child(
+            call,
+            child_session_path=str(child.session_dir),
+            description="agent-1",
+            agent_type="worker",
+            background=True,
+            accepts_follow_ups=True,
+            child_instance_id=self.handle,
+        )
+        self._start()
+
+    def _start(self) -> None:
+        self.child = ConversationStore(self.parent.session_dir / "agents", session_id="1")
+        self.loop = AgentLoop(FakeBackend([]), self.parent, skill_catalog=SkillCatalog.empty())
+        owner = self.loop._background_owner
+        channel = owner.conversation_channel
+        channel.register_loop(self.handle)
+        self.flow = StepDeliveryFlow(
+            self.child, wake_sink=lambda _source: channel.wake(self.handle)
+        )
+        channel.register_delivery_flow(self.handle, self.flow)
+        # test-contract: seam placeholder task models a live child watcher
+        self.watcher = asyncio.create_task(asyncio.Event().wait())
+        owner.register(
+            self.handle, self.watcher.cancel, self.watcher,
+            parent_store=self.parent, active_store=self.child,
+        )
+
+    async def step(self, action: str) -> None:
+        if action == "send":
+            result = await self.loop.tool_registry.execute(
+                ToolCall(
+                    f"send-{len(self.prompt_ids)}",
+                    "agent_send",
+                    {"child_instance_id": self.handle, "message": "same follow-up"},
+                )
+            )
+            assert result["isError"] is False, result
+            prompt_id = result["structuredContent"]["prompt_id"]
+            assert f"queued follow-up {prompt_id} for {self.handle}" in result["content"][0]["text"]
+            self.prompt_ids.append(prompt_id)
+        elif action == "admit":
+            await self.flow.prepare_request("idle_start", [])
+        elif action == "settle":
+            await self.flow.acknowledge_active()
+        elif action == "cancel":
+            assert await self.child.cancel_explicit_child() is True
+            self.child.finish_agent_lifecycle("canceled", final_result="canceled")
+        elif action == "finish":
+            self.child.finish_agent_lifecycle("completed", final_result="done")
+        else:
+            assert action == "restart"
+            await self.close()
+            self.parent = ConversationStore(self.tmp_path, session_id="root", _must_exist=True)
+            self._start()
+
+    async def close(self) -> None:
+        self.watcher.cancel()
+        await await_or_fail(
+            asyncio.gather(self.watcher, return_exceptions=True), what="watcher drain"
+        )
+        await self.loop.close()
+        self.child.close()
+        self.parent.close()
+
+
+@pytest.mark.parametrize(
+    ("actions", "expected"),
+    [
+        pytest.param(["send"], ["queued"], id="enqueue"),
+        pytest.param(["send", "admit"], ["admitted"], id="admit"),
+        pytest.param(["send", "admit", "settle"], ["settled"], id="settle"),
+        pytest.param(["send", "cancel"], ["terminal_unread"], id="cancel"),
+        pytest.param(
+            ["send", "admit", "settle", "send", "restart"],
+            ["settled", "queued"],
+            id="restart",
+        ),
+        pytest.param(
+            ["send", "send", "admit", "settle"], ["settled", "queued"], id="duplicate"
+        ),
+        pytest.param(["send", "finish"], ["terminal_unread"], id="terminal-unread"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_status_reports_follow_up_transport_state(
+    tmp_path: Path, actions: list[str], expected: list[str]
+) -> None:
+    rig = _FollowUpRig(tmp_path)
+    try:
+        for action in actions:
+            await rig.step(action)
+        assert len(set(rig.prompt_ids)) == len(rig.prompt_ids) == len(expected)
+        recent = [
+            {"prompt_id": prompt_id, "state": state}
+            for prompt_id, state in zip(rig.prompt_ids, expected, strict=True)
+        ]
+        counts: dict[str, int] = {}
+        for state in expected:
+            counts[state] = counts.get(state, 0) + 1
+
+        status = await _status(rig.loop, rig.handle)
+        child = status["structuredContent"]["children"][0]
+        assert child["follow_ups"] == {"counts": counts, "recent": recent}
+        assert f"; follow_ups: {', '.join(f'{n} {s}' for s, n in counts.items())}" in (
+            status["content"][0]["text"]
+        )
+        listed = (await _status(rig.loop))["structuredContent"]["children"]
+        if child["state"] == "running":
+            assert listed[0]["follow_ups"] == child["follow_ups"]
+        else:
+            assert listed == []
+    finally:
+        await rig.close()

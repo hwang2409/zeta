@@ -14,7 +14,7 @@ from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.skills.catalog import SkillCatalog
-from zeta.tools.agent_send import send_to_run
+from zeta.tools.agent_send import FollowUpQueued, send_to_run
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.render import render_event
@@ -171,7 +171,7 @@ async def test_ordinary_agent_send_is_not_consumed_as_question_answer(
         ),
         what="ordinary child follow-up",
     )
-    assert send_error is None
+    assert isinstance(send_error, FollowUpQueued)
     prompts = await await_or_fail(
         asyncio.to_thread(child.pending_prompts),
         what="read child prompts",
