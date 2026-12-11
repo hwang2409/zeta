@@ -1895,10 +1895,12 @@ async def test_async_publish_loads_large_branch_off_loop_with_bounded_install(
 
     original_row_facts = rows_module.row_facts
 
-    def observed_row_facts(entry: ConversationEntry) -> object | None:
+    def observed_row_facts(
+        entry: ConversationEntry, message_json: bytes | None = None
+    ) -> object | None:
         if observe_row_facts:
             row_fact_threads.append(threading.get_ident())
-        return original_row_facts(entry)
+        return original_row_facts(entry, message_json)
 
     monkeypatch.setattr(rows_module, "row_facts", observed_row_facts)
 
