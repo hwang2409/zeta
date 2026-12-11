@@ -1127,7 +1127,7 @@ async def test_close_stops_retrying_persistent_cas_conflicts(
 ) -> None:
     runner, _registry, _project_id, _ = await asyncio.to_thread(
         _runner,
-        tmp_path, cas_retries=1, minimum_interval=0
+        tmp_path, minimum_interval=0
     )
     attempts = 0
 
@@ -1931,7 +1931,7 @@ async def test_commit_failure_writes_no_success_diagnostic(
 ) -> None:
     runner, registry, project_id, _notices = await asyncio.to_thread(
         _runner,
-        tmp_path, transcript_count=1, minimum_interval=0, cas_retries=1
+        tmp_path, transcript_count=1, minimum_interval=0
     )
 
     def fail_commit(*_args, **_kwargs) -> None:

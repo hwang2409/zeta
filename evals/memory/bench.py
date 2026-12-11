@@ -621,7 +621,6 @@ def _run_attempt(
                         f"{session_id}:1:{len(durable.rows)}".encode()
                     ).hexdigest(),
                     invoke=invoke,
-                    cas_retries=3,
                     as_of=datetime.now(UTC).date(),
                     now=datetime.now(UTC)
                     .isoformat(timespec="microseconds")
