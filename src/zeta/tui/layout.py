@@ -284,8 +284,13 @@ def queued_lines(panel: QueuedPanel, terminal_width: int) -> StyleAndTextTuples:
     messages = panel.messages
     fragments: StyleAndTextTuples = []
     if messages:
+        # Only the main queue can be promoted into the running turn.
+        hint = " · /steer or shift+enter to steer" if panel.label == "main" else ""
         fragments.append(
-            (f"fg:{theme.CHROME}", f"{indent}queued · {panel.label} · {len(messages)}")
+            (
+                f"fg:{theme.CHROME}",
+                f"{indent}queued · {panel.label} · {len(messages)}{hint}",
+            )
         )
     width = max(1, content_width(terminal_width) - 2)
     for message in messages[:QUEUED_VISIBLE_ROWS]:

@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from ..core.approval import ApprovalDecision
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import Message, ToolCall
-from .model import Submission
+from .model import PromoteResult, Submission
 from .notification_retry import NotificationOutcome
 
 
@@ -89,3 +89,8 @@ class _AbortAction:
 @dataclass(frozen=True, slots=True)
 class _UndoAction:
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _PromoteAction:
+    result: asyncio.Future[PromoteResult]

@@ -36,6 +36,7 @@ from .messages import (
     _DurableToolDone,
     _Message,
     _PreprocessingDone,
+    _PromoteAction,
     _ProviderDone,
     _Retry,
     _SlashDone,
@@ -43,6 +44,7 @@ from .messages import (
     _UndoAction,
 )
 from .model import (
+    PromoteResult,
     Submission,
     SubmissionHost,
     SubmissionState,
@@ -67,6 +69,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def __init__(self, host: SubmissionHost) -> None:
         self._host = host
         self._next_id = count(1)
+        self._next_steer_order = count(1)
         self._messages: asyncio.Queue[_Message] = asyncio.Queue()
         self._consumer: asyncio.Task[None] | None = None
         self._entries: dict[int, _Entry] = {}
@@ -251,6 +254,16 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def undo(self) -> None:
         self._ensure_open()
         self._send(_UndoAction())
+
+    def promote(self) -> asyncio.Future[PromoteResult]:
+        """Steer the running turn with the oldest queued message."""
+
+        self._ensure_open()
+        result: asyncio.Future[PromoteResult] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._send(_PromoteAction(result))
+        return result
 
     async def approval_command(
         self,
@@ -438,6 +451,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                     self._on_abort(message.submission_id)
                 elif isinstance(message, _UndoAction):
                     self._on_undo()
+                elif isinstance(message, _PromoteAction):
+                    self._on_promote(message)
             except Exception as exc:
                 self._host._print_system(f"submission failed: {exc}")
                 self._fail_message(message)
@@ -829,6 +844,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 entry.printed = True
             self._host._set_undo_candidate(entry.candidate)
             if steer:
+                entry.steer_order = next(self._next_steer_order)
                 self._host.loop.steer(entry.message)
             else:
                 user_text = next(
@@ -918,14 +934,18 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             self._notification_retry.provider_finished(message.task)
         pending = self._host.loop.store.pending_client_steering()
         if self._provider_entry.message is not None and pending:
-            entries = sorted(self._entries.values(), key=lambda item: item.submission.id)
-            late_entries = [
-                entry
-                for entry in entries
-                if entry.state is SubmissionState.DISPATCHED
-                and entry.submission.steer
-                and entry is not self._provider_entry
-            ][-len(pending) :]
+            # The store drains steers in dispatch order, so the unread ones are
+            # the newest dispatched; a promoted message can have an older id.
+            late_entries = sorted(
+                (
+                    entry
+                    for entry in self._entries.values()
+                    if entry.state is SubmissionState.DISPATCHED
+                    and entry.submission.steer
+                    and entry is not self._provider_entry
+                ),
+                key=lambda item: item.steer_order,
+            )[-len(pending) :]
             self._host.loop.clear_pending_steering("turn_end")
             for entry in late_entries:
                 entry.submission = replace(entry.submission, steer=False)
@@ -1026,6 +1046,31 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         if active_children:
             return active_children[-1]
         return self._target(None)
+
+    def _on_promote(self, message: _PromoteAction) -> None:
+        if self._provider_entry is None:
+            message.result.set_result("no_turn")
+            return
+        # Only READY messages: the queue panel shows them, and their submission
+        # is in no pending message, so it can be replaced.
+        entry = next(
+            (
+                entry
+                for entry in self._entries.values()
+                if entry.state is SubmissionState.READY
+                and not entry.submission.steer
+                and not entry.submission.internal
+                and entry.message is not None
+                and entry.candidate is not None
+            ),
+            None,
+        )
+        if entry is None:
+            message.result.set_result("nothing_queued")
+            return
+        entry.submission = replace(entry.submission, steer=True)
+        message.result.set_result("steered")
+        self._dispatch_steer_entries()
 
     def _on_undo(self) -> None:
         entry = self._target(None)
@@ -1182,6 +1227,8 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             acknowledged = message.acknowledged
             if acknowledged is not None and not acknowledged.done():
                 acknowledged.set_result(None)
+        elif isinstance(message, _PromoteAction):
+            message.result.cancel()
 
     @staticmethod
     def _ack_action(message: _ApprovalAction) -> None:
