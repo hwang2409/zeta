@@ -140,7 +140,6 @@ async def _run(
         transcript=transcript,
         reconciliation_key=_key(key),
         invoke=invoke,
-        cas_retries=3,
         as_of=date(2026, 10, 8),
         now=now,
     )
@@ -1104,7 +1103,6 @@ async def test_oversized_memory_indexes_every_active_entry_and_allows_targeting(
         transcript=transcript,
         reconciliation_key=_key("indexed-update"),
         invoke=invoke,
-        cas_retries=1,
         as_of=date(2026, 10, 9),
         now="2026-10-08T12:01:00.000000Z",
     )
@@ -1961,62 +1959,6 @@ async def test_safety_rejects_secrets_and_instruction_like_entries(
     assert len(result.rejected_groups) == 2
 
 
-@pytest.mark.asyncio
-async def test_cas_retry_regenerates_against_new_entry_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    registry, project_id = await asyncio.to_thread(_registry, tmp_path)
-    prompts: list[str] = []
-
-    async def invoke(prompt: str, budget) -> str:
-        prompts.append(prompt)
-        return _proposal(_add("brief", "The intended fact survives."))
-
-    original = registry._compare_and_swap_entries
-    conflicted = False
-
-    def compare_and_swap(*args, **kwargs):
-        nonlocal conflicted
-        if not conflicted:
-            conflicted = True
-            current = registry._entry_memory_state(project_id)
-            original(
-                project_id,
-                expected_digest=current.digest,
-                operations=(
-                    AddOperation(
-                        "brief",
-                        "A concurrent fact survives.",
-                        (MemorySource(SESSION, 1, 1, ("user",), NOW, 2),),
-                    ),
-                ),
-                reconciliation_key=_key("concurrent"),
-                now=NOW,
-            )
-            raise ProjectRegistryError("project memory digest mismatch")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(registry, "_compare_and_swap_entries", compare_and_swap)
-    result = await reconcile_entry_range(
-        registry=registry,
-        project_id=project_id,
-        transcript=_transcript(_row(1, "The intended fact survives.")),
-        reconciliation_key=_key("cas-regeneration"),
-        invoke=invoke,
-        cas_retries=3,
-        as_of=date(2026, 10, 8),
-        now=NOW,
-    )
-
-    assert len(prompts) == 2
-    assert "A concurrent fact survives." in prompts[1]
-    assert result.changed_entry_ids
-    assert {entry.text for entry in (await asyncio.to_thread(_entries, registry, project_id))} == {
-        "A concurrent fact survives.",
-        "The intended fact survives.",
-    }
-
-
 def _write_session(session_dir: Path, *rows: dict[str, object]) -> None:
     session_dir.mkdir(parents=True, exist_ok=True)
     (session_dir / "conversation.jsonl").write_text(
@@ -2060,7 +2002,6 @@ def _auto_runner(
         config=AutoMemoryConfig(
             minimum_interval=0,
             retry_backoff_seconds=0,
-            cas_retries=3,
             early_trigger_debounce_seconds=debounce_seconds,
             early_trigger_max_wait_seconds=300,
         ),
@@ -2608,10 +2549,14 @@ async def test_offset_validity_timestamps_are_stored_in_utc(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_exhausted_format_two_cas_retries_without_failure_record(
+async def test_repeated_format_two_conflicts_requeue_without_failure_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    calls = 0
+
     async def invoke(_prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
         return _proposal(_add("brief", "The project uses SQLite."))
 
     runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
@@ -2620,7 +2565,7 @@ async def test_exhausted_format_two_cas_retries_without_failure_record(
 
     def compare_and_swap(*args, **kwargs):
         nonlocal conflicts
-        if conflicts < runner.config.cas_retries:
+        if conflicts < 3:
             conflicts += 1
             raise ProjectRegistryError("project memory digest mismatch")
         return original(*args, **kwargs)
@@ -2631,12 +2576,73 @@ async def test_exhausted_format_two_cas_retries_without_failure_record(
     await runner.drain()
     await runner.close()
 
-    assert conflicts == runner.config.cas_retries
+    # one paid call per pass: three conflicting passes, then the publishing pass
+    assert (conflicts, calls) == (3, 4)
     assert not runner.failure_log_path.exists()
     assert runner.last_reconciled_seq == 1
     assert [
         entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
     ] == ["The project uses SQLite."]
+
+
+@pytest.mark.asyncio
+async def test_format_two_conflict_requeues_range_with_one_paid_call_per_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts: list[str] = []
+
+    def publish_concurrent_fact() -> None:
+        current = registry._entry_memory_state(project_id)
+        registry._compare_and_swap_entries(
+            project_id,
+            expected_digest=current.digest,
+            operations=(
+                AddOperation(
+                    "brief",
+                    "A concurrent fact survives.",
+                    (MemorySource(SESSION, 1, 1, ("user",), NOW, 2),),
+                ),
+            ),
+            reconciliation_key=_key("writer-b"),
+            now=NOW,
+        )
+
+    async def invoke(prompt: str, budget) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            # writer B publishes between writer A's read and A's CAS
+            await asyncio.to_thread(publish_concurrent_fact)
+        return _proposal(_add("brief", "The project uses SQLite."))
+
+    runner, registry, project_id = await asyncio.to_thread(_auto_runner, tmp_path, invoke)
+    passes: list[tuple[int, str | None]] = []
+    reconcile = runner._reconcile_range
+
+    async def counted(item) -> None:
+        before = len(prompts)
+        try:
+            await reconcile(item)
+        except Exception as exc:
+            passes.append((len(prompts) - before, type(exc).__name__))
+            raise
+        passes.append((len(prompts) - before, None))
+
+    # test-contract: seam count the paid calls each scheduled pass makes
+    monkeypatch.setattr(runner, "_reconcile_range", counted)
+    try:
+        runner.before_eviction(1, 1)
+        await await_or_fail(runner.drain(), what="runner.drain()")
+    finally:
+        await runner.close()
+
+    assert passes == [(1, "_ConcurrentMemoryUpdate"), (1, None)]
+    assert "A concurrent fact survives." not in prompts[0]
+    assert "A concurrent fact survives." in prompts[1]
+    assert not runner.failure_log_path.exists()
+    assert runner.last_reconciled_seq == 1
+    assert {
+        entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
+    } == {"A concurrent fact survives.", "The project uses SQLite."}
 
 
 @pytest.mark.asyncio
@@ -2681,11 +2687,11 @@ async def test_persistent_cas_contention_backs_off_to_retry_pace(
         monkeypatch.setattr(asyncio, "sleep", real_sleep)
         await runner.close()
 
-    # 11 doubling waits reach 60 s after ~102 s; then one cycle of
-    # cas_retries paid calls per 60 s: the steady pace starts 20 cycles
-    # (60 calls) inside 600 s. Allow 25 cycles of margin for await
-    # ordering; an unthrottled retry loop makes 300+ calls here.
-    assert calls <= 25 * runner.config.cas_retries
+    # Each conflict pass makes one paid call. 11 doubling waits reach 60 s
+    # after ~102 s; then one pass per 60 s: about 20 passes (20 calls)
+    # inside 600 s. Allow 25 for await ordering; an unthrottled retry loop
+    # makes 300+ calls here.
+    assert calls <= 25
     assert not runner.failure_log_path.exists()
 
 
@@ -2702,7 +2708,7 @@ async def test_long_cas_contention_streak_does_not_kill_the_worker(
 
     def compare_and_swap(*args, **kwargs):
         nonlocal conflicts
-        if conflicts < runner.config.cas_retries:
+        if conflicts < 3:
             conflicts += 1
             raise ProjectRegistryError("project memory digest mismatch")
         return original(*args, **kwargs)

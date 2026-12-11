@@ -574,7 +574,16 @@ class TranscriptPresenter:
                         if unit is not None:
                             unit.card.set_child_session_path(path)
                 return ToolEventPresentation(visible_output=True)
-        rendered = self.render_event(event)
+        # A finished background child whose spawn card is no longer live
+        # renders nothing here: its completion notification shows the reply.
+        untracked_background_end = isinstance(
+            event.data.get("notification_id"), str
+        ) and _event_tool_lifecycle_key(event) not in (
+            self.transcript._tools
+            if self._full_screen_active()
+            else self._tool_region_units
+        )
+        rendered = None if untracked_background_end else self.render_event(event)
         if not self._full_screen_active() and event.tool_call is not None:
             lifecycle_key = _event_tool_lifecycle_key(event)
             unit = self._tool_region_units.get(lifecycle_key)

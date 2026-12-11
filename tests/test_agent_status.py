@@ -947,10 +947,102 @@ async def test_list_status_all_finished_reports_omission_summary(
     )
     assert status["structuredContent"]["children"] == []
     assert status["structuredContent"]["finished_omitted"] == 3
-    assert status["content"][0]["text"] == (
+    assert status["content"][0]["text"].startswith(
         "agent status: 0 children\n"
-        "3 finished children omitted (query by handle for results)"
+        "3 finished children omitted (query by handle for results)\n"
+        "recent finished children (newest first):"
     )
+
+
+def _settled_child(
+    store: ConversationStore, index: int, state: str, finished_at: str
+) -> tuple[ConversationStore, str]:
+    child = ConversationStore(store.session_dir / "agents", session_id=str(index))
+    handle = f"{store.session_id}:{index}"
+    child.start_agent_lifecycle(
+        model="offline", handle=handle,
+        started_at="2026-09-04T10:00:00+00:00",
+        depth=1,
+        agent_type="general",
+        description=f"child {index}",
+    )
+    child.finish_agent_lifecycle(
+        state, final_result="done", turns_used=1, finished_at=finished_at
+    )
+    return child, handle
+
+
+@pytest.mark.asyncio
+async def test_list_status_names_recent_terminal_children_newest_first(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    children: list[ConversationStore] = []
+    try:
+        live, live_handle = _new_live_child(store, 1)
+        damaged, damaged_handle = _new_live_child(store, 2)
+        children += [live, damaged]
+        damaged.agent_lifecycle_path.unlink()
+        _persist_finished_receipt(store, live, "agent-1", live_handle)
+        _persist_finished_receipt(store, damaged, "agent-2", damaged_handle)
+        # Twelve settled children; settlement order is the reverse of start order.
+        settled: dict[str, str] = {}
+        for index in range(3, 15):
+            state = ("completed", "failed", "canceled")[index % 3]
+            child, handle = _settled_child(
+                store, index, state, f"2026-09-04T11:00:{60 - index:02d}+00:00"
+            )
+            children.append(child)
+            settled[handle] = state
+            _persist_finished_receipt(store, child, f"agent-{index}", handle)
+        # A mirrored completion: the same child receipt reaches the parent twice.
+        _persist_finished_receipt(store, children[2], "agent-mirror", f"{store.session_id}:3")
+
+        def expect(status: dict[str, object]) -> None:
+            structured = status["structuredContent"]
+            assert [child["handle"] for child in structured["children"]] == [
+                live_handle, damaged_handle,
+            ]
+            assert structured["total"] == 2
+            assert structured["finished_omitted"] == 12
+            newest = [f"{store.session_id}:{index}" for index in range(3, 13)]
+            assert structured["recent_terminal"] == [
+                {
+                    "handle": handle,
+                    "state": settled[handle],
+                    "finished_at": f"2026-09-04T11:00:{60 - int(handle.rsplit(':', 1)[1]):02d}+00:00",
+                    "description": f"child {handle.rsplit(':', 1)[1]}",
+                }
+                for handle in newest
+            ]
+            text = status["content"][0]["text"]
+            assert "recent finished children (newest first):" in text
+            assert f"finished {store.session_id}:3: state: completed" in text
+            assert f"{store.session_id}:14" not in text
+
+        loop = AgentLoop(
+            FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(loop))
+        finally:
+            await loop.close()
+            store.close()
+
+        reopened = ConversationStore(tmp_path, session_id=store.session_id)
+        reopened_loop = AgentLoop(
+            FakeBackend([]), reopened, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(reopened_loop))
+            explicit = await _status(reopened_loop, f"{store.session_id}:3")
+            assert "recent_terminal" not in explicit["structuredContent"]
+        finally:
+            await reopened_loop.close()
+            reopened.close()
+    finally:
+        for child in children:
+            child.close()
 
 
 @pytest.mark.asyncio
