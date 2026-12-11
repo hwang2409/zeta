@@ -24,6 +24,7 @@ from ..core.session_files import (
     descend_directory,
     open_session_file,
     read_reference_generation,
+    read_session_file,
 )
 from ..core.session_links import valid_child_pending_link, valid_pending_link
 from ..core.todo import parse_todo_items
@@ -227,20 +228,11 @@ def _authority_transcript_recovery_reason(
 
 def _read_authority_bytes(directory_fd: int, name: str) -> bytes | None:
     try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
+        return read_session_file(directory_fd, name)
     except FileNotFoundError:
         return None
     except (OSError, SessionError) as exc:
         raise PlannerError(f"unsafe retention read: {name}") from exc
-    try:
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return stream.read()
-    except OSError as exc:
-        raise PlannerError(f"unsafe retention read: {name}") from exc
-    finally:
-        if fd != -1:
-            os.close(fd)
 
 
 def _authority_memory_reconciliation_reason(
