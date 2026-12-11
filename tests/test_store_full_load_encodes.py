@@ -14,7 +14,13 @@ import pytest
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import ConversationStore
 from zeta.core.store._rows import MessageFacts, _message_identity_digest
-from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall, ToolUseContent
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolUseContent,
+)
 
 _SENTINEL = "zeta-461c-sentinel-text"
 
