@@ -756,6 +756,10 @@ async def test_always_on_an_external_command_remembers_only_that_command(tmp_pat
         assert decide("git status") is ApprovalDecision.ALLOW
         assert decide("git status -s") is ApprovalDecision.ASK
         assert decide("git status; rm -rf x") is ApprovalDecision.ASK
+        # a remembered subject with glob characters matches only itself
+        remembered = policy.remember_allow(replace(request, subject="rm -rf *"))
+        assert decide("rm -rf *") is ApprovalDecision.ALLOW
+        assert decide("rm -rf x") is ApprovalDecision.ASK, f"{remembered} allows other commands"
 
 
 @pytest.mark.parametrize(("call", "subject", "remembered"), [
@@ -1298,7 +1302,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
             'agy': {'command': sys.executable, 'args': [str(fixture), scenario]},
         }}))
     config('fixture-cycle')
-    fake = _AnsweredBackend([ScriptedTurn([TextContent('noted')])])
+    fake = _AnsweredBackend([ScriptedTurn([TextContent('noted')]) for _ in range(2)])
     async with _session(tmp_path, fake) as (server, client, sid):
         scope = {'session_id': sid}
         loop = server.controllers.attached().runtime.loop
@@ -1357,6 +1361,23 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                 assert records == 1 and not fake.calls, "resume must not wake the parent model"
                 if attempt == 2:
                     await client.request(4, 'session_history_and_subscribe', scope)
+                    # the restored child keeps its report contract: a reply with no report block idles it
+                    sent = await client.request(7, 'child_run_send', {**scope, 'run_id': run_id, 'text': 'any news'})
+                    assert 'result' in sent, sent
+                    while (event := await client.event())['event'] != 'child_ended' and not (
+                        event['event'] == 'child_progress' and event['child']['turns_used'] == row['turns_used'] + 2
+                        and event['child']['status'] == 'idle'
+                    ):
+                        pass
+                    assert event['event'] == 'child_progress', 'a reply with no report block ended the restored child'
+                    prompts = [line['frame']['params']['prompt'][0]['text'] for line in map(json.loads, journal.read_text().splitlines())
+                               if line.get('frame', {}).get('method') == 'session/prompt']
+                    assert len(prompts) == 2 and 'zeta-report' in prompts[1], prompts
+                    # the idle notice wakes the parent once before the cancel below
+                    await await_or_fail(fake.answered.wait(), what="idle wake reaches the model")
+                    fake.answered.clear()
+                    if (turn := app._active_task) is not None:
+                        await await_or_fail(turn, what="parent idle wake turn ends")
                     result = await client.request(5, 'child_run_cancel', {**scope, 'run_id': run_id})
                     assert 'result' in result
                     ended = await client.event('child_ended', {'run_id': run_id})
@@ -1376,7 +1397,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                     await await_or_fail(fake.answered.wait(), what="completion wake reaches the model")
                     if (turn := app._active_task) is not None:
                         await await_or_fail(turn, what="parent wake turn ends")
-                    (messages, _), = fake.calls
+                    _, (messages, _) = fake.calls
                     assert any(completion['text'] in block.text for message in messages
                                for block in message.content if isinstance(block, TextContent))
                 if attempt < 2:
