@@ -2,13 +2,14 @@
 
 import asyncio
 import hashlib
+import threading
 import time
 from contextlib import closing
 from dataclasses import replace
 
 import pytest
 
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.session_incarnation import (
     SIDECAR,
     SessionOwner,
@@ -40,6 +41,18 @@ def test_mutating_secrets_never_changes_canonical_bytes_or_hash(dirty, other, me
     assert b"fixture-secret" not in result.data
     assert result == canonicalize(other, media_type=media)
     assert result.hash == hashlib.sha256(result.data).hexdigest()
+
+
+@pytest.mark.parametrize("label", ["Authorization", "Cookie", "X-Api-Key", "token", "client_secret"])
+def test_nested_sensitive_pairs_redact_before_hashing(label):
+    def shape(secret):
+        return {"updates": [{"metadata": [[label, secret], ["accept", "application/json"], [8, 3]]}]}
+
+    redacted = canonicalize(shape("fixture-secret-one"))
+    assert b"fixture-secret-one" not in redacted.data
+    assert redacted == canonicalize(shape("fixture-secret-two"))
+    assert redacted == canonicalize(shape("[secret omitted]"))
+    assert b'["accept","application/json"],[8,3]' in redacted.data
 
 
 def _owner(home, name):
@@ -188,7 +201,8 @@ def test_sweep_budgets_and_restart_resume(tmp_path, db):
 
 @pytest.mark.asyncio
 @pytest.mark.platform
-async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, db, monkeypatch):
+@pytest.mark.parametrize("shutdown", [False, True], ids=["completion", "shutdown-mid-purge"])
+async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, db, monkeypatch, shutdown):
     owner = _owner(tmp_path, "session")
     neighbor = _owner(tmp_path, "neighbor")
     path = database_path(tmp_path)
@@ -206,9 +220,37 @@ async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, 
     monkeypatch.setattr(content, "SWEEP_INTERVAL_SECONDS", .03)
     writer = store.Writer(path)
     start = time.monotonic()
+    entered, release = threading.Event(), threading.Event()
     try:
         await asyncio.wait_for(asyncio.to_thread(writer.start), hang_guard(10))
+        if shutdown:
+            step = content.Sweep.step
+
+            def park(sweep, connection):
+                complete = step(sweep, connection)
+                if sweep.pending and not entered.is_set():
+                    entered.set()
+                    assert release.wait(hang_guard(10))
+                return complete
+
+            # test-contract: seam pause after one real bounded transaction
+            monkeypatch.setattr(content.Sweep, "step", park)
         _move_to_trash(tmp_path, "session")
+        if shutdown:
+            await await_or_fail(writer.submit([]), what="schedule a running max-cap sweep")
+            assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="first max-cap chunk commits")
+            pending = _counts(db)
+            assert 0 < pending[0] < 96
+            close = asyncio.create_task(asyncio.to_thread(writer.close))
+            try:
+                # test-contract: seam prove shutdown was requested before releasing the purge
+                assert await await_or_fail(asyncio.to_thread(writer._stopping.wait, hang_guard(10)), what="start shutdown while purge is parked")
+            finally:
+                release.set()
+                await await_or_fail(close, what="shutdown joins writer before finishing full sweep")
+            assert not writer._thread.is_alive()
+            assert _counts(db) == pending
+            return
         async def ingest_until_empty():
             while _counts(db) != (0, 0, 0):
                 await asyncio.wait_for(writer.submit([]), hang_guard(10))
@@ -220,5 +262,6 @@ async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, 
         await asyncio.wait_for(writer.submit_content(content.Observation(neighbor, "call", "acp", 0, "safe")), hang_guard(10))
         assert _read(tmp_path, neighbor) == ("available", "safe")
     finally:
+        release.set()
         await asyncio.wait_for(asyncio.to_thread(writer.close), hang_guard(10))
     assert not writer._thread.is_alive()

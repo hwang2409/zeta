@@ -82,31 +82,18 @@ def _text(value: str) -> str:
     return "".join(parts)
 
 
+_JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\],:]', re.DOTALL)
+
+
 def _json(value: str) -> object:
-    # Bound container depth and token separators before the decoder builds a tree.
+    # Bound valid container depth and separators before allocating a tree.
     depth = separators = 0
-    quoted = escaped = False
-    for char in value:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
-        elif char in "[{":
-            depth += 1
-            separators += 1
-            if depth > _MAX_DEPTH:
-                raise ValueError("content nesting exceeded")
-        elif char in "]}":
-            depth -= 1
-        elif char in ",:":
-            separators += 1
-        if separators > _MAX_ITEMS:
-            raise ValueError("content item budget exceeded")
+    for token in _JSON_TOKENS.finditer(value):
+        char = token[0][0]
+        depth += (char in "[{") - (char in "]}")
+        separators += char in "[{,:"
+        if depth > _MAX_DEPTH or separators > _MAX_ITEMS:
+            raise ValueError("content structure budget exceeded")
     return json.loads(value, object_pairs_hook=_object)
 
 
@@ -117,76 +104,99 @@ def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalContent:
-    """Redact recursively, then serialize/hash. Malformed or excessive input fails closed."""
-    remaining = MAX_CONTENT_BYTES
-    items = _MAX_ITEMS
+def _serialize(value: object) -> str:
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
-    def spend(size: int) -> None:
-        nonlocal remaining, items
-        remaining -= size
-        items -= 1
-        if remaining < 0 or items < 0:
+
+@dataclass(slots=True)
+class _Redactor:
+    remaining: int = MAX_CONTENT_BYTES
+    items: int = _MAX_ITEMS
+
+    def spend(self, size: int) -> None:
+        self.remaining -= size
+        self.items -= 1
+        if self.remaining < 0 or self.items < 0:
             raise ValueError("content budget exceeded")
 
-    def walk(item: object, depth: int) -> object:
+    def walk(self, item: object, depth: int = 0) -> object:
         if depth > _MAX_DEPTH:
             raise ValueError("content nesting exceeded")
-        spend(1)
-        if isinstance(item, str):
-            spend(len(item))
-            # Tool/ACP blocks may embed a complete JSON document in a string.
-            if item.lstrip().startswith(("{", "[")) and item not in {REDACTED_SECRET, _OMITTED}:
-                parsed = _json(item)
-                return json.dumps(walk(parsed, depth + 1), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-            return _text(item)
-        if item is None or type(item) is bool or type(item) is int:
-            return item
-        if type(item) is float and math.isfinite(item):
-            return item
-        if type(item) is dict:
-            result = {}
-            label = item.get("name", item.get("key"))
-            named_secret = isinstance(label, str) and _sensitive(label)
-            for key, child in item.items():
-                if type(key) is not str:
-                    raise ValueError("invalid content key")
-                spend(len(key) + 1)
-                safe_key = _text(key)
-                if safe_key in result:
-                    raise ValueError("content key collision")
-                hide = _sensitive(key) or (named_secret and key == "value")
-                result[safe_key] = REDACTED_SECRET if hide else walk(child, depth + 1)
-            return result
-        if type(item) in (list, tuple):
-            result = []
-            hide_next = False
-            for child in item:
-                option = isinstance(child, str) and child.startswith("-") and _sensitive(child.partition("=")[0])
-                result.append(REDACTED_SECRET if hide_next or (option and "=" in child) else walk(child, depth + 1))
-                hide_next = option and "=" not in child
-            return result
-        raise ValueError("unsupported content value")
+        self.spend(1)
+        match item:
+            case str():
+                return self.string(item, depth)
+            case dict():
+                return self.mapping(item, depth)
+            case list() | tuple():
+                return self.sequence(item, depth)
+            case None | bool() | int():
+                return item
+            case float() if math.isfinite(item):
+                return item
+            case _:
+                raise ValueError("unsupported content value")
 
+    def string(self, item: str, depth: int) -> str:
+        self.spend(len(item))
+        # Tool/ACP blocks may embed a complete JSON document in a string.
+        if item not in {REDACTED_SECRET, _OMITTED} and item.lstrip().startswith(("{", "[")):
+            return _serialize(self.walk(_json(item), depth + 1))
+        return _text(item)
+
+    def mapping(self, item: dict, depth: int) -> dict:
+        result = {}
+        label = item.get("name", item.get("key"))
+        named_secret = isinstance(label, str) and _sensitive(label)
+        for key, child in item.items():
+            if type(key) is not str:
+                raise ValueError("invalid content key")
+            self.spend(len(key) + 1)
+            safe_key = _text(key)
+            if safe_key in result:
+                raise ValueError("content key collision")
+            hide = _sensitive(key) or (named_secret and key == "value")
+            result[safe_key] = REDACTED_SECRET if hide else self.walk(child, depth + 1)
+        return result
+
+    def sequence(self, item: list | tuple, depth: int) -> list:
+        if len(item) == 2 and isinstance(item[0], str) and _sensitive(item[0]):
+            return [self.walk(item[0], depth + 1), REDACTED_SECRET]
+        result = []
+        hide_next = False
+        for child in item:
+            option = isinstance(child, str) and child.startswith("-") and _sensitive(child.partition("=")[0])
+            inline = option and "=" in child
+            if hide_next or inline:
+                self.spend(1)
+                result.append(REDACTED_SECRET)
+            else:
+                result.append(self.walk(child, depth + 1))
+            hide_next = option and not inline
+        return result
+
+    def decode(self, value: bytes, media: str) -> object:
+        if len(value) > self.remaining:
+            raise ValueError("encoded content budget exceeded")
+        if media == "application/json" or media.endswith("+json"):
+            return _json(value.decode("utf-8"))
+        if media == "application/x-www-form-urlencoded":
+            return _pairs(value.decode("ascii"))
+        if media == "text/plain":
+            return value.decode("utf-8")
+        return {"size": len(value), "media_type": "application/octet-stream",
+                "sha256_of_redacted_marker": hashlib.sha256(_OMITTED.encode()).hexdigest()}
+
+
+def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalContent:
+    """Redact recursively, then serialize/hash. Malformed or excessive input fails closed."""
+    redactor = _Redactor()
     try:
         if isinstance(value, bytes):
-            media = (media_type or "").partition(";")[0].lower().strip()
-            if len(value) > MAX_CONTENT_BYTES:
-                raise ValueError("content budget exceeded")
-            if media == "application/json" or media.endswith("+json"):
-                value = _json(value.decode("utf-8"))
-            elif media == "application/x-www-form-urlencoded":
-                value = [[key, REDACTED_SECRET if _sensitive(key) else part]
-                         for key, part in _pairs(value.decode("ascii"))]
-            elif media == "text/plain":
-                value = value.decode("utf-8")
-            else:
-                value = {"size": len(value), "media_type": "application/octet-stream",
-                         "sha256_of_redacted_marker": hashlib.sha256(_OMITTED.encode()).hexdigest()}
-        data = json.dumps(walk(value, 0), ensure_ascii=True, allow_nan=False,
-                          sort_keys=True, separators=(",", ":")).encode("ascii")
+            value = redactor.decode(value, (media_type or "").partition(";")[0].lower().strip())
+        data = _serialize(redactor.walk(value)).encode("ascii")
         if len(data) > MAX_CONTENT_BYTES:
-            raise ValueError("content budget exceeded")
+            raise ValueError("canonical content budget exceeded")
     except (ValueError, RecursionError, OverflowError):
-        data = b'"[content omitted]"'
+        data = _serialize(_OMITTED).encode("ascii")
     return CanonicalContent(data, hashlib.sha256(data).hexdigest())

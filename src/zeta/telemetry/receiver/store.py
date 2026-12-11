@@ -638,21 +638,24 @@ class Writer:
                 if item is None:
                     break
                 if item:
-                    rows, reply = item
-                    try:
-                        if isinstance(rows, content.Observation):
-                            if _database_bytes(self._path) >= MAX_BYTES - (128 << 20):
-                                raise content.ContentRefused("content_stalled")
-                            outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
-                        else:
-                            outcome = self._commit(rows)
-                    except Exception as exc:  # noqa: BLE001
-                        outcome = exc
-                    reply(outcome)
+                    self._dispatch(*item)
                 if not self._stopping.is_set():
                     self._maintain_content()
         finally:
             self._connection.close()
+
+    def _dispatch(self, rows: list[dict[str, Any]] | content.Observation,
+                  reply: Callable[[object], None]) -> None:
+        try:
+            if isinstance(rows, content.Observation):
+                if _database_bytes(self._path) >= MAX_BYTES - (128 << 20):
+                    raise content.ContentRefused("content_stalled")
+                outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
+            else:
+                outcome = self._commit(rows)
+        except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
+            outcome = exc
+        reply(outcome)
 
     def _maintain_content(self) -> None:
         now = self._sweep_clock()

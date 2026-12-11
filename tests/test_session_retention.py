@@ -1912,19 +1912,33 @@ def test_cleanup_removes_done_record_its_sender_never_observed(tmp_path):
 
 
 def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path):
+    from contextlib import closing
+
+    from zeta.telemetry.receiver import content, reader, store
+    from zeta.telemetry.receiver.paths import database_path
+
     manager = _manager(tmp_path)
     with ExitStack() as stack:
         root = _create_closed(manager, stack)
         original = current_owner(tmp_path, root)
         assert original is not None
+        path = database_path(tmp_path)
+        path.parent.mkdir()
+        store.open_database(path)
+        with closing(store._connect(path)) as db:
+            content.insert(db, tmp_path, content.Observation(original, "call", "acp", 0, "old content"), time.time_ns())
+        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("available", "old content")
         lease = stack.enter_context(_opened_lease(tmp_path))
         planner = _arm_and_quarantine(tmp_path, stack, root, lease)
-        assert original.liveness(tmp_path) == "source_absent"
+        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("deleted", None)
         replacement = tmp_path / "sessions" / root
         replacement.mkdir()
         create_incarnation(replacement)
-        assert original.liveness(tmp_path) == "source_replaced"
         result = planner.run_pass(days=30)
+        new = current_owner(tmp_path, root)
+        assert new is not None and new != original
+        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("deleted", None)
+        assert reader.observation_content(tmp_path, new, "call", "acp", 0) == ("unavailable", None)
 
     assert result.reasons[0].reason == "id_republished"
     assert _retention_manifest(tmp_path)[1]["stage"] == "id_republished"
