@@ -26,7 +26,13 @@ from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
-from .shared import MAX_CARD_LINES, MAX_RESULT, MAX_TOOL_SCAN_BYTES, scan_tool_output
+from .shared import (
+    MAX_CARD_LINES,
+    MAX_RESULT,
+    MAX_TOOL_SCAN_BYTES,
+    format_elapsed,
+    scan_tool_output,
+)
 
 if TYPE_CHECKING:
     from ..transcript.transcript import _ToolUnit
@@ -692,20 +698,14 @@ def _notification_stats(data: Mapping[str, Any]) -> list[str]:
     if not isinstance(stats, Mapping):
         return []
     parts: list[str] = []
-    elapsed = stats.get("elapsed")
-    if type(elapsed) in {int, float} and elapsed >= 0:
-        seconds = round(float(elapsed), 1)
-        if seconds >= 3600:
-            parts.append(f"{int(seconds // 3600)}h{int(seconds // 60) % 60:02d}m")
-        elif seconds >= 60:
-            minutes, remainder = divmod(int(seconds), 60)
-            parts.append(f"{minutes}m{remainder:02d}s")
-        else:
-            parts.append(f"{seconds:.1f}s")
+    # The same fields, order, and format as the agent row: "2 turns · 1m01s".
     turns = stats.get("turns_used")
     if type(turns) is int and turns >= 0:
         noun = "turn" if turns == 1 else "turns"
         parts.append(f"{turns} {noun}")
+    elapsed = stats.get("elapsed")
+    if type(elapsed) in {int, float} and elapsed >= 0:
+        parts.append(format_elapsed(float(elapsed)))
     return parts
 
 

@@ -1684,9 +1684,10 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     running = state == "running"
     user = [f"user: {line}".rstrip() for line in child.initial_prompt.splitlines() if line.strip()]
     title = re.escape(f"{_AGY_PRESET} · {child.description}")
-    seconds = r"([0-9]{1,12}\.[0-9])s"
+    # Every agent row and card formats elapsed as format_elapsed does: 5.0s, 1m15s from 60 s, then 2h03m.
+    seconds = r"([0-9]{1,12}\.[0-9]s|[0-9]{1,12}m[0-5][0-9]s|[0-9]{1,12}h[0-5][0-9]m)"
     if running:
-        header = rf"{title} \(agy\) · {seconds}(?: · [1-9][0-9]* turns?)? · {_AGY_MODEL} · running"
+        header = rf"{title} \(agy\) ·(?: [1-9][0-9]* turns? ·)? {seconds} · {_AGY_MODEL} · running"
         body = [_AGY_STEP, *user]
     else:
         _, separator, leaf = run_id.partition(":")
@@ -1697,9 +1698,7 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
         if state == Terminal.COMPLETED:
             # A completed card folds to its header line, so its completion box below shows
             # the text production persisted, one line per non-blank line.
-            # The box formats elapsed as _notification_stats does: 5.0s, then 1m15s from 60 s, then 2h03m.
-            elapsed = r"(?:[0-9]+\.[0-9]s|[0-9]+m[0-5][0-9]s|[0-9]+h[0-5][0-9]m)"
-            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · {elapsed} · [0-9]+ turns?"
+            done = rf"complete ← {re.escape(child.description)} {short} \(agy\) · completed · [0-9]+ turns? · {seconds}"
             reply = [f"model: {_AGY_MODEL}", *(line.strip() for line in persisted.splitlines() if line.strip())]
             return any(re.fullmatch(header, line.strip()) for line in obs.value.splitlines()) and any(
                 re.fullmatch(done, title_line) and tail == reply for title_line, *tail in _cards(obs.value))
@@ -1707,7 +1706,7 @@ def _agy_card(obs: Observation, child: _AgyChild, run_id: str, state: str, persi
     for title_line, *tail in _cards(obs.value):
         # The ZETA-95 progress age shows only once progress is stale, so it may or may not be present.
         tail = [line for line in tail if not re.fullmatch(r"last progress .+ ago", line)]
-        if (match := re.fullmatch(header, title_line)) and (not running or float(match[1]) > 0) and tail == body:
+        if (match := re.fullmatch(header, title_line)) and (not running or match[1] != "0.0s") and tail == body:
             return True
     return False
 
