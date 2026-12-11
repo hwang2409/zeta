@@ -1022,7 +1022,7 @@ def agy_card(child, state):
                  "turn 1: thinking", *user]
     elif state == "completed":
         # A completed card folds to its header line; its completion box keeps the result.
-        lines = [f"complete ← {child.description} :1 (agy) · completed · 0.1s · 1 turn",
+        lines = [f"complete ← {child.description} :1 (agy) · completed · 1 turn · 0.1s",
                  "model: gemini-4-neon-high", "offline agy result"]
         return (f"  {description} :1 (agy) · completed · 1 turn · 0.2s · 1 tool call · gemini-4-neon-high\n"
                 "  ╭─╮\n" + "".join(f"  │ {line} │\n" for line in lines) + "  ╰─╯\n")
@@ -1461,7 +1461,7 @@ def test_agy_real_history_drives_card_text():
     assert not runner._agy_card(obs, complete, "disposable:1", "completed", "NEONQUAL")
     # The completion box shows elapsed as 1m15s from 60 s and 1h02m from an hour.
     for elapsed in ("1m15s", "1h02m"):
-        long_run = runner.Observation(runner.Source.TUI, card.replace("completed · 0.1s", f"completed · {elapsed}"))
+        long_run = runner.Observation(runner.Source.TUI, card.replace("1 turn · 0.1s", f"1 turn · {elapsed}"))
         assert runner._agy_card(long_run, complete, "disposable:1", "completed", persisted), elapsed
 
 

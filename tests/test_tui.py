@@ -37,6 +37,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import create_app_session, set_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point, Size
@@ -2515,7 +2516,7 @@ def test_agent_notification_renders_one_compact_receipt_line() -> None:
     rendered = render_event(event)
 
     assert rendered is not None
-    assert rendered.plain == "⏺ inspect repository · completed · 4m02s · 12 turns"
+    assert rendered.plain == "⏺ inspect repository · completed · 12 turns · 4m02s"
     assert "full child result" not in rendered.plain
     assert "/tmp/child-session" not in rendered.plain
 
@@ -2566,13 +2567,13 @@ def _render_notification_transcript(
 
 def test_agent_notification_adds_one_blank_line_before_receipt() -> None:
     assert _render_notification_transcript() == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_agent_notification_does_not_double_existing_blank_line() -> None:
     assert _render_notification_transcript(preceding_blank=True) == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2588,15 +2589,15 @@ def test_first_agent_notification_has_no_leading_blank_line() -> None:
     presenter.print_unit(render_event(_agent_notification_event()), blank_before=True)
 
     assert Text.from_ansi(transcript.render(120)).plain == (
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_consecutive_agent_notifications_have_one_blank_line_between_receipts() -> None:
     assert _render_notification_transcript(receipts=2) == (
         "pr link\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s\n\n"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2604,7 +2605,7 @@ def test_tool_card_then_agent_notification_has_one_blank_line() -> None:
     rendered = _render_notification_transcript(tool_card=True)
 
     assert "read README.md" in rendered
-    assert "\n\n⏺ inspect repository · completed · 1.0s · 1 turn" in rendered
+    assert "\n\n⏺ inspect repository · completed · 1 turn · 1.0s" in rendered
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
@@ -2709,7 +2710,7 @@ def test_agent_notification_wide_name_reserves_status_and_stats() -> None:
     )
 
     assert rendered is not None
-    assert "completed · 1.0s · 2 turns" in rendered.plain
+    assert "completed · 2 turns · 1.0s" in rendered.plain
     assert cell_len(rendered.plain) <= 78
 
 
@@ -6157,7 +6158,7 @@ def test_agent_running_card_counts_turns_used_like_its_receipt() -> None:
     ))
 
     plain = renderable_plain(rendered)
-    assert "task research · 4.2s · 2 turns" in plain
+    assert "task research · 2 turns · 4.2s" in plain
     assert "canceled · 2 turns" in renderable_plain(receipt)
     assert "tool: read" in plain
     assert "README.md" in plain
@@ -6197,6 +6198,39 @@ def test_agent_receipts_show_success_and_canceled_status() -> None:
     assert "error=" not in canceled_plain
     assert "canceled=" not in canceled_plain
     assert "depth 2" in canceled_plain
+
+
+def test_agent_row_and_completion_card_show_one_duration_in_one_order() -> None:
+    from zeta.tools.agent import agent_result
+
+    call = ToolCall("agent-61", "agent", {"prompt": "x", "description": "sleep child"})
+    stats = {"turns_used": 2, "elapsed": 61.0, "tool_calls": 1}
+    payload = agent_result(
+        "PONG", error=False, turns_used=2, child_session_path="", status="completed",
+        child_instance_id="root:2", description="sleep child", stats=stats,
+    )
+    row = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, payload["content"][0]["text"], structured_content=payload["structuredContent"]
+        ),
+    ))
+    card = render_event(StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "background_owner": "background_macro",
+            "description": "sleep child",
+            "status": "completed",
+            "text": "PONG",
+            "stats": stats,
+        },
+    ))
+
+    assert card is not None
+    # Was "2 turns · 61.0s" on the row and "1m01s · 2 turns" on the card.
+    assert "completed · 2 turns · 1m01s" in renderable_plain(row)
+    assert "completed · 2 turns · 1m01s" in card.plain
 
 
 _CHILD_PATH = "/home/u/.zeta/sessions/s/agents/41"
@@ -8368,6 +8402,48 @@ async def test_status_card_wraps_complete_project_context_health(
 
 
 @pytest.mark.asyncio
+async def test_status_names_a_fresh_home_without_the_registry_error_code(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+    )
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    # A fresh zeta home has no projects directory yet: a normal state, not an error.
+    registry_root = tmp_path / "fresh-home" / "projects"
+    projection = await await_or_fail(
+        asyncio.to_thread(lambda: ProjectRegistry(registry_root).project_context_projection(None)),
+        what="fresh-home project projection",
+    )
+    app.loop.project_context_health = projection.health
+
+    try:
+        await await_or_fail(app._slash_commands.dispatch_async(app, "/status"), what="/status")
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        app._status_card.bottom()
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        rows = [
+            "".join(screen.data_buffer[row][column].char for column in range(80)).strip(" │")
+            for row in range(60)
+        ]
+
+        assert "project_context_health: no project registry yet" in rows
+        assert not any("project_registry_unavailable" in row for row in rows)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_status_card_wraps_long_path_at_separator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9241,9 +9317,6 @@ async def test_queued_panel_follows_the_viewed_session(
 
 @pytest.mark.asyncio
 async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> None:
-    # Backslash-prefixed submissions opt into the legacy follow-up behavior
-    # (deliver as a fresh turn once the running turn ends) instead of the
-    # ZETA-82 default of steering-mid-turn.
     backend = QueueOrderBackend()
     output = StringIO()
     app = TUIApp(
@@ -9259,8 +9332,8 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
     with create_pipe_input() as pipe:
         run_task = asyncio.create_task(app.run(app_session(app, pipe)))
         pipe.send_text("first\r")
-        await backend.started.wait()
-        pipe.send_text("\\ second\r")
+        await await_or_fail(backend.started.wait(), what="first turn start")
+        pipe.send_text("second\r")
         await wait_until(lambda: app.queued_messages == ("second",))
         assert "› second" in "".join(
             text for _style, text in queued_lines(_panel(app), 80)
@@ -9269,7 +9342,7 @@ async def test_queued_user_output_waits_for_assistant_flush(tmp_path: Path) -> N
         await wait_until(lambda: len(backend.calls) == 2)
         assert app.queued_messages == ()
         pipe.send_text("\x04")
-        await run_task
+        await await_or_fail(run_task, what="app exit")
 
     rendered = output.getvalue()
     assert rendered.index("name") < rendered.index("second")
@@ -9311,8 +9384,8 @@ async def test_failed_steer_presentation_keeps_follow_up_behind_active_turn(
     try:
         app._submit_input("first")
         await await_or_fail(backend.started.wait(), what="first turn start")
-        app._submit_input("broken")
-        app._submit_input("\\ follow-up")
+        app._submit_input("broken", steer=True)
+        app._submit_input("follow-up")
 
         assert await await_or_fail(after_failure, what="steer presentation") == [
             "first",
@@ -9358,6 +9431,47 @@ async def test_ctrl_d_resets_cursor_before_prompt_toolkit_exit() -> None:
         pipe.send_text("\x04")
         with pytest.raises(EOFError):
             await asyncio.wait_for(prompt, 10)
+
+
+
+@pytest.mark.asyncio
+async def test_modify_other_keys_is_on_only_while_zeta_owns_the_terminal() -> None:
+    stream = StringIO()
+    output = Vt100_Output(stream, lambda: Size(rows=24, columns=80))
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=output,
+            key_bindings=build_key_bindings(
+                on_interrupt=lambda: None,
+                on_exit=lambda: session.app.exit(exception=EOFError()),
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+            ),
+            multiline=True,
+        )
+        ready = asyncio.Event()
+        prompt = asyncio.create_task(session.prompt_async(pre_run=ready.set))
+        await await_or_fail(ready.wait(), what="prompt start")
+        await wait_until(lambda: "\x1b[>4;1m" in stream.getvalue())
+        # Ctrl+Z and $EDITOR hand the terminal over through run_in_terminal.
+        await await_or_fail(
+            run_in_terminal(lambda: stream.write("<other program>")),
+            what="run_in_terminal",
+        )
+        await wait_until(lambda: stream.getvalue().count("\x1b[>4;1m") == 2)
+        pipe.send_text("\x04")
+        with pytest.raises(EOFError):
+            await await_or_fail(prompt, what="prompt exit")
+        session.restore_terminal()
+
+    written = stream.getvalue()
+    before, after = written.split("<other program>")
+    switch = r"\x1b\[>4(;1)?m"
+    # On for zeta, off for the other program, on again, then off at exit and
+    # again in restore_terminal.
+    assert re.findall(switch, before) == [";1", ""]
+    assert re.findall(switch, after) == [";1", "", ""]
 
 
 def test_main_exits_on_ctrl_d_at_empty_prompt(tmp_path: Path) -> None:
@@ -10147,16 +10261,18 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     async def delayed_replay(*, batch_size: int = 1) -> bool:
         del batch_size
         replay_started.set()
-        await replay_release.wait()
+        await await_or_fail(replay_release.wait(), what="replay release")
         return True
 
     async def delayed_mcp() -> None:
         mcp_started.set()
-        await mcp_release.wait()
+        await await_or_fail(mcp_release.wait(), what="mcp release")
 
-    def observed_submit(value: str, *, internal: bool = False) -> bool:
+    def observed_submit(
+        value: str, *, internal: bool = False, steer: bool = False
+    ) -> bool:
         if app._startup_replay_active and app._input_loop_active:
-            return submit_input(value, internal=internal)
+            return submit_input(value, internal=internal, steer=steer)
         submitted.append(value)
         return True
 
@@ -10167,14 +10283,14 @@ async def test_startup_submissions_keep_order_through_mcp_setup(
     app._begin_startup_replay()
 
     preparation = asyncio.create_task(app._prepare_prompt(resume_ui=False))
-    await replay_started.wait()
+    await await_or_fail(replay_started.wait(), what="replay start")
     app._submit_input("first")
     replay_release.set()
-    await mcp_started.wait()
+    await await_or_fail(mcp_started.wait(), what="mcp start")
     app._submit_input("second")
     assert submitted == [], "startup input reached the pipeline before setup completed"
     mcp_release.set()
-    assert await preparation
+    assert await await_or_fail(preparation, what="prompt preparation")
 
     assert submitted == ["first", "second"], "startup input order changed"
     await app.close()
@@ -10869,7 +10985,7 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
 def test_tui_heap_policy_freezes_full_collection_survivors_and_bounds_frozen_garbage() -> None:
     # A subprocess keeps the frozen generation out of the pytest process.
     script = """
-import gc, weakref
+import gc, sys, weakref
 from zeta.core.gc_policy import tui_heap_policy
 
 class Node:
@@ -10886,14 +11002,75 @@ with tui_heap_policy():
     del node
     gc.collect()
     assert ref() is not None, "a frozen cycle waits for the rescan"
-    grown = [[] for _ in range(baseline)]
+    grown = [[] for _ in range(sys.getallocatedblocks())]
     gc.collect()
     gc.collect()
-    assert gc.get_freeze_count() == 0, "frozen growth past the bound starts a rescan"
+    assert gc.get_freeze_count() == 0, "heap growth past the bound starts a rescan"
     gc.collect()
     assert ref() is None, "the rescan reclaims cycles that died while frozen"
     assert gc.get_freeze_count() > 0
 assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_does_not_rescan_for_frozen_survivors_that_were_freed() -> None:
+    # ZETA-466: survivors frozen by one full collection and freed afterwards are
+    # not heap growth; counting them made the policy rescan the whole heap often.
+    script = """
+import gc
+from zeta.core.gc_policy import tui_heap_policy
+
+whole_heap_scans = []
+def watch(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        whole_heap_scans.append(gc.get_freeze_count() == 0)
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    gc.callbacks.insert(0, watch)
+    for _ in range(6):
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn
+    gc.callbacks.remove(watch)
+    assert not any(whole_heap_scans), f"whole-heap rescans: {whole_heap_scans}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_frees_dead_frozen_cycles_whose_payload_adds_no_blocks() -> None:
+    # A dead cycle that holds a large bytes payload adds almost no pymalloc
+    # blocks, so heap growth alone never starts a rescan; the backstop must.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
+
+class Node:
+    pass
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    blocks = sys.getallocatedblocks()
+    refs = []
+    for _ in range(12):
+        node = Node()
+        node.cycle = node
+        node.payload = bytes(200_000)
+        refs.append(weakref.ref(node))
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn, node
+    assert sys.getallocatedblocks() < blocks * 1.5, "the block count stays flat"
+    assert refs[0]() is None, "dead frozen payload cycles are freed within a bounded number of checks"
 """
     result = subprocess.run(
         [sys.executable, "-c", script], check=False, capture_output=True, text=True
@@ -11645,7 +11822,7 @@ def test_full_stream_hostile_inline_markers_finish_within_timeout() -> None:
             app = TUIApp(
                 AgentLoop(
                     FakeBackend([]),
-                    ConversationStore(Path(directory)),
+                    ConversationStore(Path(directory) / "home" / "sessions"),
                     skill_catalog=SkillCatalog.empty(),
                 ),
                 provider="codex",
@@ -12255,6 +12432,36 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
         )
     )
     assert "> Agent 1" in refocused_text
+
+
+@pytest.mark.asyncio
+async def test_agent_list_up_and_down_stop_at_the_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_terminal_env(monkeypatch, tmp_path / "zeta-home")
+    app, session = _agent_list_session(tmp_path, 2)
+    navigation = app._agent_navigation
+    navigation.bind_layout(session.layout, session.default_buffer)
+
+    def press(key: Keys) -> str:
+        with set_app(session.app):
+            session.app.key_processor.feed(KeyPress(key))
+            session.app.key_processor.process_keys()
+        return navigation.entries[navigation.selected_index].label
+
+    try:
+        press(Keys.Down)
+        assert navigation.list_focused()
+        # main, Agent 1, Agent 2: Up on the first row and Down on the last row do not wrap.
+        assert [press(Keys.Up), press(Keys.Up)] == ["main", "main"]
+        assert [press(Keys.Down), press(Keys.Down), press(Keys.Down)] == [
+            "Agent 1",
+            "Agent 2",
+            "Agent 2",
+        ]
+        assert navigation.list_focused()
+    finally:
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -13602,7 +13809,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13638,7 +13845,7 @@ async def test_vi_composer_normal_enter_submits_without_losing_buffer() -> None:
             )
         )
         pipe.send_text("\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["keep this buffer"]
 
@@ -13686,7 +13893,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
     with create_pipe_input() as pipe:
         session: FullScreenPromptSession | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13707,7 +13914,7 @@ async def test_full_screen_vi_escape_enter_chord_keeps_insert_mode() -> None:
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
         pipe.send_text("line one\x1b\rline two\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["line one\nline two"]
 
@@ -13832,7 +14039,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
 
-        def submit(value: str) -> None:
+        def submit(value: str, _steer: bool) -> None:
             submitted.append(value)
             assert session is not None
             session.app.exit()
@@ -13861,7 +14068,7 @@ async def test_vi_composer_paste_in_insert_mode_and_wrapped_multiline_submission
             )
         )
         pipe.send_text("\x1b[200~\n" + long_line + "\x1b[201~\r")
-        await task
+        await await_or_fail(task, what="submit")
 
     assert submitted == ["pasted line 1\npasted line 2\n" + long_line]
 
@@ -13938,14 +14145,60 @@ async def test_vi_composer_can_show_approval_prompt_while_in_normal_mode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("newline", ["\x1b[27;2;13~", "\x1b\r", "\x0a"])
+@pytest.mark.parametrize("newline", ["\x1b\r", "\x0a"])
 async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
+    assert await _vi_composer_submissions(f"line one{newline}line two\r") == [
+        ("line one\nline two", False)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vim_mode", [False, True], ids=["emacs", "vi"])
+async def test_full_screen_alt_enter_inserts_newline_and_keeps_tui_running(
+    tmp_path: Path, vim_mode: bool
+) -> None:
+    app = _test_tui_app(ConversationStore(tmp_path / "sessions"), StringIO())
+    app.vim_mode = vim_mode
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        session = app._make_session()
+        running = asyncio.create_task(app.run(session))
+        try:
+            await wait_until(lambda: app._input_loop_active and app.interaction_ready())
+            # A terminal sends Alt+Enter as Escape and CR in one read.
+            pipe.send_text("a\x1b\rb")
+            await wait_until(
+                lambda: running.done() or session.default_buffer.text.endswith("b")
+            )
+            assert not running.done(), "Alt+Enter ended the TUI"
+            assert session.default_buffer.text == "a\nb"
+        finally:
+            app.request_exit()
+            await await_or_fail(running, what="TUI exits")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enter", "steer"),
+    [
+        ("\r", False),
+        ("\x1b[27;2;13~", True),  # Shift+Enter
+        ("\x1b[27;5;13~", True),  # Ctrl+Enter
+        ("\x1b[27;6;13~", True),  # Ctrl+Shift+Enter
+    ],
+)
+async def test_vi_composer_modified_enter_submits_as_steer(
+    enter: str, steer: bool
+) -> None:
+    assert await _vi_composer_submissions(f"go{enter}") == [("go", steer)]
+
+
+async def _vi_composer_submissions(keys: str) -> list[tuple[str, bool]]:
     with create_pipe_input() as pipe:
         session: PromptSession[str] | None = None
-        submitted: list[str] = []
+        submitted: list[tuple[str, bool]] = []
 
-        def submit(value: str) -> None:
-            submitted.append(value)
+        def submit(value: str, steer: bool) -> None:
+            submitted.append((value, steer))
             assert session is not None
             session.app.exit()
 
@@ -13964,10 +14217,9 @@ async def test_vi_composer_modified_enter_inserts_newline(newline: str) -> None:
         )
         task = asyncio.create_task(session.prompt_async(" ❯ "))
         await asyncio.sleep(0)
-        pipe.send_text(f"line one{newline}line two\r")
-        await task
-
-    assert submitted == ["line one\nline two"]
+        pipe.send_text(keys)
+        await await_or_fail(task, what="submit")
+    return submitted
 
 
 @pytest.mark.asyncio

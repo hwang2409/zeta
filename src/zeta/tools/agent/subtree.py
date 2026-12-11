@@ -17,7 +17,7 @@ from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
 from ...core.store._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ...core.transcript_recovery.stream import TranscriptObservation
-from ...protocol.types import ToolCall
+from ...protocol.types import StructuredContentValue, ToolCall
 
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
@@ -115,11 +115,15 @@ _DISCOVERY_ROW_TYPES = frozenset(
 )
 
 
-def _read_snapshot(store: ConversationStore) -> _Snapshot:
+def _read_snapshot(
+    store: ConversationStore, *, with_follow_ups: bool = False
+) -> _Snapshot:
+    # One transcript descriptor for every row not in the payload cache, and
+    # no change to a live caller store's cache from this worker thread.
     entries = tuple(
-        store.entry(ref)
-        for ref in store.branch_refs()
-        if ref.type in _DISCOVERY_ROW_TYPES
+        store.stream_rows(
+            ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES
+        )
     )
     return _Snapshot(
         started=tuple(entry for entry in entries if entry.type == "child_run_started"),
@@ -127,7 +131,7 @@ def _read_snapshot(store: ConversationStore) -> _Snapshot:
         receipts=store.active_agent_receipts(),
         children=tuple(store.agent_children().values()),
         parent_marker=getattr(store, "_agent_parent", None),
-        follow_ups=_follow_up_facts(entries),
+        follow_ups=_follow_up_facts(entries) if with_follow_ups else (),
     )
 
 
@@ -150,19 +154,22 @@ def _follow_up_facts(
         if entry.type == "pending_prompt_ack":
             prompt_id, slot = entry.data.get("prompt_id"), 1
         elif entry.type == "message":
-            message = entry.data.get("message")
-            metadata = message.get("metadata") if isinstance(message, dict) else None
-            prompt_id = (
-                metadata.get(PENDING_PROMPT_ID_METADATA)
-                if isinstance(metadata, dict)
-                else None
-            )
-            slot = 0
+            prompt_id, slot = _admitted_prompt_id(entry), 0
         else:
             continue
         if type(prompt_id) is str and prompt_id in facts:
             facts[prompt_id][slot] = True
     return tuple((key, admitted, acked) for key, (admitted, acked) in facts.items())
+
+
+def _admitted_prompt_id(entry: ConversationEntry) -> object:
+    message = entry.data.get("message")
+    if not isinstance(message, dict):
+        return None
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    return metadata.get(PENDING_PROMPT_ID_METADATA)
 
 
 def _follow_up_state(admitted: bool, acked: bool, *, terminal: bool) -> str:
@@ -267,7 +274,7 @@ def _observe_status_child(
                     return None, _StatusObservation(None, ValueError(str(exc)))
                 try:
                     try:
-                        snapshot = _read_snapshot(store)
+                        snapshot = _read_snapshot(store, with_follow_ups=True)
                     except (HistoryIndexError, OSError, ValueError) as exc:
                         snapshot = exc.with_traceback(None)
                     return snapshot, _StatusObservation(
@@ -301,6 +308,7 @@ class _FinishedTree:
 
     finished: dict[str, Path]
     open_ancestors: frozenset[str]
+    rows: dict[str, dict[str, StructuredContentValue]]
 
     def skippable(self, handle: str, path: Path | None) -> bool:
         return (
@@ -329,6 +337,7 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
     root_id = caller.split(":", 1)[0]
     root_path = _root_path(store, caller)
     finished: dict[str, Path] = {}
+    rows: dict[str, dict[str, StructuredContentValue]] = {}
     open_ancestors: set[str] = set()
     try:
         for handle, lifecycle, _ in read_child_run_metadata(
@@ -336,18 +345,21 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
         ):
             path = _path_for(root_path, root_id, handle)
             try:
-                done = path is not None and lifecycle is not None and _is_finished_agent_status(
+                row = (
                     _project_agent_status(lifecycle, handle, path)
+                    if path is not None and lifecycle is not None
+                    else None
                 )
             except Exception:  # noqa: BLE001 - damage takes the full path
-                done = False
-            if done:
+                row = None
+            if path is not None and row is not None and _is_finished_agent_status(row):
                 finished[handle] = path
+                rows[handle] = row
             else:
                 open_ancestors.update(_ancestors(handle))
     except (OSError, ValueError, TypeError):
         return None
-    return _FinishedTree(finished, frozenset(open_ancestors))
+    return _FinishedTree(finished, frozenset(open_ancestors), rows)
 
 
 def _read_parent_marker(path: Path) -> object:
@@ -562,6 +574,8 @@ def read_status_result(
         _lost_agent_status,
         _project_agent_status,
         _read_child_lifecycle,
+        _recent_terminal,
+        _recent_terminal_text,
         _sanitize_status_reason,
         _status_response,
         _unreadable_agent_status,
@@ -639,12 +653,19 @@ def read_status_result(
     children.sort(key=lambda child: str(child["started_at"]))
 
     if requested_handle is None:
-        finished_omitted = len(omitted) + sum(
-            _is_finished_agent_status(child) for child in children
+        finished = [child for child in children if _is_finished_agent_status(child)]
+        finished_omitted = len(omitted) + len(finished)
+        # A skipped child is listed from its lifecycle row only when discovery
+        # authenticated its handle; descendants of a skipped child are only counted.
+        recent_terminal = _recent_terminal(
+            finished + [tree.rows[handle] for handle in omitted if handle in receipts]
+            if tree is not None
+            else finished
         )
         children = [child for child in children if not _is_finished_agent_status(child)]
     else:
         finished_omitted = 0
+        recent_terminal = []
     total = len(children)
     root_idle_usage = idle_resource_usage(children)
     raw_page = children[offset : offset + limit if limit is not None else None]
@@ -665,56 +686,52 @@ def read_status_result(
             break
         page.append(fitted)
 
-    while page:
-        next_offset = offset + len(page)
+    def response(
+        rows: list[dict[str, StructuredContentValue]],
+        recent: list[dict[str, StructuredContentValue]],
+    ) -> dict[str, object] | None:
+        """The response with the newest recent rows that fit; active rows come first."""
+        next_offset = offset + len(rows)
         truncated = next_offset < total
-        result = _status_response(
-            page,
-            offset=offset,
-            total=total,
-            truncated=truncated,
-            next_offset=next_offset if truncated else None,
-            finished_omitted=finished_omitted,
-            idle_usage=root_idle_usage,
-            session_accounts=session_accounts,
-        )
-        try:
-            if len(encode_json(result)) <= max_bytes:
-                return result
-        except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
-            pass
+        for kept in range(len(recent), -1, -1):
+            result = _status_response(
+                rows,
+                offset=offset,
+                total=total,
+                truncated=truncated,
+                next_offset=next_offset if truncated else None,
+                finished_omitted=finished_omitted,
+                idle_usage=root_idle_usage,
+                session_accounts=session_accounts,
+                recent_terminal=recent[:kept],
+            )
+            if not rows and len(children) == 1 and not session_accounts:
+                result["content"] = [
+                    text_block(
+                        "agent status: 1 child"
+                        + (
+                            f"\n{finished_omitted} finished children omitted "
+                            "(query by handle for results)"
+                            if finished_omitted
+                            else ""
+                        )
+                        + _recent_terminal_text(recent[:kept])
+                    )
+                ]
+            try:
+                if len(encode_json(result)) <= max_bytes:
+                    return result
+            except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
+                pass
+        return None
+
+    while page:
+        result = response(page, recent_terminal)
+        if result is not None:
+            return result
         page.pop()
     if offset < total:
         return _agent_error("status item exceeds response limit", max_bytes)
-    count = len(children)
-    label = "child" if count == 1 else "children"
-    result = _status_response(
-        [],
-        offset=offset,
-        total=total,
-        truncated=False,
-        next_offset=None,
-        finished_omitted=finished_omitted,
-        idle_usage=root_idle_usage,
-        session_accounts=session_accounts,
+    return response([], recent_terminal) or _agent_error(
+        "response exceeds response limit", max_bytes
     )
-    if count == 1 and not session_accounts:
-        result["content"] = [
-            text_block(
-                f"agent status: {count} {label}"
-                + (
-                    f"\n{finished_omitted} finished children omitted "
-                    "(query by handle for results)"
-                    if finished_omitted
-                    else ""
-                )
-            )
-        ]
-    try:
-        return (
-            result
-            if len(encode_json(result)) <= max_bytes
-            else _agent_error("response exceeds response limit", max_bytes)
-        )
-    except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
-        return _agent_error("response exceeds response limit", max_bytes)

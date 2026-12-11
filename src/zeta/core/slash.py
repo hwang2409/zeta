@@ -923,7 +923,9 @@ ctrl+up/down jump between user messages
 pageup/pagedown scroll transcript · end jump to the bottom
 click a card header to fold or open it · ctrl+x ctrl+o the lowest card on screen
 ctrl+x ctrl+w open all cards, or fold all when all are open
-enter submit · ctrl+j insert newline
+enter send · while a turn runs: enter queues, shift+enter steers
+ctrl+j or alt+enter insert newline
+shift+enter needs a terminal that reports it; in tmux: set -s extended-keys on
 esc cancel popup · tab toggle finder preview"""
 
 
@@ -1229,6 +1231,14 @@ def _register_builtins(
         )
         registry.register(
             safe("detach", _delegate("slash_detach"), "return to the local session", reason=loop_owned)
+        )
+        registry.register(
+            safe(
+                "steer",
+                _delegate("slash_steer"),
+                "steer the running turn with the oldest queued message",
+                reason=native,
+            )
         )
     registry.register(
         safe(

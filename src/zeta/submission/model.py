@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
     from rich.console import RenderableType
@@ -33,8 +33,12 @@ class Submission:
     attachment_paths: tuple[Path, ...] = ()
     attachment_tokens: tuple[tuple[str, Path], ...] = ()
     next_image_token: int = 1
-    steer: bool = True
+    steer: bool = False
     internal: bool = False
+
+
+# What a promotion did: steered the running turn, or found no turn or no queue.
+PromoteResult = Literal["steered", "no_turn", "nothing_queued"]
 
 
 class SubmissionState(StrEnum):
@@ -68,6 +72,8 @@ class _Entry:
     undo_requested: bool = False
     denied: bool = False
     printed: bool = False
+    # Dispatch order of a steer; the store drains steers in this order.
+    steer_order: int = 0
 
 
 class SubmissionHost(Protocol):
@@ -158,4 +164,4 @@ def dispatch_provider(
     return task
 
 
-__all__ = ["Submission", "SubmissionHost", "dispatch_provider"]
+__all__ = ["PromoteResult", "Submission", "SubmissionHost", "dispatch_provider"]

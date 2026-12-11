@@ -888,7 +888,26 @@ class SubmissionMixin:
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
         return await self.loop.slash_mcp_prompt(name, arguments)
 
-    def _submit_input(self, value: str, *, internal: bool = False) -> None:
+    async def slash_steer(self, args: str) -> str:
+        if args.strip():
+            return "/steer takes no text; it steers with the oldest queued message"
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # A root notice is hidden in a child view; show it in the viewed transcript.
+            navigation.viewed_transcript.append(
+                system_row("/steer applies to the main session; press esc to return")
+            )
+            return ""
+        result = await self._submissions.promote()
+        if result == "no_turn":
+            return "nothing to steer: no turn is running"
+        if result == "nothing_queued":
+            return "nothing queued; type a message and press shift+enter"
+        return ""
+
+    def _submit_input(
+        self, value: str, *, internal: bool = False, steer: bool = False
+    ) -> None:
         if self._remote_view is not None:
             command = value.strip().split(maxsplit=1)[0] if value.strip() else ""
             if command not in {"/detach", "/remote"}:
@@ -897,7 +916,7 @@ class SubmissionMixin:
         # Any submission retires an open model picker: its card would otherwise
         # linger with keys that no longer do anything.
         self._dismiss_model_picker()
-        text, steer, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(value)
         if passthrough is not None:
             self._draft.mark_submitted()
             task = asyncio.create_task(self._run_shell_passthrough(passthrough))
@@ -905,6 +924,9 @@ class SubmissionMixin:
             task.add_done_callback(self._clear_active_task)
             return
         if text is None:
+            if steer:
+                # Shift+Enter on an empty composer steers with the oldest queued message.
+                self._submissions.promote()
             return
         draft_revision = self._draft.mark_submitted()
         paths, tokens, next_image_token = self._capture_pending_attachment_state()
@@ -922,12 +944,12 @@ class SubmissionMixin:
         if self._active_task is task:
             self._active_task = None
 
-    async def _handle_prompt_value(self, value: str) -> None:
+    async def _handle_prompt_value(self, value: str, *, steer: bool = False) -> None:
         if self._input_loop_active:
-            self._submit_input(value)
+            self._submit_input(value, steer=steer)
             await asyncio.sleep(0)
             return
-        text, steer, passthrough = parse_submission(value)
+        text, passthrough = parse_submission(value)
         if passthrough is not None:
             self._draft.mark_submitted()
             await self._run_shell_passthrough(passthrough)
@@ -1071,54 +1093,26 @@ def parse_input(value: str) -> str | None:
     return stripped or None
 
 
-# --- composer submission intents ------------------------------------------
-#
-# Steering is the default: while a turn is running, ``Enter`` injects the
-# next composer message at the next tool boundary rather than starting a
-# fresh turn once the current one ends. A leading backslash marks a message
-# as follow-up instead — deliver it after the current turn ends. The prefix
-# is stripped from the model-visible text, so ``\\hello`` sends ``hello`` as
-# a queued follow-up. Two backslashes at the start escape to a literal
-# backslash (``\\\\path`` → ``\\path``). This is the per-message toggle
-# called out in the ZETA-82 contract.
-FOLLOW_UP_PREFIX = "\\"
-
-
-def parse_submission(value: str) -> tuple[str | None, bool, str | None]:
+def parse_submission(value: str) -> tuple[str | None, str | None]:
     """Classify one composer submission.
 
-    Returns ``(text, steer, passthrough)``:
+    Returns ``(text, passthrough)``:
 
     * ``text`` — the composer text to submit through the pipeline, or ``None``
       when the input is blank or is a passthrough command (which never
       reaches the model). Whitespace is preserved so undo restores exactly
       what the user typed; the submission pipeline strips through
       :func:`parse_input` before sending to the model.
-    * ``steer`` — whether the message should inject at the next tool boundary
-      when a turn is running (``True`` is the default); ``False`` restores
-      the pre-ZETA-82 "deliver after turn end" behavior.
     * ``passthrough`` — a shell command to run as a one-off receipt (no model
       turn), or ``None`` when this is a normal submission.
     """
 
     stripped = value.strip()
     if not stripped:
-        return None, True, None
+        return None, None
     if stripped.startswith("!"):
         rest = stripped[1:]
         if rest.startswith("!"):
-            return None, True, rest[1:].strip()
-        return None, True, rest.strip()
-    if stripped.startswith(FOLLOW_UP_PREFIX):
-        # Two backslashes escape to a literal single-backslash message.
-        if stripped.startswith(FOLLOW_UP_PREFIX * 2):
-            return value.lstrip()[1:], True, None
-        # Strip only the marker + one trailing whitespace character so the
-        # remaining composer text stays as the user typed it. That keeps undo
-        # restore faithful and lets follow-up messages carry their own
-        # indentation.
-        prefix_index = value.find(FOLLOW_UP_PREFIX)
-        rest = value[prefix_index + len(FOLLOW_UP_PREFIX) :]
-        rest = rest.removeprefix(" ")
-        return (rest or None), False, None
-    return value, True, None
+            return None, rest[1:].strip()
+        return None, rest.strip()
+    return value, None
