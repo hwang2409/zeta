@@ -38,6 +38,10 @@ class SessionFileIntegrityError(SessionError):
     """Raised when a session file is not regular or has another hard link."""
 
 
+class SessionFileTooLarge(SessionError):
+    """Raised when a whole-file read exceeds its byte limit."""
+
+
 class SessionNotFoundError(SessionError):
     """Raised when the requested session does not exist."""
 
@@ -536,10 +540,37 @@ def session_root(path: Path, *, create: bool = False):
         os.close(fd)
 
 
-def read_session_file(directory_fd: int, name: str) -> bytes:
+def read_session_file(
+    directory_fd: int,
+    name: str,
+    *,
+    limit: int | None = None,
+    check: Callable[[os.stat_result], None] | None = None,
+) -> bytes:
+    """Read a complete published copy, including after exhausted replace retries.
+
+    ``check`` may reject the opened inode before reading any bytes. A bounded
+    read rejects both an oversized stat and any excess bytes observed during I/O.
+    """
     fd = _open_session_file(directory_fd, name, os.O_RDONLY, whole_read=True)
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        if limit is None and check is None:
+            return handle.read()
+        info = os.fstat(fd)
+        if check is not None:
+            check(info)
+        if limit is None:
+            return handle.read()
+        if info.st_size <= limit:
+            data = handle.read(limit + 1)
+            if len(data) <= limit:
+                return data
+        raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
 
 
 def write_session_file(

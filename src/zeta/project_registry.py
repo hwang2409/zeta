@@ -26,8 +26,9 @@ from pathlib import Path
 from . import project_schema
 from .core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     atomic_publish_file,
-    open_session_file,
+    read_session_file,
     reference_publication,
     write_session_file_if_absent,
 )
@@ -381,46 +382,27 @@ class ProjectRegistry(
 
     @staticmethod
     def _read_fd(directory_fd: int, name: str) -> dict[str, object]:
-        try:
-            fd = open_session_file(directory_fd, name, os.O_RDONLY)
-        except (OSError, SessionError) as exc:
-            raise ProjectRegistryError(f"cannot read project record {name}") from exc
-        try:
-            info = os.fstat(fd)
+        def check_private(info: os.stat_result) -> None:
             if stat.S_IMODE(info.st_mode) & 0o077:
                 raise ProjectRegistryError(
                     f"project record {name} is not a private regular file"
                 )
-            if info.st_size > MAX_RECORD_SIZE:
-                raise ProjectRegistryError(f"project record {name} is too large")
-        except BaseException:
-            os.close(fd)
-            raise
+
         try:
-            stream = os.fdopen(fd, "rb")
-        except BaseException:
-            os.close(fd)
-            raise
+            data = read_session_file(directory_fd, name, limit=MAX_RECORD_SIZE, check=check_private)
+        except SessionFileTooLarge as exc:
+            raise ProjectRegistryError(f"project record {name} is too large") from exc
+        except (OSError, SessionError) as exc:
+            raise ProjectRegistryError(f"cannot read project record {name}") from exc
         try:
-            with stream:
-                data = stream.read(info.st_size + 1)
-                if len(data) > MAX_RECORD_SIZE or stream.read(1):
-                    raise ProjectRegistryError(f"project record {name} is too large")
-                decoder = json.JSONDecoder(
-                    object_pairs_hook=lambda pairs: ProjectRegistry._unique_object(
-                        pairs
-                    )
-                )
-                text = data.decode("utf-8")
-                value, end = decoder.raw_decode(text)
-                if text[end:].strip():
-                    raise ProjectRegistryError(f"malformed project record {name}")
+            decoder = json.JSONDecoder(object_pairs_hook=ProjectRegistry._unique_object)
+            text = data.decode("utf-8")
+            value, end = decoder.raw_decode(text)
+            if text[end:].strip():
+                raise ProjectRegistryError(f"malformed project record {name}")
         except ProjectRegistryError:
             raise
         except (
-            OSError,
-            UnicodeDecodeError,
-            json.JSONDecodeError,
             ValueError,
             RecursionError,
         ) as exc:

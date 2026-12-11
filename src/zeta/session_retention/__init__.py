@@ -26,13 +26,14 @@ from typing import Literal, Self
 from ..core.checkpoints import ConversationIntegrityError
 from ..core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     SessionNotFoundError,
     SessionReferenceGate,
     SessionReferenceUnavailable,
     atomic_publish_file,
     child_directory,
-    open_session_file,
     read_reference_generation,
+    read_session_file,
     unlink_session_file,
 )
 from ..core.store.preview import first_user_message_at
@@ -594,26 +595,22 @@ def _read_json(directory_fd: int, name: str, scan=None) -> object | None:
     raises so the caller can treat the root conservatively. ``scan`` charges
     the record and its size to the reference budget before the read.
     """
+    def charge(info: os.stat_result) -> None:
+        if scan is not None and info.st_size <= _MAX_JSON_BYTES:
+            scan.charge(info.st_size)
+
     try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
+        data = read_session_file(directory_fd, name, limit=_MAX_JSON_BYTES, check=charge)
     except FileNotFoundError:
         return None
+    except SessionFileTooLarge as exc:
+        raise RetentionPlannerError(f"retention read too large: {name}") from exc
     except (OSError, SessionError) as exc:
         raise RetentionPlannerError(f"unsafe retention read: {name}") from exc
     try:
-        info = os.fstat(fd)
-        if info.st_size > _MAX_JSON_BYTES:
-            raise RetentionPlannerError(f"retention read too large: {name}")
-        if scan is not None:
-            scan.charge(info.st_size)
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return json.loads(stream.read())
-    except (OSError, ValueError) as exc:
+        return json.loads(data)
+    except ValueError as exc:
         raise RetentionPlannerError(f"malformed retention read: {name}") from exc
-    finally:
-        if fd != -1:
-            os.close(fd)
 
 
 def _load_state(home_fd: int) -> dict | None:

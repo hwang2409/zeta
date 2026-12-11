@@ -21,6 +21,7 @@ from typing import Any, Literal, TypedDict
 
 from .core.session_files import (
     SessionError,
+    SessionFileTooLarge,
     atomic_publish_file,
     child_directory,
     open_session_file,
@@ -204,11 +205,13 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
 
 
 def _spilled_body(bodies_fd: int, message_id: str, *, resolve: bool = True, cap: int | None = None) -> tuple[str, bool]:
-    with os.fdopen(open_session_file(bodies_fd, f"{message_id}.txt", os.O_RDONLY), "rb") as stream:
+    name = f"{message_id}.txt"
+    if resolve and cap is None:
+        return read_session_file(bodies_fd, name).decode("utf-8"), False
+    with os.fdopen(open_session_file(bodies_fd, name, os.O_RDONLY), "rb") as stream:
         if not resolve:
             return "", False
-        if cap is None:
-            return stream.read().decode("utf-8"), False
+        assert cap is not None
         data = stream.read(cap + 1)
     truncated = len(data) > cap
     return codecs.getincrementaldecoder("utf-8")().decode(data[:cap], final=not truncated), truncated
@@ -1238,13 +1241,10 @@ class ProjectInbox:
         *,
         resolve_body: bool,
     ) -> dict[str, Any]:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
-        with os.fdopen(fd, "rb") as stream:
-            if os.fstat(stream.fileno()).st_size > _MAX_FILE_BYTES:
-                raise InboxError(f"inbox message is too large: {name}")
-            data = stream.read(_MAX_FILE_BYTES + 1)
-        if len(data) > _MAX_FILE_BYTES:
-            raise InboxError(f"inbox message is too large: {name}")
+        try:
+            data = read_session_file(directory_fd, name, limit=_MAX_FILE_BYTES)
+        except SessionFileTooLarge as exc:
+            raise InboxError(f"inbox message is too large: {name}") from exc
         return validate_inbox_record(
             json.loads(data), name, bodies_fd=bodies_fd, resolve_body=resolve_body
         )

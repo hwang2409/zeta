@@ -3,8 +3,11 @@
 Writers publish these files by atomic replace, and Linux path lookup can keep returning
 the replaced inode (link count 0) until the rename finishes. ``read_session_file`` returns
 that complete earlier copy; ``open_session_file`` raises ``SessionFileReplaced`` after its
-retries. Whole-file reads built on ``open_session_file`` failed this way twice (ZETA-475:
-agent lifecycle reads, then accounts.json and oauth.json).
+retries. Whole-file reads built on ``open_session_file`` failed this way in ZETA-475
+(lifecycle and account reads) and ZETA-487 (bounded reads).
+
+This checks stream reads in the same function as the open, not raw descriptor I/O
+or data flow across helper calls.
 """
 
 from __future__ import annotations
@@ -12,18 +15,22 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).parents[1] / "src" / "zeta"
 FIX = (
-    "read the whole file with read_session_file(directory_fd, name) "
+    "read the whole file with read_session_file(directory_fd, name, limit=...) "
     "(src/zeta/core/session_files.py); it survives an atomic replace"
 )
 
-# Functions that open with open_session_file and read to EOF on purpose, with the reason.
+# Descriptor reads that are not replaceable with a whole-file bytes read.
 ALLOWED = {
-    ("project_inbox.py", "_spilled_body"): "the same open serves a capped read; bodies are written once",
-    ("session_retention/__init__.py", "_read_json"): "checks the size and charges the scan budget on the fd first",
-    ("tools/agent/__init__.py", "_read_agent_transcript"): "checks an fstat cache key on the fd first",
-    ("tui/_attachments.py", "_read_attachment"): "sniffs the type and checks the size on the fd first",
+    ("project_inbox.py", "_spilled_body"): "the descriptor branch validates or returns a truncated prefix",
+    ("session_retention/pin.py", "is_retention_pinned"): "a replaced pin must be treated as unsafe, not as a snapshot",
+    ("session_retention/pin.py", "_safe_sidecar"): "pin mutation requires validating a still-linked sidecar",
+    ("tools/agent/__init__.py", "_read_agent_transcript"): "looks up a cache key before reading and rechecks it on the same fd after",
+    ("tui/_attachments.py", "_read_attachment"): "sniffs a prefix before deciding whether the file can be read in full",
+    ("tui/agent_view_state.py", "_read_bounded_messages"): "seeks into the transcript and streams its tail",
 }
 
 
@@ -34,13 +41,12 @@ def _read_only_open(node: ast.AST) -> bool:
     return "O_RDONLY" in flags and not flags & {"O_RDWR", "O_WRONLY"}
 
 
-def _read_to_eof(node: ast.AST) -> bool:
+def _stream_read(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "read"
-        and not node.keywords
-        and (not node.args or (isinstance(node.args[0], ast.Constant) and node.args[0].value in (None, -1)))
+        and not (isinstance(node.func.value, ast.Name) and node.func.value.id == "os")
     )
 
 
@@ -61,7 +67,7 @@ def _whole_file_reads(tree: ast.AST, where: str) -> list[tuple[str, str]]:
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         nodes = list(_own_nodes(function))
-        if any(map(_read_only_open, nodes)) and any(map(_read_to_eof, nodes)):
+        if any(map(_read_only_open, nodes)) and any(map(_stream_read, nodes)):
             found.append((where, function.name))
     return found
 
@@ -71,16 +77,17 @@ def test_whole_file_reads_use_read_session_file() -> None:
     for path in sorted(SRC.rglob("*.py")):
         where = path.relative_to(SRC).as_posix()
         found += _whole_file_reads(ast.parse(path.read_text(), str(path)), where)
-    offending = [f"{where}:{name}: open_session_file(..., O_RDONLY) then .read() to EOF; {FIX}"
+    offending = [f"{where}:{name}: open_session_file(..., O_RDONLY) and a stream .read(...); {FIX}"
                  for where, name in found if (where, name) not in ALLOWED]
     assert not offending, "\n".join(offending)
     assert set(found) == set(ALLOWED), f"stale ALLOWED entries: {set(ALLOWED) - set(found)}"
 
 
-def test_guard_flags_a_whole_file_read_through_open_session_file() -> None:
+@pytest.mark.parametrize("argument", ["", "limit + 1"])
+def test_guard_flags_a_whole_file_read_through_open_session_file(argument: str) -> None:
     source = (
         "def read_it(directory_fd):\n"
         "    with os.fdopen(open_session_file(directory_fd, 'x.json', os.O_RDONLY), 'rb') as handle:\n"
-        "        return handle.read()\n"
+        f"        return handle.read({argument})\n"
     )
     assert _whole_file_reads(ast.parse(source), "x.py") == [("x.py", "read_it")]
