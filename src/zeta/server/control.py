@@ -1269,7 +1269,7 @@ class ServeControl:
             notification_event = event_contract.notification_wire_event(
                 event.data.get("kind", "agent_completion"), self._protocol_version()
             )
-            opened = self.runtime.opened
+            opened = getattr(self.runtime, "opened", None)
             await self._notify(
                 notification_event,
                 session_id,
