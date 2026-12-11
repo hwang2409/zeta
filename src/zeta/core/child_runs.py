@@ -558,6 +558,8 @@ def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: st
             return
         try:
             value = load_session_json(read_session_file(parent_fd, "session_state.json"))
+            if type(value) is not dict:
+                raise ValueError(f"{parent_dir / 'session_state.json'} is not a JSON object")
             markers = _parse_agent_state(value, parent_dir / "session_state.json")["agent_children"]
         except FileNotFoundError:
             markers = {}

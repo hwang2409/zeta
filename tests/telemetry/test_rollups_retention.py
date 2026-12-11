@@ -53,14 +53,16 @@ def test_rollups_survive_raw_age_pruning_and_duplicates_do_not_change_them(tmp_p
     now = 200 * DAY
     old = span(1, now - 15 * DAY, duration=20)
     recent = span(2, now - DAY, duration=40)
-    asyncio.run(write(path, [old, recent], now))
+    asyncio.run(write(path, [old, recent], now - 2 * DAY))
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 2
         before = db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone()
         assert before == (2, 60)
         assert db.execute("SELECT spans, duration_ns FROM hourly_series WHERE group_by='operation' ORDER BY hour_ns").fetchall() == [(1, 20), (1, 40)]
-    asyncio.run(write(path, [old], now))
+    # the old span ages out of raw and of the fingerprints; its late duplicate is refused, the recent one deduplicated
+    asyncio.run(write(path, [old, recent], now))
     with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
         assert db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone() == before
     status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None})
     assert status["oldest_raw_ns"] == recent["start_ns"]
@@ -119,10 +121,14 @@ class Case:
 CASES = (
     Case("raw age expiry keeps younger spans", seed=(span(1, NOW - 15 * DAY), span(3, NOW - DAY)), steps=1,
          expect={"spans": 1, "span_fingerprints": 2, "traces": 1}, result={"age_family": "raw"}),
+    Case("fingerprints expire with raw spans", seed=(span(1, NOW - 15 * DAY), span(3, NOW - DAY)), steps=2,
+         expect={"spans": 1, "span_fingerprints": 1, "hourly_series": 6}, result={"age_family": "fingerprints"}),
+    Case("ingest refuses a span older than the fingerprint window", start_at_now=True, late=(span(1, NOW - 15 * DAY),),
+         expect={"spans": 0, "span_fingerprints": 0, "hourly_series": 0}),
     Case("fingerprint age expiry after raw", seed=(span(1, NOW - 100 * DAY),), steps=2,
          expect={"spans": 0, "span_fingerprints": 0, "hourly_series": 3}, result={"age_family": "fingerprints"}),
     Case("rollup age expiry keeps rollups younger than 90 days", seed=(span(1, NOW - 100 * DAY), span(3, NOW - 30 * DAY)), steps=7,
-         expect={"spans": 0, "span_fingerprints": 1, "hourly_series": 3, "hourly_distinct": 3, "hourly_models": 1, "hourly_latency": 1},
+         expect={"spans": 0, "span_fingerprints": 0, "hourly_series": 3, "hourly_distinct": 3, "hourly_models": 1, "hourly_latency": 1},
          result={"age_family": None, "caught_up": True}),
     Case("size chunk deletes raw spans first", seed=(span(1, NOW - DAY), span(3, NOW - DAY)), chunk=1, cap=_measured_minus_one, steps=1,
          expect={"spans": 1, "span_fingerprints": 2}, result={"size_family": "raw", "size_rows": 1}),
@@ -153,9 +159,9 @@ CASES = (
                  "SELECT start_ns FROM spans": NOW - DAY, "SELECT sum(spans) FROM hourly_series": 3}),
     Case("late duplicate after a migrated prune is not recounted", schema=2, seed=(span(1, NOW - 30 * DAY),), start_at_now=True,
          late=(span(1, NOW - 30 * DAY),),
-         expect={"spans": 0, "span_fingerprints": 1, "SELECT sum(spans) FROM hourly_series WHERE group_by='operation'": 1}),
+         expect={"spans": 0, "span_fingerprints": 0, "SELECT sum(spans) FROM hourly_series WHERE group_by='operation'": 1}),
     Case("startup catches up over several steps", seed=tuple(span(2 * i + 1, NOW - 20 * DAY) for i in range(3)), chunk=1,
-         start_at_now=True, expect={"spans": 0, "span_fingerprints": 3}),
+         start_at_now=True, expect={"spans": 0, "span_fingerprints": 0}),
 )
 
 

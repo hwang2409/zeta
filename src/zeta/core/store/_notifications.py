@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ...agent.receipt import valid_killed_task_fields
@@ -296,6 +298,15 @@ class NotificationStateMixin:
             child_id: self._snapshot_entry(entry)
             for child_id, entry in self._delivery_fold.completions_by_child.items()
         }
+
+    def agent_report_statuses(self: ConversationStore) -> Mapping[str, str]:
+        """Return the last explicit finish ``report_status`` per child on the active branch.
+
+        An installed fold is never mutated (a change swaps in a new fold by one
+        reference), so the returned read-only view stays a consistent snapshot
+        even when another thread reads it after the owner moves on.
+        """
+        return MappingProxyType(self._delivery_fold.report_status_by_child)
 
     def sync_agent_completion_notification(
         self: ConversationStore, child_instance_id: str

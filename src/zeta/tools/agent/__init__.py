@@ -496,7 +496,7 @@ def _project_agent_status(
     handle: str,
     child_path: Path,
     *,
-    notifications: Sequence[ConversationEntry],
+    report_status: str | None = None,
     requested_handle: str | None = None,
 ) -> dict[str, StructuredContentValue]:
     if type(lifecycle) is not dict:
@@ -572,16 +572,7 @@ def _project_agent_status(
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
             item["idle_since"] = idle_since
-    report_status = next(
-        (
-            entry.data.get("report_status")
-            for entry in reversed(notifications)
-            if entry.data.get("child_instance_id") == handle
-            and entry.data.get("report_status") in {"done", "blocked", "failed"}
-        ),
-        None,
-    )
-    if isinstance(report_status, str):
+    if report_status is not None:
         item["report_status"] = report_status
     final_result = (
         _status_text(lifecycle.get("final_result", _MISSING), "final_result")
@@ -916,10 +907,7 @@ def _read_agent_status(
     if requested_handle is not None and requested_handle not in active_receipts:
         raise ValueError("unknown child handle")
     children: list[dict[str, StructuredContentValue]] = []
-    # One transcript snapshot for all children; the caller runs this in a worker.
-    notifications = getattr(store, "agent_notifications", lambda **_kwargs: [])(
-        pending_only=False
-    )
+    report_statuses = getattr(store, "agent_report_statuses", dict)()
     for handle, child_path in active_receipts.items():
         if requested_handle is not None and handle != requested_handle:
             continue
@@ -944,7 +932,7 @@ def _read_agent_status(
                     lifecycle,
                     handle,
                     child_path,
-                    notifications=notifications,
+                    report_status=report_statuses.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -996,6 +984,9 @@ async def _agent_status(
         return await asyncio.to_thread(
             read_status_result,
             registry.session_store,
+            # Read on the owner thread: an O(1) reference to the installed
+            # fold's immutable index, not a reopen of this transcript.
+            report_statuses=registry.session_store.agent_report_statuses(),
             requested_handle=requested,
             offset=offset,
             limit=limit,

@@ -62,12 +62,13 @@ def _spawn(parent: ConversationStore, handle: str, *, finished: bool, index: int
 
 
 def _build_tree(tmp_path: Path) -> ConversationStore:
-    """1 finished -> {1:1 finished}; 2 running -> {2:1 running, 2:2 finished};
+    """1 finished -> {1:1 finished, 1:2 torn lifecycle, 1:3 missing lifecycle}; 2 running -> {2:1 running, 2:2 finished};
     3 finished -> 3:1 running (lost); 4 torn lifecycle; 5 missing lifecycle;
     6 running with a corrupt transcript."""
     root = ConversationStore(tmp_path, session_id="root")
     plan = (
         ("root", "root:1", True), ("root:1", "root:1:1", True),
+        ("root:1", "root:1:2", True), ("root:1", "root:1:3", True),
         ("root", "root:2", False), ("root:2", "root:2:1", False), ("root:2", "root:2:2", True),
         ("root", "root:3", True), ("root:3", "root:3:1", False),
         ("root", "root:4", True), ("root", "root:5", True), ("root", "root:6", False),
@@ -81,21 +82,22 @@ def _build_tree(tmp_path: Path) -> ConversationStore:
             if handle != "root":
                 store.close()
     agents = root.session_dir / "agents"
-    torn = agents / "4" / "agent_lifecycle.json"
-    torn.write_bytes(torn.read_bytes()[: len(torn.read_bytes()) // 2])
-    (agents / "5" / "agent_lifecycle.json").unlink()
+    for torn in (agents / "4" / "agent_lifecycle.json", agents / "1" / "agents" / "2" / "agent_lifecycle.json"):
+        torn.write_bytes(torn.read_bytes()[: len(torn.read_bytes()) // 2])
+    for missing in (agents / "5", agents / "1" / "agents" / "3"):
+        (missing / "agent_lifecycle.json").unlink()
     with (agents / "6" / "conversation.jsonl").open("ab") as handle:
         handle.write(_DAMAGED_ROW)
     return root
 
 
 def _add_unlinked_finished_grandchild(root: ConversationStore) -> None:
-    """A finished child slot under finished root:1 with no link from root:1."""
-    child = ConversationStore(root.session_dir / "agents" / "1" / "agents", session_id="2")
+    """A finished child slot under finished root:2:2 with no link from root:2:2."""
+    child = ConversationStore(root.session_dir / "agents" / "2" / "agents" / "2" / "agents", session_id="1")
     try:
         child.start_agent_lifecycle(
-            model="offline", handle="root:1:2", started_at="2026-11-08T00:00:30+00:00",
-            depth=2, agent_type="general", description="root:1:2",
+            model="offline", handle="root:2:2:1", started_at="2026-11-08T00:00:30+00:00",
+            depth=3, agent_type="general", description="root:2:2:1",
         )
         child.finish_agent_lifecycle(
             "completed", final_result="done", turns_used=1,
@@ -175,16 +177,21 @@ async def test_list_form_skips_finished_subtrees_with_the_full_read_result(
         assert _recent(full) == ["root:3", "root:2:2", "root:1:1", "root:1"]
         assert _recent(fast) == ["root:3", "root:2:2", "root:1"]
         rows = _rows(fast)
-        assert set(rows) == {"root:2", "root:2:1", "root:3:1", "root:4", "root:5", "root:6"}
+        assert set(rows) == {
+            "root:1:2", "root:1:3", "root:2", "root:2:1", "root:3:1", "root:4", "root:5", "root:6",
+        }
         assert rows["root:3:1"]["reason"].startswith("lost:")
         assert rows["root:4"]["reason"] == "unreadable: invalid lifecycle json"
         assert rows["root:5"]["reason"] == "unreadable: missing lifecycle record"
+        # A damaged lifecycle below finished root:1 keeps root:1 on the full read.
+        assert rows["root:1:2"]["reason"] == "unreadable: invalid lifecycle json"
+        assert rows["root:1:3"]["reason"] == "unreadable: missing lifecycle record"
         assert rows["root:6"]["reason"].startswith("unreadable:")
         assert fast["structuredContent"]["finished_omitted"] == 4
         # No finished store is opened unless an unfinished descendant lies below it.
-        for skipped in ("1", "1/agents/1", "2/agents/2"):
+        for skipped in ("1/agents/1", "2/agents/2"):
             assert agents / skipped not in opened
-        assert agents / "3" in opened
+        assert agents / "1" in opened and agents / "3" in opened
 
         _add_unlinked_finished_grandchild(root)
         fast, full, _ = await _list_both_ways(root, monkeypatch)
@@ -208,5 +215,18 @@ async def test_list_form_skips_finished_subtrees_with_the_full_read_result(
         finally:
             await loop.close()
         assert explicit["structuredContent"]["children"][0]["reason"].startswith("unreadable:")
+    finally:
+        root.close()
+
+
+@pytest.mark.asyncio
+async def test_a_non_object_session_state_falls_back_to_the_full_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _build_tree(tmp_path)
+    try:
+        (root.session_dir / "agents" / "2" / "session_state.json").write_text("[]", encoding="utf-8")
+        fast, full, _ = await _list_both_ways(root, monkeypatch)
+        assert fast == full
     finally:
         root.close()
