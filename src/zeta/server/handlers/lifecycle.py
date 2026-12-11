@@ -20,6 +20,7 @@ from ...mcp.config import (
     load_mcp_config_overlay,
 )
 from ...protocol.types import StreamEvent, StreamEventType
+from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
 from .. import model_selection
@@ -28,7 +29,6 @@ from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from ..session_visibility import ListedSessions, list_scope, require_stored_visible
 from . import validation
 from .resources.home_settings import home_settings_error
-from .telemetry import live_view
 
 if TYPE_CHECKING:
     from pathlib import Path

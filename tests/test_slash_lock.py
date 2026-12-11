@@ -32,11 +32,14 @@ class _Printed:
     def __init__(self, app: TUIApp) -> None:
         self.lines: list[str] = []
         self._changed = asyncio.Event()
+        self.failure = asyncio.get_running_loop().create_future()
         original = app._print_system
 
         def record(output: str) -> None:
             original(output)
             self.lines.append(output)
+            if output.startswith("submission failed:") and not self.failure.done():
+                self.failure.set_result(output)
             self._changed.set()
 
         app._print_system = record  # type: ignore[method-assign]
@@ -101,10 +104,12 @@ async def test_tui_status_worker_waits_visibly_publishes_then_cancels(
         pipeline = app._submissions
         status = pipeline.submit("/status")
         await await_or_fail(
-            asyncio.wait({started, ran_on_loop}, return_when=asyncio.FIRST_COMPLETED),
+            asyncio.wait({started, ran_on_loop, printed.failure}, return_when=asyncio.FIRST_COMPLETED),
             what="/status transcript work",
         )
         assert not ran_on_loop.done(), "/status transcript work ran on the event loop"
+        assert not printed.failure.done(), printed.failure.result()
+        assert started.done(), "/status exited before its worker started"
 
         pipeline.submit("/vim off")
         await printed.wait_for("waiting for /status to finish")

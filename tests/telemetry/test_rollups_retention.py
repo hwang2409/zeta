@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from tests.support.owned import await_or_fail
+from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import reader, store
 from zeta.telemetry.receiver.paths import database_size
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
@@ -65,7 +66,7 @@ def test_rollups_survive_raw_age_pruning_and_duplicates_do_not_change_them(tmp_p
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
         assert db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone() == before
-    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None})
+    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None, "health": health_view()})
     assert status["oldest_raw_ns"] == recent["start_ns"]
     assert status["oldest_rollup_ns"] is not None
 
@@ -330,6 +331,7 @@ def test_offline_reclaim_compacts_legacy_database_and_preserves_rows(reclaimable
     from starlette.testclient import TestClient
 
     from zeta.cli.main import main
+    from zeta.telemetry.health import receiver_health
     from zeta.telemetry.receiver.app import create_app
 
     path = reclaimable_db
@@ -337,10 +339,15 @@ def test_offline_reclaim_compacts_legacy_database_and_preserves_rows(reclaimable
         app = create_app(path.parent, "f" * 32)
         app.state.writer._clock_ns = lambda: NOW
         with TestClient(app, base_url="http://127.0.0.1:4323") as client:
-            status = client.get("/health").json()["storage"]
+            payload = client.get("/health").json()
+            status = payload["storage"]
             db, wal, shm = database_size(path)
-            assert status == {"db_bytes": db, "wal_bytes": wal, "shm_bytes": shm, "used_bytes": db + wal + shm,
-                              "max_bytes": store.MAX_BYTES, "cap_state": status["cap_state"]}
+            assert (status["db_bytes"], status["wal_bytes"], status["shm_bytes"]) == (db, wal, shm)
+            assert status["used_bytes"] == db + wal + shm
+            assert status["max_bytes"] == store.MAX_BYTES
+            _, projected = receiver_health(payload)
+            assert projected["cap_state"] == status["cap_state"]
+            assert projected["logical_bytes"] > 0
             return status["cap_state"]
 
     def retained_rows():
