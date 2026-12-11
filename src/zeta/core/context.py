@@ -31,6 +31,7 @@ from .context_parts.admission import (
 from .context_parts.code_audit import code_projection, nested_approval_anchors
 from .store import ConversationEntry, ConversationStore
 from .store._client_delivery import without_client_delivery_marker
+from .store._delivery_fold import staged_notification_ids
 from ..context_eviction import (
     EVICTION_KIND,
     HYSTERESIS_RATIO,
@@ -1307,17 +1308,10 @@ class ContextAssembler(ContextMarkerMixin):
             and prompt_id in self.store.delivery_fold.active_prompts
         ):
             return True
-        delivery = metadata.get("zeta.step_delivery")
-        notification_ids = (
-            delivery.get("notification_ids") if isinstance(delivery, dict) else ()
-        )
-        return isinstance(notification_ids, list) and any(
+        return any(
             notification_id in self.store.delivery_fold.active_notifications
-            for notification_id in notification_ids
+            for notification_id in staged_notification_ids(metadata)
         )
-
-    def _is_pending_delivery_message(self, message: Message) -> bool:
-        return self._is_pending_delivery_metadata(message.metadata)
 
     def _visible_items(
         self,
@@ -1387,7 +1381,7 @@ class ContextAssembler(ContextMarkerMixin):
             ):
                 continue
             message = Message.from_dict(raw_message)
-            if self._is_pending_delivery_message(message):
+            if self._is_pending_delivery_metadata(message.metadata):
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
