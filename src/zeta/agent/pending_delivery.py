@@ -24,6 +24,7 @@ from ..core.store import (
     PendingPromptCommitTimeoutError,
     PendingPromptsClosedError,
 )
+from ..core.store._delivery_fold import staged_notification_ids
 from ..core.store._pending_prompts import (
     PENDING_PROMPT_ID_METADATA,
     PendingPromptWriterReloadedError,
@@ -43,7 +44,6 @@ from ..core.store._step_delivery import (
 )
 from ..protocol.types import ErrorInfo, Message, MessageOrigin
 from ._delivery_notifications import (
-    _message_notification_ids,
     _notification_digest,
     _select_notification_delivery,
 )
@@ -576,7 +576,7 @@ class StepDeliveryFlow:
                 staged.prompt_id is None
                 or message.metadata.get(PENDING_PROMPT_ID_METADATA) != staged.prompt_id
             )
-            and not notification_ids.intersection(_message_notification_ids(message))
+            and not notification_ids.intersection(staged_notification_ids(message.metadata))
             and not (
                 staged.prompt_message is not None
                 and staged.prompt_message.metadata.get(PENDING_PROMPT_ID_METADATA)
