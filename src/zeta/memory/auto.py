@@ -111,7 +111,6 @@ class AutoMemoryConfig:
     provider: str = "codex"
     token_threshold: int = 50_000
     idle_seconds: float = 600.0
-    cas_retries: int = 3
     minimum_interval: float = 1.0
     shutdown_grace_seconds: float = 2.5
     retry_backoff_seconds: float = 60.0
@@ -123,8 +122,6 @@ class AutoMemoryConfig:
             raise ValueError("memory token threshold must be positive")
         if self.idle_seconds <= 0:
             raise ValueError("memory idle seconds must be positive")
-        if self.cas_retries < 1:
-            raise ValueError("memory CAS retries must be positive")
         if self.minimum_interval < 0:
             raise ValueError("memory minimum interval cannot be negative")
         if self.shutdown_grace_seconds < 0:
@@ -741,7 +738,7 @@ class AutoMemoryReconciler:
                     else:
                         self._pending.append(item)
                         self._pending.sort(key=lambda pending: pending.start)
-                    # Each conflict costs paid model calls, so persistent contention
+                    # Each conflict costs one paid model call, so persistent contention
                     # backs off to the failure-retry pace; the capped exponent keeps
                     # the delay finite however long the contention lasts.
                     await asyncio.sleep(
@@ -875,7 +872,6 @@ class AutoMemoryReconciler:
                         transcript=raw_transcript,
                         reconciliation_key=self.state.reconciliation_key,
                         invoke=self._call_provider,
-                        cas_retries=self.config.cas_retries,
                         as_of=datetime.now(UTC).date(),
                         now=datetime.now(UTC)
                         .isoformat(timespec="microseconds")
