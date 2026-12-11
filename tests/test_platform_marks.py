@@ -12,7 +12,9 @@ from tests.support import platform_marks
 from tests.support.owned import hang_guard
 from tests.support.platform_marks import (
     CATEGORIES,
+    PRODUCT_NEUTRAL,
     PlatformClassifier,
+    category_of,
     gc_paused,
 )
 
@@ -37,6 +39,7 @@ SAMPLES = {
         "from prompt_toolkit.input import create_pipe_input\n\n"
         "def target():\n    with create_pipe_input() as pipe:\n        pipe.send_text('x')\n"
     ),
+    "os-check": "import sys\n\ndef target():\n    return sys.platform == 'darwin'\n",
 }
 # Reached indirectly: through a helper, a repo support module, a method, or a loop.
 REACHED = {
@@ -252,3 +255,69 @@ def test_no_platform_lookup_is_hidden_from_the_classifier(repo: PlatformClassifi
             for found in repo.unreadable(path)
         ]
     assert not hidden, f"the classifier cannot tell which function these call; {FIX}:\n" + "\n".join(hidden)
+
+
+# Product code that uses one of these is platform behavior: a test that reaches it needs the
+# macOS run unless tests/support/platform_marks.py knows the module.
+_PRIMITIVE_MODULES = ("subprocess", "asyncio.subprocess", "pty", "socket", "fcntl", "signal")
+_PRIMITIVE_NAMES = {
+    "asyncio": ("subprocess", "create_subprocess_exec", "create_subprocess_shell"),
+    "os": ("fork", "forkpty", "kill", "killpg"),
+}
+
+
+def _primitives(tree: ast.Module) -> set[str]:
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {alias.name for alias in node.names if alias.name in _PRIMITIVE_MODULES}
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            if node.module in _PRIMITIVE_MODULES:
+                found.add(node.module)
+            found |= {
+                f"{node.module}.{alias.name}" for alias in node.names
+                if alias.name in _PRIMITIVE_NAMES.get(node.module, ())
+            }
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.attr in _PRIMITIVE_NAMES.get(node.value.id, ())
+        ):
+            found.add(f"{node.value.id}.{node.attr}")
+    return found
+
+
+def _product_modules() -> dict[str, Path]:
+    modules = {}
+    for path in sorted(ROOT.joinpath("src", "zeta").rglob("*.py")):
+        parts = path.relative_to(ROOT / "src").with_suffix("").parts
+        if "tests" in parts or path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        modules[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path
+    return modules
+
+
+def test_every_product_module_that_uses_the_platform_is_classified() -> None:
+    modules = _product_modules()
+    unknown = [
+        f"{dotted} ({', '.join(sorted(used))})"
+        for dotted, path in modules.items()
+        if (used := _primitives(ast.parse(path.read_text(encoding="utf-8"))))
+        and category_of(dotted) is None
+        and dotted not in PRODUCT_NEUTRAL
+    ]
+    assert not unknown, (
+        "these product modules use the platform, but tests/support/platform_marks.py does not "
+        "know them, so tests that reach them only through product code are not in the macOS PR "
+        "subset. add each to _MODULES with its category, or to PRODUCT_NEUTRAL with why its "
+        "tests need no macOS run:\n" + "\n".join(unknown)
+    )
+    stale = [
+        dotted for dotted in PRODUCT_NEUTRAL
+        if dotted not in modules or category_of(dotted) is not None
+        or not _primitives(ast.parse(modules[dotted].read_text(encoding="utf-8")))
+    ]
+    assert not stale, (
+        "remove these from PRODUCT_NEUTRAL in tests/support/platform_marks.py: each is gone, "
+        "uses no platform primitive any more, or is also in _MODULES:\n" + "\n".join(stale)
+    )
