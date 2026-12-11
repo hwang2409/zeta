@@ -10944,7 +10944,7 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
 def test_tui_heap_policy_freezes_full_collection_survivors_and_bounds_frozen_garbage() -> None:
     # A subprocess keeps the frozen generation out of the pytest process.
     script = """
-import gc, weakref
+import gc, sys, weakref
 from zeta.core.gc_policy import tui_heap_policy
 
 class Node:
@@ -10961,14 +10961,75 @@ with tui_heap_policy():
     del node
     gc.collect()
     assert ref() is not None, "a frozen cycle waits for the rescan"
-    grown = [[] for _ in range(baseline)]
+    grown = [[] for _ in range(sys.getallocatedblocks())]
     gc.collect()
     gc.collect()
-    assert gc.get_freeze_count() == 0, "frozen growth past the bound starts a rescan"
+    assert gc.get_freeze_count() == 0, "heap growth past the bound starts a rescan"
     gc.collect()
     assert ref() is None, "the rescan reclaims cycles that died while frozen"
     assert gc.get_freeze_count() > 0
 assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_does_not_rescan_for_frozen_survivors_that_were_freed() -> None:
+    # ZETA-466: survivors frozen by one full collection and freed afterwards are
+    # not heap growth; counting them made the policy rescan the whole heap often.
+    script = """
+import gc
+from zeta.core.gc_policy import tui_heap_policy
+
+whole_heap_scans = []
+def watch(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        whole_heap_scans.append(gc.get_freeze_count() == 0)
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    gc.callbacks.insert(0, watch)
+    for _ in range(6):
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn
+    gc.callbacks.remove(watch)
+    assert not any(whole_heap_scans), f"whole-heap rescans: {whole_heap_scans}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_frees_dead_frozen_cycles_whose_payload_adds_no_blocks() -> None:
+    # A dead cycle that holds a large bytes payload adds almost no pymalloc
+    # blocks, so heap growth alone never starts a rescan; the backstop must.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
+
+class Node:
+    pass
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    blocks = sys.getallocatedblocks()
+    refs = []
+    for _ in range(12):
+        node = Node()
+        node.cycle = node
+        node.payload = bytes(200_000)
+        refs.append(weakref.ref(node))
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn, node
+    assert sys.getallocatedblocks() < blocks * 1.5, "the block count stays flat"
+    assert refs[0]() is None, "dead frozen payload cycles are freed within a bounded number of checks"
 """
     result = subprocess.run(
         [sys.executable, "-c", script], check=False, capture_output=True, text=True
