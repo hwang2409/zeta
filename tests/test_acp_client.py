@@ -249,6 +249,7 @@ async def test_hung_usage_is_killed_and_not_a_quota(tmp_path, monkeypatch):
     config = ACPAgentConfig(sys.executable, (str(FAKE), "acp"))
     started = time.monotonic()
     assert await asyncio.to_thread(quota.quota_reset, config, str(tmp_path), None) is None
+    # test-contract: latency the usage deadline bounds a hung agy; the measured wait is the contract
     assert time.monotonic() - started < 5, "a hung usage command must not hold the turn"
 
 
