@@ -158,3 +158,79 @@ async def test_digest_staging_priority_budget_and_resume(tmp_path) -> None:
         assert store.delivery_fold.last_digest_at is not None
         assert not (await flow.prepare_request("after_tools", [], include_update_digest=True)).notification_ids
         assert set(store.delivery_fold.active_notifications) == {later.id}
+
+
+@pytest.mark.asyncio
+async def test_staged_digest_survives_intervening_priority_across_reopen(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    idle = notification_payloads()["child_idle"]
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        ordinary = store._append_row("notification", {**idle, "display_only": True})
+        flow = StepDeliveryFlow(store)
+        staged = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert staged.notification_ids == (ordinary.id,)
+        digest_text = staged.messages[-1].content[0].text
+        assert "Ordinary child updates" in digest_text
+        assert idle["text"] in digest_text
+        # Close before provider-start acknowledgement.
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        priority = await flow.produce(NotificationInput("child_idle", {**idle, "text": "urgent"}))
+        intervening = await flow.prepare_request("after_tools", [])
+        assert intervening.notification_ids == (priority.entries[0].id,)
+        assert "urgent" in intervening.messages[-1].content[0].text
+        assert "Ordinary child updates" not in intervening.messages[-1].content[0].text
+        await flow.acknowledge_active()
+        assert not flow.has_pending_edge
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        assert set(store.delivery_fold.active_notifications) == {ordinary.id}
+        assert store.delivery_fold.last_digest_at is not None
+        flow = StepDeliveryFlow(store)
+        before_resume = store.active_branch_head_sequence()
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert resumed.notification_ids == staged.notification_ids
+        assert store.active_branch_head_sequence() == before_resume
+        assert resumed.messages[-1].content[0].text == digest_text
+        assert resumed.messages[-1] == staged.messages[-1]
+        await flow.acknowledge_active()
+        assert not store.delivery_fold.active_notifications
+
+
+@pytest.mark.asyncio
+async def test_duplicate_cleanup_receipt_survives_reopen_without_digest(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    idle = notification_payloads()["child_idle"]
+    ordinary = {**idle, "display_only": True}
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        store._append_row("notification", ordinary)
+        flow = StepDeliveryFlow(store)
+        await flow.prepare_request("after_tools", [], include_update_digest=True)
+        await flow.acknowledge_active()
+        cadence = store.delivery_fold.last_digest_at
+        duplicate = store._append_row("notification", ordinary)
+        priority = await flow.produce(NotificationInput("child_idle", {**idle, "text": "urgent"}))
+        staged = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert staged.notification_ids == (priority.entries[0].id, duplicate.id)
+        assert "Ordinary child updates" not in staged.messages[-1].content[0].text
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        # Another meaningful update must not replace the original cleanup receipt.
+        newer = store._append_row("notification", {**ordinary, "text": "changed after staging"})
+        flow = StepDeliveryFlow(store)
+        before_resume = store.active_branch_head_sequence()
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert resumed.notification_ids == staged.notification_ids
+        assert store.active_branch_head_sequence() == before_resume
+        assert resumed.messages[-1].metadata["zeta.step_delivery"]["notification_ids"] == list(staged.notification_ids)
+        assert resumed.messages[-1] == staged.messages[-1]
+        await flow.acknowledge_active()
+        assert set(store.delivery_fold.active_notifications) == {newer.id}
+        assert store.delivery_fold.last_digest_at == cadence

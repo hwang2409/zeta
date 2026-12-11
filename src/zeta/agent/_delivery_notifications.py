@@ -25,7 +25,7 @@ from .receipt import agent_output_pointer
 
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
-    from ..core.store._delivery_fold import DeliveryFold
+    from ..core.store._delivery_fold import DeliveryFold, StagedNotificationBatch
 
 type JSONValue = (
     None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
@@ -124,14 +124,18 @@ def status_update_digest(fold: DeliveryFold, handles: set[str]) -> str:
     return "\n" + "\n".join([f"{_UPDATE_DIGEST_HEADER}:", *map(_update_line, groups)])
 
 
+def _is_hidden_delivery_notice(message: Message) -> bool:
+    return (
+        message.role is MessageRole.SYSTEM
+        and is_passive_harness_message(message)
+        and message.metadata.get("zeta_event") == "agent_notifications"
+        and message.metadata.get("zeta.notice_visible") is False
+        and bool(_message_notification_ids(message))
+    )
+
+
 def _digest_marker(message: Message) -> tuple[datetime, str, TextContent] | None:
-    if (
-        message.role is not MessageRole.SYSTEM
-        or not is_passive_harness_message(message)
-        or message.metadata.get("zeta_event") != "agent_notifications"
-        or message.metadata.get("zeta.notice_visible") is not False
-        or not _message_notification_ids(message)
-    ):
+    if not _is_hidden_delivery_notice(message):
         return None
     # The header must directly follow the one-line priority JSON, not occur
     # inside a child note, another event, or the attached turn context.
@@ -157,14 +161,18 @@ def update_digest_prepared_at(message: Message) -> datetime | None:
     return marker[0] if marker else None
 
 
-def without_delivered_update_digest(message: Message) -> Message | None:
-    """Keep historical priority content, but send digest lines only when staged."""
+def without_delivered_ordinary_updates(message: Message) -> Message | None:
+    """Keep historical priority and turn context, not digest or cleanup notices."""
+    if (
+        message.metadata.get("notifications") == []
+        and message.metadata.get("turn_context") is not True
+        and _is_hidden_delivery_notice(message)
+    ):
+        return None
     marker = _digest_marker(message)
     if marker is None:
         return message
     _, text, block = marker
-    if not message.metadata.get("notifications") and message.metadata.get("turn_context") is not True:
-        return None
     return replace(message, content=[TextContent(text) if item is block else item for item in message.content])
 
 
@@ -247,23 +255,30 @@ def _notification_message(
     digest: bool = False,
 ) -> Message:
     payload = [_notification_payload(entry, digest=digest) for entry in entries]
-    ids = [entry.id for entry in entries]
-    identity = {
-        "version": 1,
-        "batch_id": notification_batch_id(payload, ids),
-        "notification_ids": ids,
-    }
     text = _NOTIFICATION_PREAMBLE + "\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return harness_notice(
+    message = harness_notice(
         "background update",
         text,
         event="agent_notifications",
-        metadata={
-            "notifications": payload,
-            "zeta.step_delivery": identity,
-        },
+        metadata={"notifications": payload},
         visible=False,
     )
+    return _with_notification_receipt(message, entries)
+
+
+def _with_notification_receipt(
+    message: Message, entries: Sequence[ConversationEntry],
+) -> Message:
+    ids = [entry.id for entry in entries]
+    return replace(message, metadata={
+        **message.metadata,
+        "zeta.step_delivery": {
+            "version": 1,
+            "batch_id": notification_batch_id(message.metadata["notifications"], ids),
+            "notification_ids": ids,
+        },
+    })
+
 
 def _select_notification_delivery(
     store: ConversationStore,
@@ -272,85 +287,99 @@ def _select_notification_delivery(
     token_counter: Callable[[Sequence[Message]], int] | None,
     include_update_digest: bool,
 ) -> tuple[list[ConversationEntry], Message | None, bool]:
+    if notification_budget == 0:
+        return [], None, False
     fold = store.delivery_fold
-    if notification_budget != 0:
-        persisted = _reuse_persisted_notification_delivery(
-            fold, pending, notification_budget, token_counter, include_update_digest,
-        )
-        if persisted is not None:
-            return persisted
-    selected, message = _largest_fitting_notification_delivery(
-        pending, notification_budget, token_counter,
+    persisted = _reuse_persisted_notification_delivery(
+        fold, pending, notification_budget, token_counter, include_update_digest,
     )
-    if not include_update_digest or not fold.active_ordinary_updates:
+    if persisted is not None:
+        return persisted
+    selected, message = _largest_fitting_notification_delivery(pending, notification_budget, token_counter)
+    # An unconsumed digest owns its exact receipt. If it cannot fit or new
+    # priority needs delivery first, defer ordinary selection, not priority.
+    if not include_update_digest or not fold.active_ordinary_updates or "digest" in fold.staged_notification_batches:
         return selected, message, False
+    return _stage_ordinary_updates(fold, pending, selected, message, notification_budget, token_counter)
+
+
+def _stage_ordinary_updates(
+    fold: DeliveryFold,
+    pending: Sequence[ConversationEntry],
+    selected: list[ConversationEntry],
+    message: Message | None,
+    budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+) -> tuple[list[ConversationEntry], Message | None, bool]:
     updates, cleanup = _update_groups(fold)
-    if notification_budget != 0 and updates and len(selected) == len(pending):
+    if updates and len(selected) == len(pending):
         now = _update_digest_now()
         if fold.last_digest_at is None or now >= fold.last_digest_at + UPDATE_DIGEST_INTERVAL:
             represented = [*selected, *(entry for group in updates for entry in group.entries), *cleanup]
-            combined = _append_update_digest(message or _notification_message(()), represented, updates, now)
-            if _notification_fits(combined, notification_budget, token_counter):
-                return represented, combined, False
-    # Duplicate cleanup spends no context, including when no notice fits.
-    return [*selected, *cleanup], message, False
+            digest = _append_update_digest(message or _notification_message(()), updates, now)
+            digest = _with_notification_receipt(digest, represented)
+            if _notification_fits(digest, budget, token_counter):
+                return represented, digest, False
+    if cleanup:
+        represented = [*selected, *cleanup]
+        receipt = _with_notification_receipt(message or _notification_message(()), represented)
+        if _notification_fits(receipt, budget, token_counter):
+            return represented, receipt, False
+    return selected, message, False
 
 
 def _append_update_digest(
     message: Message,
-    represented: Sequence[ConversationEntry],
     updates: Sequence[_UpdateGroup],
     now: datetime,
 ) -> Message:
-    ids = [entry.id for entry in represented]
-    payload = message.metadata["notifications"]
     timestamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     section = "\n".join([f"{_UPDATE_DIGEST_HEADER} (prepared {timestamp}):", *map(_update_line, updates)])
-    return replace(
-        message,
-        content=[TextContent(f"{message.content[0].text}\n{section}")],
-        metadata={
-            **message.metadata,
-            "zeta.step_delivery": {
-                "version": 1,
-                "batch_id": notification_batch_id(payload, ids),
-                "notification_ids": ids,
-            },
-        },
-    )
+    return replace(message, content=[TextContent(f"{message.content[0].text}\n{section}")])
 
 
 def _reuse_persisted_notification_delivery(
     fold: DeliveryFold,
     pending: Sequence[ConversationEntry],
-    notification_budget: int | None,
+    budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
     include_update_digest: bool,
 ) -> tuple[list[ConversationEntry], Message, bool] | None:
-    persisted = fold.delivery_message
-    if persisted is None:
+    batches = fold.staged_notification_batches
+    if include_update_digest and fold.active_ordinary_updates:
+        # Cleanup must not consume ids owned by a digest that cannot fit.
+        batch = batches.get("digest") or batches.get("cleanup")
+        if batch is None or not _ordinary_batch_fits(batch, pending, budget, token_counter):
+            return None
+        # Use the original order and text even if newer updates arrived.
+        ids = batch.message.metadata["zeta.step_delivery"]["notification_ids"]
+        return [fold.active_notifications[entry_id] for entry_id in ids], batch.message, True
+    return _reuse_priority_delivery(batches.get("priority"), pending, budget, token_counter)
+
+
+def _ordinary_batch_fits(
+    batch: StagedNotificationBatch,
+    pending: Sequence[ConversationEntry],
+    budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+) -> bool:
+    # A recovered digest or cleanup receipt must not displace new priority.
+    return all(entry.id in batch.ids for entry in pending) and _notification_fits(batch.message, budget, token_counter)
+
+
+def _reuse_priority_delivery(
+    batch: StagedNotificationBatch | None,
+    pending: Sequence[ConversationEntry],
+    budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+) -> tuple[list[ConversationEntry], Message, bool] | None:
+    if batch is None:
         return None
-    represented = _message_notification_ids(persisted)
-    active = fold.active_notifications
-    if not represented or not represented.issubset(active):
+    selected = [entry for entry in pending if entry.id in batch.ids]
+    if len(selected) != len(batch.ids):
         return None
-    if any(entry_id in fold.active_ordinary_updates for entry_id in represented):
-        if not include_update_digest or update_digest_prepared_at(persisted) is None:
-            return None
-        # Preserve the ordered receipt and exact text, even if newer rows arrived.
-        ids = persisted.metadata["zeta.step_delivery"]["notification_ids"]
-        selected = [active[entry_id] for entry_id in ids]
-        projected = persisted
-    else:
-        selected = [entry for entry in pending if entry.id in represented]
-        if len(selected) != len(represented):
-            return None
-        projected = _restore_persisted_delivery_context(_notification_message(selected), persisted)
-        # At a user boundary a persisted priority-only notice may share its
-        # budget with a digest; use the same selector below to consider both.
-        if include_update_digest and fold.active_ordinary_updates:
-            return None
-    if not _notification_fits(projected, notification_budget, token_counter):
+    projected = _restore_persisted_delivery_context(_notification_message(selected), batch.message)
+    if not _notification_fits(projected, budget, token_counter):
         return None
     return selected, projected, True
 

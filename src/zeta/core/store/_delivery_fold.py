@@ -18,8 +18,9 @@ installs the writer's fold on the ``replace_entries`` refresh route.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
@@ -30,6 +31,12 @@ if TYPE_CHECKING:
 
 
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+
+
+@dataclass(frozen=True, slots=True)
+class StagedNotificationBatch:
+    message: Message
+    ids: frozenset[str]
 
 
 class DeliveryFold:
@@ -46,7 +53,6 @@ class DeliveryFold:
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
-        "delivery_message",
         "last_digest_at",
         "last_digested_update_by_child",
         "last_message",
@@ -62,6 +68,7 @@ class DeliveryFold:
         "queue_closed",
         "recoveries_by_id",
         "report_status_by_child",
+        "staged_notification_batches",
         "tool_result_receipts",
         "tool_result_seqs",
     )
@@ -88,7 +95,9 @@ class DeliveryFold:
         self.active_prompts: dict[str, ConversationEntry] = {}
         self.prompt_messages: dict[str, Message] = {}
         self.queue_closed = False
-        self.delivery_message: Message | None = None
+        self.staged_notification_batches: dict[
+            Literal["priority", "digest", "cleanup"], StagedNotificationBatch
+        ] = {}
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
         self.completed_inbox_message_ids: frozenset[str] = frozenset()
@@ -144,7 +153,7 @@ class DeliveryFold:
         new.active_prompts = dict(self.active_prompts)
         new.prompt_messages = dict(self.prompt_messages)
         new.queue_closed = self.queue_closed
-        new.delivery_message = self.delivery_message
+        new.staged_notification_batches = dict(self.staged_notification_batches)
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
         new.completed_inbox_message_ids = self.completed_inbox_message_ids
@@ -188,6 +197,7 @@ class DeliveryFold:
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
             del self.active_notifications[notification_id]
+            self._prune_staged_batches(notification_id)
             if (ordinary := self.active_ordinary_updates.pop(notification_id, None)) is not None:
                 self.last_digested_update_by_child[ordinary.data["child_instance_id"]] = ordinary.data["text"]
         elif entry_type == "notification_tui_presented":
@@ -257,12 +267,7 @@ class DeliveryFold:
             self.prompt_messages[prompt_id] = message
         identity = message.metadata.get("zeta.step_delivery")
         if isinstance(identity, dict) and identity.get("notification_ids"):
-            from ...agent._delivery_notifications import update_digest_prepared_at
-
-            self.delivery_message = message
-            prepared_at = update_digest_prepared_at(message)
-            if prepared_at is not None and (self.last_digest_at is None or prepared_at > self.last_digest_at):
-                self.last_digest_at = prepared_at
+            self._record_staged_batch(message)
         tool_result = message.tool_result
         if tool_result is not None:
             self.tool_result_seqs[tool_result.tool_call_id] = entry.seq
@@ -286,6 +291,34 @@ class DeliveryFold:
             self.open_tool_calls.discard(tool_result.tool_call_id)
             if tool_result.tool_call_id in self.agent_call_ids:
                 self._record_agent_receipt(tool_result)
+
+    def _record_staged_batch(self, message: Message) -> None:
+        from ...agent._delivery_notifications import (
+            _message_notification_ids,
+            update_digest_prepared_at,
+        )
+
+        ids = _message_notification_ids(message)
+        prepared_at = update_digest_prepared_at(message)
+        if prepared_at is not None and (self.last_digest_at is None or prepared_at > self.last_digest_at):
+            self.last_digest_at = prepared_at
+        if not ids or not ids.issubset(self.active_notifications):
+            return
+        batch = StagedNotificationBatch(message, ids)
+        # Priority-only staging cannot take ownership of an ordinary receipt.
+        if prepared_at is not None:
+            self.staged_notification_batches["digest"] = batch
+        elif ids.isdisjoint(self.active_ordinary_updates):
+            self.staged_notification_batches["priority"] = batch
+        else:
+            self.staged_notification_batches["cleanup"] = batch
+
+    def _prune_staged_batches(self, notification_id: str) -> None:
+        # After any represented id is consumed the original receipt cannot be reused.
+        batches = self.staged_notification_batches
+        for kind, batch in tuple(batches.items()):
+            if notification_id in batch.ids:
+                del batches[kind]
 
     def _apply_notification(self, entry: ConversationEntry) -> None:
         handle = entry.data.get("child_instance_id")

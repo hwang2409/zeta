@@ -24569,8 +24569,13 @@ async def test_child_update_digest_follows_user_boundaries(tmp_path: Path, monke
             assert b"exact tail" not in request and b"superseded" not in request and b"fourth" not in request
             assert set(store.delivery_fold.active_ordinary_updates) == {fourth}
             assert {old, second, third, newest}.isdisjoint(store.delivery_fold.active_notifications)
-            message = store.delivery_fold.delivery_message
-            header, *lines = message.content[0].text.split("\n")[2:]
+            digest_text = next(
+                block["text"]
+                for item in json.loads(request)
+                for block in item["content"]
+                if "Ordinary child updates" in block.get("text", "")
+            )
+            header, *lines = digest_text[digest_text.index("Ordinary child updates"):].splitlines()
             assert header == "Ordinary child updates (prepared 2026-12-11T18:30:00.000Z):"
             assert len(lines) == 3 and len(lines[0]) == 200
             assert all(len(line.splitlines()) == 1 for line in lines)

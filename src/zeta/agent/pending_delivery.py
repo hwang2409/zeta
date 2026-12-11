@@ -46,7 +46,7 @@ from ._delivery_notifications import (
     _message_notification_ids,
     _notification_digest,
     _select_notification_delivery,
-    without_delivered_update_digest,
+    without_delivered_ordinary_updates,
 )
 from .conversation_channel import ConversationChannel, has_follow_up_loop
 
@@ -594,7 +594,7 @@ class StepDeliveryFlow:
                 is None
                 and message == staged.prompt_message
             )
-            and (projected := without_delivered_update_digest(message)) is not None
+            and (projected := without_delivered_ordinary_updates(message)) is not None
         ]
 
     async def _add_notification(
