@@ -31,6 +31,7 @@ from ..locking import (
     domain_lock_name,
     open_created,
 )
+from ..session_incarnation import LOCAL_NAMES, remote_publication_source
 from ..storage_format import (
     ACCEPTED_KEY_SETS,
     FEATURE_EPOCHS,
@@ -59,7 +60,7 @@ _HOST = re.compile(r"[A-Za-z0-9_.@-]+\Z")
 DEFAULT_MAX_ARCHIVE_BYTES = 1 << 30
 DEFAULT_MAX_ARCHIVE_MEMBERS = 200_000
 
-_SESSION_FETCH_SCRIPT = r'''
+_SESSION_FETCH_SCRIPT = f"_LOCAL_NAMES = {sorted(LOCAL_NAMES)!r}\n" + r'''
 import fcntl, pathlib, sys, tarfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
 ident = sys.argv[2]
@@ -77,7 +78,7 @@ try:
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
         for path in [root, *sorted(root.rglob("*"))]:
             relative = path.relative_to(root)
-            if path.name == ".retention-pin.json": continue
+            if path.name in _LOCAL_NAMES or path.name == ".retention-pin.json": continue
             if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
             if path.name in {".lock", ".spill.lock", "runtime.lease"}: continue
             if path.is_dir() or path.is_file():
@@ -412,7 +413,7 @@ def digest(root):
     value = hashlib.sha256()
     if not root.exists(): return "missing"
     for path in sorted(root.rglob("*")):
-        if path == root / _RETENTION_PIN_FILENAME:
+        if path.name in LOCAL_NAMES or path == root / _RETENTION_PIN_FILENAME:
             continue
         if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
         if path.is_file() and path.name not in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock", "runtime.lease"}:
@@ -441,6 +442,7 @@ with _reference_gate(home, (ident,), referenced):
                 parts = pathlib.PurePosixPath(member.name).parts
                 if not parts or parts[0] != "payload" or any(p in {"", ".", ".."} for p in parts) or member.issym() or member.islnk(): _reject(f"archive member {member.name}: unsafe path or link")
                 target = staging.joinpath(*parts[1:])
+                if target.name in LOCAL_NAMES: _reject("archive includes local session identity")
                 if target.name == "runtime.lease": _reject(f"archive member {member.name}: runtime lease")
                 if member.isdir(): target.mkdir(parents=True, exist_ok=True, mode=0o700)
                 elif member.isfile():
@@ -483,6 +485,7 @@ with _reference_gate(home, (ident,), referenced):
             directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
+        create_incarnation(staging)
         backup = parent / f".{ident}.replaced-{os.getpid()}"
         if backup.exists(): shutil.rmtree(backup)
         try:
@@ -502,7 +505,7 @@ with _reference_gate(home, (ident,), referenced):
 '''
 
 
-_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _SESSION_INSTALL_BODY
+_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + remote_publication_source() + _SESSION_INSTALL_BODY
 
 
 _PROJECT_INSTALL_WRAPPER = r"""

@@ -72,6 +72,7 @@ from zeta.remote_sync.project_publish import (
     publish_local_project as publish_destination_project,
 )
 from zeta.remote_sync.ssh import SshTransport
+from zeta.session_incarnation import SIDECAR, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import (
     GATED_HOME_PATHS,
@@ -1023,12 +1024,18 @@ def test_install_replace_preserves_retention_pin(
                 force=True,
             )
 
+    source_owner = current_owner(local, session_id)
+    before = current_owner(destination.parent.parent, session_id)
+    assert source_owner is not None and before is not None and before != source_owner
+    assert all(path == destination / SIDECAR for path in destination.rglob(SIDECAR))
     pin = destination / ".retention-pin.json"
     pin.write_text('{"pinned":true,"schema_version":1}\n', encoding="utf-8")
     pin.chmod(0o600)
 
     reinstall()
 
+    after = current_owner(destination.parent.parent, session_id)
+    assert after is not None and after not in {source_owner, before}
     assert pin.read_text() == '{"pinned":true,"schema_version":1}\n'
 
 
@@ -1157,8 +1164,8 @@ pathlib.Path.rename = _record_rename'''
             elif target_path == destination:
                 events.append("install-rename")
 
-        def record_replace(source: str | Path, target: str | Path) -> None:
-            original_replace(source, target)
+        def record_replace(source: str | Path, target: str | Path, **kwargs) -> None:
+            original_replace(source, target, **kwargs)
 
         monkeypatch.setattr(remote_sync_module.shutil, "copyfile", record_copyfile)
         monkeypatch.setattr(remote_sync_module.os, "fsync", record_fsync)
