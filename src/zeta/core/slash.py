@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
@@ -577,6 +577,7 @@ class SlashStatus:
     approval_mode: str = "ask"
     otel_status: str = "off"
     otel_receiver: str | None = None
+    otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
 
@@ -589,6 +590,7 @@ class SlashStatusSnapshot:
     transcript_entries: tuple[ConversationEntry, ...] | TranscriptRows
     token_counter: Callable[[Message], int]
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
+    telemetry_home: Path | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
@@ -711,6 +713,51 @@ class SlashSession(Protocol):
     def slash_theme(self, args: str) -> str: ...
 
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
+
+
+def _display_health_value(key: str, value: Any) -> str:
+    from datetime import UTC, datetime
+
+    if value is None:
+        return "unavailable"
+    if key == "uptime_ns":
+        return f"{value / 1e9:.2f} s"
+    if key == "raw_retained_ns":
+        return f"{value / 3.6e12:.2f} h"
+    if key.endswith("_ns"):
+        return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
+    return str(value)
+
+
+def _format_observation_counts(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    return [f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}" for row in rows] or [
+        "  observations: none recorded"
+    ]
+
+
+def _format_health_section(section: str, values: Mapping[str, Any] | None) -> list[str]:
+    heading = f"otel {section} health:"
+    if values is None:
+        return [f"{heading} unavailable"]
+    lines = [heading]
+    for key, value in values.items():
+        if key == "observations":
+            lines.extend(_format_observation_counts(value))
+        else:
+            label = key.removesuffix("_ns").replace("_", " ")
+            lines.append(f"  {label}: {_display_health_value(key, value)}")
+    return lines
+
+
+def _format_otel_health(live: Mapping[str, Any] | None) -> list[str]:
+    if live is None:
+        return []
+    last_export = _display_health_value("last_export_ns", live["last_export_ns"])
+    return [
+        f"otel receiver state: {live['receiver'] or 'unavailable'}",
+        f"otel last export: {live['last_export'] or 'unavailable'} · {last_export}",
+        *(line for section, values in live["health"].items() for line in _format_health_section(section, values)),
+    ]
 
 
 def _format_status(status: SlashStatus) -> str:
@@ -839,6 +886,7 @@ def _format_status(status: SlashStatus) -> str:
             f"pending={pending}, in_progress={in_progress}, completed={completed}, "
             f"canceled={canceled}"
         )
+    lines.extend(_format_otel_health(status.otel_live))
     return "\n".join(lines)
 
 
@@ -890,7 +938,13 @@ def _prepare_status(
 
 def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, SlashStatus]:
     card, snapshot = inputs
-    return card, build_slash_status(snapshot)
+    status = build_slash_status(snapshot)
+    if snapshot.telemetry_home is not None and status.otel_live is not None:
+        from ..telemetry.health import freeze_live
+        from ..telemetry.receiver.reader import tui_health
+
+        status = replace(status, otel_live=freeze_live(tui_health(snapshot.telemetry_home, status.otel_live)))
+    return card, status
 
 
 def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> str:

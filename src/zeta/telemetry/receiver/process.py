@@ -13,6 +13,10 @@ import socket
 import stat
 import sys
 from pathlib import Path
+from typing import Any
+
+from .. import ReceiverState
+from ..health import receiver_health
 
 HOST = "127.0.0.1"
 PORT = 4323
@@ -72,7 +76,7 @@ def run_receiver(home: Path, idle_exit: bool = False) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if _running_home_id(HOST, PORT) == home_id:
+            if (payload := running_health(HOST, PORT)) is not None and payload["home_id"] == home_id:
                 print(f"already running at http://{AUTHORITY}")
             else:
                 print(f"zeta otel receiver: another receiver holds {directory / 'receiver.lock'} but is not answering", file=sys.stderr)
@@ -101,29 +105,38 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     return 0 if server.started else 1  # a failed migration fails the lifespan startup
 
 
-def _running_home_id(host: str, port: int) -> str | None:
-    """The home id a live receiver reports, or ``None`` when health is unavailable."""
+def running_health(host: str, port: int) -> dict[str, Any] | None:
+    """Read a bounded receiver health response; never call this on an event loop."""
     connection = http.client.HTTPConnection(host, port, timeout=HEALTH_TIMEOUT_SECONDS)
     try:
         connection.request("GET", "/health")
         response = connection.getresponse()
         if response.status != 200:
             return None
-        value = json.loads(response.read(4096)).get("home_id")
+        body = response.read(8193)
+        value = json.loads(body) if len(body) <= 8192 else None
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
     finally:
         connection.close()
-    return value if isinstance(value, str) else None
+    return value if isinstance(value, dict) and isinstance(value.get("home_id"), str) else None
 
 
-def receiver_ready(home: Path) -> bool:
-    """Whether the receiver on the fixed port answers with this home's id; blocks up to the health timeout."""
+def home_health(home: Path) -> ReceiverState | None:
+    """An unsupervised home can still have a manually running receiver."""
     try:
         home_id = _read_home_id(home / "telemetry" / "home-id")
     except (OSError, RuntimeError):
-        return False
-    return _running_home_id(HOST, PORT) == home_id
+        return None
+    payload = running_health(HOST, PORT)
+    if payload is None or payload["home_id"] != home_id:
+        return None
+    health, storage = receiver_health(payload)
+    return ReceiverState("ready", health=health, storage=storage)
+
+
+def receiver_ready(home: Path) -> bool:
+    return home_health(home) is not None
 
 
 def _home_id(directory: Path) -> str:

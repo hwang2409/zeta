@@ -1115,6 +1115,440 @@
     "Usage": {
       "description": "provider-defined JSON values",
       "type": "object"
+    },
+    "telemetry_health": {
+      "properties": {
+        "exporter": {
+          "anyOf": [
+            {
+              "properties": {
+                "build_sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_ingest_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "observations": {
+                  "items": {
+                    "properties": {
+                      "count": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "enum": [
+                          "otlp_request",
+                          "span"
+                        ]
+                      },
+                      "outcome": {
+                        "enum": [
+                          "accepted",
+                          "rejected",
+                          "dropped",
+                          "failed"
+                        ]
+                      },
+                      "reason": {
+                        "enum": [
+                          "ok",
+                          "invalid_host",
+                          "invalid_origin",
+                          "media_type",
+                          "encoding",
+                          "oversize",
+                          "stopping",
+                          "invalid_batch",
+                          "queue_full",
+                          "foreign_home",
+                          "expired",
+                          "receiver_unavailable",
+                          "export_failed",
+                          "store_failed",
+                          "disconnected"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "count",
+                      "kind",
+                      "outcome",
+                      "reason"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 120,
+                  "type": "array"
+                },
+                "process_generation": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "queue_byte_high_water": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "queue_depth": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "uptime_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "version": {
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "build_sha",
+                "last_ingest_ns",
+                "observations",
+                "process_generation",
+                "queue_byte_high_water",
+                "queue_depth",
+                "uptime_ns",
+                "version"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receiver": {
+          "anyOf": [
+            {
+              "properties": {
+                "build_sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_ingest_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "observations": {
+                  "items": {
+                    "properties": {
+                      "count": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "enum": [
+                          "otlp_request",
+                          "span"
+                        ]
+                      },
+                      "outcome": {
+                        "enum": [
+                          "accepted",
+                          "rejected",
+                          "dropped",
+                          "failed"
+                        ]
+                      },
+                      "reason": {
+                        "enum": [
+                          "ok",
+                          "invalid_host",
+                          "invalid_origin",
+                          "media_type",
+                          "encoding",
+                          "oversize",
+                          "stopping",
+                          "invalid_batch",
+                          "queue_full",
+                          "foreign_home",
+                          "expired",
+                          "receiver_unavailable",
+                          "export_failed",
+                          "store_failed",
+                          "disconnected"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "count",
+                      "kind",
+                      "outcome",
+                      "reason"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 120,
+                  "type": "array"
+                },
+                "process_generation": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "queue_byte_high_water": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "queue_depth": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "uptime_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "version": {
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "build_sha",
+                "last_ingest_ns",
+                "observations",
+                "process_generation",
+                "queue_byte_high_water",
+                "queue_depth",
+                "uptime_ns",
+                "version"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "storage": {
+          "anyOf": [
+            {
+              "properties": {
+                "cap_state": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "within_cap",
+                        "pruning",
+                        "over_cap_reclaim_required",
+                        "over_cap"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "db_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_commit_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_prune_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_reclaim_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "logical_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "orphan_count": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "raw_cutoff_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "raw_retained_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shm_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wal_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "cap_state",
+                "db_bytes",
+                "last_commit_ns",
+                "last_prune_ns",
+                "last_reclaim_ns",
+                "logical_bytes",
+                "orphan_count",
+                "raw_cutoff_ns",
+                "raw_retained_ns",
+                "shm_bytes",
+                "wal_bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "exporter",
+        "receiver",
+        "storage"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -11421,6 +11855,59 @@
           "state": {
             "type": "string"
           },
+          "telemetry": {
+            "properties": {
+              "health": {
+                "$ref": "#/$defs/telemetry_health"
+              },
+              "last_export": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "ok",
+                      "error"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "last_export_ns": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receiver": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "starting",
+                      "ready",
+                      "stopped",
+                      "error"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "health",
+              "last_export",
+              "last_export_ns",
+              "receiver"
+            ],
+            "type": "object"
+          },
           "usage": {
             "type": "object"
           }
@@ -11918,10 +12405,16 @@
                   }
                 ]
               },
+              "health": {
+                "$ref": "#/$defs/telemetry_health"
+              },
               "last_export": {
                 "anyOf": [
                   {
-                    "type": "string"
+                    "enum": [
+                      "ok",
+                      "error"
+                    ]
                   },
                   {
                     "type": "null"
@@ -11931,6 +12424,7 @@
               "last_export_ns": {
                 "anyOf": [
                   {
+                    "minimum": 0,
                     "type": "integer"
                   },
                   {
@@ -11970,7 +12464,12 @@
               "receiver": {
                 "anyOf": [
                   {
-                    "type": "string"
+                    "enum": [
+                      "starting",
+                      "ready",
+                      "stopped",
+                      "error"
+                    ]
                   },
                   {
                     "type": "null"
@@ -11994,6 +12493,7 @@
             "required": [
               "enabled",
               "endpoint",
+              "health",
               "last_export",
               "last_export_ns",
               "max_bytes",
@@ -12275,10 +12775,16 @@
               }
             ]
           },
+          "health": {
+            "$ref": "#/$defs/telemetry_health"
+          },
           "last_export": {
             "anyOf": [
               {
-                "type": "string"
+                "enum": [
+                  "ok",
+                  "error"
+                ]
               },
               {
                 "type": "null"
@@ -12288,6 +12794,7 @@
           "last_export_ns": {
             "anyOf": [
               {
+                "minimum": 0,
                 "type": "integer"
               },
               {
@@ -12327,7 +12834,12 @@
           "receiver": {
             "anyOf": [
               {
-                "type": "string"
+                "enum": [
+                  "starting",
+                  "ready",
+                  "stopped",
+                  "error"
+                ]
               },
               {
                 "type": "null"
@@ -12351,6 +12863,7 @@
         "required": [
           "enabled",
           "endpoint",
+          "health",
           "last_export",
           "last_export_ns",
           "max_bytes",

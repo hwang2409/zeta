@@ -18,7 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_size
+from ..health import CapState, Counts, Kind, Outcome, Reason
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 SCHEMA_VERSION = 5
@@ -550,13 +551,54 @@ _SWEEP_START: dict[str, bytes | str] = {"traces": b"", "sessions": ""}
 _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
+type _Work = tuple[list[dict[str, Any]], Callable[[object], None], int]
+
+
+class _IngestQueue(queue.Queue[_Work | None]):
+    """Count pending request wire bytes atomically with insertion/removal, not Python heap size."""
+
+    def __init__(self) -> None:
+        super().__init__(INGEST_QUEUE_CAPACITY)
+        self._bytes = self._high_water = 0
+
+    def _put(self, item: _Work | None) -> None:
+        super()._put(item)
+        if item is not None:
+            self._bytes += item[2]
+            self._high_water = max(self._high_water, self._bytes)
+
+    def _get(self) -> _Work | None:
+        item = super()._get()
+        if item is not None:
+            self._bytes -= item[2]
+        return item
+
+    def snapshot(self) -> tuple[int, int]:
+        with self.mutex:
+            return self._qsize(), self._high_water
+
+
+def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now_ns: int) -> dict[str, Any]:
+    pages = connection.execute("PRAGMA page_count").fetchone()[0]
+    free = connection.execute("PRAGMA freelist_count").fetchone()[0]
+    page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+    return {
+        "logical_bytes": (pages - free) * page_size,
+        "raw_retained_ns": None if oldest_raw_ns is None else max(0, now_ns - oldest_raw_ns),
+    }
+
+
 class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
-    def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns) -> None:
+    def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns, counts: Counts | None = None) -> None:
         self._path = path; self._clock_ns = clock_ns
         self._connection: sqlite3.Connection
-        self._queue: queue.Queue[tuple[list[dict[str, Any]], Callable[[object], None]] | None] = queue.Queue(INGEST_QUEUE_CAPACITY)
+        self._queue = _IngestQueue()
+        self._counts = counts or Counts()
+        self._last_commit_ns: int | None = None
+        self._last_prune_ns: int | None = None
+        self._last_reclaim_ns: int | None = None
         self._thread = threading.Thread(target=self._run, name="zeta-otel-receiver-writer", daemon=True)
         self._ready = threading.Event(); self._startup_error: BaseException | None = None
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
@@ -565,19 +607,22 @@ class Writer:
         self._clean_pass = dict.fromkeys(_SWEEP_KEY, True)
         self._swept: set[str] = set()
         self.committed_sequence = 0
-        self.storage_status: dict[str, int | str] = {}  # published as one snapshot by the writer thread
+        self.storage_status: dict[str, Any] | None = None  # published as one snapshot by the writer thread
 
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
         self._thread.start(); self._ready.wait()
         if self._startup_error is not None: raise self._startup_error
 
-    def submit(self, rows: list[dict[str, Any]]) -> asyncio.Future[int]:
+    def queue_health(self) -> tuple[int, int]:
+        return self._queue.snapshot()
+
+    def submit(self, rows: list[dict[str, Any]], *, wire_bytes: int = 0) -> asyncio.Future[int]:
         loop = asyncio.get_running_loop(); future: asyncio.Future[int] = loop.create_future()
         def settle(outcome: object) -> None:
             if future.done(): return
             future.set_exception(outcome) if isinstance(outcome, BaseException) else future.set_result(outcome)
-        self._queue.put_nowait((rows, lambda outcome: loop.call_soon_threadsafe(settle, outcome))); return future
+        self._queue.put_nowait((rows, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes)); return future
     def close(self) -> None:
         try: self._queue.put(None, timeout=GRACEFUL_COMMIT_TIMEOUT_SECONDS)
         except queue.Full: return
@@ -607,7 +652,7 @@ class Writer:
         finally: self._ready.set()
         try:
             while (item := self._queue.get()) is not None:
-                rows, reply = item
+                rows, reply, _ = item
                 try: outcome = self._commit(rows)
                 except Exception as exc:  # noqa: BLE001
                     outcome = exc
@@ -615,13 +660,16 @@ class Writer:
         finally: self._connection.close()
 
     def _commit(self, rows: list[dict[str, Any]]) -> int:
-        c = self._connection; c.execute("BEGIN IMMEDIATE")
+        c = self._connection
         try:
-            inserted = 0
+            c.execute("BEGIN IMMEDIATE")
+            inserted = expired = 0
             # a span older than the fingerprint window may be a duplicate whose fingerprint already expired
             fingerprint_cutoff = self._clock_ns() - RAW_DAYS * DAY_NS
             for row in rows:
-                if row["start_ns"] < fingerprint_cutoff: continue
+                if row["start_ns"] < fingerprint_cutoff:
+                    expired += 1
+                    continue
                 c.execute(_FINGERPRINT_INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
                 c.execute(_SPAN_INSERT, row)
@@ -633,8 +681,19 @@ class Writer:
                 _project_v5(c, row)
             if inserted: c.execute("UPDATE viewer_meta SET committed_sequence=committed_sequence+1 WHERE singleton=1")
             sequence = c.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]; c.commit()
-        except BaseException: c.rollback(); raise
-        self.committed_sequence = sequence; self.maintenance_step(self._clock_ns()); return sequence
+        except Exception:
+            self._counts.add(Kind.SPAN, Outcome.FAILED, Reason.STORE_FAILED, len(rows))
+            c.rollback()
+            raise
+        except BaseException:
+            c.rollback()
+            raise
+        self._last_commit_ns = self._clock_ns()
+        self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.EXPIRED, expired)
+        self._counts.add(Kind.SPAN, Outcome.ACCEPTED, Reason.OK, len(rows) - expired)
+        self.committed_sequence = sequence
+        self.maintenance_step(self._last_commit_ns)
+        return sequence
 
     def _backfill_step(self, now_ns: int) -> bool:
         """Maintenance at startup: project at most one chunk and commit its resume key with it."""
@@ -668,6 +727,13 @@ class Writer:
         return len(rows) < PRUNE_CHUNK
 
     def _reclaim_pages(self) -> bool:
+        before = database_size(self._path).total
+        checkpointed = self._checkpoint_and_vacuum()
+        if database_size(self._path).total < before:
+            self._last_reclaim_ns = self._clock_ns()
+        return checkpointed
+
+    def _checkpoint_and_vacuum(self) -> bool:
         """Bounded incremental reclaim; return false if a reader pins the WAL."""
         c = self._connection
         if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
@@ -750,13 +816,27 @@ class Writer:
             size_rows, stalled = self._size_step(database_size(self._path).total)
         if age_rows or orphans or size_rows:
             self._forget_sweeps()
+            self._last_prune_ns = self._clock_ns()
         size = database_size(self._path)
         over = size.total > MAX_BYTES
-        cap_state = "within_cap"
+        cap_state = CapState.WITHIN_CAP
         if over:
-            cap_state = "over_cap_reclaim_required" if size.db_bytes > MAX_BYTES and (stalled or not self._incremental) else "pruning"
-        self.storage_status = {**size._asdict(), "used_bytes": size.total, "max_bytes": MAX_BYTES, "cap_state": cap_state}
+            cap_state = CapState.RECLAIM_REQUIRED if size.db_bytes > MAX_BYTES and (stalled or not self._incremental) else CapState.PRUNING
+        self.storage_status = self._storage_snapshot(now_ns, size, cap_state)
         return {"age_family": age_family, "age_rows": age_rows, "size_family": "raw" if size_rows else None, "size_rows": size_rows,
                 "swept_keys": swept_keys, "bytes_before": before, "bytes_after": size.total, "cap_state": cap_state,
                 "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over,
                 "stalled": over and (stalled or not checkpointed)}
+
+    def _storage_snapshot(self, now_ns: int, size: DatabaseSize, cap_state: CapState) -> dict[str, Any]:
+        c = self._connection
+        oldest = c.execute("SELECT MIN(start_ns) FROM spans").fetchone()[0]
+        return {
+            **size._asdict(), **storage_usage(c, oldest, self._clock_ns()),
+            "used_bytes": size.total, "max_bytes": MAX_BYTES, "cap_state": cap_state,
+            "last_commit_ns": self._last_commit_ns,
+            "last_prune_ns": self._last_prune_ns,
+            "last_reclaim_ns": self._last_reclaim_ns,
+            "raw_cutoff_ns": now_ns - RAW_DAYS * DAY_NS,
+            "orphan_count": 0 if self._swept == set(_SWEEP_KEY) else None,
+        }

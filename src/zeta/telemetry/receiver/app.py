@@ -15,10 +15,11 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ..health import Kind, Outcome, ProcessHealth, Reason
 from .process import AUTHORITY, OTLP_URL, URL
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
@@ -70,8 +71,14 @@ class _Guard:
     The exact ``Host`` check stops DNS-rebinding pages; a present ``Origin`` must be the receiver's own.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, health: ProcessHealth) -> None:
         self.app = app
+        self.health = health
+
+    def _reject(self, scope: Any, reason: Reason, status: int, message: str) -> JSONResponse:
+        if scope["path"] == "/v1/traces" and scope["method"] == "POST":
+            self.health.counts.add(Kind.REQUEST, Outcome.REJECTED, reason)
+        return _error(status, message)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -86,9 +93,9 @@ class _Guard:
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
         if headers.getlist("host") != [AUTHORITY]:
-            await _error(400, "invalid host")(scope, receive, send_with_headers)
+            await self._reject(scope, Reason.INVALID_HOST, 400, "invalid host")(scope, receive, send_with_headers)
         elif origins and origins != [URL.rstrip("/")]:
-            await _error(403, "invalid origin")(scope, receive, send_with_headers)
+            await self._reject(scope, Reason.INVALID_ORIGIN, 403, "invalid origin")(scope, receive, send_with_headers)
         else:
             await self.app(scope, receive, send_with_headers)
 
@@ -99,41 +106,56 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
     Each ingest and ``/health`` request touches ``idle``.
     """
     idle = idle or IdleTimer(math.inf)
-    writer = Writer(directory / "telemetry.sqlite3")
+    process_health = ProcessHealth()
+    writer = Writer(directory / "telemetry.sqlite3", counts=process_health.counts)
     accepting = True
     dropped_foreign_home = 0  # spans from another zeta home's exporter; only the count is kept
 
+    last_ingest_ns = None
+
+    def reject(reason: Reason, status: int, message: str) -> JSONResponse:
+        process_health.counts.add(Kind.REQUEST, Outcome.REJECTED, reason)
+        return _error(status, message)
+
     async def ingest(request: Request) -> Response:
-        nonlocal dropped_foreign_home
+        nonlocal dropped_foreign_home, last_ingest_ns
         idle.touch()
+        last_ingest_ns = time.time_ns()
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if media_type != "application/x-protobuf":
-            return _error(415, "content type must be application/x-protobuf")
+            return reject(Reason.MEDIA_TYPE, 415, "content type must be application/x-protobuf")
         if request.headers.get("content-encoding", "identity").strip().lower() != "identity":
-            return _error(415, "compressed bodies are not accepted")
+            return reject(Reason.ENCODING, 415, "compressed bodies are not accepted")
         declared = request.headers.get("content-length")
-        if declared is not None and (not declared.isdigit() or int(declared) > MAX_BODY_BYTES):
-            return _error(413, "body too large")
+        if declared is not None and (not declared.isascii() or not declared.isdigit() or len(declared) > 20 or int(declared) > MAX_BODY_BYTES):
+            return reject(Reason.OVERSIZE, 413, "body too large")
         if not accepting:
-            return _error(503, "receiver stopping")
+            return reject(Reason.STOPPING, 503, "receiver stopping")
         body = bytearray()
-        async for chunk in request.stream():
-            body += chunk
-            if len(body) > MAX_BODY_BYTES:
-                return _error(413, "body too large")
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_BODY_BYTES:
+                    return reject(Reason.OVERSIZE, 413, "body too large")
+                body += chunk
+        except ClientDisconnect:
+            return reject(Reason.DISCONNECTED, 400, "client disconnected")
         try:
             rows, foreign = await asyncio.to_thread(project_request, bytes(body), home_id)
         except Reject as exc:
-            return _error(400, str(exc))
+            return reject(Reason.INVALID_BATCH, 400, str(exc))
         dropped_foreign_home += foreign
+        process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.FOREIGN_HOME, foreign)
         try:
-            committed = writer.submit(rows)
+            committed = writer.submit(rows, wire_bytes=len(body))
         except queue.Full:
-            return _error(503, "receiver busy")
+            process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.QUEUE_FULL, len(rows))
+            return reject(Reason.QUEUE_FULL, 503, "receiver busy")
         try:
             await committed
-        except Exception:  # noqa: BLE001 - any write failure is a retryable refusal; nothing was committed
+        except Exception:  # noqa: BLE001 - writer failure is a retryable refusal
+            process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
+        process_health.counts.add(Kind.REQUEST, Outcome.ACCEPTED, Reason.OK)
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
             ExportTraceServiceResponse,
         )
@@ -146,7 +168,11 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
 
     async def health(request: Request) -> Response:
         idle.touch()
+        depth, high_water = writer.queue_health()
         return JSONResponse({
+            "health": {
+                "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
+            },
             "home_id": home_id,
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
@@ -170,6 +196,6 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
         Route("/v1/traces", ingest, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
     ]
-    app = Starlette(routes=routes, middleware=[Middleware(_Guard)], lifespan=lifespan)
+    app = Starlette(routes=routes, middleware=[Middleware(_Guard, health=process_health)], lifespan=lifespan)
     app.state.writer = writer
     return app
