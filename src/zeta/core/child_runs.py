@@ -276,6 +276,35 @@ def _lost_agent_status(
     return lost
 
 
+def _status_notification_fields(
+    handle: str,
+    notifications: Sequence[ConversationEntry],
+    latest_update: str | None,
+    report_status: str | None,
+) -> dict[str, StructuredContentValue]:
+    # Prefer indexed values; callers with only notification rows can still project status.
+    fields: dict[str, StructuredContentValue] = {}
+    report_status = report_status or next(
+        (
+            entry.data.get("report_status")
+            for entry in reversed(notifications)
+            if entry.data.get("child_instance_id") == handle
+            and entry.data.get("report_status") in {"done", "blocked", "failed"}
+        ),
+        None,
+    )
+    if isinstance(report_status, str):
+        fields["report_status"] = report_status
+    if latest_update is None:
+        latest_update = next((
+            entry.data["text"] for entry in reversed(notifications)
+            if entry.data.get("child_instance_id") == handle and entry.data.get("kind") == "child_idle"
+        ), None)
+    if latest_update is not None:
+        fields["latest_update"] = latest_update
+    return fields
+
+
 def project_agent_status(
     lifecycle: object,
     handle: str,
@@ -349,24 +378,7 @@ def project_agent_status(
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
             item["idle_since"] = idle_since
-    report_status = report_status or next(
-        (
-            entry.data.get("report_status")
-            for entry in reversed(notifications)
-            if entry.data.get("child_instance_id") == handle
-            and entry.data.get("report_status") in {"done", "blocked", "failed"}
-        ),
-        None,
-    )
-    if isinstance(report_status, str):
-        item["report_status"] = report_status
-    if latest_update is None:
-        latest_update = next((
-            entry.data["text"] for entry in reversed(notifications)
-            if entry.data.get("child_instance_id") == handle and entry.data.get("kind") == "child_idle"
-        ), None)
-    if latest_update is not None:
-        item["latest_update"] = latest_update
+    item.update(_status_notification_fields(handle, notifications, latest_update, report_status))
     final_result = (
         _status_text(lifecycle.get("final_result", _MISSING), "final_result")
         if finished_at is not None

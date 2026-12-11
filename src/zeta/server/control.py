@@ -62,7 +62,7 @@ from .protocol import (
     bounded,
 )
 from .session_replay.in_flight import InFlightReply
-from .session_replay.rows import RowFacts
+from .session_replay.rows import RowFacts, notification_row_facts
 
 if TYPE_CHECKING:
     from ..core.tool_dispatch import ToolBatchOutcome
@@ -1269,17 +1269,12 @@ class ServeControl:
             notification_event = event_contract.notification_wire_event(
                 event.data.get("kind", "agent_completion"), self._protocol_version()
             )
-            row_seq = event.row_seq
-            if row_seq is not None and event.data.get("kind") == "child_idle" and event.data.get("display_only") is True:
-                opened = self.runtime.opened
-                if opened is None or event.data.get("notification_id") not in opened.store.delivery_fold.notification_ids:
-                    # A nested recipient's history sequence is not a root history watermark.
-                    row_seq = None
+            opened = self.runtime.opened
             await self._notify(
                 notification_event,
                 session_id,
                 data=event_contract.notification_payload(event.data),
-                replay_row=RowFacts(seq=row_seq),
+                replay_row=notification_row_facts(event, opened.store if opened else None),
             )
             return
         if kind is StreamEventType.ERROR:
