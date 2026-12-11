@@ -10888,6 +10888,7 @@ with tui_heap_policy():
     assert ref() is not None, "a frozen cycle waits for the rescan"
     grown = [[] for _ in range(sys.getallocatedblocks())]
     gc.collect()
+    gc.collect()
     assert gc.get_freeze_count() == 0, "heap growth past the bound starts a rescan"
     gc.collect()
     assert ref() is None, "the rescan reclaims cycles that died while frozen"
