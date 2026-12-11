@@ -61,9 +61,9 @@ async def _stage(
             return 100
         return sum(len(_receipt_ids(message)) for message in messages)
 
-    def select(writer, pending, limit, counter):
+    def select(writer, pending, limit, counter, include_update_digest):
         relevant = [entry for entry in pending if not only or entry.id in only]
-        return _select_notification_delivery(writer, relevant, limit, counter)
+        return _select_notification_delivery(writer, relevant, limit, counter, include_update_digest)
 
     return await store.stage_delivery_request(
         budget, count, select,

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...accounts.session import SessionAccountContext
+from ...agent._delivery_notifications import status_update_digest
 from ...core.agent_state import _parse_agent_state
 from ...core.checkpoints import load_session_json
 from ...core.child_runs import child_can_suspend, read_child_run_metadata
@@ -21,6 +22,7 @@ from ...protocol.types import StructuredContentValue, ToolCall
 
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
+    from ...core.store._delivery_fold import DeliveryFold
 
 
 def _caller_handle(store: ConversationStore) -> str:
@@ -554,8 +556,7 @@ def _discover(
 def read_status_result(
     store: ConversationStore,
     *,
-    report_statuses: Mapping[str, str],
-    latest_updates: Mapping[str, str],
+    delivery_fold: DeliveryFold,
     requested_handle: str | None,
     offset: int,
     limit: int | None,
@@ -626,8 +627,8 @@ def read_status_result(
                     lifecycle,
                     handle,
                     child_path,
-                    report_status=report_statuses.get(handle),
-                    latest_update=latest_updates.get(handle),
+                    report_status=delivery_fold.report_status_by_child.get(handle),
+                    latest_update=delivery_fold.latest_update_by_child.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -730,6 +731,12 @@ def read_status_result(
     while page:
         result = response(page, recent_terminal)
         if result is not None:
+            digest = status_update_digest(delivery_fold, {str(row["handle"]) for row in page})
+            if digest:
+                content = [text_block(result["content"][0]["text"] + digest)]
+                projected = {**result, "content": content}
+                if len(encode_json(projected)) <= max_bytes:
+                    return projected
             return result
         page.pop()
     if offset < total:
