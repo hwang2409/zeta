@@ -1643,56 +1643,62 @@ def test_task_notification_dedupe_after_rewind_or_fork(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["error", "canceled"])
 async def test_tui_presented_notification_remains_available_to_notification_wake(
-    tmp_path: Path,
+    tmp_path: Path, status: str,
 ) -> None:
-    store = ConversationStore(tmp_path)
-    notification = seed_completion(store,
-        "macro:shutdown",
-        child_session_path="/tmp/macro.log",
-        description="/matrix",
-        status="canceled",
-        text="background macro canceled on session shutdown",
-        background_metadata=("background_macro", "session_shutdown"),
-    )
-    store.mark_agent_notification_presented_to_tui(notification.id)
+    with ConversationStore(tmp_path) as store:
+        reason = f"background macro {status} on session shutdown"
+        notification = seed_completion(store,
+            "macro:shutdown",
+            child_session_path="/tmp/macro.log",
+            description="/matrix",
+            status=status,
+            text=f"{reason}\n" + "diagnostic " * 300 + "detail outside the bound",
+            background_metadata=("background_macro", "session_shutdown"),
+        )
+        store.mark_agent_notification_presented_to_tui(notification.id)
 
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [])
-    message = prepared.messages[-1]
+        flow = pending_delivery_module.StepDeliveryFlow(store)
+        flow.initialize_resident_edges()
+        prepared = await flow.prepare_request("idle_start", [])
+        message = prepared.messages[-1]
 
-    assert message.metadata["notifications"] == [
-        {
-            "notification_id": notification.id,
-            **notification.data,
-            "kind": "agent_completion",
-        }
-    ]
+        receipt, = message.metadata["notifications"]
+        assert prepared.notification_ids == (notification.id,)
+        assert receipt["status"] == status
+        assert receipt["summary"].startswith(reason + " diagnostic")
+        assert len(receipt["summary"]) == 300
+        assert receipt["full_output"] == "agent_output macro:shutdown"
+        assert "detail outside the bound" not in json.dumps(message.to_dict())
 
 
 @pytest.mark.asyncio
 async def test_legacy_notification_without_kind_is_agent_completion_in_wake_payload(
     tmp_path: Path,
 ) -> None:
-    store = ConversationStore(tmp_path, session_id="legacy")
-    store._append_row(
-        "notification",
-        {
-            "child_instance_id": "child-legacy",
-            "child_session_path": "agents/1",
-            "description": "background child",
-            "status": "completed",
-            "text": "done",
-        },
-    )
+    with ConversationStore(tmp_path, session_id="legacy") as store:
+        store._append_row(
+            "notification",
+            {
+                "child_instance_id": "child-legacy",
+                "child_session_path": "agents/1",
+                "description": "background child",
+                "status": "completed",
+                "text": "done",
+            },
+        )
 
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    flow.initialize_resident_edges()
-    prepared = await flow.prepare_request("idle_start", [])
-    message = prepared.messages[-1]
+    with ConversationStore(tmp_path, session_id="legacy") as store:
+        flow = pending_delivery_module.StepDeliveryFlow(store)
+        flow.initialize_resident_edges()
+        prepared = await flow.prepare_request("idle_start", [])
+        message = prepared.messages[-1]
 
-    assert message.metadata["notifications"][0]["kind"] == "agent_completion"
+        receipt, = message.metadata["notifications"]
+        assert receipt["kind"] == "agent_completion"
+        assert receipt["summary"] == "done"
+        assert receipt["full_output"] == "agent_output child-legacy"
 
 
 def test_store_replay_accepts_task_and_unknown_notification_kinds(

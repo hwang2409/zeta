@@ -328,7 +328,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
             "system",
             "assistant",
         ],
-        "messages_sha256": "b1d4d93951f78d94e24816a25e71bbaf500c2b8f07936d4ea4f27865e6f6c036",
+        "messages_sha256": "88dbfd3462c4b0854d5bf0468fd4b8fd90ff580686612eb7c32bbd369e0a41c7",
         "notice_count": 0,
         "result": {
             "content": "settled final · 6 turns · <ELAPSED> · 2 tool calls · error=false · canceled=false",

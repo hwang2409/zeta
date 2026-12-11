@@ -472,6 +472,10 @@ async def finish_background_child(
         except Exception as exc:  # noqa: BLE001 - child failures become receipts
             execution_error = exc
         canceled, explicit_finish_report = await run_owner.background_outcome()
+        if explicit_finish_report is None and not canceled and isinstance(result, dict):
+            # A one-shot external child's closing zeta-report block has no durable finish row.
+            reported = result.get("explicitFinishReport")
+            explicit_finish_report = dict(reported) if isinstance(reported, dict) else None
         from ..tools._shared.tool_process_record import ExternalTreeUnproven
 
         cleanup_unproven = isinstance(execution_error, ExternalTreeUnproven)

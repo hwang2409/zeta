@@ -17524,15 +17524,6 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
             assert wire["content"].startswith(f"done: {summary}")
             assert notification_payload(notification.data)["summary"] == summary
 
-            console_output.seek(0)
-            console_output.truncate()
-            console.print(render_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION,
-                data={"kind": "agent_completion", **notification.data},
-            )))
-            assert "[truncated]" in console_output.getvalue()
-            assert "agent_output handle=" not in console_output.getvalue()
-
             transcript = ""
             offset = 0
             while True:
@@ -17557,6 +17548,14 @@ async def test_explicit_finish_background_child_preserves_report_end_to_end(
                     if isinstance(block, ToolUseContent)
                 )
 
+        console_output.seek(0)
+        console_output.truncate()
+        console.print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notification.data)))
+        notification_card = console_output.getvalue()
+        assert "Check 2: verified" in notification_card
+        if construct:
+            assert "[truncated]" in notification_card
+        assert "agent_output handle=" not in notification_card
         assert "exact-head remote tests (https://example.com/ci) passed with pytest." in rendered
         assert "[exact-head remote tests]" not in rendered
         assert "`pytest`" not in rendered

@@ -2539,7 +2539,16 @@ child list, send, cancel, and completion paths as native children. It requires a
 explicit `model`: `gemini-4-neon-low`, `gemini-4-neon-medium`,
 `gemini-4-neon-high`, or `gemini-4-neon-xhigh`. The native child path does not
 accept these models, including as preset or inherited defaults. The external
-child does not accept zeta tools, MCP servers, or explicit finish. The external process
+child does not accept zeta tools, MCP servers, or an `explicit_finish` profile key.
+It reports instead with a final reply that ends in a fenced `zeta-report` block of
+`key: value` lines: `status` (`done`, `blocked`, or `failed`), optional `head_sha`
+and `verdict`, then `summary`, whose value is the rest of the block. A valid block
+gives the completion the same `report_status`, `summary`, `head_sha`, and `verdict`
+fields as a native `finish`. A child whose profile accepts follow-ups stays idle
+after a turn with no valid block (it gets the same reminders and `child_idle`
+notice as a native explicit-finish child, and an invalid block's reason is
+appended in brackets to the notice text); a one-shot external child completes
+with its first turn. The external process
 runs with the local user's authority; ACP does not sandbox it. Recoverable sessions reapply and verify the recorded model before work. ACP permission requests use the durable
 delegated approval flow described below.
 While a prompt runs, the external child's reply text reaches its child scope as

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from ..core.checkpoints import ConversationEntry
 from ..project_inbox_sent.notifications import project_inbox_notification
+from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import Message, TextContent, harness_notice
 from .receipt import agent_output_pointer
 
@@ -80,21 +81,45 @@ def _notification_digest(entry: ConversationEntry) -> dict[str, JSONValue]:
         result["pr_number"] = _bounded_text(pr_number, 10)
     return result
 
+
+def _notification_payload(
+    entry: ConversationEntry, *, digest: bool
+) -> dict[str, JSONValue]:
+    data = entry.data
+    kind = data.get("kind", "agent_completion")
+    if kind == "agent_completion":
+        # Project only the model delivery. The notification row still feeds the
+        # TUI and serve, and the child transcript owns the full report.
+        handle = data["child_instance_id"]
+        error = read_terminal_error(data.get("terminal_error"))
+        summary = error["message"] if error else data.get("summary", data["text"])
+        return {
+            "notification_id": entry.id,
+            "kind": kind,
+            "child_instance_id": handle,
+            "description": _bounded_text(data.get("description"), 120),
+            "status": data["status"],
+            "report_status": data.get("report_status"),
+            "verdict": data.get("verdict"),
+            "head_sha": data.get("head_sha"),
+            "summary": " ".join(summary.split())[:300],
+            "full_output": f"agent_output {handle}",
+        }
+    if digest:
+        return _notification_digest(entry)
+    return {
+        "notification_id": entry.id,
+        "kind": kind,
+        **project_inbox_notification(data),
+    }
+
+
 def _notification_message(
     entries: Sequence[ConversationEntry],
     *,
     digest: bool = False,
 ) -> Message:
-    payload = [
-        _notification_digest(entry)
-        if digest
-        else {
-            "notification_id": entry.id,
-            "kind": entry.data.get("kind", "agent_completion"),
-            **project_inbox_notification(entry.data),
-        }
-        for entry in entries
-    ]
+    payload = [_notification_payload(entry, digest=digest) for entry in entries]
     ids = [entry.id for entry in entries]
     identity = {
         "version": 1,

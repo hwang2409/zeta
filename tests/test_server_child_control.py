@@ -971,9 +971,14 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert "ordinary follow-up" in prompts[2]["prompt"][0]["text"]
             assert prompts[0]["sessionId"] == prompts[1]["sessionId"]
             assert "pick blue" in prompts[1]["prompt"][0]["text"]
-        else:
+        elif case == "truncated":
             assert not questions
             assert len(prompts) == 1
+        else:
+            # a reply with no report block leaves the child idle; its one reminder gets the report
+            assert not questions
+            assert len(prompts) == 2
+            assert "zeta-report" in prompts[1]["prompt"][0]["text"]
 
 
 @pytest.mark.asyncio
@@ -987,6 +992,78 @@ async def test_one_shot_external_question_line_is_the_result(tmp_path):
         assert event["child"]["status"] == "completed", event
         assert "QUESTION: Which input?" in event["child"]["final_result"]
         assert not _questions(await client.request(5, "session_history", scope), run_id)
+
+
+_REPORT = "work done\n\n```zeta-report\nstatus: done\nhead_sha: abc1234\nverdict: pass\nsummary: offline report\nsecond line\n```\n"
+_REPORT_FIELDS = {"report_status": "done", "summary": "offline report\nsecond line", "head_sha": "abc1234", "verdict": "pass"}
+
+
+def _completion(history, run_id):
+    completion, = [notice for row in history["result"]["messages"]
+                   if (notice := row.get("notification", {})).get("kind") == "agent_completion"
+                   and notice.get("child_instance_id") == run_id]
+    return completion
+
+
+def _prompts(tmp_path):
+    return [row["frame"]["params"]["prompt"][0]["text"] for row in _journal(tmp_path)
+            if row.get("frame", {}).get("method") == "session/prompt"]
+
+
+@pytest.mark.asyncio
+async def test_external_child_idles_until_its_report_block(tmp_path):
+    replies = ["first pass", "still working", _REPORT]
+    async with _external_session(tmp_path, "script", json.dumps(replies), follow_ups=True) as (
+        _server, client, scope, run_id, output, _tui,
+    ):
+        # the first reply has no report: one reminder turn, then the child waits for its parent
+        idle = await client.event("child_idle", {"data.child_instance_id": run_id})
+        assert "still working" in idle["data"]["text"], idle
+        [row] = (await client.request(5, "child_run_list", scope))["result"]["runs"]
+        assert (row["status"], row["accepts_send"]) == ("idle", True), row
+        sent = await client.request(6, "child_run_send", {**scope, "run_id": run_id, "text": "please report"})
+        assert "result" in sent, sent
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "completed", ended
+        completion = _completion(await client.request(7, "session_history", scope), run_id)
+        assert {key: completion.get(key) for key in _REPORT_FIELDS} == _REPORT_FIELDS, completion
+        Console(file=output, width=160, color_system=None).print(render_event(StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION, data=completion,
+        )))
+        assert "offline report" in output.getvalue()
+    prompts = _prompts(tmp_path)
+    assert len(prompts) == 3, prompts
+    assert "zeta-report" in prompts[1] and "please report" in prompts[2]
+
+
+@pytest.mark.asyncio
+async def test_external_invalid_report_block_idles_and_cancel_ends_it(tmp_path):
+    invalid = "done\n\n```zeta-report\nstatus: finished\nsummary: offline report\n```"
+    async with _external_session(tmp_path, "script", json.dumps([invalid]), follow_ups=True) as (
+        _server, client, scope, run_id, _output, _tui,
+    ):
+        idle = await client.event("child_idle", {"data.child_instance_id": run_id})
+        # the parent sees why the block did not end the run
+        assert "[zeta-report block invalid: status must be done, blocked, or failed]" in idle["data"]["text"], idle
+        reply = await client.request(5, "child_run_cancel", {**scope, "run_id": run_id})
+        assert "result" in reply, reply
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "canceled", ended
+    child = next((tmp_path / "sessions").glob("*/agents/1"))
+    stored = (child / "conversation.jsonl").read_text()
+    assert "zeta-report block invalid" not in stored, "the stored reply keeps the vendor's own text"
+
+
+@pytest.mark.asyncio
+async def test_one_shot_external_report_block_fills_the_report(tmp_path):
+    async with _external_session(tmp_path, "script", json.dumps([_REPORT])) as (
+        _server, client, scope, run_id, _output, _tui,
+    ):
+        ended = await client.event("child_ended", {"run_id": run_id})
+        assert ended["child"]["status"] == "completed", ended
+        completion = _completion(await client.request(5, "session_history", scope), run_id)
+        assert {key: completion.get(key) for key in _REPORT_FIELDS} == _REPORT_FIELDS, completion
+    assert len(_prompts(tmp_path)) == 1
 
 
 # row -> the profile capability every live row reports; terminal rows report false

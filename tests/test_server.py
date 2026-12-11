@@ -12050,23 +12050,53 @@ async def test_repeated_resume_does_not_duplicate_notification_turn(
     )
     reader, writer, session_id = await _ready_extensions(server)
     store = server.controllers.attached().runtime.opened.store
-    seed_completion(store,
+    summary = "review the patch\n\n" + "detail " * 1000 + "final evidence"
+    notice = seed_completion(store,
         "child",
         child_session_path="/tmp/child",
         description="child",
         status="completed",
-        text="done",
+        text=f"done: {summary}",
+        report={"status": "done", "summary": summary, "verdict": "pass", "head_sha": "abcdef0"},
     )
     try:
-        await _request(reader, writer, 3, "resume", {"session_id": session_id})
-        await _request(reader, writer, 4, "resume", {"session_id": session_id})
-        await _frames_until_event(reader, "agent_end")
+        frames = await _request(reader, writer, 3, "resume", {"session_id": session_id})
+        frames += await _request(reader, writer, 4, "resume", {"session_id": session_id})
+        if not any(frame.get("params", {}).get("event") == "agent_end" for frame in frames):
+            frames += await _frames_until_event(reader, "agent_end")
         await _request(reader, writer, 5, "resume", {"session_id": session_id})
         async with asyncio.timeout(TIMEOUT):
             while store.agent_notifications():
                 await asyncio.sleep(0)
         assert len(backend.calls) == 1
         assert store.agent_notifications() == []
+        messages, _ = backend.calls[0]
+        delivery, = [m for m in messages if m.metadata.get("zeta_event") == "agent_notifications"]
+        assert delivery.metadata["notifications"] == [{
+            "notification_id": notice.id,
+            "kind": "agent_completion",
+            "child_instance_id": "child",
+            "description": "child",
+            "status": "completed",
+            "report_status": "done",
+            "verdict": "pass",
+            "head_sha": "abcdef0",
+            "summary": " ".join(summary.split())[:300],
+            "full_output": "agent_output child",
+        }]
+        assert "final evidence" not in json.dumps([m.to_dict() for m in messages])
+        live_notice, = [frame["params"]["data"] for frame in frames
+                        if frame.get("params", {}).get("event") == "sub_agent_receipt"]
+        assert live_notice["summary"] == summary
+        assert live_notice["text"] == notice.data["text"]
+        assert live_notice.keys() == notice.data.keys() | {"model", "notification_id", "tui_presented"}
+        history = (await _request(reader, writer, 6, "session_history", {
+            "session_id": session_id,
+        }))[-1]["result"]
+        wire_notice, = [row["notification"] for row in history["messages"] if row.get("notification")]
+        assert wire_notice["summary"] == summary
+        assert wire_notice["text"] == notice.data["text"]
+        assert wire_notice.keys() == notice.data.keys() | {"model"}
     finally:
         await close_serve(server, writer)
 
