@@ -559,15 +559,15 @@ def read_session_file(
     except BaseException:
         os.close(fd)
         raise
-    with handle:
+    with handle as stream:
         if limit is None and check is None:
-            return handle.read()
+            return stream.read()
         info = os.fstat(fd)
         if check is not None:
             check(info)
         if limit is None:
-            return handle.read()
-        return _read_bounded(handle, name, info.st_size, limit)
+            return stream.read()
+        return _read_bounded(stream, name, info.st_size, limit)
 
 
 def _read_bounded(handle: BinaryIO, name: str, size: int, limit: int) -> bytes:
