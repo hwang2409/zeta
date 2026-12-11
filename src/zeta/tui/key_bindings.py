@@ -177,7 +177,10 @@ def resolve_keybindings(
 
 # --- prompt-toolkit session/key wiring -------------------------------------
 
-SHIFT_ENTER_SEQUENCES = frozenset(
+# Shift+Enter, Ctrl+Enter and Ctrl+Shift+Enter as xterm modifyOtherKeys
+# reports them. prompt-toolkit parses all three as Enter (Keys.ControlM), so the
+# submit binding tells them apart by the raw bytes: they steer the running turn.
+STEER_ENTER_SEQUENCES = frozenset(
     {
         "\x1b[27;2;13~",
         "\x1b[27;5;13~",
@@ -189,6 +192,12 @@ SHIFT_ENTER_SEQUENCES = frozenset(
 # Mouse reporting modes prompt-toolkit turns on, cleared again by hand so a
 # hard exit cannot leave the shell swallowing clicks.
 MOUSE_OFF = b"\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l"
+
+# modifyOtherKeys level 1 makes a terminal report keys that have no legacy
+# encoding (Shift+Enter) as CSI 27;mod;key~ and leaves every other key as is.
+# Level 2 would turn Ctrl+letters into sequences prompt-toolkit cannot parse.
+MODIFY_OTHER_KEYS_ON = "\x1b[>4;1m"
+MODIFY_OTHER_KEYS_OFF = "\x1b[>4m"
 
 
 def _enable_wheel_reporting(output: Output) -> None:
@@ -202,6 +211,28 @@ def _enable_wheel_reporting(output: Output) -> None:
     output.write_raw("\x1b[?1000h")  # click and wheel reporting
     output.write_raw("\x1b[?1015h")  # urxvt extended coordinates
     output.write_raw("\x1b[?1006h")  # SGR extended coordinates
+
+
+def _report_modified_keys_with_paste(output: Output) -> None:
+    """Switch modifyOtherKeys on and off together with bracketed paste.
+
+    prompt-toolkit enables bracketed paste on the first render and disables it
+    whenever it gives the terminal away (exit, Ctrl+Z, $EDITOR,
+    run_in_terminal), so the other program always gets the default keys.
+    """
+
+    enable, disable = output.enable_bracketed_paste, output.disable_bracketed_paste
+
+    def enable_both() -> None:
+        enable()
+        output.write_raw(MODIFY_OTHER_KEYS_ON)
+
+    def disable_both() -> None:
+        output.write_raw(MODIFY_OTHER_KEYS_OFF)
+        disable()
+
+    output.enable_bracketed_paste = enable_both
+    output.disable_bracketed_paste = disable_both
 
 
 def _guard_redraw(application: Application[str]) -> None:
@@ -270,6 +301,7 @@ class FullScreenPromptSession(PromptSession[str]):
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )
+        _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
         return application
 
@@ -280,13 +312,19 @@ class FullScreenPromptSession(PromptSession[str]):
         import sys
 
         self.app.output.disable_mouse_support()
+        self.app.output.write_raw(MODIFY_OTHER_KEYS_OFF)
         self.app.output.quit_alternate_screen()
         self.app.output.show_cursor()
         self.app.output.flush()
         stdout = sys.__stdout__
         if stdout.isatty():
             try:
-                os.write(stdout.fileno(), MOUSE_OFF + b"\x1b[?1049l\x1b[?25h")
+                os.write(
+                    stdout.fileno(),
+                    MOUSE_OFF
+                    + MODIFY_OTHER_KEYS_OFF.encode()
+                    + b"\x1b[?1049l\x1b[?25h",
+                )
             except OSError:
                 pass
 
@@ -317,7 +355,7 @@ def build_key_bindings(
     *,
     on_interrupt: Callable[[], None],
     on_exit: Callable[[], None],
-    on_submit: Callable[[str], bool | None] | None = None,
+    on_submit: Callable[[str, bool], bool | None] | None = None,
     on_paste: Callable[[KeyPressEvent], None] | None = None,
     on_status_close: Callable[[], None] | None = None,
     status_active: Callable[[], bool] | None = None,
@@ -617,13 +655,12 @@ def build_key_bindings(
             event.app.vi_state.input_mode = InputMode.INSERT
             insert_newline(event)
             return
-        if event.data in SHIFT_ENTER_SEQUENCES:
-            insert_newline(event)
-            return
         if on_submit is not None:
             if append_history:
                 event.current_buffer.append_to_history()
-            accepted = on_submit(event.current_buffer.text)
+            accepted = on_submit(
+                event.current_buffer.text, event.data in STEER_ENTER_SEQUENCES
+            )
             if accepted is not False:
                 event.current_buffer.reset()
         else:
