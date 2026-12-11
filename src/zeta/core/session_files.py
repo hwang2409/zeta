@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import BinaryIO
 
 from ..locking import (
     RETENTION_HOME_ID,
@@ -566,11 +567,26 @@ def read_session_file(
             check(info)
         if limit is None:
             return handle.read()
-        if info.st_size <= limit:
-            data = handle.read(limit + 1)
-            if len(data) <= limit:
-                return data
+        return _read_bounded(handle, name, info.st_size, limit)
+
+
+def _read_bounded(handle: BinaryIO, name: str, size: int, limit: int) -> bytes:
+    if size > limit:
         raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
+    data = handle.read(size + 1)
+    if len(data) <= size:
+        return data
+
+    # The file grew after fstat. Continue in chunks without allocating the cap.
+    chunks = [data]
+    total = len(data)
+    while total <= limit:
+        chunk = handle.read(min(64 * 1024, limit + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+    raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
 
 
 def write_session_file(
