@@ -192,7 +192,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...] = (),
         attachment_tokens: Mapping[str, Path] | None = None,
         next_image_token: int = 1,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> Submission:
         self._ensure_open()
@@ -220,7 +220,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...] = (),
         attachment_tokens: Mapping[str, Path] | None = None,
         next_image_token: int = 1,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> None:
         self._ensure_open()
@@ -351,7 +351,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         attachment_paths: tuple[Path, ...],
         attachment_tokens: Mapping[str, Path] | None,
         next_image_token: int,
-        steer: bool = True,
+        steer: bool = False,
         internal: bool = False,
     ) -> Submission:
         return Submission(
@@ -545,7 +545,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         self._notification_retry.attempt(self._start_notification_provider)
 
     def _start_notification_provider(self) -> None:
-        submission = self._new_submission("", 0, (), None, 1, steer=False)
+        submission = self._new_submission("", 0, (), None, 1)
         entry = _Entry(
             submission, state=SubmissionState.DISPATCHED, signal=self._new_signal()
         )

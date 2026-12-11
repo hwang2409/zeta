@@ -225,9 +225,14 @@ def _delivery_projection(message: Mapping[str, object]) -> Mapping[str, object]:
     return projection
 
 
-def _message_facts(entry: ConversationEntry) -> MessageFacts:
+def _message_facts(
+    entry: ConversationEntry, message_json: bytes | None = None
+) -> MessageFacts:
+    """``message_json``, when given, is ``encode_json`` of the message already."""
     message = entry.data["message"]
-    identity_digest = _message_identity_digest(message)
+    identity_digest = hashlib.sha256(
+        encode_json(message) if message_json is None else message_json
+    ).hexdigest()
     projection = _delivery_projection(message)
     # Most messages carry no delivery marker: one encode serves both digests.
     projection_digest = (
@@ -260,9 +265,11 @@ def _message_facts(entry: ConversationEntry) -> MessageFacts:
     )
 
 
-def row_facts(entry: ConversationEntry) -> object | None:
+def row_facts(
+    entry: ConversationEntry, message_json: bytes | None = None
+) -> object | None:
     if entry.type == "message":
-        return _message_facts(entry)
+        return _message_facts(entry, message_json)
     if entry.type == "compaction":
         data = entry.data
         replaces = data.get("replaces")
@@ -419,13 +426,17 @@ class ResidentRows:
             self._trim_payload_cache()
 
     def append_loaded(
-        self, entry: ConversationEntry, *, offset: int, length: int
+        self, entry: ConversationEntry, *, offset: int, length: int,
+        message_json: bytes | None,
     ) -> None:
-        self._append_row(entry, offset=offset, length=length)
+        self._append_row(
+            entry, offset=offset, length=length, message_json=message_json
+        )
         self._trim_payload_cache()
 
     def _append_row(
-        self, entry: ConversationEntry, *, offset: int, length: int
+        self, entry: ConversationEntry, *, offset: int, length: int,
+        message_json: bytes | None = None,
     ) -> tuple[RowRef | None, RowRef]:
         previous = self.rows[-1] if self.rows else None
         size = length or len(encode_json(entry.to_dict())) + 1
@@ -437,7 +448,7 @@ class ResidentRows:
             entry.type,
             offset,
             size,
-            row_facts(entry),
+            row_facts(entry, message_json),
         )
         self.rows.append(row)
         self._rows_by_id[row.id] = row

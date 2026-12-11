@@ -1315,6 +1315,9 @@ class ConversationStore(
     def stream_rows(self, refs, *, batch=256):
         if self._owner_thread_id == threading.get_ident():
             raise RuntimeError("stream_rows must run off the owner thread")
+        if self._transcript_observation is not None:
+            entries = self._transcript_observation.entries
+            return (entries[ref.seq + 1] for ref in refs)
         return self._resident_rows.stream_rows(refs, batch=batch)
 
     def active_agent_receipts(self) -> tuple[tuple[str, str], ...]:
