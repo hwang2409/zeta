@@ -601,6 +601,49 @@ def _is_finished_agent_status(child: dict[str, StructuredContentValue]) -> bool:
     )
 
 
+_RECENT_TERMINAL_LIMIT = 10
+_RECENT_TERMINAL_DESCRIPTION_BYTES = 120
+
+
+def _settled_at(child: dict[str, StructuredContentValue]) -> datetime:
+    settled = datetime.fromisoformat(str(child["finished_at"]))
+    return settled if settled.tzinfo is not None else settled.replace(tzinfo=UTC)
+
+
+def _recent_terminal(
+    finished: Sequence[dict[str, StructuredContentValue]],
+) -> list[dict[str, StructuredContentValue]]:
+    """The newest settled children, newest first, so a caller can find their handles.
+
+    Lost and unreadable children stay in the active listing instead: they need
+    attention and have no settlement time.
+    """
+    newest = sorted(
+        finished, key=lambda child: (_settled_at(child), str(child["handle"])), reverse=True
+    )
+    return [
+        {
+            "handle": child["handle"],
+            "state": child["state"],
+            "finished_at": child["finished_at"],
+            "description": _truncate_status_text(
+                str(child.get("description", "")), _RECENT_TERMINAL_DESCRIPTION_BYTES
+            ),
+        }
+        for child in newest[:_RECENT_TERMINAL_LIMIT]
+    ]
+
+
+def _recent_terminal_text(recent: Sequence[dict[str, StructuredContentValue]]) -> str:
+    if not recent:
+        return ""
+    return "\nrecent finished children (newest first):" + "".join(
+        f"\nfinished {child['handle']}: state: {child['state']}; "
+        f"finished_at: {child['finished_at']}; description: {child['description']}"
+        for child in recent
+    )
+
+
 def _truncate_status_text(value: str, max_bytes: int) -> str:
     if len(encode_json(value)) <= max_bytes:
         return value
@@ -653,6 +696,7 @@ def _status_response(
     finished_omitted: int,
     idle_usage: dict[str, object] | None = None,
     session_accounts: Sequence[AccountStatus] = (),
+    recent_terminal: Sequence[dict[str, StructuredContentValue]] = (),
 ) -> dict[str, object]:
     details = "\n".join(
         (
@@ -712,7 +756,7 @@ def _status_response(
     )
     content_text = (
         f"agent status: {len(children)} children{resource_text}{account_text}"
-        f"{details_text}{notice}{omission_notice}"
+        f"{details_text}{notice}{omission_notice}{_recent_terminal_text(recent_terminal)}"
     )
     structured: dict[str, object] = {
         "children": children,
@@ -726,6 +770,8 @@ def _status_response(
         structured.update(idle_usage)
     if finished_omitted:
         structured["finished_omitted"] = finished_omitted
+    if recent_terminal:
+        structured["recent_terminal"] = list(recent_terminal)
     if truncated and next_offset is not None:
         structured["next_offset"] = next_offset
     return {
