@@ -185,8 +185,8 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         nonlocal accepting
-        await asyncio.to_thread(writer.start)  # migration and catch-up block; ingest is accepted only after them
         try:
+            await asyncio.to_thread(writer.start)
             yield
         finally:
             accepting = False

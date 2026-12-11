@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
+from ...session_incarnation import SessionOwner
 from ..health import STORAGE_NUMBERS, CapState
 from ..runtime import _SESSION_ID
+from . import content
 from .page import keyset_page
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, database_size
 from .process import OTLP_URL, home_health
@@ -26,6 +28,7 @@ from .store import (
     BUSY_TIMEOUT_MS,
     DAY_NS,
     HOUR_NS,
+    SCALAR_PROJECTION_VERSION,
     SCHEMA_VERSION,
     storage_usage,
 )
@@ -610,6 +613,17 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     }
 
 
+def observation_content(home: Path, owner: SessionOwner, group_id: str, kind: str, ordinal: int,
+                        *, load: Callable[[content.TranscriptRef], content.SourceValue | None] | None = None
+                        ) -> content.Result:
+    """Read one owned observation off-loop, with no stale preview/hash fallback."""
+    if owner.liveness(home) != "live":
+        return content.Result("deleted")
+    return _snapshot(home, lambda connection: content.read(
+        connection, home, owner, group_id, kind, ordinal, load,
+    ))
+
+
 def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> T:
     """Run ``read`` in one read transaction after checking the schema. Never creates the file."""
     path = database_path(home)
@@ -629,7 +643,7 @@ def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_ti
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'viewer_meta'"
             ).fetchone()
             stored = connection.execute("SELECT schema_version FROM viewer_meta").fetchone() if meta else None
-            if stored is None or stored[0] != SCHEMA_VERSION:
+            if stored is None or stored[0] != SCALAR_PROJECTION_VERSION:
                 raise SchemaMismatch(f"telemetry schema {version} is not {SCHEMA_VERSION}")
             return read(connection)
         finally:

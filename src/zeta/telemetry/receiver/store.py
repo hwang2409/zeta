@@ -19,10 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from ..health import CapState, Counts, Kind, Outcome, Reason
+from . import content
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+SCALAR_PROJECTION_VERSION = 5
 PRUNE_CHUNK = 1_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
 INGEST_QUEUE_CAPACITY = 64
@@ -486,15 +488,18 @@ def open_database(path: Path) -> None:
                     connection.execute(statement)
             if version < 3:
                 _migrate_v3(connection)
-            # Slice-4 preview databases can already have this index at v3.
-            connection.execute("CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ns)")
-            for statement in _V5_SCHEMA:
+            if version < 5:
+                # Slice-4 preview databases can already have this index at v3.
+                connection.execute("CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ns)")
+                for statement in _V5_SCHEMA:
+                    connection.execute(statement)
+                connection.execute("""UPDATE viewer_meta SET
+                    schema_version=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN 4 ELSE 5 END,
+                    v5_backfill_key=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN X'' ELSE NULL END
+                    WHERE singleton=1""")
+            for statement in content.SCHEMA:
                 connection.execute(statement)
-            connection.execute("""UPDATE viewer_meta SET
-                schema_version=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN 4 ELSE 5 END,
-                v5_backfill_key=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN X'' ELSE NULL END
-                WHERE singleton=1""")
-            connection.execute("PRAGMA user_version=5")
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
             connection.rollback(); raise
@@ -551,7 +556,8 @@ _SWEEP_START: dict[str, bytes | str] = {"traces": b"", "sessions": ""}
 _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
-type _Work = tuple[list[dict[str, Any]], Callable[[object], None], int]
+type _Payload = list[dict[str, Any]] | content.Observation
+type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
 class _IngestQueue(queue.Queue[_Work | None]):
@@ -591,8 +597,14 @@ def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now
 class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
-    def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns, counts: Counts | None = None) -> None:
+    def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns,
+                 counts: Counts | None = None, sweep_clock: Callable[[], float] = time.monotonic) -> None:
         self._path = path; self._clock_ns = clock_ns
+        self._home = path.parent.parent
+        self._sweep_clock = sweep_clock
+        self._content_sweep: content.Sweep | None = None
+        self._next_sweep = 0.0
+        self._stopping = threading.Event()
         self._connection: sqlite3.Connection
         self._queue = _IngestQueue()
         self._counts = counts or Counts()
@@ -618,23 +630,36 @@ class Writer:
         return self._queue.snapshot()
 
     def submit(self, rows: list[dict[str, Any]], *, wire_bytes: int = 0) -> asyncio.Future[int]:
-        loop = asyncio.get_running_loop(); future: asyncio.Future[int] = loop.create_future()
+        return self._enqueue(rows, wire_bytes=wire_bytes)
+
+    def submit_content(self, observation: content.Observation) -> asyncio.Future[None]:
+        """Nonblocking admission; only the writer processes the immutable payload."""
+        return self._enqueue(observation)
+
+    def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
+        loop = asyncio.get_running_loop(); future = loop.create_future()
         def settle(outcome: object) -> None:
             if future.done(): return
             future.set_exception(outcome) if isinstance(outcome, BaseException) else future.set_result(outcome)
-        self._queue.put_nowait((rows, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes)); return future
+        self._queue.put_nowait((item, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes)); return future
     def close(self) -> None:
+        self._stopping.set()
         try: self._queue.put(None, timeout=GRACEFUL_COMMIT_TIMEOUT_SECONDS)
         except queue.Full: return
-        self._thread.join(GRACEFUL_COMMIT_TIMEOUT_SECONDS)
+        if self._thread.ident is not None:
+            self._thread.join(GRACEFUL_COMMIT_TIMEOUT_SECONDS)
 
     def _catch_up(self) -> None:
         self.committed_sequence = self._connection.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
         # Finish before serving so reads never see partial projections and ingest never replays a backfilled span.
-        while not self._backfill_step(self._clock_ns()):
+        while not self._stopping.is_set() and not self._backfill_step(self._clock_ns()):
             pass
+        sweep = content.Sweep(self._home, clock=self._sweep_clock)
+        while not self._stopping.is_set() and not sweep.step(self._connection):
+            pass
+        self._next_sweep = self._sweep_clock() + content.SWEEP_INTERVAL_SECONDS
         deadline = time.monotonic() + STARTUP_SECONDS
-        while time.monotonic() < deadline:  # leftover catch-up continues with each ingest batch
+        while not self._stopping.is_set() and time.monotonic() < deadline:
             result = self.maintenance_step(self._clock_ns())
             if result["caught_up"] or (result["stalled"] and not result["age_rows"] and self._swept == set(_SWEEP_KEY)):
                 break
@@ -651,13 +676,61 @@ class Writer:
             self._startup_error = exc; return
         finally: self._ready.set()
         try:
-            while (item := self._queue.get()) is not None:
-                rows, reply, _ = item
-                try: outcome = self._commit(rows)
-                except Exception as exc:  # noqa: BLE001
-                    outcome = exc
-                reply(outcome)
-        finally: self._connection.close()
+            while True:
+                try:
+                    timeout = (0 if self._content_sweep else
+                               max(0, self._next_sweep - self._sweep_clock()))
+                    item = self._queue.get(timeout=timeout)
+                except queue.Empty:
+                    item = ()
+                if item is None:
+                    break
+                if item:
+                    rows, reply, _ = item
+                    self._dispatch(rows, reply)
+                if not self._stopping.is_set():
+                    self._maintain_content()
+        finally:
+            self._connection.close()
+
+    def _dispatch(self, rows: _Payload,
+                  reply: Callable[[object], None]) -> None:
+        try:
+            if isinstance(rows, content.Observation):
+                if database_size(self._path).total >= MAX_BYTES - (128 << 20):
+                    raise content.ContentRefused("content_stalled")
+                outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
+            else:
+                outcome = self._commit(rows)
+        except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
+            outcome = exc
+        reply(outcome)
+
+    def _maintain_content(self) -> None:
+        now = self._sweep_clock()
+        if self._content_sweep is None:
+            if now < self._next_sweep:
+                return
+            self._content_sweep = content.Sweep(self._home, clock=self._sweep_clock)
+            self._next_sweep = now + content.SWEEP_INTERVAL_SECONDS
+        deadline = now + content.WRITER_QUANTUM_SECONDS
+        # Do not spend the 5s ingest busy timeout in a running maintenance turn.
+        self._connection.execute("PRAGMA busy_timeout = 0")
+        try:
+            while not self._stopping.is_set() and self._sweep_clock() < deadline:
+                try:
+                    if self._content_sweep.step(self._connection):
+                        self._content_sweep = None
+                        return
+                except sqlite3.OperationalError:
+                    # Busy disk or a concurrent read snapshot: try again on a later turn.
+                    self._content_sweep = None
+                    self._next_sweep = min(self._next_sweep, self._sweep_clock() + 1)
+                    return
+                if not self._queue.empty():
+                    return
+        finally:
+            self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
     def _commit(self, rows: list[dict[str, Any]]) -> int:
         c = self._connection
@@ -693,6 +766,8 @@ class Writer:
         self._counts.add(Kind.SPAN, Outcome.ACCEPTED, Reason.OK, len(rows) - expired)
         self.committed_sequence = sequence
         self.maintenance_step(self._last_commit_ns)
+        if self._content_sweep is None:
+            self._next_sweep = self._sweep_clock()
         return sequence
 
     def _backfill_step(self, now_ns: int) -> bool:

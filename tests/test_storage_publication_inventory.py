@@ -50,6 +50,7 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
@@ -100,6 +101,7 @@ _RAW_PUBLICATION = {
 }
 
 _RAW_DELETION = {
+    ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "remove", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),

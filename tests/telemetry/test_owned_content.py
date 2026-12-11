@@ -1,0 +1,267 @@
+"""Privacy checks at the receiver's storage, resolver, and maintenance interfaces."""
+
+import asyncio
+import hashlib
+import threading
+import time
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+from tests.support.owned import await_or_fail, hang_guard
+from zeta.session_incarnation import (
+    SIDECAR,
+    SessionOwner,
+    create_incarnation,
+    current_owner,
+)
+from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver.paths import database_path
+from zeta.telemetry.redaction import canonicalize
+
+
+@pytest.mark.parametrize(("dirty", "other", "media"), [
+    ({"blocks": [{"headers": {"X-vendor": "fixture-secret-one"}}, 42]},
+     {"blocks": [{"headers": {"X-vendor": "fixture-secret-two"}}, 42]}, None),
+    ({"updates": [{"text": '{"password":"fixture-secret-one"}'}]},
+     {"updates": [{"text": '{"password":"fixture-secret-two"}'}]}, None),
+    ("diff\n+Authorization: Basic fixture-secret-one\n after",
+     "diff\n+Authorization: Basic fixture-secret-two\n after", None),
+    ("https://fixture-secret-one:pass@host/path?client_secret=fixture-secret-one&ok=1#fixture-secret-one",
+     "https://fixture-secret-two:pass@host/path?client_secret=fixture-secret-two&ok=1#fixture-secret-two", None),
+    ({"argv": ["--client-token", "fixture-secret-one", "other"], "env": {"API_KEY": "fixture-secret-one"}},
+     {"argv": ["--client-token", "fixture-secret-two", "other"], "env": {"API_KEY": "fixture-secret-two"}}, None),
+    (b"token=fixture-secret-one&a=2", b"token=fixture-secret-two&a=2", "application/x-www-form-urlencoded"),
+    (b'{"token":"fixture-secret-one"', b'{"token":"fixture-secret-two"', "application/json"),
+    (b"\xfffixture-secret-one", b"\xfffixture-secret-two", "application/octet-stream"),
+])
+def test_mutating_secrets_never_changes_canonical_bytes_or_hash(dirty, other, media):
+    result = canonicalize(dirty, media_type=media)
+    assert b"fixture-secret" not in result.data
+    assert result == canonicalize(other, media_type=media)
+    assert result.hash == hashlib.sha256(result.data).hexdigest()
+
+
+@pytest.mark.parametrize("label", ["Authorization", "Cookie", "X-Api-Key", "token", "client_secret"])
+def test_nested_sensitive_pairs_redact_before_hashing(label):
+    def shape(secret):
+        return {"updates": [{"metadata": [[label, secret], ["accept", "application/json"], [8, 3]]}]}
+
+    redacted = canonicalize(shape("fixture-secret-one"))
+    assert b"fixture-secret-one" not in redacted.data
+    assert redacted == canonicalize(shape("fixture-secret-two"))
+    assert redacted == canonicalize(shape("[secret omitted]"))
+    assert b'["accept","application/json"],[8,3]' in redacted.data
+
+
+def _owner(home, name):
+    root = home / "sessions" / name
+    root.mkdir(parents=True)
+    create_incarnation(root)
+    owner = current_owner(home, name)
+    assert owner is not None
+    return owner
+
+
+def _move_to_trash(home, name):
+    trash = home / "trash"
+    trash.mkdir(exist_ok=True)
+    (home / "sessions" / name).rename(trash / name)
+
+
+@pytest.fixture
+def db(tmp_path):
+    path = database_path(tmp_path)
+    path.parent.mkdir()
+    store.open_database(path)
+    with closing(store._connect(path)) as conn:
+        yield conn
+
+
+def _read(home, owner, *, kind="acp", load=None):
+    return reader.observation_content(home, owner, "call", kind, 0, load=load)
+
+
+def _counts(db):
+    return tuple(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
+                 ("content_observations", "content_refs", "content_blobs"))
+
+
+@pytest.mark.platform
+def test_redacted_dedup_and_owner_tombstone_free_startup(tmp_path, db):
+    owner = _owner(tmp_path, "session")
+    neighbor = _owner(tmp_path, "session-next")
+    now = time.time_ns()
+    for index, pair in enumerate((owner, neighbor)):
+        content.insert(db, tmp_path, content.Observation(pair, "call", "acp", 0,
+                                                        {"text": "safe", "token": f"fixture-secret-{index}"}), now)
+    assert _counts(db) == (2, 2, 1)
+    assert _read(tmp_path, owner) == ("available", {"text": "safe", "token": "[secret omitted]"})
+    for path in database_path(tmp_path).parent.iterdir():
+        assert b"fixture-secret" not in path.read_bytes()
+    _move_to_trash(tmp_path, "session")
+    assert _read(tmp_path, owner) == ("deleted", None)
+    replacement = _owner(tmp_path, "session")
+    assert _read(tmp_path, owner) == ("deleted", None)
+    assert _read(tmp_path, replacement) == ("unavailable", None)
+    assert _read(tmp_path, neighbor).status == "available"
+    assert _counts(db) == (2, 2, 1)
+    writer = store.Writer(database_path(tmp_path))
+    try:
+        writer.start()
+        assert _counts(db) == (1, 1, 1)  # readiness follows purge; shared blob remains
+    finally:
+        writer.close()
+    _move_to_trash(tmp_path, "session-next")
+    writer = store.Writer(database_path(tmp_path))
+    try:
+        writer.start()
+        assert _counts(db) == (0, 0, 0)
+    finally:
+        writer.close()
+
+
+@pytest.mark.platform
+def test_transcript_resolution_matches_exact_root_run_row_and_redacted_hash(tmp_path, db):
+    owner = _owner(tmp_path, "session")
+    child = tmp_path / "sessions" / "session" / "agents" / "child"
+    child.mkdir(parents=True)
+    assert not (child / SIDECAR).exists()
+    value = {"password": "fixture-secret", "text": "branch row"}
+    expected = canonicalize(value).hash
+    ref = content.TranscriptRef(owner, "session", 9, "row", expected, "child")
+    source = content.SourceValue(owner, "child", 9, "row", value)
+    content.insert(db, tmp_path, content.Observation(owner, "call", "logical_call_part", 0, source=ref), time.time_ns())
+
+    def resolve(row):
+        return _read(tmp_path, owner, kind="logical_call_part", load=lambda _: row)
+
+    assert resolve(source) == ("available", {"password": "[secret omitted]", "text": "branch row"})
+    assert resolve(replace(source, value={"text": "changed"})) == ("hash_mismatch", None)
+    assert resolve(replace(source, entry_seq=8)) == ("hash_mismatch", None)
+    assert resolve(replace(source, entry_id="other")) == ("hash_mismatch", None)
+    assert resolve(replace(source, child_run_id="other")) == ("unavailable", None)
+    assert resolve(None) == ("unavailable", None)
+    _move_to_trash(tmp_path, "session")
+    _owner(tmp_path, "session")
+    assert resolve(source) == ("deleted", None)
+
+
+@pytest.mark.platform
+def test_rename_during_ingest_rolls_back_refs_and_blob(tmp_path, db, monkeypatch):
+    owner = _owner(tmp_path, "session")
+    liveness = SessionOwner.liveness
+    checked = 0
+
+    def race(self, home):
+        nonlocal checked
+        checked += 1
+        if checked == 2:
+            _move_to_trash(home, "session")
+            _owner(home, "session")
+        return liveness(self, home)
+
+    monkeypatch.setattr(SessionOwner, "liveness", race)
+    with pytest.raises(content.ContentRefused, match="source_replaced"):
+        content.insert(db, tmp_path, content.Observation(owner, "call", "acp", 0, "private"), time.time_ns())
+    assert _counts(db) == (0, 0, 0)
+
+
+@pytest.mark.platform
+def test_sweep_budgets_and_restart_resume(tmp_path, db):
+    owner = _owner(tmp_path, "session")
+    key = (owner.source_session_id, owner.source_incarnation_id)
+    with db:
+        db.executemany("INSERT INTO content_observations VALUES(?,?,?,'acp',?,0)",
+                       ((*key, "call", index) for index in range(2051)))
+        db.executemany("INSERT INTO content_refs VALUES(?,?,?,'acp',?,NULL,'[]')",
+                       ((*key, "call", index) for index in range(2051)))
+        db.executemany("INSERT INTO content_blobs VALUES(?,'zlib',1,1,?)",
+                       ((str(index).zfill(64), b"a") for index in range(513)))
+    _move_to_trash(tmp_path, "session")
+    ticks = iter([0, .051])
+    sweep = content.Sweep(tmp_path, clock=lambda: next(ticks))
+    assert not sweep.step(db)
+    assert _counts(db) == (1051, 1051, 513)
+    assert sweep.owner_limit == 500
+    # Restart starts at the first still-present key, without reviving committed rows.
+    sweep = content.Sweep(tmp_path)
+    for _ in range(12):
+        before = _counts(db)
+        complete = sweep.step(db)
+        after = _counts(db)
+        assert before[0] + before[1] - after[0] - after[1] <= 2000
+        assert before[2] - after[2] <= 256
+        if complete:
+            break
+    assert complete
+    assert _counts(db) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("shutdown", [False, True], ids=["completion", "shutdown-mid-purge"])
+async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, db, monkeypatch, shutdown):
+    owner = _owner(tmp_path, "session")
+    neighbor = _owner(tmp_path, "neighbor")
+    path = database_path(tmp_path)
+    # 768 MiB of live raw content is the design's maximum raw budget. Materialize
+    # the payloads without copying a home or allocating a matching Python buffer.
+    key = (owner.source_session_id, owner.source_incarnation_id)
+    for index in range(96):
+        digest = str(index).zfill(64)
+        size = 8 << 20
+        with db:
+            db.execute("INSERT INTO content_blobs VALUES(?,'zlib',?,?,zeroblob(?))", (digest, size, size, size))
+            db.execute("INSERT INTO content_observations VALUES(?,?,?,'acp',?,0)", (*key, "call", index))
+            db.execute("INSERT INTO content_refs VALUES(?,?,?,'acp',?,?,NULL)", (*key, "call", index, digest))
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    monkeypatch.setattr(content, "SWEEP_INTERVAL_SECONDS", .03)
+    writer = store.Writer(path)
+    start = time.monotonic()
+    entered, release = threading.Event(), threading.Event()
+    try:
+        await asyncio.wait_for(asyncio.to_thread(writer.start), hang_guard(10))
+        if shutdown:
+            step = content.Sweep.step
+
+            def park(sweep, connection):
+                complete = step(sweep, connection)
+                if sweep.pending and not entered.is_set():
+                    entered.set()
+                    assert release.wait(hang_guard(10))
+                return complete
+
+            # test-contract: seam pause after one real bounded transaction
+            monkeypatch.setattr(content.Sweep, "step", park)
+        _move_to_trash(tmp_path, "session")
+        if shutdown:
+            await await_or_fail(writer.submit([]), what="schedule a running max-cap sweep")
+            assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="first max-cap chunk commits")
+            pending = _counts(db)
+            assert 0 < pending[0] < 96
+            close = asyncio.create_task(asyncio.to_thread(writer.close))
+            try:
+                # test-contract: seam prove shutdown was requested before releasing the purge
+                assert await await_or_fail(asyncio.to_thread(writer._stopping.wait, hang_guard(10)), what="start shutdown while purge is parked")
+            finally:
+                release.set()
+                await await_or_fail(close, what="shutdown joins writer before finishing full sweep")
+            assert not writer._thread.is_alive()
+            assert _counts(db) == pending
+            return
+        async def ingest_until_empty():
+            while _counts(db) != (0, 0, 0):
+                await asyncio.wait_for(writer.submit([]), hang_guard(10))
+
+        await asyncio.wait_for(ingest_until_empty(), hang_guard(60))
+        assert _counts(db) == (0, 0, 0)
+        # test-contract: latency maximum-cap purge must finish within five minutes
+        assert time.monotonic() - start < 300
+        await asyncio.wait_for(writer.submit_content(content.Observation(neighbor, "call", "acp", 0, "safe")), hang_guard(10))
+        assert _read(tmp_path, neighbor) == ("available", "safe")
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.to_thread(writer.close), hang_guard(10))
+    assert not writer._thread.is_alive()
