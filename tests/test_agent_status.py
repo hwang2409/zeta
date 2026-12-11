@@ -480,6 +480,66 @@ def _new_live_child(
     return child, handle
 
 
+@pytest.mark.asyncio
+async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path, monkeypatch) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+
+    with ConversationStore(tmp_path) as store:
+        with _new_live_child(store, 1)[0] as child:
+            handle = f"{store.session_id}:1"
+            _persist_finished_receipt(store, child, "agent", handle)
+            loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
+            try:
+                assert "latest_update" not in (await _status(loop, handle))["structuredContent"]["children"][0]
+                data = {**notification_payloads()["child_idle"], "child_instance_id": handle,
+                        "child_session_path": str(child.session_dir)}
+                old = store._append_row("notification", {
+                    **data, "text": f"child {handle} notes (no reply needed; it keeps working): legacy note",
+                })
+                snapshot = store.agent_latest_updates()
+                newest = store._append_row("notification", {**data, "text": "latest update", "display_only": True})
+                assert snapshot[handle] == old.data["text"]
+                with pytest.raises(TypeError):
+                    snapshot[handle] = "mutation"
+                flow = StepDeliveryFlow(store)
+                # An old ordinary note stays model-visible, even beside a new display-only row.
+                assert (await flow.prepare_request("idle_start", [])).notification_ids == (old.id,)
+                await flow.acknowledge_active()
+                assert not flow.pending_ids()
+                reads = []
+                read_index = store.agent_latest_updates
+
+                def read_updates():
+                    reads.append(True)
+                    return read_index()
+
+                # test-contract: seam count calls to the resident index on a real status request.
+                monkeypatch.setattr(store, "agent_latest_updates", read_updates)
+                rows = (await _status(loop, handle))["structuredContent"]["children"]
+                assert rows[0]["latest_update"] == newest.data["text"]
+                assert reads == [True]
+            finally:
+                await loop.close()
+        session_id = store.session_id
+
+    with ConversationStore(tmp_path, session_id=session_id) as reopened:
+        backend = FakeBackend([ScriptedTurn([TextContent("ack")])])
+        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty())
+        try:
+            flow = await loop._ensure_step_delivery()
+            assert not flow.has_pending_edge
+            assert not loop.schedule_notification_turn()
+            assert not (await flow.admit_terminal("idle_wake")).pending
+            rows = (await _status(loop, handle))["structuredContent"]["children"]
+            assert rows[0]["latest_update"] == newest.data["text"]
+            await _collect(loop.run_turn("user turn", origin=MessageOrigin.USER))
+            (request,) = backend.request_bytes
+            assert b"latest update" not in request
+        finally:
+            await loop.close()
+
+
 def test_agent_lifecycle_read_distinguishes_loaded_broken_and_missing(
     tmp_path: Path,
 ) -> None:

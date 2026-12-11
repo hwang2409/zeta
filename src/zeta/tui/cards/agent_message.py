@@ -12,7 +12,11 @@ from rich.panel import Panel
 from rich.text import Text
 
 from ...accounts.status import account_status_text, project_account_status
-from ...agent.conversation_channel import child_note_prefix, child_stalled_prefix
+from ...agent.conversation_channel import (
+    CHILD_NOTE_KINDS,
+    child_note_prefix,
+    child_stalled_prefix,
+)
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -292,7 +296,8 @@ def _render_ask_parent(
         or any(not isinstance(option, str) for option in options)
     ):
         return None
-    noun = "note" if call.arguments.get("kind") == "note" else "question"
+    kind = call.arguments.get("kind")
+    noun = kind if kind in CHILD_NOTE_KINDS else "question"
     result = event.tool_result
     if running or result is None:
         state, receipt = "pending", None
@@ -310,7 +315,7 @@ def _render_ask_parent(
             else f"{noun} sent"
         )
     header = Text(
-        "note → parent" if noun == "note" else "ask → parent", style=theme.AGENT_MAIN
+        "ask → parent" if noun == "question" else f"{noun} → parent", style=theme.AGENT_MAIN
     )
     header.append(f" · {state}", style=_state_style(state))
     return render_agent_message(
@@ -354,6 +359,8 @@ def _agent_status_row(
         reason = _provider_retry_text(child)
     if isinstance(reason, str) and reason:
         row = f"{row} — {reason}"
+    if isinstance(update := child.get("latest_update"), str):
+        row += f"\n  latest update: {update}"
     final_result = child.get("final_result")
     if isinstance(final_result, str) and final_result.strip() and final_result != reason:
         line = final_result.strip().split("\n", 1)[0]
@@ -607,14 +614,14 @@ def _render_child_idle(
     report = event.data.get("text")
     if identity is None or not isinstance(report, str):
         return _unavailable_notification()
-    prefix = child_note_prefix(str(event.data.get("child_instance_id")))
-    if report.startswith(prefix):
-        # a note travels as child_idle (no stored-format change); the child keeps running
-        return render_agent_message(
-            _notice_header(event, "note", identity, "running"),
-            body=report.removeprefix(prefix),
-            state="running",
-        )
+    for note_kind in CHILD_NOTE_KINDS:
+        prefix = child_note_prefix(str(event.data.get("child_instance_id")), note_kind)
+        if report.startswith(prefix):
+            return render_agent_message(
+                _notice_header(event, note_kind, identity, "running"),
+                body=report.removeprefix(prefix),
+                state="running",
+            )
     stalled = child_stalled_prefix(str(event.data.get("child_instance_id")))
     if report.startswith(stalled):
         # a stalled idle child owns no wake source; it waits for the parent

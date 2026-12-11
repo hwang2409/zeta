@@ -673,7 +673,7 @@ def _project_notification(
         if kind in ("child_suspended", "child_recovered", "child_question_withdrawn"):
             return NotificationDisposition.SUPPRESSED
         if event.data.get("display_only") is True and kind in (
-            "agent_completion", "child_question", "child_idle", "child_hold", "child_stall"
+            "agent_completion", "child_question", "child_hold", "child_stall"
         ):
             return NotificationDisposition.SUPPRESSED
         return (

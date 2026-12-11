@@ -298,13 +298,12 @@ def test_agent_notifications_show_identity_verdict_and_summary(width: int) -> No
         {"kind": "child_suspended"},  # older live payload without the flag
         {"kind": "child_recovered", "display_only": True},
         {"kind": "child_question_withdrawn", "question_id": QUESTION_ID},
-        {"kind": "child_idle", "display_only": True},
         {"kind": "agent_completion", "display_only": True, "model": "offline"},
         {"kind": "child_question", "display_only": True, "question_id": QUESTION_ID},
         {"kind": "child_hold", "display_only": True, "reason": "rate_limit", "until": "noon"},
         {"display_only": True},  # legacy completion with no kind
     ],
-    ids=["suspended", "legacy-suspended", "recovered", "withdrawn", "idle", "completion", "question", "hold", "legacy-completion"],
+    ids=["suspended", "legacy-suspended", "recovered", "withdrawn", "completion", "question", "hold", "legacy-completion"],
 )
 def test_non_waking_child_notification_leaves_no_scrollback_unit(
     payload: dict[str, object],
@@ -1388,18 +1387,19 @@ async def test_recent_terminal_children_reach_tui_and_serve(tmp_path: Path) -> N
                     closes.callback(store.close)
 
 
-def test_ask_parent_note_renders_as_note() -> None:
-    call = ToolCall("note-1", "ask_parent", {"question": "slice 2 merged", "kind": "note"})
+@pytest.mark.parametrize("kind", ["note", "decision", "blocker"])
+def test_ask_parent_no_reply_card(kind: str) -> None:
+    call = ToolCall("note-1", "ask_parent", {"question": "review the PR", "kind": kind})
     note = StreamEvent(
         StreamEventType.TOOL_EXECUTION_END,
         tool_call=call,
-        tool_result=ToolResult(call.id, "note sent; no reply will come; continue your work"),
+        tool_result=ToolResult(call.id, f"{kind} sent; no reply is required; continue your work"),
     )
 
     output = _render(note, 80)
 
-    assert "note → parent · sent" in output
-    assert "note sent" in output
+    assert f"{kind} → parent · sent" in output
+    assert f"{kind} sent" in output
     assert "question" not in output
 
 
@@ -1431,7 +1431,7 @@ def test_agent_status_handle_query_shows_result_and_error_card() -> None:
         "raw",
         {"children": [{
             "handle": HANDLE, "agent_type": "planner", "state": "completed",
-            "final_result": final,
+            "final_result": final, "latest_update": "waiting on checks",
         }]},
     )
     long_status = _tool_result_event(
@@ -1446,6 +1446,7 @@ def test_agent_status_handle_query_shows_result_and_error_card() -> None:
 
     output = _render(status, 120, markers=_markers())
     assert "result: verdict: pass" in output
+    assert "latest update: waiting on checks" in output
     assert "second line" not in output
     assert "x" * 200 not in _render(long_status, 300)
     error_output = _render(error, 120, markers=_markers())

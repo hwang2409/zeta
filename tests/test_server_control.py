@@ -33,7 +33,6 @@ from tests.test_server import (
     _request,
 )
 from tests.test_server_observers import _controller_event_stream
-from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.finish_gate import FinishGateState
 from zeta.agent.run_consumer import consume_run
 from zeta.core.store import RECENT_ROW_WINDOW, ConversationStore
@@ -868,7 +867,8 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
     reader, writer = await _connect(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
-        await _request(reader, writer, 2, "new_session", {})
+        created = (await _request(reader, writer, 2, "new_session", {}))[-1]
+        session_id = created["result"]["session"]["session_id"]
         root_loop = server.controllers.attached().runtime.loop
         assert root_loop is not None
         server_sink = root_loop._background_event_sink
@@ -901,12 +901,6 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             agent_type="worker",
             description="idle worker",
         )
-        child_loop._child_run_owner = ChildRunTransitionOwner(
-            child_store, "test-call", explicit_finish=True,
-            owned_work=lambda: (),
-            delivering_prompt_id=lambda: None,
-        )
-        child_loop._child_run_owner.run_id = child_instance_id
         root_loop._background_owner.conversation_channel.register_loop(
             child_instance_id
         )
@@ -929,6 +923,9 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             def can_wake_again(self, loop: object) -> bool:
                 return True
 
+        async def prepare_cancel() -> None:
+            pass
+
         run = asyncio.create_task(
             consume_run(
                 child_result,
@@ -946,6 +943,11 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             )
         )
         try:
+            child_loop._child_run_owner = root_loop._background_owner.begin_run(
+                child_instance_id, child_store, "test-call", run, prepare_cancel,
+                parent_store=root_loop.store, parent_instance_id=None,
+                description="idle worker", explicit_finish=True, background=True,
+            )
             await asyncio.sleep(0)
             if run.done():
                 run.result()
@@ -955,12 +957,25 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             assert frame["params"]["event"] == "child_idle"
             assert frame["params"]["data"]["child_instance_id"] == child_instance_id
             assert frame["params"]["data"]["text"] == "child is idle"
+            assert frame["params"]["data"]["display_only"] is True
+            notice_id = frame["params"]["data"]["notification_id"]
+            history = (await _request(
+                reader, writer, 3, "session_history", {"session_id": session_id},
+            ))[-1]
+            [stored] = [
+                row["notification"] for row in history["result"]["messages"]
+                if row.get("id") == notice_id
+            ]
+            assert stored["child_instance_id"] == child_instance_id
+            assert stored["text"] == "child is idle"
+            assert stored["display_only"] is True
             assert backend.calls == []
         finally:
             run.cancel()
             await asyncio.wait_for(
                 asyncio.gather(run, return_exceptions=True), 10
             )
+            root_loop._background_owner.unregister(child_instance_id)
             await asyncio.wait_for(child_loop.close(), 10)
             child_store.close()
     finally:

@@ -9,7 +9,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..accounts.session import SessionAccountContext, account_provider
 from ..accounts.status import AccountStatus, account_status_text
@@ -78,10 +78,19 @@ def recover_completion_mirrors(
     return root_notification
 
 
-def child_note_prefix(child_instance_id: str) -> str:
+ChildNoteKind = Literal["note", "decision", "blocker"]
+CHILD_NOTE_KINDS: tuple[ChildNoteKind, ...] = ("note", "decision", "blocker")
+
+
+def child_note_prefix(child_instance_id: str, note_kind: ChildNoteKind) -> str:
     """Start of a note's ``child_idle`` text; the TUI reads it to label the card."""
 
-    return f"child {child_instance_id} notes (no reply needed; it keeps working): "
+    action = {
+        "note": "notes (no reply needed; it keeps working)",
+        "decision": "needs a decision (it keeps working)",
+        "blocker": "reports a blocker (it keeps working)",
+    }[note_kind]
+    return f"child {child_instance_id} {action}: "
 
 
 def child_stalled_prefix(child_instance_id: str) -> str:
@@ -555,6 +564,7 @@ class ConversationChannel:
         description: str,
         text: str,
         prefix: str = "",
+        priority: bool = True,
     ) -> ConversationEntry | None:
         """Persist one nonterminal idle notice through recipient flows.
 
@@ -571,14 +581,27 @@ class ConversationChannel:
             "description": description,
             "status": "child_idle",
             "text": prefix + text[len(prefix) - MAX_AGENT_NOTIFICATION_TEXT:],
+            **({} if priority else {"display_only": True}),
         })
         result, _store = await self.produce_to_live_parent(
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
-        return result.entries[0] if result.entries else None
+        entry = result.entries[0] if result.entries else None
+        if entry is not None and result.changed and not priority:
+            self._owner.publish_event(StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={"notification_id": entry.id, **entry.data},
+                row_seq=entry.seq,
+            ))
+        return entry
 
     async def publish_note(
-        self, *, child_instance_id: str, child_session_path: str, note: str
+        self,
+        *,
+        child_instance_id: str,
+        child_session_path: str,
+        note: str,
+        note_kind: ChildNoteKind,
     ) -> None:
         """Send a no-reply child note as an idle notice; it never opens a question."""
 
@@ -587,7 +610,8 @@ class ConversationChannel:
             child_session_path=child_session_path,
             description=self._owner.description(child_instance_id),
             text=note,
-            prefix=child_note_prefix(child_instance_id),
+            prefix=child_note_prefix(child_instance_id, note_kind),
+            priority=note_kind != "note",
         )
 
     async def publish_hold(

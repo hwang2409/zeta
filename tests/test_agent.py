@@ -17935,6 +17935,7 @@ async def _idle_notice_fixture(
     registry.bind_session_store(child)
     owner = BackgroundAgentOwner(parent)
     loop = _ExplicitFinishLoop(registry, owner)
+    owner.event_sink = loop._publish_background_event
     parent.register_agent_child(
         _run_agent_call(),
         child_session_path=str(child.session_dir),
@@ -18113,10 +18114,11 @@ async def test_idle_with_open_work_does_not_notify_parent(
             if wake_source == "question"
             else ["work"]
         )
-        assert not any(
-            entry.data.get("kind") == "child_idle"
-            for entry in parent.agent_notifications(pending_only=False)
-        )
+        [idle] = [entry for entry in parent.agent_notifications(pending_only=False)
+                  if entry.data.get("kind") == "child_idle"]
+        assert idle.data["display_only"] is True
+        assert not parent_flow.pending_ids()
+        assert not (await parent_flow.prepare_request("idle_start", [])).messages
         assert wakes == []
         if owned_child_store is not None:
             marker = child.agent_children()["root:1:1"]
@@ -18149,6 +18151,7 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
     )
     # test-contract: seam give the simulated nested child's owner the same stable id as the event.
     loop._child_run_owner.run_id = child_instance_id
+    loop._background_owner._runs[child_instance_id] = loop._child_run_owner
     monkeypatch.setattr(
         registry.background_tasks,
         "snapshot",
@@ -18175,7 +18178,9 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
         assert idle_events[0].data["child_instance_id"] == child_instance_id
         assert idle_events[0].data["text"] == "last child message"
         assert idle_events[0].data["display_only"] is True
-        assert parent.agent_notifications(pending_only=False) == []
+        [row] = parent.agent_notifications(pending_only=False)
+        assert idle_events[0].data == {"notification_id": row.id, **row.data}
+        assert idle_events[0].row_seq == row.seq
         assert wakes == []
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18357,7 +18362,8 @@ async def test_follow_up_commit_suppresses_racing_stalled_admission(
         return await original_commit(item, **kwargs)
 
     async def observed_idle(**kwargs):
-        order.append("idle")
+        if kwargs.get("priority", True):
+            order.append("stalled")
         return await original_idle(**kwargs)
 
     async def consume(_loop, _prompt, **kwargs):
@@ -18538,7 +18544,9 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
     )
     try:
         await asyncio.wait_for(idle_entries.get(), 10)
-        assert parent.agent_notifications(pending_only=False) == []
+        [ordinary] = parent.agent_notifications(pending_only=False)
+        assert ordinary.data["display_only"] is True
+        assert wakes == []
         task_running = False
         loop._background_owner.conversation_channel.wake("root:1")
         await asyncio.wait_for(idle_entries.get(), 10)
@@ -18547,8 +18555,10 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
             for entry in parent.agent_notifications(pending_only=False)
             if entry.data.get("kind") == "child_idle"
         ]
-        assert len(notices) == 1
-        assert notices[0].data["text"] == _stalled_text("waiting for task")
+        assert len(notices) == 2
+        assert notices[0] == ordinary
+        assert "display_only" not in notices[1].data
+        assert notices[1].data["text"] == _stalled_text("waiting for task")
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18677,16 +18687,9 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
             ), FollowUpQueued)
         )
         await await_or_fail(idle_entries.get(), what="question idle entry")
-        assert (
-            len(
-                [
-                    entry
-                    for entry in parent.agent_notifications(pending_only=False)
-                    if entry.data.get("kind") == "child_idle"
-                ]
-            )
-            == 1
-        )
+        idle = [entry for entry in parent.agent_notifications(pending_only=False)
+                if entry.data.get("kind") == "child_idle"]
+        assert [entry.data.get("display_only") for entry in idle] == [None, True]
         prepared = await parent_flow.prepare_request("idle_start", [])
         assert prepared.notification_ids
         await parent_flow.acknowledge_active()
@@ -18720,7 +18723,7 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         notices = [
             entry
             for entry in parent.agent_notifications(pending_only=False)
-            if entry.data.get("kind") == "child_idle"
+            if entry.data.get("kind") == "child_idle" and entry.data.get("display_only") is not True
         ]
         assert len(notices) == 2
         assert notices[0].id != notices[1].id
