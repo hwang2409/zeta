@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ..project_registry import Project, ProjectRegistry
 
 _T = TypeVar("_T")
+NO_REGISTRY_MESSAGE = "no project registry yet"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,9 @@ class ProjectContextHealth:
 
     @property
     def summary(self) -> str:
+        if self.message == NO_REGISTRY_MESSAGE:
+            # A new home is a normal state, not an error: no code, one short line.
+            return self.message
         details = "/".join(
             value for value in (self.project_id, self.source) if value is not None
         )
@@ -210,7 +214,7 @@ class ProjectContextProjectionMixin:
             health = _health("project_registry_unavailable")
             if isinstance(exc, ProjectNotFoundError):
                 # A new home has no registry yet: "try again later" would not help.
-                health = replace(health, message="no project registry in this zeta home yet")
+                health = replace(health, message=NO_REGISTRY_MESSAGE)
             return ProjectContextProjection(
                 session_project=None,
                 projects=(),
