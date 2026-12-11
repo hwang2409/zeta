@@ -69,6 +69,7 @@ _MODULES = {
     "zeta.telemetry.receiver.autostart": PROCESSES,
     "zeta.telemetry.health": PROCESSES,
     "zeta.telemetry.receiver.process": PROCESSES,
+    "zeta.telemetry.receiver.reclaim": FILE_LOCKS,
     "zeta.voice.process": PROCESSES,
     "zeta.voice._capture_supervisor": PROCESSES,
     "zeta.subscription_proxy.codex_child": PTY,

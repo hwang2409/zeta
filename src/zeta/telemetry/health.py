@@ -175,9 +175,8 @@ def _observations(rows: object) -> list[dict[str, Any]] | None:
 def receiver_health(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Allowlist the loopback response. Old receivers have no self-health payload."""
     health = payload.get("health")
-    if not isinstance(health, dict):
-        return None, None
-    return _process_health(health.get("receiver")), _storage_health(health.get("storage"))
+    receiver = health.get("receiver") if isinstance(health, dict) else None
+    return _process_health(receiver), _storage_health(payload.get("storage"))
 
 
 def health_view(receiver=None, exporter=None, storage=None) -> dict[str, Any]:

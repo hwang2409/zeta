@@ -28,6 +28,16 @@ IDLE_EXIT_SECONDS = 15 * 60  # an auto-started receiver with no ingest and no /h
 _HOME_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
+def open_receiver_lock(directory: Path) -> int:
+    """Open the same lock inode for receiver startup and explicit offline maintenance."""
+    fd = os.open(directory / "receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        os.close(fd)
+        raise RuntimeError("unsafe telemetry receiver.lock")
+    return fd
+
+
 def run_receiver(home: Path, idle_exit: bool = False) -> int:
     """Startup order: home id, lock, bind, migrate, serve. Returns the process exit code.
 
@@ -58,7 +68,7 @@ def run_receiver(home: Path, idle_exit: bool = False) -> int:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
         home_id = _home_id(directory)
-        lock = os.open(directory / "receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        lock = open_receiver_lock(directory)
     except (OSError, RuntimeError) as exc:
         print(f"zeta otel receiver: {exc}", file=sys.stderr)
         return 1

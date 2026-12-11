@@ -172,13 +172,13 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
         return JSONResponse({
             "health": {
                 "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
-                "storage": writer.storage_health,
             },
             "home_id": home_id,
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
             "otlp_url": OTLP_URL,
             "ready": True,
+            "storage": writer.storage_status,
             "dropped": {"foreign_home": dropped_foreign_home},
         })
 

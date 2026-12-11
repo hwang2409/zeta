@@ -406,7 +406,7 @@ async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkey
     result = reply["result"]
     assert result["receiver"] == "ready"
     assert result["health"]["receiver"] == payload["health"]["receiver"]
-    assert result["health"]["storage"]["raw_cutoff_ns"] == payload["health"]["storage"]["raw_cutoff_ns"]
+    assert result["health"]["storage"]["raw_cutoff_ns"] == payload["storage"]["raw_cutoff_ns"]
     assert result["health"]["storage"]["logical_bytes"] > 0
     assert set(result["health"]) == {"receiver", "exporter", "storage"}
 
@@ -470,9 +470,9 @@ def test_commit_failure_acknowledges_and_publishes_nothing(tmp_path, monkeypatch
         assert _rows(database, "traces") == []
         assert _rows(database, "sessions") == []
         assert _committed_sequence(database) == 0
-        health = client.get("/health").json()["health"]
+        health = client.get("/health").json()
         assert health["storage"]["last_commit_ns"] is None
-        observations = health["receiver"]["observations"]
+        observations = health["health"]["receiver"]["observations"]
         assert {"kind": "otlp_request", "outcome": "failed", "reason": "store_failed", "count": 1} in observations
         assert {"kind": "span", "outcome": "failed", "reason": "store_failed", "count": 2} in observations
 

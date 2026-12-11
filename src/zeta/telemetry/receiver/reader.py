@@ -20,14 +20,14 @@ from ...read_page import InvalidParams, Key, resume
 from ..health import STORAGE_NUMBERS, CapState
 from ..runtime import _SESSION_ID
 from .page import keyset_page
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, physical_bytes
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, database_size
 from .process import OTLP_URL, home_health
 from .store import (
     BUSY_TIMEOUT_MS,
     DAY_NS,
     HOUR_NS,
     SCHEMA_VERSION,
-    storage_sizes,
+    storage_usage,
 )
 
 DEFAULT_RANGE_NS = 24 * 3600 * 10**9
@@ -566,15 +566,15 @@ def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, An
 
 def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
     path = database_path(home)
-    sizes = physical_bytes(path) if connection is None else storage_sizes(connection, path, oldest_raw_ns, time.time_ns())
-    if not sizes["db_bytes"] and connection is None:
+    size = database_size(path)
+    if not size.db_bytes and connection is None:
         return None
     sample = live["health"]["storage"]
-    used = sum(sizes[key] for key in ("db_bytes", "wal_bytes", "shm_bytes"))
-    cap = CapState.OVER_CAP if used > MAX_BYTES else CapState.WITHIN_CAP
+    usage = {} if connection is None else storage_usage(connection, oldest_raw_ns, time.time_ns())
+    cap = CapState.OVER_CAP if size.total > MAX_BYTES else CapState.WITHIN_CAP
     if cap == CapState.OVER_CAP and sample and sample["cap_state"] in (CapState.PRUNING, CapState.RECLAIM_REQUIRED):
         cap = sample["cap_state"]
-    return {**dict.fromkeys(STORAGE_NUMBERS), **(sample or {}), **sizes, "cap_state": cap}
+    return {**dict.fromkeys(STORAGE_NUMBERS), **(sample or {}), **size._asdict(), **usage, "cap_state": cap}
 
 
 def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:

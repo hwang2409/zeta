@@ -1301,7 +1301,8 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 - `oldest_raw_ns`: the earliest stored span start, or `null`.
 - `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
 - `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
-  spans; its retention deletes the oldest raw spans first, then rollups.
+  spans; cap-driven pruning removes only raw spans. Rollups and dedup
+  fingerprints still expire by age.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
@@ -1351,8 +1352,10 @@ stats. An external collector does not expose its own health through zeta.
   rebuild. `orphan_count` is zero only after a clean pass of the scalar
   trace/session projections; it is unknown while the pass is incomplete.
 - `storage.cap_state`: `within_cap` when physical usage is at or below the
-  cap, `pruning` while bounded size maintenance is making progress over it,
-  `over_cap_reclaim_required` when size maintenance stalled, or `over_cap`
+  cap, `pruning` while over the cap without a known need for offline reclaim
+  (including a pinned WAL), `over_cap_reclaim_required` when the database
+  file alone exceeds the cap and incremental reclaim is stalled or unavailable,
+  or `over_cap`
   when usage exceeds the cap but current writer progress is unknown. This
   does not imply that admission stopped or that future content reserves apply.
 

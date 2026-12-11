@@ -364,6 +364,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit after 15 minutes with no OTLP ingest and no /health request (zeta passes this when it starts the receiver; without it, the receiver runs until stopped)",
     )
 
+    otel_commands.add_parser("reclaim", help="compact this home's telemetry database while its receiver is stopped")
+
     mcp = commands.add_parser("mcp", help="manage MCP servers")
     mcp_commands = mcp.add_subparsers(dest="mcp_action", required=True)
     add = mcp_commands.add_parser("add")
@@ -1270,6 +1272,9 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "otel" and args.otel_action == "receiver":
         from ..telemetry.receiver import run_receiver
         return run_receiver(env_home(), idle_exit=args.idle_exit)
+    if args.command == "otel" and args.otel_action == "reclaim":
+        from ..telemetry.receiver.reclaim import run_reclaim
+        return run_reclaim(env_home())
     if args.command == "session":
         from .session import run as _run_session
 
