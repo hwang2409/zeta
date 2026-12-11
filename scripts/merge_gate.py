@@ -69,9 +69,11 @@ refreshes it for --queue-grace-seconds while queued, or no `take`/`renew` for
 `run <pr>` takes over the hold of the same PR inside one state.lock section:
 the queue place, or the head of the queue when the hold owns the lock, so no
 other waiter can take the lock in between. `release` never stops a `run`.
-PR macOS is green only when the shards of its run passed: the PR workflow skips
-the shards on a head that `macos-cover` (exit 0) accepts, and the gate settles
-that head by the same rule (`macos_cover`), never from the skipped run.
+PR macOS is green only when the shards of its run passed. The shards run the
+platform subset (tests/support/platform_marks.py) plus every test file the PR
+changes, not the full suite (ZETA-470); main runs the full macOS suite. The PR
+workflow skips the shards on a head that `macos-cover` (exit 0) accepts, and the
+gate settles that head by the same rule (`macos_cover`), never from the skipped run.
 Standard library only, so it runs without the zeta install.
 """
 
