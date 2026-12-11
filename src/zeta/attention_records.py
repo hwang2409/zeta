@@ -33,8 +33,10 @@ AttentionReason = Literal[
 ]
 
 from .core.session_files import (
+    SessionFileTooLarge,
     child_directory,
     open_session_file,
+    read_session_file,
     session_directory,
     write_session_file,
 )
@@ -568,6 +570,10 @@ def _read_bounded_json_fd(fd: int) -> dict[str, Any] | list[Any]:
         data = stream.read(_MAX_RECORD_BYTES + 1)
     if len(data) > _MAX_RECORD_BYTES:
         raise ValueError("attention record is too large")
+    return _decode_attention_json(data)
+
+
+def _decode_attention_json(data: bytes) -> dict[str, Any] | list[Any]:
     value = json.loads(data)
     if not isinstance(value, (dict, list)):
         raise TypeError("attention record must be a JSON object or array")
@@ -586,8 +592,8 @@ def read_bounded_session_json(
     directory_fd: int, name: str
 ) -> dict[str, Any] | list[Any]:
     """Read one bounded session JSON file through an already-verified directory."""
-    fd = open_session_file(directory_fd, name, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        return _read_bounded_json_fd(fd)
-    finally:
-        os.close(fd)
+        data = read_session_file(directory_fd, name, limit=_MAX_RECORD_BYTES)
+    except SessionFileTooLarge as exc:
+        raise ValueError("attention record is too large") from exc
+    return _decode_attention_json(data)

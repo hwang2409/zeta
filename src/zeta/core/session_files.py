@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import BinaryIO
 
 from ..locking import (
     RETENTION_HOME_ID,
@@ -36,6 +37,10 @@ class SessionError(ValueError):
 
 class SessionFileIntegrityError(SessionError):
     """Raised when a session file is not regular or has another hard link."""
+
+
+class SessionFileTooLarge(SessionError):
+    """Raised when a whole-file read exceeds its byte limit."""
 
 
 class SessionNotFoundError(SessionError):
@@ -536,10 +541,52 @@ def session_root(path: Path, *, create: bool = False):
         os.close(fd)
 
 
-def read_session_file(directory_fd: int, name: str) -> bytes:
+def read_session_file(
+    directory_fd: int,
+    name: str,
+    *,
+    limit: int | None = None,
+    check: Callable[[os.stat_result], None] | None = None,
+) -> bytes:
+    """Read a complete published copy, including after exhausted replace retries.
+
+    ``check`` may reject the opened inode before reading any bytes. A bounded
+    read rejects both an oversized stat and any excess bytes observed during I/O.
+    """
     fd = _open_session_file(directory_fd, name, os.O_RDONLY, whole_read=True)
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle as stream:
+        if limit is None and check is None:
+            return stream.read()
+        info = os.fstat(fd)
+        if check is not None:
+            check(info)
+        if limit is None:
+            return stream.read()
+        return _read_bounded(stream, name, info.st_size, limit)
+
+
+def _read_bounded(handle: BinaryIO, name: str, size: int, limit: int) -> bytes:
+    if size > limit:
+        raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
+    data = handle.read(size + 1)
+    if len(data) <= size:
+        return data
+
+    # The file grew after fstat. Continue in chunks without allocating the cap.
+    chunks = [data]
+    total = len(data)
+    while total <= limit:
+        chunk = handle.read(min(64 * 1024, limit + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+    raise SessionFileTooLarge(f"session file exceeds {limit} bytes: {name}")
 
 
 def write_session_file(
