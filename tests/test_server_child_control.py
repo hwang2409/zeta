@@ -709,7 +709,7 @@ async def test_external_permission_rules_match_the_command(tmp_path, settings, c
             pass
         if selection is None:
             assert event["event"] == "approval_request", f"{command!r} was decided by a rule, not asked"
-            assert event["tool_call"]["arguments"]["subject"] == command
+            assert event["tool_call"]["arguments"].get("subject") == command, "serve hides the subject"
             result = await client.request(5, "deny", {"request_id": event["request_id"]})
             assert "result" in result, result
             await client.event("child_ended", {"run_id": run_id})
@@ -727,10 +727,10 @@ async def test_always_on_an_external_command_remembers_only_that_command(tmp_pat
     ):
         await client.event("child_started", {"run_id": run_id})
         approval = await client.event("approval_request")
-        operation = approval["tool_call"]["arguments"]
-        assert operation["subject"] == "git status"
         control = server.controllers.attached().control
         request = control._approvals.state.records[control._approvals.core_key(approval["request_id"])].request
+        assert request.capability_resolved, "/always is not offered for a readable agy command"
+        assert approval["tool_call"]["arguments"]["subject"] == "git status"
         output = StringIO()
         Console(file=output, width=160).print(_approval_card(
             OwnedApproval(None, request), True, request.label, str(tmp_path),
