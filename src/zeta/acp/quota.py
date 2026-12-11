@@ -81,4 +81,5 @@ def exhausted_until(output: bytes, model: str | None) -> float | None:
                 stamp = datetime.fromisoformat(reset)
                 if stamp.tzinfo is not None:
                     resets.append(stamp.timestamp())
-    return min(resets, default=None)
+    # agy runs again only when every exhausted bucket has reset.
+    return max(resets, default=None)

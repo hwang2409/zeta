@@ -217,7 +217,7 @@ def _at(hours):
 
 
 @pytest.mark.parametrize(("usage", "model", "expected"), [
-    (_usage(gemini=(0, 0)), "gemini-4-neon-high", _at(3)),
+    (_usage(gemini=(0, 0)), "gemini-4-neon-high", _at(9)),
     (_usage(gemini=(0, 0.2)), "gemini-4-neon-high", _at(9)),
     (_usage(), "gemini-4-neon-high", None),
     (_usage(other=(0, 0)), "gemini-4-neon-high", None),
