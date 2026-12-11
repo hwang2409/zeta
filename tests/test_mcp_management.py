@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.http_servers import LoopbackHTTPServer
 from zeta.cli.main import build_parser, main
 from zeta.core.store import ConversationStore
 from zeta.mcp import fs as mcp_fs
@@ -450,7 +451,7 @@ async def test_project_servers_of_every_transport_require_trust(tmp_path):
     assert (await manager.runtime_config()).configured_servers == {}
 
 
-class _RecordingServer(ThreadingHTTPServer):
+class _RecordingServer(LoopbackHTTPServer):
     """Count accepted TCP connections; reply 404 to every request."""
 
     connections = 0

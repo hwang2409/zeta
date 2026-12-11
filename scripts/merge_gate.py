@@ -309,6 +309,7 @@ class Gate:
         self.merge_fd: int | None = None
         self.merge_started = False
         self.merged = False
+        self.times: dict[str, float] = {}  # queued_at and lock_at of this turn, for the merge receipt
 
     # time
 
@@ -727,7 +728,7 @@ def macos_hold(gate: Gate, head: str, mac_head: str | None) -> None:
         say(f"{named} fails {', '.join(held)}; admitted: macOS green on {mac_head[:12]}")
 
 
-def join_queue(gate: Gate) -> None:
+def join_queue(gate: Gate, mac_head: str | None = None) -> None:
     queue = gate.state.queue()
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
@@ -735,6 +736,8 @@ def join_queue(gate: Gate) -> None:
         entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": now}
         queue.append(entry)
     entry["seen_at"] = now
+    if gate.args.command == "run":
+        entry["head"], entry["mac_head"] = gate.args.head, mac_head
     if gate.args.command == "hold":
         entry["hold_pid"] = os.getpid()
     gate.state.write_queue(queue)
@@ -755,6 +758,7 @@ def turn_once(gate: Gate) -> str | None:
         if e is mine or gate.state.live(e["pr"]) or now - e["seen_at"] <= gate.args.queue_grace_seconds
     ]
     if queue[0] is mine and gate.try_take():
+        gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time()}
         queue.remove(mine)
         gate.state.write_queue(queue)
         return None
@@ -939,15 +943,16 @@ def verify_and_merge(gate: Gate, head: str) -> None:
     behind = gate.get(f"compare/main...{head}").get("behind_by")
     if behind != 0:
         raise GateExit(REFUSED, f"{head[:12]} is behind main by {behind}; re-run to update")
-    gate.state.write_receipt(
-        f"{gate.pr}-{head}", {"state": "merging", "pr": gate.pr, "head": head, "lane": gate.args.lane}
-    )
+    key = f"{gate.pr}-{head}"
+    receipt = {"state": "merging", "pr": gate.pr, "head": head, "lane": gate.args.lane, **gate.times}
+    gate.state.write_receipt(key, receipt)
     say(f"merging #{gate.pr} at head {head[:12]}")
     gate.merge_started = True
     proc = gate.command(["gh", "pr", "merge", str(gate.pr), "--merge", "--match-head-commit", head])
     if proc.returncode:
         raise GateExit(REFUSED, f"gh pr merge refused: {proc.stderr.strip()}")
     gate.merged = True
+    gate.state.write_receipt(key, {**receipt, "merged_at": time.time()})
     say(f"merged #{gate.pr} at head {head[:12]}")
 
 
@@ -1277,7 +1282,7 @@ def run(gate: Gate) -> int:
             gate.merged = True
             return verify_held(gate, *adopted)
         with gate.state.locked():
-            join_queue(gate)
+            join_queue(gate, mac_head)
         wait_turn(gate)
         try:
             hold(gate, mac_head)

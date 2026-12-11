@@ -6,7 +6,7 @@ import inspect
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +15,7 @@ import pytest
 
 import zeta.mcp.server_actor as server_actor_module
 from tests.support.fake_backend import FakeBackend
+from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient
 from tests.support.server_client import tcp_token
@@ -191,7 +192,7 @@ def mcp_http_server(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport, "handle_async_request", _REAL_ASYNC_HTTP
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MCPHandler)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), _MCPHandler)
     _MCPHandler.calls = 0
     _MCPHandler.mode = "json"
     _MCPHandler.release_deadline.clear()
