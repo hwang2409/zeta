@@ -212,7 +212,7 @@ def final_report(text: str) -> dict[str, object] | str | None:
     Returns the finish report, the reason the block is invalid, or ``None`` when
     the reply does not end with a ``zeta-report`` block.
     """
-    lines = text.rstrip().split("\n")
+    lines = text.rstrip().replace("\r\n", "\n").split("\n")
     if len(lines) < 2 or lines[-1].strip() != "```":
         return None
     start = next((i for i in range(len(lines) - 2, -1, -1) if lines[i].lstrip().startswith("```")), None)

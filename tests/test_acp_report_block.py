@@ -18,6 +18,11 @@ def test_full_block_is_the_finish_report():
     }
 
 
+def test_crlf_block_has_no_carriage_returns():
+    text = _block("status: done", "summary: first", "second", after="\n").replace("\n", "\r\n")
+    assert final_report(text) == {"status": "done", "summary": "first\nsecond"}
+
+
 def test_minimal_block_alone_is_a_report():
     assert final_report(_block("status: done", "summary: ok", before="")) == {"status": "done", "summary": "ok"}
 
