@@ -64,6 +64,7 @@ filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 markers = [
     "environment_sensitive: test behavior that depends on terminal environment",
     "retention_on_loop_allowed: test deliberately exercising on-loop retention access",
+    "platform: platform-sensitive test, run on the labeled-PR macOS subset (tests/support/platform_marks.py)",
 ]
 
 [tool.ruff.lint.per-file-ignores]
