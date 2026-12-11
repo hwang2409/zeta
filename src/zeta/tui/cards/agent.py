@@ -46,7 +46,7 @@ from .agent_sync import (
 )
 from .base import strip_terminal_controls
 from .markdown import render_markdown
-from .shared import hard_wrap_by_cells
+from .shared import format_elapsed, hard_wrap_by_cells
 from .tasks_panel import format_runtime
 
 if TYPE_CHECKING:
@@ -345,9 +345,9 @@ class AgentCard:
         fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
-        fields.append(f"{elapsed_seconds:.1f}s")
         if turns_used > 0:
             fields.append(_count(turns_used, "turn"))
+        fields.append(format_elapsed(elapsed_seconds))
         if depth > 1:
             fields.append(f"depth {depth}")
         model = cls._model(call)
@@ -643,7 +643,7 @@ class AgentCard:
         lead.append(receipt_status)
         details = [] if receipt_status == "started" else [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
-            details.append(f"{elapsed:.1f}s")
+            details.append(format_elapsed(elapsed))
         if display_depth > 1:
             details.append(f"depth {display_depth}")
         if tool_calls is not None:

@@ -18,6 +18,18 @@ PARTIAL_ESC_RE = re.compile(
     r"(?:(?:\x1b\[|\x9b)[0-?]*[ -/]*|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*|\x1b)\Z"
 )
 
+def format_elapsed(seconds: float) -> str:
+    """A child's run time as every agent row and card shows it: 30.4s, 1m01s, 1h02m."""
+
+    seconds = round(seconds, 1)
+    if seconds >= 3600:
+        return f"{int(seconds // 3600)}h{int(seconds // 60) % 60:02d}m"
+    if seconds >= 60:
+        minutes, remainder = divmod(int(seconds), 60)
+        return f"{minutes}m{remainder:02d}s"
+    return f"{seconds:.1f}s"
+
+
 LANGUAGE_BY_EXTENSION = {
     ".bash": "bash",
     ".c": "c",
