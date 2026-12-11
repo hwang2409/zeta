@@ -29,7 +29,7 @@ from tests.support.notification_fixtures import (
     seed_completion,
     seed_completion_once,
 )
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
 from zeta.core.store import ConversationStore
@@ -1257,12 +1257,10 @@ async def test_steer_and_empty_shift_enter_promote_the_oldest_queued_message(
 @pytest.mark.parametrize("promote_first", [True, False], ids=["promote-first", "done-first"])
 async def test_promote_racing_provider_done_delivers_once(
     tmp_path: Path,
-    release_app_resources: Callable[..., None],
     promote_first: bool,
 ) -> None:
     backend = TextOnlyBackend()
     app, store, output = _noop_tool_app(tmp_path, backend)
-    release_app_resources(app, backend.release_turn1, backend.release_turn2)
     promotions: list[asyncio.Future[Any]] = []
 
     def promote(_task: asyncio.Task[Any]) -> None:
@@ -1281,30 +1279,33 @@ async def test_promote_racing_provider_done_delivers_once(
     # test-contract: seam provider task replacement has no public publication event
     app._start_turn = start_first_turn
 
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("prompt")
-    await _await(backend.turn1_streaming)
-    # test-contract: seam composer submission has no public acknowledgement method
-    await app._handle_prompt_value("queued one")
-    assert app.queued_messages == ("queued one",)
-    first_turn = app._submissions.provider_task
-    assert first_turn is not None
-    if not promote_first:
-        # Runs after the pipeline's own done callback queued _ProviderDone.
-        first_turn.add_done_callback(promote)
-    backend.release_turn1.set()
-    await _await(backend.call_started[1])
-    assert len(promotions) == 1
-    result = await await_or_fail(promotions[0], what="promotion result")
-    assert result == ("steered" if promote_first else "no_turn")
-    second_turn = app._submissions.provider_task
-    assert second_turn is not None
-    await await_or_fail(second_turn, what="second turn")
+    async with owned_app(app) as owner:
+        owner.release_with(backend.release_turn1.set)
+        owner.release_with(backend.release_turn2.set)
+        # test-contract: seam composer submission has no public acknowledgement method
+        await app._handle_prompt_value("prompt")
+        await _await(backend.turn1_streaming)
+        # test-contract: seam composer submission has no public acknowledgement method
+        await app._handle_prompt_value("queued one")
+        assert app.queued_messages == ("queued one",)
+        first_turn = app._submissions.provider_task
+        assert first_turn is not None
+        if not promote_first:
+            # Runs after the pipeline's own done callback queued _ProviderDone.
+            first_turn.add_done_callback(promote)
+        backend.release_turn1.set()
+        await _await(backend.call_started[1])
+        assert len(promotions) == 1
+        result = await await_or_fail(promotions[0], what="promotion result")
+        assert result == ("steered" if promote_first else "no_turn")
+        second_turn = app._submissions.provider_task
+        assert second_turn is not None
+        await await_or_fail(second_turn, what="second turn")
 
-    assert len(backend.calls) == 2
-    assert _call_texts(backend.calls[1])[-1] == "queued one"
-    assert _user_texts(store) == ["prompt", "queued one"]
-    assert output.getvalue().count("queued one") == 1
+        assert len(backend.calls) == 2
+        assert _call_texts(backend.calls[1])[-1] == "queued one"
+        assert _user_texts(store) == ["prompt", "queued one"]
+        assert output.getvalue().count("queued one") == 1
 
 
 @pytest.mark.asyncio
