@@ -1365,7 +1365,7 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
                     sent = await client.request(7, 'child_run_send', {**scope, 'run_id': run_id, 'text': 'any news'})
                     assert 'result' in sent, sent
                     while (event := await client.event())['event'] != 'child_ended' and not (
-                        event['event'] == 'child_progress' and event['child']['turns_used'] == 3
+                        event['event'] == 'child_progress' and event['child']['turns_used'] == row['turns_used'] + 2
                         and event['child']['status'] == 'idle'
                     ):
                         pass
