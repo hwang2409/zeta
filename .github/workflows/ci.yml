@@ -150,23 +150,8 @@ jobs:
       # checks. It already has the uv environment those checks need and ends far
       # sooner than any pytest shard, so they add no PR wall time. The runner's
       # Python is 3.12.
-      - name: Start installed zeta on empty, login-only, and old homes
-        id: fresh-old-home
+      - name: Check old homes and stored format
+        uses: ./.github/workflows/stored-format
         if: ${{ !cancelled() }}
-        run: python scripts/smoke_old_home.py
-      - name: Compare stored-format predecessor
-        id: storage-format
-        if: ${{ !cancelled() && steps.fresh-old-home.outcome == 'success' }}
-        env:
-          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
-      - name: Archive stored-format selection and probes
-        if: ${{ !cancelled() && steps.storage-format.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
         with:
-          name: storage-format-ubuntu-latest-${{ github.sha }}
-          path: |
-            storage-format-artifacts/storage-format-predecessor-sha
-            storage-format-artifacts/storage-format-predecessor.json
-            storage-format-artifacts/storage-format-candidate.json
-            storage-format-artifacts/uv.lock
+          platform: ubuntu-latest

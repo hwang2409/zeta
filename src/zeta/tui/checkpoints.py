@@ -179,7 +179,7 @@ class CheckpointTranscriptMixin:
     _startup_replay_active: bool = False
     _startup_rejections: list[str]
     _startup_runtime_events: list[tuple[str, Any]]
-    _startup_submissions: list[tuple[str, bool]]
+    _startup_submissions: list[tuple[str, bool, bool]]
     _startup_wake_pending: bool
     _workspace_snapshot_store: WorkspaceSnapshotStore | None = None
     _workspace_snapshot_cap: int | None = None
@@ -664,7 +664,7 @@ class CheckpointTranscriptMixin:
         session = self._active_session
         if session is None:
             return
-        values = [value for value, _internal in self._startup_submissions]
+        values = [value for value, _internal, _steer in self._startup_submissions]
         if session.default_buffer.text:
             values.append(session.default_buffer.text)
         session.default_buffer.text = "\n".join(values)
@@ -695,8 +695,8 @@ class CheckpointTranscriptMixin:
             self._finish_startup_replay(completed=True)
         self._invalidate_prompt()
         submissions, self._startup_submissions = self._startup_submissions, []
-        for value, internal in submissions:
-            self._submit_input(value, internal=internal)
+        for value, internal, steer in submissions:
+            self._submit_input(value, internal=internal, steer=steer)
         return True
 
     def _settle_tui_notifications(self, notification_ids: list[str]) -> asyncio.Task[list[str]] | None:

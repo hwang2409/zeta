@@ -1,0 +1,39 @@
+name: Check old homes and stored format
+description: Start installed zeta on old homes, compare the stored format with its predecessor, and archive the probes
+
+# The job must already have uv and the locked environment (the pytest action or setup-uv).
+inputs:
+  platform:
+    description: Runner label in the artifact name (ubuntu-latest or macos-latest)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Explicit conditions: they keep each step's gate the same as when these
+    # steps were inline in the job, whatever the job status was before the call.
+    - name: Start installed zeta on empty, login-only, and old homes
+      id: fresh-old-home
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: python scripts/smoke_old_home.py
+
+    # Empty on push; the script then compares with origin/main.
+    - name: Compare stored-format predecessor
+      id: storage-format
+      if: ${{ !cancelled() && steps.fresh-old-home.outcome == 'success' }}
+      shell: bash
+      env:
+        GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: uv run --frozen python scripts/storage_format_compatibility.py --output-dir storage-format-artifacts
+
+    - name: Archive stored-format selection and probes
+      if: ${{ !cancelled() && steps.storage-format.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: storage-format-${{ inputs.platform }}-${{ github.sha }}
+        path: |
+          storage-format-artifacts/storage-format-predecessor-sha
+          storage-format-artifacts/storage-format-predecessor.json
+          storage-format-artifacts/storage-format-candidate.json
+          storage-format-artifacts/uv.lock

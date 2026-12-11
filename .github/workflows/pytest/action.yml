@@ -17,6 +17,16 @@ inputs:
     required: false
     default: ""
 
+  platform-subset:
+    description: '"true" runs only the platform subset (tests/support/platform_marks.py); unset runs the full suite'
+    required: false
+    default: ""
+
+  platform-include:
+    description: With platform-subset, test files to run in full as well, one per line
+    required: false
+    default: ""
+
 runs:
   using: composite
   steps:
@@ -49,10 +59,21 @@ runs:
         ZETA_OWNER_COUNTS: ${{ runner.temp }}/owner-counts.txt
         CI_SHARD: ${{ inputs.shard }}
         CI_SHARD_COUNT: ${{ inputs.shard-count }}
+        PLATFORM_SUBSET: ${{ inputs.platform-subset }}
+        PLATFORM_INCLUDE: ${{ inputs.platform-include }}
       run: |
-        shard_args=()
-        if [[ -n "$CI_SHARD" ]]; then shard_args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
-        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel pytest -q -n 4 --dist worksteal --durations=25 "${shard_args[@]}"
+        args=()
+        if [[ -n "$CI_SHARD" ]]; then args=(--ci-shard "$CI_SHARD/$CI_SHARD_COUNT"); fi
+        if [[ "$PLATFORM_SUBSET" == true ]]; then
+          args+=(--platform-subset)
+          while IFS= read -r path; do
+            if [[ -n "$path" ]]; then
+              echo "platform-include: $path"
+              args+=(--platform-include "$path")
+            fi
+          done <<< "$PLATFORM_INCLUDE"
+        fi
+        uv run ${{ inputs.python-version != '' && format('--python "{0}" ', inputs.python-version) || '' }}--frozen --extra otel pytest -q -n 4 --dist worksteal --durations=25 "${args[@]}"
 
     # An xdist "worker crashed" with no Python stack (SIGKILL, native fault)
     # leaves its cause only in the kernel log.

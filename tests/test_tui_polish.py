@@ -229,9 +229,10 @@ def test_queued_lines_list_each_message_on_one_truncated_row() -> None:
         panel = QueuedPanel(label, messages, main)
         return "".join(text for _style, text in queued_lines(panel, width)).split("\n")
 
-    assert rows(("fix the\nbuild",)) == ["  queued · main · 1", "  › fix the build"]
+    hint = " · /steer or shift+enter to steer"
+    assert rows(("fix the\nbuild",)) == [f"  queued · main · 1{hint}", "  › fix the build"]
     many = rows(("a", "b", "c", "a much longer message that cannot fit on one row"))
-    assert many == ["  queued · main · 4", "  › a", "  › b", "  › c", "    +1 more"]
+    assert many == [f"  queued · main · 4{hint}", "  › a", "  › b", "  › c", "    +1 more"]
     child = rows(("go on",), label="root:worker", main=2)
     assert child == ["  queued · root:worker · 1", "  › go on", "  main · 2 queued"]
     assert rows((), label="root:worker", main=1) == ["  main · 1 queued"]
