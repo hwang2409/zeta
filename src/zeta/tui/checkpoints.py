@@ -26,6 +26,7 @@ from ..core.checkpoints.workspace import (
 )
 from ..core.context_parts.code_audit import code_projection, nested_call_data
 from ..core.slash import compaction_row_text
+from ..core.store._row_history import NOTIFICATION_MARKERS, settling_marker_ids
 from ..protocol.types import (
     ASSISTANT_RESPONSE_ABORTED,
     ASSISTANT_RESPONSE_STATE,
@@ -923,15 +924,14 @@ class HistoryEntryRenderer:
         self._replay_tool_results = replay_tool_results
         self._replay_tool_start = replay_tool_start
         self._tool_calls: dict[str, ToolCall] = {}
-        # A card first shown at its notification row is not shown again at its marker.
-        self._shown_notifications: set[str] = set()
         self._last_user: Message | None = None
         self._rendered_messages: set[str] = set()
-        self._settled_notifications = {
-            entry.data["notification_id"]
+        # A settled card shows at its settling marker, as serve shows it.
+        self._settling = settling_marker_ids(
+            (entry.type, entry.data["notification_id"], entry.id)
             for entry in branch
-            if entry.type in {"notification_ack", "notification_tui_presented"}
-        }
+            if entry.type in NOTIFICATION_MARKERS
+        )
         # The prompt a retry resends, when the last stored turn failed retryably.
         self.failed_turn: tuple[str, Message] | None = None
 
@@ -972,16 +972,14 @@ class HistoryEntryRenderer:
                 "transcript recovered; preserved corrupt bytes in quarantine "
                 f"{entry.data['quarantine_id']}"
             )
-        elif entry.type == "notification" and entry.id not in self._settled_notifications:
-            self._shown_notifications.add(entry.id)
+        elif entry.type == "notification" and entry.id not in self._settling:
             if self._render_notification(entry.id, entry.data):
                 return entry.id
         elif (
-            entry.type in {"notification_tui_presented", "notification_ack"}
+            entry.type in NOTIFICATION_MARKERS
             and "notification" in entry.data
-            and entry.data["notification_id"] not in self._shown_notifications
+            and self._settling.get(entry.data["notification_id"]) == entry.id
         ):
-            self._shown_notifications.add(entry.data["notification_id"])
             self._render_notification(entry.data["notification_id"], entry.data["notification"])
         elif entry.type == "approval_resolution" and "tool_name" in entry.data:
             text = approval_row_text(

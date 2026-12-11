@@ -75,7 +75,7 @@ def test_running_agent_header_shows_only_meaningful_counters() -> None:
     fresh = _plain(AgentCard.render_progress(call, "", elapsed_seconds=3.0, turns_used=0, depth=1))
     assert "inspect repo · 3.0s · running" in fresh
     nested = _plain(AgentCard.render_progress(call, "", elapsed_seconds=3.0, turns_used=2, depth=2))
-    assert "inspect repo · 3.0s · 2 turns · depth 2 · running" in nested
+    assert "inspect repo · 2 turns · 3.0s · depth 2 · running" in nested
 
 
 @pytest.mark.parametrize(("age", "shown"), [(timedelta(seconds=1), False), (timedelta(minutes=5), True)])

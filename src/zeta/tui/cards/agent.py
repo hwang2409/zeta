@@ -37,7 +37,7 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
-from ...tools.agent import send_to_run
+from ...tools.agent import FollowUpQueued, send_to_run
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -46,7 +46,7 @@ from .agent_sync import (
 )
 from .base import strip_terminal_controls
 from .markdown import render_markdown
-from .shared import hard_wrap_by_cells
+from .shared import format_elapsed, hard_wrap_by_cells
 from .tasks_panel import format_runtime
 
 if TYPE_CHECKING:
@@ -345,9 +345,9 @@ class AgentCard:
         fields = [f"{description} ({harness})" if harness else description]
         if agent_type:
             fields.insert(0, agent_type)
-        fields.append(f"{elapsed_seconds:.1f}s")
         if turns_used > 0:
             fields.append(_count(turns_used, "turn"))
+        fields.append(format_elapsed(elapsed_seconds))
         if depth > 1:
             fields.append(f"depth {depth}")
         model = cls._model(call)
@@ -643,7 +643,7 @@ class AgentCard:
         lead.append(receipt_status)
         details = [] if receipt_status == "started" else [_count(turns, "turn")]
         if elapsed is not None and elapsed > 0:
-            details.append(f"{elapsed:.1f}s")
+            details.append(format_elapsed(elapsed))
         if display_depth > 1:
             details.append(f"depth {display_depth}")
         if tool_calls is not None:
@@ -1134,7 +1134,7 @@ class AgentRunCommandMixin:
         if buffer is not None:
             buffer.on_text_changed += mark_edited
 
-        def finished(done: asyncio.Task[str | None]) -> None:
+        def finished(done: asyncio.Task[FollowUpQueued | str]) -> None:
             sends.pop(child_id, None)
             if buffer is not None:
                 buffer.on_text_changed -= mark_edited
@@ -1143,16 +1143,16 @@ class AgentRunCommandMixin:
             if getattr(self, "_ui_generation", 0) != ui_generation:
                 return
             try:
-                error = done.result()
+                sent = done.result()
             except BaseException as exc:  # noqa: BLE001 - surface send failures
-                error = str(exc) or exc.__class__.__name__
-            if error is None:
+                sent = str(exc) or exc.__class__.__name__
+            if isinstance(sent, FollowUpQueued):
                 self._agent_navigation.transcript_control.prompt_history.append(history_path, value)
                 if buffer is not None and not edited:
                     buffer.reset()
                 self._print_system(f"queued message for {child_id}")
             else:
-                self._print_system(f"could not queue message for {child_id}: {error}")
+                self._print_system(f"could not queue message for {child_id}: {sent}")
 
         task.add_done_callback(finished)
         return False
@@ -1204,7 +1204,7 @@ class AgentRunCommandMixin:
         run_id, message = parts
         target = self._child_prompt_target(run_id)
         history_path = target[1] if target is not None else None
-        error = await send_to_run(
+        sent = await send_to_run(
             self.loop.store,
             run_id,
             message,
@@ -1212,8 +1212,8 @@ class AgentRunCommandMixin:
             channel=self.loop._background_owner.conversation_channel,
             origin=MessageOrigin.USER,
         )
-        if error is not None:
-            return error
+        if not isinstance(sent, FollowUpQueued):
+            return sent
         if history_path is not None:
             self._agent_navigation.transcript_control.prompt_history.append(history_path, message)
         return (

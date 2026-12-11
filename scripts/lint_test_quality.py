@@ -139,6 +139,12 @@ RAW_SERVE_WRITE_ERROR = (
     "raw-transport frame with '# test-contract: transport <reason>'"
 )
 RAW_SERVE_WRITE_METHODS = {"write", "writelines"}
+STDLIB_HTTP_SERVER_CODE = "TQ010"
+STDLIB_HTTP_SERVER_ERROR = (
+    "stdlib HTTPServer.server_bind calls socket.getfqdn, which stalls ~35 s on "
+    "macOS CI: use LoopbackHTTPServer from tests/support/http_servers.py"
+)
+STDLIB_HTTP_SERVERS = {"HTTPServer", "ThreadingHTTPServer"}
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1020,31 @@ def _scan_added_nodes(
         findings.extend(_contract_findings(path, node, lines, new_private_patches))
         findings.extend(_raw_serve_read_findings(path, node, lines))
         findings.extend(_raw_serve_write_findings(path, node, lines))
+        findings.extend(_stdlib_http_server_findings(path, node))
     return findings
+
+
+def _stdlib_http_server_findings(path: Path, node: ast.AST) -> list[Finding]:
+    """Flag a test that builds or subclasses a stock stdlib HTTP server."""
+    if path == Path("tests/support/http_servers.py"):
+        return []
+    if isinstance(node, ast.Call):
+        names = [node.func]
+    elif isinstance(node, ast.ClassDef):
+        names = node.bases
+    else:
+        return []
+    if not any(_name(name).rsplit(".", 1)[-1] in STDLIB_HTTP_SERVERS for name in names):
+        return []
+    return [
+        Finding(
+            path,
+            node.lineno,
+            node.col_offset + 1,
+            STDLIB_HTTP_SERVER_CODE,
+            STDLIB_HTTP_SERVER_ERROR,
+        )
+    ]
 
 
 def _raw_serve_read_findings(

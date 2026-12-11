@@ -389,6 +389,27 @@ def test_two_live_contenders_merge_one_at_a_time_in_queue_order(gate: Harness) -
     assert keys.index(f"GET commits/{h13}/check-runs") > keys.index("merge 12")
 
 
+def test_queue_entry_keeps_the_reviewed_head_and_the_receipt_times_queue_lock_and_merge(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    gate.set("GET pulls/13", pr_reply(h13))
+    go = hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b", "--head", h13)
+    b.wait_for("#13 is #1 in the queue; lock owner #12")
+    queued = json.loads((gate.state / "queue.json").read_text())
+    go.touch()
+    assert a.finish() == 0, a.output
+    assert b.finish() == 0, b.output
+    assert [(e["pr"], e.get("head"), e.get("mac_head")) for e in queued] == [(13, h13, None)]
+    first, second = gate.receipt(merge_sha(12)), gate.receipt(merge_sha(13))
+    assert second["queued_at"] <= first["merged_at"] <= second["lock_at"] <= second["merged_at"], (first, second)
+    assert first["queued_at"] <= first["lock_at"] <= first["merged_at"], first
+    assert second["queued_at"] == queued[0]["joined_at"]
+
+
 def test_killed_owner_frees_the_lock_without_an_age_wait(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     h13 = gate.repo.pull(13, {"c.txt": "c"})
@@ -1034,8 +1055,9 @@ def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness)
     assert gate.run("take", "12", "a") == (1, "#12 is not in the queue; retry\n")
     assert gate.lock_free("merge.lock")
     assert gate.receipt(f"12-{h12}") is None
-    assert gate.receipt(main) | {"updated_at": 0} == {
-        "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, "updated_at": 0}
+    times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
+    assert gate.receipt(main) | times == {
+        "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
     a.proc.send_signal(signal.SIGKILL)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")

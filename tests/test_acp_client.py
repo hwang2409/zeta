@@ -442,13 +442,23 @@ async def test_detail_frame_boundary(acp_transport, kind, extra):
     assert len(raw) == size
     transport.reader.feed_data(raw)
     transport.reader.feed_eof()
-    assert await transport.receive() == (None if extra else message)
+    received = await transport.receive()
     assert transport.reader.at_eof() and transport.wire_bytes == size
-    if extra:
-        assert str(transport.failure) == "acp_limit: tool or thought frame"
+    marker = f"[progress update truncated: {size} bytes]"
+    if not extra:
+        assert received == message and transport.failure is None
+    elif kind == "permission":
+        # approval is never asked for an operation whose details were cut
+        assert received is None and str(transport.failure) == "acp_limit: permission frame"
         assert await transport.receive() is None
     else:
+        # a progress update keeps its identity and is delivered with its content replaced by a marker
         assert transport.failure is None
+        expected = (
+            {"sessionUpdate": kind, "content": {"type": "text", "text": marker}} if kind == "agent_thought_chunk"
+            else {"sessionUpdate": kind, "toolCallId": "offline", "title": marker}
+        )
+        assert received["params"] == {"sessionId": transport.session_id, "update": expected}
     assert transport.incoming == ({1: "session/request_permission"} if kind == "permission" and not extra else {})
     # test-contract: seam rejected input must not echo payload to the peer
     transport.writer.write.assert_not_called()

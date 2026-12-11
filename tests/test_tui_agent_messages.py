@@ -439,7 +439,7 @@ def test_completion_is_one_line_when_its_agent_card_shows_the_reply() -> None:
     )
 
     assert output.count("the sky is blue today.") == 2  # the prompt and the card's reply
-    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn" in output
+    assert f"⏺ complete ← {DESCRIPTION} :159 · completed · 1 turn · 0.8s" in output
 
 
 def test_completion_keeps_a_reply_the_agent_card_clips() -> None:
@@ -478,7 +478,7 @@ def test_completion_after_a_resume_while_running_shows_the_reply() -> None:
 
 
 REPLY = "the sky is blue today."
-ONE_LINE = f"⏺ complete ← {DESCRIPTION} :159 · completed · 0.8s · 1 turn"
+ONE_LINE = f"⏺ complete ← {DESCRIPTION} :159 · completed · 1 turn · 0.8s"
 
 
 def test_completion_shows_the_reply_again_when_a_follow_up_pushes_it_off_the_card() -> None:
@@ -637,7 +637,7 @@ def test_completion_stats_match_scrollback_and_agent_card(elapsed: float, expect
     )
 
     assert scrollback is not None
-    expected_text = f"{expected_elapsed} · 1 turn"
+    expected_text = f"1 turn · {expected_elapsed}"
     assert scrollback.plain.count(expected_text) == 1
     assert card.count(expected_text) == 1
     assert "1 turns" not in scrollback.plain + card
@@ -1386,6 +1386,32 @@ def test_agent_status_handle_query_shows_result_and_error_card() -> None:
     error_output = _render(error, 120, markers=_markers())
     assert f"agent_status · {DESCRIPTION} :159 · error" in error_output
     assert "handle=" not in error_output
+
+
+def test_follow_up_receipts_render_in_send_and_status_cards() -> None:
+    send = _tool_result_event(
+        "agent_send",
+        {"child_instance_id": HANDLE, "message": "check the writer"},
+        f"queued follow-up p-41 for {HANDLE}",
+        {"child_instance_id": HANDLE, "prompt_id": "p-41"},
+    )
+    status = _tool_result_event(
+        "agent_status",
+        {"handle": HANDLE},
+        "raw",
+        {"children": [{
+            "handle": HANDLE, "state": "running",
+            "follow_ups": {
+                "counts": {"settled": 2, "queued": 1},
+                "recent": [{"prompt_id": "p-41", "state": "queued"}],
+            },
+        }]},
+    )
+
+    send_output = _render(send, 120, markers=_markers())
+    assert "send → " in send_output and "queued" in send_output
+    assert "prompt p-41" in send_output
+    assert "follow-ups: 2 settled · 1 queued" in _render(status, 120, markers=_markers())
 
 
 def test_agent_output_page_end_uses_next_offset() -> None:

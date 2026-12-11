@@ -339,6 +339,7 @@ class ResidentRows:
         self._context_refs: list[RowRef] = []
         self._context_required: set[int] = set()
         self._context_source_seqs: set[int] = set()
+        self._coverage_end = 0
         self.payloads: dict[int, ConversationEntry] = {}
         self._payload_sizes: dict[int, int] = {}
         self._pinned: set[int] = set()
@@ -387,7 +388,6 @@ class ResidentRows:
         self._source_identity = None if identity is None else identity[:2]
         self._source_generation = generation
         self._generation_reader = generation_reader
-        self._rebalance_resident()
 
     def append(
         self,
@@ -409,9 +409,13 @@ class ResidentRows:
         if row.type == "compaction" or not linear:
             self._rebalance_resident()
         else:
+            # A linear non-marker row keeps every marker and its coverage, so only
+            # the new row and the row leaving the recent window change state.
             self._context_refs.append(row)
             self._pinned.add(row.seq)
             self._remove_lru(row.seq)
+            if len(self.rows) > self._RECENT_WINDOW:
+                self._leave_recent_window(self.rows[-self._RECENT_WINDOW - 1])
             self._trim_payload_cache()
 
     def append_loaded(
@@ -506,6 +510,7 @@ class ResidentRows:
         rows._branch_refs = list(self._branch_refs)
         rows._context_refs = list(self._context_refs)
         rows._context_source_seqs = set(self._context_source_seqs)
+        rows._coverage_end = self._coverage_end
         rows.payloads = dict(self.payloads)
         rows._payload_sizes = dict(self._payload_sizes)
         rows._pinned = set(self._pinned)
@@ -599,15 +604,7 @@ class ResidentRows:
 
     def _required_payloads(self) -> set[int]:
         required: set[int] = set()
-        context_required = {
-            ref.seq for ref in self.rows if ref.type not in self._BULK_TYPES
-        }
-        context_required.update(
-            ref.seq
-            for ref in self.rows
-            if isinstance(ref.facts, MessageFacts)
-            and (ref.facts.approval_request_ids or ref.facts.context_exception)
-        )
+        context_required = {ref.seq for ref in self.rows if self._keeps_context(ref)}
 
         markers = [ref for ref in self._branch_refs if ref.type == "compaction"]
         replaced = {
@@ -630,6 +627,7 @@ class ResidentRows:
             ),
             default=0,
         )
+        self._coverage_end = coverage_end
         context_required.update(ref.seq for ref in self._branch_refs if ref.seq > coverage_end)
         recent = self.rows[-self._RECENT_WINDOW :]
         required.update(
@@ -655,6 +653,30 @@ class ResidentRows:
                 self._payload_lru[seq] = size
                 self._payload_lru_bytes += size
         self._trim_payload_cache()
+
+    def _keeps_context(self, ref: RowRef) -> bool:
+        return ref.type not in self._BULK_TYPES or (
+            isinstance(ref.facts, MessageFacts)
+            and bool(ref.facts.approval_request_ids or ref.facts.context_exception)
+        )
+
+    def _leave_recent_window(self, ref: RowRef) -> None:
+        """Apply what a full rebalance changes for one row leaving the window."""
+        # A live marker stays pinned outside the window; a replaced one was never pinned.
+        if ref.type == "compaction" or ref.seq not in self._pinned:
+            return
+        self._pinned.discard(ref.seq)
+        if ref.seq in self.payloads:
+            self._payload_lru[ref.seq] = self._payload_sizes[ref.seq]
+            self._payload_lru_bytes += self._payload_sizes[ref.seq]
+        if ref.seq > self._coverage_end or self._keeps_context(ref):
+            return
+        # Every later context row is in the window, so the row is near the end.
+        refs = self._context_refs
+        for index in range(len(refs) - 1, max(-1, len(refs) - self._RECENT_WINDOW - 2), -1):
+            if refs[index] is ref:
+                del refs[index]
+                return
 
     def _remove_lru(self, seq: int) -> None:
         size = self._payload_lru.pop(seq, None)
