@@ -22,6 +22,7 @@ from zeta.acp.session import NEON_CHOICES, ACPSession
 from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core import session_files
+from zeta.core.approval import ApprovalDecision, BashApprovalBatch
 from zeta.protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -30,6 +31,7 @@ from zeta.protocol.types import (
     ToolCall,
 )
 from zeta.providers.completion import owned_completion
+from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import OwnedApproval, _approval_card
 from zeta.tui.render import render_event
@@ -617,8 +619,8 @@ _DENY_RULE = '[approval]\ndeny = ["external_operation"]\n'
     ("always", "auto", None, _YOLO + _DENY_RULE),
     # an ask rule still asks, even in allow mode
     ("reordered", "deny", "odd-deny", _YOLO + '[approval]\nask = ["external_operation"]\n'),
-    # an allow rule never auto-allows outside allow mode
-    ("reordered", "approve", "odd-allow", '[approval]\nallow = ["external_operation"]\n'),
+    # an allow rule allows like a zeta tool's, outside allow mode too
+    ("reordered", "auto", "odd-allow", '[approval]\nallow = ["external_operation"]\n'),
     ("absent", "approve", None, _YOLO),
     ("ambiguous", "approve", None, _YOLO),
     ("always", "approve", None, _YOLO),
@@ -649,7 +651,7 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
             if scenario == "reordered":
                 control = server.controllers.attached().control
                 request = control._approvals.state.records[control._approvals.core_key(wire_id)].request
-                assert not request.capability_resolved
+                assert request.capability_resolved and request.subject == "Inspect workspace"
                 output = StringIO()
                 Console(file=output, width=160).print(_approval_card(
                     OwnedApproval(None, request), True, request.label, str(tmp_path),
@@ -680,6 +682,101 @@ async def test_external_permission_uses_durable_approval(tmp_path, scenario, act
             assert reply["result"]["outcome"] == (
                 {"outcome": "selected", "optionId": selection} if selection else {"outcome": "cancelled"}
             )
+
+
+_ALLOW_GIT_STATUS = '[approval]\nallow = ["external_operation(git status*)"]\n'
+_DENY_RM = '[approval]\ndeny = ["external_operation(rm*)"]\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("settings", "command", "selection"), [
+    # an allow rule allows an agy command only when every simple command in it matches
+    (_ALLOW_GIT_STATUS, "git status", "odd-allow"),
+    (_ALLOW_GIT_STATUS, "rm -rf x", None),
+    (_ALLOW_GIT_STATUS, "git status; rm -rf x", None),
+    # a deny rule denies an agy command when any simple command in it matches
+    (_DENY_RM, "rm -rf x", "odd-deny"),
+    (_DENY_RM, "ls && rm x", "odd-deny"),
+    (_DENY_RM, "ls", None),
+])
+async def test_external_permission_rules_match_the_command(tmp_path, settings, command, selection):
+    (tmp_path / "command-line").write_text(command)
+    async with _external_session(tmp_path, "controls-command", settings=settings) as (
+        _server, client, _scope, run_id, _output, _tui,
+    ):
+        await client.event("child_started", {"run_id": run_id})
+        while (event := await client.event())["event"] not in {"approval_request", "child_ended"}:
+            pass
+        if selection is None:
+            assert event["event"] == "approval_request", f"{command!r} was decided by a rule, not asked"
+            assert event["tool_call"]["arguments"].get("subject") == command, "serve hides the subject"
+            result = await client.request(5, "deny", {"request_id": event["request_id"]})
+            assert "result" in result, result
+            await client.event("child_ended", {"run_id": run_id})
+            return
+        assert event["event"] == "child_ended", f"{command!r} was asked, not decided by a rule"
+        reply, = [entry["frame"] for entry in _journal(tmp_path) if entry.get("frame", {}).get("id") == 19]
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": selection}
+
+
+@pytest.mark.asyncio
+async def test_always_on_an_external_command_remembers_only_that_command(tmp_path):
+    (tmp_path / "command-line").write_text("git status")
+    async with _external_session(tmp_path, "controls-command") as (
+        server, client, _scope, run_id, _output, _tui,
+    ):
+        await client.event("child_started", {"run_id": run_id})
+        approval = await client.event("approval_request")
+        control = server.controllers.attached().control
+        request = control._approvals.state.records[control._approvals.core_key(approval["request_id"])].request
+        assert request.capability_resolved, "/always is not offered for a readable agy command"
+        assert approval["tool_call"]["arguments"]["subject"] == "git status"
+        output = StringIO()
+        Console(file=output, width=160).print(_approval_card(
+            OwnedApproval(None, request), True, request.label, str(tmp_path),
+        ))
+        assert "/always (only git status, this session)" in output.getvalue()
+        assert "subject='git status'" in output.getvalue()
+        policy = server.controllers.attached().runtime.loop.tool_registry.approval_policy
+        assert str(policy.remember_allow(request)) == "external_operation(git status)"
+        result = await client.request(5, "approve", {"request_id": approval["request_id"]})
+        assert "result" in result, result
+        await client.event("child_ended", {"run_id": run_id})
+
+        # read after the behavior assertions above, so an older base still reaches them
+        from zeta.tools.agent.approval import external_operation_subject
+
+        def decide(line):
+            call = {"kind": "execute", "title": line, "rawInput": {"CommandLine": line}}
+            subject, _ = external_operation_subject({"title": line, "tool_call": call, "options": []})
+            return policy.decide(ResolvedCapability(
+                "external_operation", None, True, "subject", subject, ApprovalBinding.NONE, None, call,
+            ))
+
+        assert decide("git status") is ApprovalDecision.ALLOW
+        assert decide("git status -s") is ApprovalDecision.ASK
+        assert decide("git status; rm -rf x") is ApprovalDecision.ASK
+
+
+@pytest.mark.parametrize(("call", "subject", "remembered"), [
+    ({"kind": "execute", "title": "ls", "rawInput": {"CommandLine": "ls"}}, "ls", "ls"),
+    ({"kind": "execute", "title": "List files", "rawInput": {"CommandLine": " "}}, "List files", "List files"),
+    ({"kind": "execute", "title": "x", "rawInput": {"CommandLine": "git status && ls"}}, "git status && ls", None),
+    ({"kind": "execute", "title": "x", "rawInput": {"CommandLine": "echo $(rm x)"}}, "echo $(rm x)", None),
+    ({"kind": "edit", "title": "src/a.py"}, "edit:src/a.py", "edit:src/a.py"),
+    ({"title": "Think"}, "other:Think", "other:Think"),
+    # never rewritten: a hidden line or tail leaves the request unresolved
+    ({"kind": "execute", "title": "x", "rawInput": {"CommandLine": "git status\nrm -rf x"}}, None, None),
+    ({"kind": "execute", "title": "x", "rawInput": {"CommandLine": "ls " + "a" * 1000}}, None, None),
+    ({"kind": "execute", "title": "", "rawInput": {}}, None, None),
+])
+def test_external_operation_subject(call, subject, remembered):
+    from zeta.tools.agent.approval import external_operation_subject
+
+    value, kept = external_operation_subject({"title": call["title"] or "external operation", "tool_call": call})
+    assert (value.commands[0] if isinstance(value, BashApprovalBatch) else value) == subject
+    assert isinstance(value, BashApprovalBatch) == (subject is not None and call.get("kind") == "execute")
+    assert kept == remembered
 
 
 @asynccontextmanager

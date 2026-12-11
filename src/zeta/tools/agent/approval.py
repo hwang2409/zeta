@@ -16,7 +16,9 @@ from ...core.approval import (
     ApprovalRequest,
     ApprovedExecution,
     Authorization,
+    BashApprovalBatch,
 )
+from ...core.bash_commands import _bash_subjects
 from ...core.store import ConversationStore
 from ...protocol.types import ToolCall
 from .._action_metadata import ApprovalBinding, ResolvedCapability
@@ -166,27 +168,27 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         publish: Callable[[str, ToolCall], None],
         owner: ChildRunTransitionOwner,
     ) -> ApprovalDecision | None:
+        subject, remembered = external_operation_subject(operation)
         capability = ResolvedCapability(
-            "external_operation", None, True, None, None, ApprovalBinding.NONE, None, operation,
+            "external_operation", None, True, None if subject is None else "subject", subject,
+            ApprovalBinding.NONE, None, operation,
         )
-        # Decided exactly like zeta's own tools: a deny rule denies and allow mode allows, with no
-        # prompt and no approval record; an ask rule still asks, even in allow mode.
+        # Decided exactly like zeta's own tools: a deny rule denies and an allow rule or allow
+        # mode allows, with no prompt and no approval record; an ask rule still asks.
         decision = self.root.decide(capability)
         if decision is ApprovalDecision.DENY:
             return ApprovalDecision.DENY
-        if (
-            self.root.default is ApprovalDecision.ALLOW
-            and decision is ApprovalDecision.ALLOW
-            and offered_option_id(operation["options"], "allow_once")
-        ):
+        if decision is ApprovalDecision.ALLOW and offered_option_id(operation["options"], "allow_once"):
             return ApprovalDecision.ALLOW
         identity = owner.lifecycle_notice({"child_instance_id": self.child_instance_id})
         request_id = uuid.uuid4().hex
+        shown = subject.commands[0] if isinstance(subject, BashApprovalBatch) else subject
+        arguments = operation if shown is None else {"subject": shown, **operation}
         request = ApprovalRequest(
-            request_id, ToolCall(request_id, "external_operation", operation),
+            request_id, ToolCall(request_id, "external_operation", arguments),
             label=f"{self.description}: {operation['title']}",
-            child_instance_id=self.child_instance_id, capability_resolved=False,
-            harness=identity.get("harness"),
+            child_instance_id=self.child_instance_id, capability_resolved=remembered is not None,
+            harness=identity.get("harness"), subject=remembered,
         )
 
         async def settle_abort() -> ApprovalDecision | None:
@@ -291,6 +293,40 @@ def _approval_decision(value: str | None) -> ApprovalDecision | None:
     if value == ApprovalDecision.DENY.value:
         return ApprovalDecision.DENY
     return None
+
+
+EXTERNAL_SUBJECT_LIMIT = 1000
+
+
+def external_operation_subject(operation: Mapping[str, Any]) -> tuple[object, str | None]:
+    """Return an ACP permission request's rule subject and the subject a grant may remember.
+
+    An ``execute`` request is its command line (``rawInput.CommandLine``, else its title), split
+    into simple commands like ``bash``: deny and ask rules match any command, allow rules must
+    match every one, and only a single readable command can be remembered. Any other request is
+    ``<kind>:<title>``, matched whole. A subject that is empty, longer than
+    ``EXTERNAL_SUBJECT_LIMIT``, or not one printable line is ``None``: it is never rewritten, so
+    a hidden tail or line can not match a rule written for the visible part.
+    """
+    tool_call = operation["tool_call"]
+    kind = tool_call.get("kind") or "other"
+    title = tool_call.get("title")
+    raw = tool_call.get("rawInput")
+    command = raw.get("CommandLine") if isinstance(raw, dict) else None
+    if kind == "execute":
+        subject = command if isinstance(command, str) and command.strip() else title
+    else:
+        subject = f"{kind}:{title}" if isinstance(title, str) else None
+    if not isinstance(subject, str):
+        return None, None
+    subject = subject.strip()
+    if not subject or len(subject) > EXTERNAL_SUBJECT_LIMIT or not subject.isprintable():
+        return None, None
+    if kind != "execute":
+        return subject, subject
+    _, commands, opaque = _bash_subjects(subject, restrictive=True)
+    remembered = commands[0] if len(commands) == 1 and not opaque else None
+    return BashApprovalBatch((subject,)), remembered
 
 
 def offered_option_id(options: list[dict[str, object]], kind: str | None) -> str | None:

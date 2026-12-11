@@ -37,6 +37,12 @@ class ApprovalRule:
         return f"{self.tool}({self.subject_pattern})"
 
 
+def exact_pattern(subject: str) -> str:
+    """Return the subject pattern that matches only ``subject`` itself."""
+
+    return "".join(f"[{c}]" if c in "*?[" else c for c in subject)
+
+
 def parse_approval_rule(text: str) -> ApprovalRule:
     """Parse ``tool`` or ``tool(pattern)``; anything else is a ``ValueError``.
 
