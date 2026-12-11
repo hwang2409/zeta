@@ -68,6 +68,7 @@ NEON_CHOICES = {
     "gemini-4-neon-xhigh": ("gemini-4-neon", "xhigh"),
 }
 _OFFERED = 12
+_ERROR_CHARS = 300
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}")
 
 type _Options = list[SessionConfigOptionSelect | SessionConfigOptionBoolean] | None
@@ -168,8 +169,10 @@ class ACPSession:
         except TimeoutError:
             raise ACPError("acp_timeout") from None
         except acp.RequestError as exc:
-            kind = {-32000: "acp_auth_required", -32800: "acp_canceled"}.get(exc.code, "acp_protocol")
-            raise ACPError(kind) from None
+            if exc.code in {-32000, -32800}:
+                raise ACPError("acp_auth_required" if exc.code == -32000 else "acp_canceled") from None
+            # Any other error is the agent's own turn failure (quota, model); keep why, bounded.
+            raise ACPError("acp_agent_error", _error_text(exc)) from None
         finally:
             self.transport.prompting = False
             self.text.clear()
@@ -426,6 +429,14 @@ def _title(title: str | None) -> str:
 
 def _safe_text(text: str) -> str:
     return "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
+
+
+def _error_text(error: acp.RequestError) -> str:
+    """An agent error's code and message (plus string data) as one bounded printable line."""
+    message = error.args[0] if error.args else ""
+    data = error.data if isinstance(error.data, str) else ""
+    text = " ".join(_safe_text(f"code {error.code}: {message} {data}").split()).removesuffix(":")
+    return text if len(text) <= _ERROR_CHARS else text[:_ERROR_CHARS - 3] + "..."
 
 
 def _final_question(text: str) -> str | None:
