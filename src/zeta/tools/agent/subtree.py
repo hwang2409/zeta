@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...accounts.session import SessionAccountContext
-from ...core.child_runs import child_can_suspend
-from ...core.session_files import open_session_file, session_root
+from ...core.agent_state import _parse_agent_state
+from ...core.checkpoints import load_session_json
+from ...core.child_runs import child_can_suspend, read_child_run_metadata
+from ...core.session_files import open_session_file, read_session_file, session_root
 from ...core.store import ConversationStore
 from ...core.store._history_index import HistoryIndexError
 from ...core.store._pending_prompts import PENDING_PROMPT_ID_METADATA
@@ -281,14 +284,94 @@ def _observe_status_child(
         return None, _StatusObservation("could not read child transcript", False)
 
 
+def _ancestors(handle: str) -> Iterator[str]:
+    while ":" in handle:
+        handle = _logical_parent(handle)
+        yield handle
+
+
+@dataclass(frozen=True)
+class _FinishedTree:
+    """List form: the children whose lifecycle file alone shows them finished.
+
+    A finished child with no unfinished or unreadable lifecycle below it is
+    skipped: its transcript and subtree are never read, and its finished
+    descendants are counted from their lifecycle files.
+    """
+
+    finished: dict[str, Path]
+    open_ancestors: frozenset[str]
+
+    def skippable(self, handle: str, path: Path | None) -> bool:
+        return (
+            path is not None
+            and self.finished.get(handle) == path
+            and handle not in self.open_ancestors
+        )
+
+    def omitted(self, found: dict[str, Path]) -> set[str]:
+        counted = {
+            handle for handle, path in found.items()
+            if self.finished.get(handle) == path
+        }
+        skipped = counted - self.open_ancestors
+        return counted | {
+            handle for handle in self.finished
+            if any(ancestor in skipped for ancestor in _ancestors(handle))
+        }
+
+
+def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
+    """Read only lifecycle files; None (any damage on the way) means read in full."""
+    from . import _is_finished_agent_status, _project_agent_status
+
+    caller = _caller_handle(store)
+    root_id = caller.split(":", 1)[0]
+    root_path = _root_path(store, caller)
+    finished: dict[str, Path] = {}
+    open_ancestors: set[str] = set()
+    try:
+        for handle, lifecycle, _ in read_child_run_metadata(
+            store.directory_fd, store.session_dir.absolute(), caller
+        ):
+            path = _path_for(root_path, root_id, handle)
+            try:
+                done = path is not None and lifecycle is not None and _is_finished_agent_status(
+                    _project_agent_status(lifecycle, handle, path)
+                )
+            except Exception:  # noqa: BLE001 - damage takes the full path
+                done = False
+            if done:
+                finished[handle] = path
+            else:
+                open_ancestors.update(_ancestors(handle))
+    except (OSError, ValueError, TypeError):
+        return None
+    return _FinishedTree(finished, frozenset(open_ancestors))
+
+
+def _read_parent_marker(path: Path) -> object:
+    """The child's ``agent_parent`` marker, read without opening its transcript."""
+    try:
+        with session_root(path) as directory_fd:
+            value = load_session_json(read_session_file(directory_fd, "session_state.json"))
+        if type(value) is not dict:
+            return None
+        return _parse_agent_state(value, path / "session_state.json")["agent_parent"]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 class _SubtreeDiscovery:
     def __init__(
         self, store: ConversationStore, requested_handle: str | None,
         observations: dict[Path, _StatusObservation] | None,
+        tree: _FinishedTree | None = None,
     ) -> None:
         self.store = store
         self.requested_handle = requested_handle
         self.observations = observations
+        self.tree = tree
         self.caller = _caller_handle(store)
         self.root_id = self.caller.split(":", 1)[0]
         self.root_path = _root_path(store, self.caller)
@@ -384,14 +467,17 @@ class _SubtreeDiscovery:
             handle = _started_child_handle(entry, parent=parent)
             if handle is None or not self._relevant(handle):
                 continue
-            child_snapshot = self._snapshot(handle, checking=True)
-            marker = child_snapshot.parent_marker if child_snapshot else None
+            child_path = _path_for(self.root_path, self.root_id, handle)
+            if self._skippable(handle, child_path):
+                marker = _read_parent_marker(child_path)
+            else:
+                child_snapshot = self._snapshot(handle, checking=True)
+                marker = child_snapshot.parent_marker if child_snapshot else None
             if (
                 not isinstance(marker, dict)
                 or marker.get("tool_call_id") not in parent_snapshot.calls
             ):
                 continue
-            child_path = _path_for(self.root_path, self.root_id, handle)
             if child_path is not None:
                 self._add_edge(handle, str(child_path), parent=parent)
 
@@ -427,51 +513,36 @@ class _SubtreeDiscovery:
             return
         if handle not in self.found:
             self.found[handle] = path
-            if _direct_child(parent, handle):
+            if _direct_child(parent, handle) and not self._skippable(handle, path):
                 self.pending.append(handle)
+
+    def _skippable(self, handle: str, path: Path | None) -> bool:
+        return self.tree is not None and self.tree.skippable(handle, path)
 
     def _relevant(self, handle: str) -> bool:
         """Checked before any child open, so one handle never reads its siblings."""
         if not handle.startswith(f"{self.caller}:"):
             return False
         requested = self.requested_handle
+        # The handle form reads only the path to the handle: its output
+        # reports nothing from the handle's descendants.
         return requested is None or (
-            requested == handle
-            or requested.startswith(f"{handle}:")
-            or handle.startswith(f"{requested}:")
+            requested == handle or requested.startswith(f"{handle}:")
         )
 
 
 def _discover(
     store: ConversationStore, requested_handle: str | None, *,
     observations: dict[Path, _StatusObservation] | None = None,
+    tree: _FinishedTree | None = None,
 ) -> dict[str, Path]:
-    return _SubtreeDiscovery(store, requested_handle, observations).discover()
-
-
-def read_output_result(
-    store: ConversationStore,
-    *,
-    requested_handle: str,
-    offset: int,
-    limit: int | None,
-    max_bytes: int,
-) -> dict[str, object]:
-    from . import _read_agent_output
-
-    path = _discover(store, requested_handle)[requested_handle]
-    return _read_agent_output(
-        path,
-        requested_handle=requested_handle,
-        offset=offset,
-        limit=limit,
-        max_bytes=max_bytes,
-    )[3]
+    return _SubtreeDiscovery(store, requested_handle, observations, tree).discover()
 
 
 def read_status_result(
     store: ConversationStore,
     *,
+    report_statuses: Mapping[str, str],
     requested_handle: str | None,
     offset: int,
     limit: int | None,
@@ -507,14 +578,13 @@ def read_status_result(
         else []
     )
     observations: dict[Path, _StatusObservation] = {}
-    receipts = _discover(store, requested_handle, observations=observations)
-    fresh_store = _open_snapshot(store.session_dir.absolute())
-    try:
-        notifications = fresh_store.agent_notifications(pending_only=False)
-    finally:
-        fresh_store.close()
+    tree = _finished_tree(store) if requested_handle is None else None
+    receipts = _discover(store, requested_handle, observations=observations, tree=tree)
+    omitted = tree.omitted(receipts) if tree is not None else set()
     children = []
     for handle, child_path in receipts.items():
+        if handle in omitted:
+            continue
         try:
             if child_path not in observations:
                 _, observations[child_path] = _observe_status_child(child_path)
@@ -541,7 +611,7 @@ def read_status_result(
                     lifecycle,
                     handle,
                     child_path,
-                    notifications=notifications,
+                    report_status=report_statuses.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -569,7 +639,9 @@ def read_status_result(
     children.sort(key=lambda child: str(child["started_at"]))
 
     if requested_handle is None:
-        finished_omitted = sum(_is_finished_agent_status(child) for child in children)
+        finished_omitted = len(omitted) + sum(
+            _is_finished_agent_status(child) for child in children
+        )
         children = [child for child in children if not _is_finished_agent_status(child)]
     else:
         finished_omitted = 0
