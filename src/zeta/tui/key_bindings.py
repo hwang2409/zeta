@@ -698,7 +698,7 @@ def build_key_bindings(
         def paste(event: KeyPressEvent) -> None:
             on_paste(event)
 
-    @bindings.add("escape", "enter", filter=~full_screen_mode & ~panel_mode)
+    @bindings.add("escape", "enter", filter=~panel_mode)
     def alt_enter(event: KeyPressEvent) -> None:
         insert_newline(event)
 
