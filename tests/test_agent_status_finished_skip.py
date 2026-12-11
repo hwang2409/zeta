@@ -147,17 +147,6 @@ async def _list_both_ways(
     return fast, full, fast_opened
 
 
-def _recent(result: dict) -> list[str]:
-    return [row["handle"] for row in result["structuredContent"].get("recent_terminal", [])]
-
-
-def _without_recent(result: dict) -> dict:
-    structured = dict(result["structuredContent"])
-    structured.pop("recent_terminal", None)
-    text = result["content"][0]["text"].split("\nrecent finished children", 1)[0]
-    return {**result, "content": [{"type": "text", "text": text}], "structuredContent": structured}
-
-
 def _rows(result: dict) -> dict[str, dict]:
     return {row["handle"]: row for row in result["structuredContent"]["children"]}
 
@@ -171,11 +160,11 @@ async def test_list_form_skips_finished_subtrees_with_the_full_read_result(
         fast, full, opened = await _list_both_ways(root, monkeypatch)
         agents = (root.session_dir / "agents").absolute()
 
-        assert _without_recent(fast) == _without_recent(full)
-        # Only handles that discovery authenticated are listed: root:1:1 sits
-        # under skipped root:1, so it is counted but not listed.
-        assert _recent(full) == ["root:3", "root:2:2", "root:1:1", "root:1"]
-        assert _recent(fast) == ["root:3", "root:2:2", "root:1"]
+        assert fast == full
+        # Skipped finished children are listed from their lifecycle rows.
+        assert [row["handle"] for row in fast["structuredContent"]["recent_terminal"]] == [
+            "root:3", "root:2:2", "root:1:1", "root:1",
+        ]
         rows = _rows(fast)
         assert set(rows) == {
             "root:1:2", "root:1:3", "root:2", "root:2:1", "root:3:1", "root:4", "root:5", "root:6",
