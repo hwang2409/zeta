@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
@@ -576,7 +576,7 @@ class SlashStatus:
     enforce_approvals: bool = False
     approval_mode: str = "ask"
     otel_status: str = "off"
-    otel_receiver: str | None = None
+    otel_live: dict[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
 
@@ -589,6 +589,7 @@ class SlashStatusSnapshot:
     transcript_entries: tuple[ConversationEntry, ...] | TranscriptRows
     token_counter: Callable[[Message], int]
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
+    telemetry_home: Path | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
@@ -713,6 +714,47 @@ class SlashSession(Protocol):
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
 
 
+def _format_otel_health(live: dict[str, Any] | None) -> list[str]:
+    if live is None:
+        return []
+    from datetime import UTC, datetime
+
+    def display(key: str, value: Any) -> str:
+        if value is None:
+            return "unavailable"
+        if key in ("uptime_ns", "raw_retained_ns"):
+            unit, scale = ("s", 1) if key == "uptime_ns" else ("h", 3600)
+            return f"{value / (1e9 * scale):.2f} {unit}"
+        if key.endswith("_ns"):
+            return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
+        return str(value)
+
+    health = live["health"]
+    result = [f"otel receiver state: {live['receiver'] or 'unavailable'}"]
+    result.append(f"otel last export: {live['last_export'] or 'unavailable'} · {display('last_export_ns', live['last_export_ns'])}")
+    for section in ("receiver", "exporter", "storage"):
+        data = health[section]
+        if data is None:
+            result.append(f"otel {section} health: unavailable")
+            continue
+        result.append(f"otel {section} health:")
+        for key, value in data.items():
+            if key == "observations":
+                if not value:
+                    result.append("  observations: none recorded")
+                for row in value:
+                    result.append(f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}")
+            else:
+                label = key.removesuffix("_ns").replace("_", " ")
+                result.append(f"  {label}: {display(key, value)}")
+    result.append("otel content metrics:")
+    for key in health:
+        if key in ("receiver", "exporter", "storage"):
+            continue
+        result.append(f"  {key.removesuffix('_ns').replace('_', ' ')}: {display(key, health[key])}")
+    return result
+
+
 def _format_status(status: SlashStatus) -> str:
     context_tokens = (
         str(status.tokens_in_current_context)
@@ -770,7 +812,6 @@ def _format_status(status: SlashStatus) -> str:
         f"provider: {status.provider}",
         f"model: {status.model}",
         f"otel: {status.otel_status}",
-        *(() if status.otel_receiver is None else (f"otel receiver: {status.otel_receiver}",)),
         "completion_client_setups: "
         + (
             ", ".join(
@@ -839,6 +880,7 @@ def _format_status(status: SlashStatus) -> str:
             f"pending={pending}, in_progress={in_progress}, completed={completed}, "
             f"canceled={canceled}"
         )
+    lines.extend(_format_otel_health(status.otel_live))
     return "\n".join(lines)
 
 
@@ -890,7 +932,12 @@ def _prepare_status(
 
 def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, SlashStatus]:
     card, snapshot = inputs
-    return card, build_slash_status(snapshot)
+    status = build_slash_status(snapshot)
+    if snapshot.telemetry_home is not None and status.otel_live is not None:
+        from ..telemetry.receiver.reader import tui_health
+
+        status = replace(status, otel_live=tui_health(snapshot.telemetry_home, status.otel_live))
+    return card, status
 
 
 def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> str:

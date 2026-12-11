@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 from .attributes import GEN_AI_PROVIDER_NAMES
 
@@ -32,6 +32,8 @@ class ReceiverState:
 
     state: str  # starting | ready | stopped | error
     error: str | None = None
+    health: dict[str, Any] | None = None
+    storage: dict[str, Any] | None = None
 
 
 class TelemetryError(RuntimeError):
@@ -163,6 +165,9 @@ class Telemetry:
         if self._implementation is None:
             return TelemetryStatus(False, "off")
         return self._implementation.status()
+
+    def exporter_health(self) -> dict[str, Any] | None:
+        return None if self._implementation is None else self._implementation.exporter_health()
 
     def receiver(self) -> ReceiverState | None:
         """The latest built-in receiver state, or None when this process does not supervise it; never does I/O."""

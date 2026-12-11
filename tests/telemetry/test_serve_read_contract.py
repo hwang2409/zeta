@@ -50,7 +50,15 @@ TELEMETRY_READ_V1 = (
 
 # exact v1 shapes from design-api.md (errors gain G8's agent_name and mcp_* fields)
 STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_export_ns": 0, "raw_days": 0, "rollup_days": 0,
-          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0}
+          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0, "health": {
+              "receiver": None, "exporter": None, "storage": {
+                  "db_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "logical_bytes": 0, "raw_cutoff_ns": None,
+                  "raw_retained_ns": 0, "last_commit_ns": None, "last_prune_ns": None, "last_reclaim_ns": None,
+                  "orphan_count": None, "cap_state": "within_cap",
+              }, "unlinked_attempts": None, "open_attempt_repairs": None, "last_source_sweep_ns": None,
+              "source_backlog_count": None, "source_backlog_bytes": None, "source_backlog_oldest_age_ns": None,
+              "redaction_failures": None, "seven_day_volume_percentiles": None,
+          }}
 POINT = {"start_ns": 0, "end_ns": 0, "sessions": 0, "traces": 0, "spans": 0, "errors": 0, "model_calls": 0, "tool_calls": 0,
          "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "duration_ns": 0}
 SESSION = {"session_id": 0, "first_ns": 0, "last_ns": 0, "last_trace_id": 0, "profile": 0, "model": 0, "span_count": 0,

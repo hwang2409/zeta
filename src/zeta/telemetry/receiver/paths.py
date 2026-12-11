@@ -11,12 +11,15 @@ def database_path(home: Path) -> Path:
     return home / "telemetry" / "telemetry.sqlite3"
 
 
-def used_bytes(home: Path) -> int:
-    path = database_path(home)
-    total = 0
-    for suffix in ("", "-wal", "-shm"):
+def physical_bytes(path: Path) -> dict[str, int]:
+    sizes = {}
+    for key, suffix in (("db_bytes", ""), ("wal_bytes", "-wal"), ("shm_bytes", "-shm")):
         try:
-            total += path.with_name(path.name + suffix).stat().st_size
+            sizes[key] = path.with_name(path.name + suffix).stat().st_size
         except FileNotFoundError:
-            pass
-    return total
+            sizes[key] = 0
+    return sizes
+
+
+def used_bytes(home: Path) -> int:
+    return sum(physical_bytes(database_path(home)).values())
