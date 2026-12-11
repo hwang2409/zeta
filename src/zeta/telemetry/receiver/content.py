@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import zlib
@@ -73,6 +74,12 @@ class TranscriptRef:
         # fallback if the exact native owner is unavailable.
         if self.owner.source_session_id != self.root_session_id:
             raise ValueError("source reference must inherit its top-level owner")
+        if (type(self.entry_seq) is not int or not 0 <= self.entry_seq < 2**63
+                or not re.fullmatch(r"[0-9a-f]{64}", self.expected_redacted_hash)):
+            raise ValueError("invalid source reference")
+        for label in (self.entry_id, self.child_run_id, self.block_identity, self.tool_call_id):
+            if label is not None and (not label or len(label) > 256 or canonicalize(label).data != json.dumps(label).encode("ascii")):
+                raise ValueError("invalid source identity")
 
     def resolve(self, home: Path, load: Callable[[TranscriptRef], SourceValue | None]) -> Result:
         """The adapter authenticates the root/run and reads the exact physical sequence."""
@@ -88,7 +95,9 @@ class TranscriptRef:
             return Result("deleted")
         if found is None or found.owner != self.owner or found.child_run_id != self.child_run_id:
             return Result("unavailable")
-        if (found.entry_seq, found.entry_id) != (self.entry_seq, self.entry_id):
+        if (found.entry_seq, found.entry_id, found.block_identity, found.tool_call_id) != (
+            self.entry_seq, self.entry_id, self.block_identity, self.tool_call_id,
+        ):
             return Result("hash_mismatch")
         content = canonicalize(found.value)
         if content.hash != self.expected_redacted_hash:
@@ -105,6 +114,8 @@ class SourceValue:
     entry_seq: int
     entry_id: str
     value: object
+    block_identity: str | None = None
+    tool_call_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

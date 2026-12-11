@@ -82,6 +82,34 @@ def _text(value: str) -> str:
     return "".join(parts)
 
 
+def _json(value: str) -> object:
+    # Bound container depth and token separators before the decoder builds a tree.
+    depth = separators = 0
+    quoted = escaped = False
+    for char in value:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            separators += 1
+            if depth > _MAX_DEPTH:
+                raise ValueError("content nesting exceeded")
+        elif char in "]}":
+            depth -= 1
+        elif char in ",:":
+            separators += 1
+        if separators > _MAX_ITEMS:
+            raise ValueError("content item budget exceeded")
+    return json.loads(value, object_pairs_hook=_object)
+
+
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -109,7 +137,7 @@ def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalCo
             spend(len(item))
             # Tool/ACP blocks may embed a complete JSON document in a string.
             if item.lstrip().startswith(("{", "[")) and item not in {REDACTED_SECRET, _OMITTED}:
-                parsed = json.loads(item, object_pairs_hook=_object)
+                parsed = _json(item)
                 return json.dumps(walk(parsed, depth + 1), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
             return _text(item)
         if item is None or type(item) is bool or type(item) is int:
@@ -118,6 +146,8 @@ def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalCo
             return item
         if type(item) is dict:
             result = {}
+            label = item.get("name", item.get("key"))
+            named_secret = isinstance(label, str) and _sensitive(label)
             for key, child in item.items():
                 if type(key) is not str:
                     raise ValueError("invalid content key")
@@ -125,7 +155,8 @@ def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalCo
                 safe_key = _text(key)
                 if safe_key in result:
                     raise ValueError("content key collision")
-                result[safe_key] = REDACTED_SECRET if _sensitive(key) else walk(child, depth + 1)
+                hide = _sensitive(key) or (named_secret and key == "value")
+                result[safe_key] = REDACTED_SECRET if hide else walk(child, depth + 1)
             return result
         if type(item) in (list, tuple):
             result = []
@@ -143,7 +174,7 @@ def canonicalize(value: object, *, media_type: str | None = None) -> CanonicalCo
             if len(value) > MAX_CONTENT_BYTES:
                 raise ValueError("content budget exceeded")
             if media == "application/json" or media.endswith("+json"):
-                value = json.loads(value.decode("utf-8"), object_pairs_hook=_object)
+                value = _json(value.decode("utf-8"))
             elif media == "application/x-www-form-urlencoded":
                 value = [[key, REDACTED_SECRET if _sensitive(key) else part]
                          for key, part in _pairs(value.decode("ascii"))]

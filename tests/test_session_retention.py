@@ -32,6 +32,7 @@ from zeta.protocol.types import (
     TextContent,
     with_message_origin,
 )
+from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.session_retention import (
     RetentionBounds,
     RetentionPlanner,
@@ -1914,9 +1915,15 @@ def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path):
     manager = _manager(tmp_path)
     with ExitStack() as stack:
         root = _create_closed(manager, stack)
+        original = current_owner(tmp_path, root)
+        assert original is not None
         lease = stack.enter_context(_opened_lease(tmp_path))
         planner = _arm_and_quarantine(tmp_path, stack, root, lease)
-        (tmp_path / "sessions" / root).mkdir()
+        assert original.liveness(tmp_path) == "source_absent"
+        replacement = tmp_path / "sessions" / root
+        replacement.mkdir()
+        create_incarnation(replacement)
+        assert original.liveness(tmp_path) == "source_replaced"
         result = planner.run_pass(days=30)
 
     assert result.reasons[0].reason == "id_republished"
