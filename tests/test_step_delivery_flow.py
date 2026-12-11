@@ -98,3 +98,63 @@ async def test_delivery_registry_routes_same_and_cross_loop() -> None:
         thread.join(2)
     with pytest.raises(LookupError):
         await channel.produce_to("remote", item)
+
+
+@pytest.mark.asyncio
+async def test_digest_staging_priority_budget_and_resume(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent._delivery_notifications import _select_notification_delivery
+    from zeta.core.store import ConversationStore
+
+    payloads = notification_payloads()
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        ordinary_data = {**payloads["child_idle"], "display_only": True, "text": "old shape"}
+        ordinary = store._append_row("notification", ordinary_data)
+        flow = StepDeliveryFlow(store)
+        priority = []
+        for kind in ("child_idle", "child_question", "child_hold", "child_stall"):
+            data = {**payloads[kind], "text": f"urgent {kind}"}
+            result = await flow.produce(NotificationInput(kind, data, dedupe_key=data.get("question_id")))
+            priority.extend(result.entries)
+        assert flow.has_pending_edge
+
+        first = await store.stage_delivery_request(
+            1, lambda messages: 1 + ("Ordinary child updates" in messages[0].content[0].text),
+            _select_notification_delivery, None, include_update_digest=True,
+        )
+        assert first.notification_ids == tuple(entry.id for entry in priority)
+        assert not first.more_notifications
+        assert store.delivery_fold.last_digest_at is None
+        assert ordinary.id in store.delivery_fold.active_notifications
+
+        prepared = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        text = prepared.messages[-1].content[0].text
+        assert prepared.notification_ids == (*first.notification_ids, ordinary.id)
+        assert text.index("urgent child_stall") < text.index("Ordinary child updates") < text.index("old shape")
+        later = store._append_row("notification", {**ordinary_data, "text": "after staging"})
+        retried = await flow.prepare_request("retry", [])
+        assert retried == prepared
+        assert set(store.delivery_fold.active_notifications) == {*prepared.notification_ids, later.id}
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        retried = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert retried == prepared
+        urgent = await flow.produce(NotificationInput(
+            "child_idle", {**payloads["child_idle"], "text": "priority arrived during request"},
+        ))
+        assert flow.has_pending_edge
+        await flow.acknowledge_active()
+        following = await flow.prepare_request("after_tools", [])
+        assert following.notification_ids == (urgent.entries[0].id,)
+        assert "Ordinary child updates" not in following.messages[-1].content[0].text
+        await flow.acknowledge_active()
+        assert not flow.has_pending_edge
+        assert set(store.delivery_fold.active_notifications) == {later.id}
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        assert store.delivery_fold.last_digest_at is not None
+        assert not (await flow.prepare_request("after_tools", [], include_update_digest=True)).notification_ids
+        assert set(store.delivery_fold.active_notifications) == {later.id}

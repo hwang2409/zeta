@@ -1027,6 +1027,8 @@ class AgentLoop(
                                 step_delivery.prepare_request,
                                 "after_tools" if new_request else "retry", context_messages, active_tools,
                                 notification_context=notification_context,
+                                include_update_digest=turn_number == 1 and not notification_turn and system_message is None
+                                and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
                             ),
                         )
                         system_message, on_persisted = complete_notification_context_staging(

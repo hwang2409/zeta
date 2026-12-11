@@ -46,6 +46,7 @@ from ._delivery_notifications import (
     _message_notification_ids,
     _notification_digest,
     _select_notification_delivery,
+    without_delivered_update_digest,
 )
 from .conversation_channel import ConversationChannel, has_follow_up_loop
 
@@ -346,6 +347,7 @@ class StepDeliveryFlow:
         *,
         notification_context: Message | None = None,
         prefer_question_answer: bool = False,
+        include_update_digest: bool = False,
     ) -> PreparedRequest:
         """Stage one fixed suffix within the calibrated whole-request budget."""
 
@@ -359,10 +361,13 @@ class StepDeliveryFlow:
         steering = self._active_steering
         await self.initialize()
         assembler = self._context_assembler
+        include_update_digest = include_update_digest and steering is None
         if cause == "retry" and self._active is not None:
             staged = self._active
         else:
-            staged = await self._stage_new_request(cause, assembler, notification_context, prefer_question_answer)
+            staged = await self._stage_new_request(
+                cause, assembler, notification_context, prefer_question_answer, include_update_digest,
+            )
         if assembler is None:
             return self._compose(staged, assembled, steering)
         tool_tokens = await self.reserved_tool_tokens(tool_schemas)
@@ -373,6 +378,7 @@ class StepDeliveryFlow:
             tool_tokens,
             notification_context,
             prefer_question_answer,
+            include_update_digest,
         )
         if prepared.overflow_message is None:
             from ..core.context import BudgetExceeded
@@ -397,6 +403,7 @@ class StepDeliveryFlow:
         assembler: ContextAssembler | None,
         notification_context: Message | None,
         prefer_question_answer: bool,
+        include_update_digest: bool,
     ) -> StagedDelivery:
         if cause not in {"after_tools", "terminal_fallback", "idle_start", "retry"}:
             raise ValueError("unknown request cause")
@@ -406,6 +413,7 @@ class StepDeliveryFlow:
                 None, None, _select_notification_delivery, notification_context,
                 ignore_prompts=self.question_settlement,
                 prefer_question_answer=prefer_question_answer,
+                include_update_digest=include_update_digest,
             )
         else:
             staged = await self.store.stage_delivery_request(
@@ -428,6 +436,7 @@ class StepDeliveryFlow:
         tool_tokens: int,
         notification_context: Message | None,
         prefer_question_answer: bool,
+        include_update_digest: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
@@ -453,6 +462,7 @@ class StepDeliveryFlow:
                 context_tokens + prompt_tokens + steering_tokens,
                 notification_context,
                 prefer_question_answer,
+                include_update_digest,
             )
         context = await self._reserved_context(
             tool_tokens + prompt_tokens + steering_tokens
@@ -468,6 +478,7 @@ class StepDeliveryFlow:
                 context_tokens + prompt_tokens + steering_tokens,
                 notification_context,
                 prefer_question_answer,
+                include_update_digest,
             )
         return self._defer_fixed_suffix(
             staged,
@@ -570,7 +581,7 @@ class StepDeliveryFlow:
     ) -> list[Message]:
         notification_ids = frozenset(staged.notification_ids)
         return [
-            message
+            projected
             for message in assembled
             if (
                 staged.prompt_id is None
@@ -583,6 +594,7 @@ class StepDeliveryFlow:
                 is None
                 and message == staged.prompt_message
             )
+            and (projected := without_delivered_update_digest(message)) is not None
         ]
 
     async def _add_notification(
@@ -594,6 +606,7 @@ class StepDeliveryFlow:
         without_tokens: int,
         notification_context: Message | None,
         prefer_question_answer: bool,
+        include_update_digest: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
@@ -609,7 +622,8 @@ class StepDeliveryFlow:
             max(0, budget - without_tokens - context_tokens),
         )
         selected = staged
-        if capacity > 0:
+        ordinary_staged = len(staged.notification_ids) > len(staged.publications.notifications)
+        if (capacity > 0 or include_update_digest) and not ordinary_staged:
             selected = await self.store.stage_delivery_request(
                 capacity,
                 assembler.estimate_messages,
@@ -617,13 +631,9 @@ class StepDeliveryFlow:
                 notification_context,
                 ignore_prompts=self.question_settlement,
                 prefer_question_answer=prefer_question_answer,
+                include_update_digest=include_update_digest,
             )
-        request = self._compose(
-            selected,
-            context,
-            steering,
-            include_notification=selected.notification_message is not None,
-        )
+        request = self._compose(selected, context, steering)
         deferred = (
             selected.more_notifications and selected.notification_message is None
         )
@@ -693,7 +703,7 @@ class StepDeliveryFlow:
             staged.prompt_message if prompt else None,
             staged.prompt_id if prompt else None,
             staged.more_prompts or bool(staged.prompt_id and not prompt),
-            staged.more_notifications or bool(staged.notification_ids and not notification),
+            staged.more_notifications or bool(staged.publications.notifications and not notification),
             DeliveryPublications(
                 staged.publications.notifications if notification else (),
                 staged.publications.delivered_prompt if prompt else None,

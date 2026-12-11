@@ -1152,7 +1152,7 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
     child = parent = None
     try:
         await client.request("hello", "hello", {
-            "protocol_version": "1.2", "features": ["child_runs", "child_recovery", "session_replay_seq"],
+            "protocol_version": "1.2", "features": ["child_runs", "child_recovery", "child_run_history", "session_replay_seq"],
         })
         created = await client.request("new", "new_session", {"provider": "codex"})
         session_id = created["result"]["session"]["session_id"]
@@ -1356,6 +1356,18 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             listed = await client.request("runs", "child_run_list", scope)
             [row] = listed["result"]["runs"]
             assert row["latest_update"] == notice.data["text"]
+            sent = await client.request("send", "send", {**scope, "text": "check progress"})
+            assert "result" in sent, sent
+            await await_or_fail(client.event("turn_end"), what="digest turn end")
+            (request,) = backend.request_bytes
+            assert b"Ordinary child updates" in request
+            assert notice.id not in root.delivery_fold.active_notifications
+            after = await client.request("runs-after", "child_run_list", scope)
+            [after_row] = after["result"]["runs"]
+            assert after_row["latest_update"] == row["latest_update"]
+            assert after_row.keys() == row.keys()
+            viewed = await client.request("child-history", "child_run_history", {**scope, "run_id": run_id})
+            assert notice.data["text"] not in json.dumps(viewed["result"]["messages"])
             reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
             peer = ServeClient(reader=reader, writer=writer)
             try:

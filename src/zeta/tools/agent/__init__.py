@@ -993,8 +993,7 @@ async def _agent_status(
             registry.session_store,
             # Read on the owner thread: an O(1) reference to the installed
             # fold's immutable index, not a reopen of this transcript.
-            report_statuses=registry.session_store.agent_report_statuses(),
-            latest_updates=registry.session_store.agent_latest_updates(),
+            delivery_fold=registry.session_store.delivery_fold,
             requested_handle=requested,
             offset=offset,
             limit=limit,

@@ -60,6 +60,7 @@ type NotificationSelector = Callable[
         Sequence[ConversationEntry],
         int | None,
         Callable[[Sequence[Message]], int] | None,
+        bool,
     ],
     tuple[list[ConversationEntry], Message | None, bool],
 ]
@@ -491,6 +492,7 @@ def _stage_delivery_request(
     notification_context: Message | None = None,
     ignore_prompts: bool = False,
     prefer_question_answer: bool = False,
+    include_update_digest: bool = False,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
@@ -501,9 +503,8 @@ def _stage_delivery_request(
                 if question is not None and question.data["state"] == "answered":
                     pending_prompts.insert(0, pending_prompts.pop(index))
                     break
-        pending_notifications = [
-            entry
-            for entry in store._delivery_fold.active_notifications.values()
+        priority = [
+            entry for entry in store._delivery_fold.active_notifications.values()
             if entry.data.get("display_only") is not True
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
@@ -511,7 +512,7 @@ def _stage_delivery_request(
         )
         notification_entries, notification_message, notification_persisted = (
             notification_selector(
-                store, pending_notifications, notification_budget, token_counter
+                store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
         notification_message, notification_persisted = _attach_notification_context(
@@ -527,15 +528,19 @@ def _stage_delivery_request(
             ),
         )
         represented_ids = tuple(entry.id for entry in notification_entries)
+        published = tuple(
+            store._snapshot_entry(entry) for entry in notification_entries
+            if entry.data.get("display_only") is not True
+        )
         return StagedDelivery(
             notification_message,
             represented_ids,
             prompt_message,
             prompt_entry.id if prompt_entry is not None else None,
             len(pending_prompts) > 1,
-            len(pending_notifications) > len(notification_entries),
+            len(priority) > len(published),
             DeliveryPublications(
-                tuple(store._snapshot_entry(entry) for entry in notification_entries),
+                published,
                 store._snapshot_entry(prompt_entry) if prompt_entry is not None else None,
             ),
         )
@@ -560,6 +565,7 @@ def _acknowledge_staged_delivery(
             store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
             for entry_id in notification_ids
             if entry_id in live_ids
+            and store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
         )
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
@@ -737,6 +743,7 @@ class StepDeliveryStoreMixin:
         notification_context: Message | None = None,
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
+        include_update_digest: bool = False,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
@@ -746,6 +753,7 @@ class StepDeliveryStoreMixin:
             notification_context,
             ignore_prompts,
             prefer_question_answer,
+            include_update_digest,
         )
 
     def _acknowledge_staged_delivery(

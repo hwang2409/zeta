@@ -822,6 +822,10 @@ async def test_display_only_update_prints_once_live_and_recovers_from_history(tm
             assert not app.loop.schedule_notification_turn()
             lost_live = store._append_row("notification", {**data, "text": "recovered progress only"})
             assert not store.is_agent_notification_presented_to_tui(lost_live.id)
+            flow = await app.loop._ensure_step_delivery()
+            prepared = await flow.prepare_request("after_tools", [], include_update_digest=True)
+            assert prepared.notification_ids == (live.id, lost_live.id)
+            assert not (await flow.acknowledge_active()).notifications
             session_id = store.session_id
 
     resumed_output = StringIO()
@@ -831,6 +835,7 @@ async def test_display_only_update_prints_once_live_and_recovers_from_history(tm
             await app._rebuild_transcript_async()
             assert resumed_output.getvalue().count("live progress only") == 1
             assert resumed_output.getvalue().count("recovered progress only") == 1
+            assert "Ordinary child updates" not in resumed_output.getvalue()
 
 
 @pytest.mark.asyncio

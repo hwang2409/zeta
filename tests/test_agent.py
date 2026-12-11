@@ -24515,3 +24515,79 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
             release_setup.set()
             release_cancel.set()
             await await_or_fail(tree.wait(), what="join setup and cancellation")
+
+
+@pytest.mark.asyncio
+async def test_child_update_digest_follows_user_boundaries(tmp_path: Path, monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent import _delivery_notifications
+    from zeta.agent.conversation_channel import child_note_prefix
+    from zeta.providers.codex_payload import build_responses_payload
+
+    now = datetime(2026, 12, 11, 18, 30, tzinfo=UTC)
+    # test-contract: seam inject the staging clock without sleeping.
+    monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: now)
+    def serialize(messages, tools):
+        payload = build_responses_payload(messages, tools, model="offline")
+        return json.dumps(payload["input"], ensure_ascii=False).encode()
+
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("status-during-turn", "agent_status", {})]),
+        *[ScriptedTurn([TextContent("ok")]) for _ in range(4)],
+    ], request_serializer=serialize)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        try:
+            flow = await loop._ensure_step_delivery()
+
+            async def note(handle, text):
+                result = await flow.produce(pending_delivery_module.NotificationInput("child_idle", {
+                    **notification_payloads()["child_idle"], "display_only": True,
+                    "child_instance_id": handle, "description": "worker",
+                    "text": child_note_prefix(handle, "note") + text,
+                }))
+                return result.entries[0].id
+
+            old = await note("root:2:1", "superseded")
+            second = await note("root:1", "second")
+            third = await note("root:3", "third")
+            fourth = await note("root:4", "fourth")
+            long_text = "newest\u2028" + "界" * 220 + "\r\nexact tail"
+            newest = await note("root:2:1", long_text)
+            assert not flow.has_pending_edge
+            assert not loop.schedule_notification_turn()
+            assert not backend.request_bytes
+
+            await _collect(loop.run_turn("check in", origin=MessageOrigin.USER))
+            request, tool_followup = backend.request_bytes
+            assert b"Ordinary child updates" not in tool_followup
+            for expected in ("root:2:1 · worker: newest", "root:1 · worker: second", "root:3 · worker: third"):
+                assert expected in request.decode()
+            assert request.index(b"root:2:1 \xc2\xb7") < request.index(b"root:1 \xc2\xb7") < request.index(b"root:3 \xc2\xb7")
+            assert b"exact tail" not in request and b"superseded" not in request and b"fourth" not in request
+            assert set(store.delivery_fold.active_ordinary_updates) == {fourth}
+            assert {old, second, third, newest}.isdisjoint(store.delivery_fold.active_notifications)
+            message = store.delivery_fold.delivery_message
+            header, *lines = message.content[0].text.split("\n")[2:]
+            assert header == "Ordinary child updates (prepared 2026-12-11T18:30:00.000Z):"
+            assert len(lines) == 3 and len(lines[0]) == 200
+            assert all(len(line.splitlines()) == 1 for line in lines)
+
+            duplicate = await note("root:2:1", long_text)
+            now += timedelta(minutes=10) - timedelta(milliseconds=1)
+            await _collect(loop.run_turn("direct child send", origin=MessageOrigin.AGENT_SEND))
+            assert duplicate in store.delivery_fold.active_notifications
+            await _collect(loop.run_turn("before deadline", origin=MessageOrigin.USER))
+            assert len(backend.request_bytes) == 4
+            assert all(b"Ordinary child updates" not in request for request in backend.request_bytes[1:])
+            assert set(store.delivery_fold.active_ordinary_updates) == {fourth}
+            now += timedelta(milliseconds=1)
+            await _collect(loop.run_turn("at deadline", origin=MessageOrigin.USER))
+            assert len(backend.request_bytes) == 5
+            assert b"root:4 \xc2\xb7 worker: fourth" in backend.request_bytes[-1]
+            assert b"worker: newest" not in backend.request_bytes[-1]
+            assert not store.delivery_fold.active_notifications
+        finally:
+            await loop.close()
