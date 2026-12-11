@@ -164,10 +164,7 @@ def read_session_metadata(
                 raise SessionError(f"session {session_id} could not be accessed") from exc
     path = sessions_dir / session_id / "meta.json"
     try:
-        with os.fdopen(
-            open_session_file(directory_fd, "meta.json", os.O_RDONLY), "rb"
-        ) as handle:
-            value = load_session_json(handle.read())
+        value = load_session_json(read_session_file(directory_fd, "meta.json"))
     except FileNotFoundError as exc:
         raise SessionError(f"session {session_id} has no meta.json") from exc
     except (ConversationIntegrityError, OSError) as exc:
