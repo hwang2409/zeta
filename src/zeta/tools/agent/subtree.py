@@ -575,6 +575,7 @@ def read_status_result(
         _project_agent_status,
         _read_child_lifecycle,
         _recent_terminal,
+        _recent_terminal_text,
         _sanitize_status_reason,
         _status_response,
         _unreadable_agent_status,
@@ -668,17 +669,6 @@ def read_status_result(
     total = len(children)
     root_idle_usage = idle_resource_usage(children)
     raw_page = children[offset : offset + limit if limit is not None else None]
-    # Rows are fitted without the recent section, so leave room for it.
-    row_bytes = max_bytes - (
-        len(encode_json(_status_response(
-            [], offset=offset, total=total, truncated=False, next_offset=None,
-            finished_omitted=finished_omitted, recent_terminal=recent_terminal,
-        )))
-        - len(encode_json(_status_response(
-            [], offset=offset, total=total, truncated=False, next_offset=None,
-            finished_omitted=finished_omitted,
-        )))
-    )
     page = []
     for index, child in enumerate(raw_page):
         child_offset = offset + index
@@ -690,64 +680,58 @@ def read_status_result(
             truncated=child_truncated,
             next_offset=child_offset + 1 if child_truncated else None,
             finished_omitted=finished_omitted,
-            max_bytes=row_bytes,
+            max_bytes=max_bytes,
         )
         if fitted is None:
             break
         page.append(fitted)
 
-    while page:
-        next_offset = offset + len(page)
+    def response(
+        rows: list[dict[str, StructuredContentValue]],
+        recent: list[dict[str, StructuredContentValue]],
+    ) -> dict[str, object] | None:
+        """The response with the newest recent rows that fit; active rows come first."""
+        next_offset = offset + len(rows)
         truncated = next_offset < total
-        result = _status_response(
-            page,
-            offset=offset,
-            total=total,
-            truncated=truncated,
-            next_offset=next_offset if truncated else None,
-            finished_omitted=finished_omitted,
-            idle_usage=root_idle_usage,
-            session_accounts=session_accounts,
-            recent_terminal=recent_terminal,
-        )
-        try:
-            if len(encode_json(result)) <= max_bytes:
-                return result
-        except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
-            pass
+        for kept in range(len(recent), -1, -1):
+            result = _status_response(
+                rows,
+                offset=offset,
+                total=total,
+                truncated=truncated,
+                next_offset=next_offset if truncated else None,
+                finished_omitted=finished_omitted,
+                idle_usage=root_idle_usage,
+                session_accounts=session_accounts,
+                recent_terminal=recent[:kept],
+            )
+            if not rows and len(children) == 1 and not session_accounts:
+                result["content"] = [
+                    text_block(
+                        "agent status: 1 child"
+                        + (
+                            f"\n{finished_omitted} finished children omitted "
+                            "(query by handle for results)"
+                            if finished_omitted
+                            else ""
+                        )
+                        + _recent_terminal_text(recent[:kept])
+                    )
+                ]
+            try:
+                if len(encode_json(result)) <= max_bytes:
+                    return result
+            except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
+                pass
+        return None
+
+    while page:
+        result = response(page, recent_terminal)
+        if result is not None:
+            return result
         page.pop()
     if offset < total:
         return _agent_error("status item exceeds response limit", max_bytes)
-    count = len(children)
-    label = "child" if count == 1 else "children"
-    result = _status_response(
-        [],
-        offset=offset,
-        total=total,
-        truncated=False,
-        next_offset=None,
-        finished_omitted=finished_omitted,
-        idle_usage=root_idle_usage,
-        session_accounts=session_accounts,
-        recent_terminal=recent_terminal,
+    return response([], recent_terminal) or _agent_error(
+        "response exceeds response limit", max_bytes
     )
-    if count == 1 and not session_accounts:
-        result["content"] = [
-            text_block(
-                f"agent status: {count} {label}"
-                + (
-                    f"\n{finished_omitted} finished children omitted "
-                    "(query by handle for results)"
-                    if finished_omitted
-                    else ""
-                )
-            )
-        ]
-    try:
-        return (
-            result
-            if len(encode_json(result)) <= max_bytes
-            else _agent_error("response exceeds response limit", max_bytes)
-        )
-    except (OverflowError, RecursionError, TypeError, ValueError, UnicodeError):
-        return _agent_error("response exceeds response limit", max_bytes)

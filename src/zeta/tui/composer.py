@@ -888,6 +888,23 @@ class SubmissionMixin:
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
         return await self.loop.slash_mcp_prompt(name, arguments)
 
+    async def slash_steer(self, args: str) -> str:
+        if args.strip():
+            return "/steer takes no text; it steers with the oldest queued message"
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            # A root notice is hidden in a child view; show it in the viewed transcript.
+            navigation.viewed_transcript.append(
+                system_row("/steer applies to the main session; press esc to return")
+            )
+            return ""
+        result = await self._submissions.promote()
+        if result == "no_turn":
+            return "nothing to steer: no turn is running"
+        if result == "nothing_queued":
+            return "nothing queued; type a message and press shift+enter"
+        return ""
+
     def _submit_input(
         self, value: str, *, internal: bool = False, steer: bool = False
     ) -> None:
@@ -907,6 +924,9 @@ class SubmissionMixin:
             task.add_done_callback(self._clear_active_task)
             return
         if text is None:
+            if steer:
+                # Shift+Enter on an empty composer steers with the oldest queued message.
+                self._submissions.promote()
             return
         draft_revision = self._draft.mark_submitted()
         paths, tokens, next_image_token = self._capture_pending_attachment_state()
