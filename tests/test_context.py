@@ -67,7 +67,7 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
 @pytest.fixture(scope="module")
 def context_root() -> Path:
     with TemporaryDirectory(prefix="zeta-context-") as directory:
-        yield Path(directory)
+        yield Path(directory) / "home" / "sessions"
 
 
 @pytest.fixture
