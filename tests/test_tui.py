@@ -803,6 +803,37 @@ async def test_live_notification_presentation_survives_tui_resume(
 
 
 @pytest.mark.asyncio
+async def test_display_only_update_prints_once_live_and_recovers_from_history(tmp_path: Path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+
+    output = StringIO()
+    with ConversationStore(tmp_path) as store:
+        app = _test_tui_app(store, output)
+        data = {**notification_payloads()["child_idle"], "display_only": True}
+        live = store._append_row("notification", {**data, "text": "live progress only"})
+        event = StreamEvent(StreamEventType.AGENT_NOTIFICATION,
+                            data={"notification_id": live.id, **live.data}, row_seq=live.seq)
+        async with owned_app(app):
+            app._handle_background_event(event)
+            app._handle_background_event(event)
+            await await_or_fail(app._background_drain, what="present live progress card")
+            assert output.getvalue().count("live progress only") == 1
+            assert store.is_agent_notification_presented_to_tui(live.id)
+            assert not app.loop.schedule_notification_turn()
+            lost_live = store._append_row("notification", {**data, "text": "recovered progress only"})
+            assert not store.is_agent_notification_presented_to_tui(lost_live.id)
+            session_id = store.session_id
+
+    resumed_output = StringIO()
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        app = _test_tui_app(store, resumed_output)
+        async with owned_app(app):
+            await app._rebuild_transcript_async()
+            assert resumed_output.getvalue().count("live progress only") == 1
+            assert resumed_output.getvalue().count("recovered progress only") == 1
+
+
+@pytest.mark.asyncio
 async def test_a_card_presented_by_two_paths_at_once_prints_once(tmp_path: Path) -> None:
     output = StringIO()
     store = ConversationStore(tmp_path / "session")
@@ -6486,23 +6517,25 @@ def test_nested_stalled_idle_background_event_renders_last_message(
 
 
 @pytest.mark.parametrize(
-    ("text", "header", "body"),
+    ("text", "header", "body", "display_only"),
     [
         (
             "child root:1 notes (no reply needed; it keeps working): PR opened #1",
             "note ← worker :1 · running",
-            "PR opened #1",
+            "PR opened #1", True,
         ),
-        ("waiting for review", "idle ← worker :1 · idle", "waiting for review"),
+        ("child root:1 needs a decision (it keeps working): choose A or B",
+         "decision ← worker :1 · running", "choose A or B", False),
+        ("child root:1 reports a blocker (it keeps working): access denied",
+         "blocker ← worker :1 · running", "access denied", False),
+        ("waiting for review", "idle ← worker :1 · idle", "waiting for review", True),
     ],
-    ids=["note", "idle"],
+    ids=["note", "decision", "blocker", "idle"],
 )
 def test_child_idle_card_names_a_note_as_note(
-    text: str, header: str, body: str
+    text: str, header: str, body: str, display_only: bool,
 ) -> None:
-    from zeta.tui.cards.agent_message import render_agent_notification_message
-
-    card = render_agent_notification_message(
+    card = render_event(
         StreamEvent(
             StreamEventType.AGENT_NOTIFICATION,
             data={
@@ -6511,10 +6544,11 @@ def test_child_idle_card_names_a_note_as_note(
                 "description": "worker",
                 "status": "child_idle",
                 "text": text,
+                **({"display_only": True} if display_only else {}),
             },
         ),
-        None,
     )
+    assert card is not None
     output = StringIO()
     Console(file=output, width=100, color_system=None).print(card)
     rendered = output.getvalue()

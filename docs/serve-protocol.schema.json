@@ -112,6 +112,9 @@
             }
           ]
         },
+        "latest_update": {
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {

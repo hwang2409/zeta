@@ -102,6 +102,7 @@ _VALID_AGENT_STATES = _NONTERMINAL_AGENT_STATES | _DURABLE_TERMINAL_AGENT_STATES
 _STATUS_REASON_FALLBACK = "child status unavailable"
 _STATUS_REASON_MAX_BYTES = MAX_AGENT_RESULT_BYTES
 _STATUS_ROW_STRING_FIELDS = (
+    "latest_update",
     "final_result",
     "description",
     "current_step",
@@ -497,6 +498,7 @@ def _project_agent_status(
     child_path: Path,
     *,
     report_status: str | None = None,
+    latest_update: str | None = None,
     requested_handle: str | None = None,
 ) -> dict[str, StructuredContentValue]:
     if type(lifecycle) is not dict:
@@ -574,6 +576,8 @@ def _project_agent_status(
             item["idle_since"] = idle_since
     if report_status is not None:
         item["report_status"] = report_status
+    if latest_update is not None:
+        item["latest_update"] = latest_update
     final_result = (
         _status_text(lifecycle.get("final_result", _MISSING), "final_result")
         if finished_at is not None
@@ -732,6 +736,7 @@ def _status_response(
         + (f"; model: {child['model']}" if child.get("model") else "")
         + _provider_switch_text(child.get("provider_switch"))
         + _follow_ups_text(child.get("follow_ups"))
+        + (f"; latest update: {child['latest_update']}" if "latest_update" in child else "")
         for child in children
     )
     omission_notice = (
@@ -908,6 +913,7 @@ def _read_agent_status(
         raise ValueError("unknown child handle")
     children: list[dict[str, StructuredContentValue]] = []
     report_statuses = getattr(store, "agent_report_statuses", dict)()
+    latest_updates = getattr(store, "agent_latest_updates", dict)()
     for handle, child_path in active_receipts.items():
         if requested_handle is not None and handle != requested_handle:
             continue
@@ -933,6 +939,7 @@ def _read_agent_status(
                     handle,
                     child_path,
                     report_status=report_statuses.get(handle),
+                    latest_update=latest_updates.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -987,6 +994,7 @@ async def _agent_status(
             # Read on the owner thread: an O(1) reference to the installed
             # fold's immutable index, not a reopen of this transcript.
             report_statuses=registry.session_store.agent_report_statuses(),
+            latest_updates=registry.session_store.agent_latest_updates(),
             requested_handle=requested,
             offset=offset,
             limit=limit,
@@ -1360,6 +1368,7 @@ def register(registry: ToolRegistry) -> None:
             "otherwise it may switch provider once, and model and provider_switch show it. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
+            "Rows include the latest durable child update when available. "
             "Completion is announced automatically. Use this for on-demand "
             "inspection, not polling."
         ),

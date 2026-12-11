@@ -1110,7 +1110,7 @@ async def test_external_restart_restores_context_without_replay(tmp_path, scenar
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "harness", "boundary", "failure"), [
     *((kind, "agy", None, None) for kind in (
-        "suspended", "recovered", "idle", "note", "hold", "withdrawn", "completed", "canceled", "error", "turn_limit",
+        "suspended", "recovered", "idle", "note", "decision", "blocker", "hold", "withdrawn", "completed", "canceled", "error", "turn_limit",
     )),
     ("completed", None, None, None), ("historical", None, None, None),
     ("restart", "agy", None, None),
@@ -1142,10 +1142,11 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.tui.render import render_event
 
+    backend = FakeBackend([ScriptedTurn([TextContent("acknowledged")]) for _ in range(3)])
     server = ZetaServer(
         provider="codex", home=tmp_path / "home", cwd=tmp_path,
         socket_path=short_socket_path(tmp_path),
-        backend_factory=lambda *_: (FakeBackend([ScriptedTurn([TextContent("acknowledged")]) for _ in range(3)]), "offline"),
+        backend_factory=lambda *_: (backend, "offline"),
     )
     client = await _start_client(server)
     child = parent = None
@@ -1173,6 +1174,15 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             return child
 
         child = await asyncio.to_thread(seed)
+        if scenario == "note":
+            from zeta.core.store._async_writes import _RegisterAgentChildCommand
+
+            await root._commit_storage_command(_RegisterAgentChildCommand(
+                tool_call=ToolCall("agent-call", "agent", {"description": "work"}),
+                child_session_path=str(child.session_dir), description="work", agent_type="general",
+                background=True, child_instance_id=run_id, accepts_follow_ups=False,
+                explicit_finish=False, turns_used=0,
+            ))
         if scenario == "restart":
             await asyncio.to_thread(child.close)
             child = await asyncio.to_thread(ConversationStore, root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease)
@@ -1262,9 +1272,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                 wire = "sub_agent_receipt" if kind == "agent_completion" else kind
                 frame = await await_or_fail(client.event(wire), what=f"live {kind}")
                 assert frame["data"]["notification_id"] == notice.id
-                assert frame["data"].get("harness") == data.get("harness")
+                assert {key: frame["data"][key] for key in data} == data
             card = render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=data))
-            if data.get("display_only") or kind in {"child_suspended", "child_recovered", "child_question_withdrawn"}:
+            if (data.get("display_only") and kind != "child_idle") or kind in {"child_suspended", "child_recovered", "child_question_withdrawn"}:
                 assert card is None
             else:
                 assert card is not None
@@ -1289,9 +1299,11 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             kind = "agent_completion"
         if scenario == "idle":
             await channel.publish_idle(**args, text="idle")
-        elif scenario == "note":
+        elif scenario in {"note", "decision", "blocker"}:
             kind = "child_idle"
-            await channel.publish_note(child_instance_id=run_id, child_session_path=path, note="still working")
+            await channel.publish_note(
+                child_instance_id=run_id, child_session_path=path, note="still working", note_kind=scenario,
+            )
         elif scenario == "hold":
             await channel.publish_hold(**args, hold={"provider": "codex", "until": 1800000000, "retry_after": 30}, account=None)
         elif scenario == "withdrawn":
@@ -1325,13 +1337,41 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             )
             await publish(lambda: channel.publish_completion(**facts, text=text))
             first = await check(kind, live=parent is None)
+            if parent is None:
+                assert any(
+                    item.get("notification_id") == first.id and item["status"] == facts["status"]
+                    for request, _ in backend.calls for message in request
+                    for item in message.metadata.get("notifications", ())
+                )
             await channel.publish_completion(**facts, text="duplicate")
             assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
             if parent is not None:
                 [receipt] = parent.agent_notifications(pending_only=False)
                 assert {**receipt.data, "display_only": True} == first.data
             return
-        await check(kind)
+        notice = await check(kind)
+        if scenario == "note":
+            assert notice.data["display_only"] is True
+            assert not backend.calls
+            listed = await client.request("runs", "child_run_list", scope)
+            [row] = listed["result"]["runs"]
+            assert row["latest_update"] == notice.data["text"]
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+            peer = ServeClient(reader=reader, writer=writer)
+            try:
+                hello = await peer.request("hello", "hello", {
+                    "protocol_version": "1.1", "role": "observer",
+                    "features": ["serve_observers", "content_read"],
+                })
+                assert "result" in hello, hello
+                replay = await peer.request("history", "session_history", scope)
+                [stored] = [row for row in replay["result"]["messages"] if row.get("id") == notice.id]
+                assert stored["notification"]["text"] == notice.data["text"]
+            finally:
+                await peer.close()
+        elif scenario in {"decision", "blocker"}:
+            assert "display_only" not in notice.data
+            assert any(notice.data["text"] in request.decode() for request in backend.request_bytes)
     finally:
         if parent is not None:
             await asyncio.to_thread(parent.close)

@@ -257,7 +257,7 @@ def _read(root: ConversationStore, *, offset: int, max_bytes: int) -> dict:
     from zeta.tools.agent.subtree import read_status_result
 
     return read_status_result(
-        root, report_statuses={}, requested_handle=None, offset=offset, limit=None,
+        root, report_statuses={}, latest_updates={}, requested_handle=None, offset=offset, limit=None,
         max_bytes=max_bytes,
     )
 

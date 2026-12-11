@@ -154,7 +154,10 @@ def _approval_end(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
 
 
 def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
-    return "durable" if "notification_id" in _data(fields) else "display"
+    data = _data(fields)
+    if data.get("kind") == "child_idle" and data.get("display_only") is True and facts.seq is None:
+        return "display"
+    return "durable" if "notification_id" in data else "display"
 
 
 # every notification kind serve publishes is routed from the one kind table, so a

@@ -131,7 +131,7 @@ DEFS: dict[str, dict[str, object]] = {
             "current_step": STRING, "started_at": STRING, "finished_at": _nullable(STRING),
             "elapsed_seconds": {"type": "number"},
         },
-        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING},
+        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,

@@ -281,6 +281,8 @@ def project_agent_status(
     handle: str,
     *,
     notifications: Sequence[ConversationEntry],
+    latest_update: str | None = None,
+    report_status: str | None = None,
     requested_handle: str | None = None,
 ) -> dict[str, StructuredContentValue]:
     if type(lifecycle) is not dict:
@@ -347,7 +349,7 @@ def project_agent_status(
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
             item["idle_since"] = idle_since
-    report_status = next(
+    report_status = report_status or next(
         (
             entry.data.get("report_status")
             for entry in reversed(notifications)
@@ -358,6 +360,13 @@ def project_agent_status(
     )
     if isinstance(report_status, str):
         item["report_status"] = report_status
+    if latest_update is None:
+        latest_update = next((
+            entry.data["text"] for entry in reversed(notifications)
+            if entry.data.get("child_instance_id") == handle and entry.data.get("kind") == "child_idle"
+        ), None)
+    if latest_update is not None:
+        item["latest_update"] = latest_update
     final_result = (
         _status_text(lifecycle.get("final_result", _MISSING), "final_result")
         if finished_at is not None
@@ -385,9 +394,8 @@ def read_agent_status(
     if requested_handle is not None and requested_handle not in active_receipts:
         raise ValueError("unknown child handle")
     children: list[dict[str, StructuredContentValue]] = []
-    notifications = getattr(store, "agent_notifications", lambda **_kwargs: [])(
-        pending_only=False
-    )
+    report_statuses = getattr(store, "agent_report_statuses", dict)()
+    latest_updates = getattr(store, "agent_latest_updates", dict)()
     for handle, child_path in active_receipts.items():
         if requested_handle is not None and handle != requested_handle:
             continue
@@ -403,7 +411,9 @@ def read_agent_status(
                 item = project_status(
                     lifecycle,
                     handle,
-                    notifications=notifications,
+                    notifications=(),
+                    report_status=report_statuses.get(handle),
+                    latest_update=latest_updates.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -496,6 +506,7 @@ def project_child_run_row(
         "turns_used": item["turns_used"],
         "tool_count": item["tool_calls"],
         "current_step": _bounded_text(item["current_step"], 3_998),
+        **({"latest_update": item["latest_update"]} if "latest_update" in item else {}),
         **progress_age(item),
         **_provider_retry_fields(item),
         **provider_switch_field(item),

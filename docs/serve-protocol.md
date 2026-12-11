@@ -2664,11 +2664,23 @@ not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
 A `child_idle` `data.text` that starts with
 `child <child_instance_id> notes (no reply needed; it keeps working): ` is a
-no-reply note; the child keeps running. One that starts with
+no-reply note; the child keeps running. The prefixes
+`child <child_instance_id> needs a decision (it keeps working): ` and
+`child <child_instance_id> reports a blocker (it keeps working): ` label
+non-blocking priority notes. These correspond to the `ask_parent.kind` values
+`decision` and `blocker`; `options` applies only to `question` (the default).
+New ordinary notes (`kind: "note"`) and idle updates with another wake source
+carry `display_only: true`: they appear live and in history, but do not wake or
+enter the parent model. One that starts with
 `child <child_instance_id> is idle and owns no running child, task, question, or pending delivery. it will not wake by itself. its last message: `
 is a stalled idle child: it waits for its parent and the rest of the text is
 its last message. Other `child_idle` text is the child's last message. The
-prefix is the same live and in `session_history`.
+prefix is the same live and in `session_history`. `agent_status` tool results
+and `ChildRun` rows projected from a session may include optional `latest_update`,
+the latest durable `child_idle` text recorded for that child in the recipient's
+transcript (at most 10,000 characters, subject to the tool result budget).
+Lifecycle-only catalog rows may omit it. No event names or protocol versions
+change; pre-1.2 clients still receive these events as `sub_agent_receipt`.
 
 Failed provider child completions can include `data.terminal_error` on
 `sub_agent_receipt`, live and on replay. `TerminalError` is an object with

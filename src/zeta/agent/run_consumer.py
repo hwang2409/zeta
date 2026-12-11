@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.checkpoints import ConversationEntry, _now
 from ..core.store import (
-    MAX_AGENT_NOTIFICATION_TEXT,
     ConversationStore,
 )
 from ..core.store._async_writes import _ChildActivityCommand
@@ -448,23 +447,12 @@ async def consume_run(
                     if stalled_result == "already_published":
                         mark_stalled()
                     if stalled_result == "suppressed" and not ordinary_idle_presented:
-                        assert owner is not None
-                        child_loop._publish_background_event(
-                            StreamEvent(
-                                StreamEventType.AGENT_NOTIFICATION,
-                                data=owner.lifecycle_notice({
-                                    "origin": "notification",
-                                    "kind": "child_idle",
-                                    "child_instance_id": str(
-                                        metadata["child_instance_id"]
-                                    ),
-                                    "child_session_path": child_path,
-                                    "description": str(metadata["description"]),
-                                    "status": "child_idle",
-                                    "text": text[-MAX_AGENT_NOTIFICATION_TEXT:],
-                                    "display_only": True,
-                                }),
-                            )
+                        await child_loop._background_owner.conversation_channel.publish_idle(
+                            child_instance_id=stalled_id,
+                            child_session_path=child_path,
+                            description=str(metadata["description"]),
+                            text=text,
+                            priority=False,
                         )
                         ordinary_idle_presented = True
                 if running_tasks and (safety_task is None or safety_task.done()):
