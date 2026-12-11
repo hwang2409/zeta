@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import gc
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
 # A full rescan reclaims cycles that died while frozen; doing it only after the
-# frozen set grows by half bounds that garbage without paying a whole-heap
-# pause on every full collection.
+# heap grows by half bounds that garbage without paying a whole-heap pause on
+# every full collection.
 RESCAN_GROWTH = 1.5
 
 
@@ -18,26 +19,21 @@ class _FreezeAfterFullCollection:
 
     def __init__(self) -> None:
         self.baseline = 0
-        self.frozen = 0
 
     def __call__(self, phase: str, info: dict[str, Any]) -> None:
         if phase != "stop" or info["generation"] != 2:
             return
-        if self.baseline and self.frozen > self.baseline * RESCAN_GROWTH:
-            # The running sum also counts frozen survivors that were freed
-            # since; take the real count before paying for a whole-heap scan.
-            self.frozen = gc.get_freeze_count()
-            if self.frozen > self.baseline * RESCAN_GROWTH:
-                # The next full collection scans the whole heap and freezes again.
-                gc.unfreeze()
-                self.baseline = self.frozen = 0
-                return
-        # After a full collection every survivor is in generation 2. Count only
-        # them: gc.get_freeze_count() walks the whole frozen heap on each call.
-        self.frozen += len(gc.get_objects(generation=2))
+        # Allocated blocks include frozen cycles that died, but not frozen
+        # survivors freed since; this call is cheap and does not walk the heap.
+        blocks = sys.getallocatedblocks()
+        if self.baseline and blocks > self.baseline * RESCAN_GROWTH:
+            # The next full collection scans the whole heap and freezes again.
+            gc.unfreeze()
+            self.baseline = 0
+            return
         gc.freeze()
         if not self.baseline:
-            self.baseline = self.frozen
+            self.baseline = blocks
 
 
 @contextmanager
