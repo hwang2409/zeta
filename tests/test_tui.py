@@ -11645,7 +11645,7 @@ def test_full_stream_hostile_inline_markers_finish_within_timeout() -> None:
             app = TUIApp(
                 AgentLoop(
                     FakeBackend([]),
-                    ConversationStore(Path(directory)),
+                    ConversationStore(Path(directory) / "home" / "sessions"),
                     skill_catalog=SkillCatalog.empty(),
                 ),
                 provider="codex",
