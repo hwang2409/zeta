@@ -67,6 +67,7 @@ _MODULES = {
     "zeta.remote.update": PROCESSES,
     "zeta.remote_sync.ssh": PROCESSES,
     "zeta.telemetry.receiver.autostart": PROCESSES,
+    "zeta.telemetry.health": PROCESSES,
     "zeta.telemetry.receiver.process": PROCESSES,
     "zeta.voice.process": PROCESSES,
     "zeta.voice._capture_supervisor": PROCESSES,
