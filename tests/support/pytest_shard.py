@@ -4,11 +4,16 @@ Whole files go to one shard, so a shard imports and collects only its own files.
 Files too heavy for one shard ("split files") are collected by every shard and
 divided per test after collection. A file absent from the weights goes to a
 shard chosen by its path hash, so new files are never dropped.
+
+With ``--platform-subset`` most of each file is deselected, so full-file weights no
+longer balance the shards: every shard collects every file and the selected tests are
+divided one by one, each weighted at its file's mean test time.
 """
 
 import argparse
 import json
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from pathlib import Path
 
@@ -17,6 +22,7 @@ import pytest
 _WEIGHTS = Path(__file__).with_name("pytest_shard_weights.json")
 _REPORTS = pytest.StashKey[set[str]]()
 _FILES = pytest.StashKey[set[str]]()
+_FILE_TESTS = pytest.StashKey[Counter[str]]()
 
 
 def shard_spec(value: str) -> tuple[int, int]:
@@ -44,30 +50,50 @@ class ShardPlan:
     """Shard of every test file and node, as a pure function of the weights and count."""
 
     def __init__(
-        self, files_ms: dict[str, int], split_tests_ms: dict[str, int], default_ms: int, count: int
+        self,
+        files_ms: dict[str, int],
+        split_tests_ms: dict[str, int],
+        default_ms: int,
+        count: int,
+        *,
+        split_all: bool = False,
     ):
         self._count = count
         self._loads = dict.fromkeys(range(1, count + 1), 0)
-        self._files = _pack(files_ms, self._loads)
+        self._files_ms = files_ms
+        self._files = {} if split_all else _pack(files_ms, self._loads)
+        self._split_all = split_all
         self._split_tests_ms = split_tests_ms
         self._split_files = {nodeid.split("::")[0] for nodeid in split_tests_ms}
         self._default_ms = default_ms
 
     def file_shard(self, path: str) -> int | None:
         """Shard owning a whole file, or ``None`` for a split file."""
-        if path in self._split_files:
+        if self._split_all or path in self._split_files:
             return None
         if path in self._files:
             return self._files[path]
         return _hash(path) % self._count + 1
 
-    def assign(self, nodes: Iterable[tuple[str, str]]) -> dict[str, int]:
-        """Shard of each ``(file, nodeid)`` pair; split-file nodes fill the lightest shards."""
+    def assign(
+        self, nodes: Iterable[tuple[str, str]], file_tests: Mapping[str, int] | None = None
+    ) -> dict[str, int]:
+        """Shard of each ``(file, nodeid)`` pair; split nodes fill the lightest shards.
+
+        A split node without its own weight costs its file's weight over ``file_tests``,
+        the file's test count before any deselection.
+        """
+        file_tests = file_tests or {}
         assignments, split = {}, {}
         for path, nodeid in nodes:
             shard = self.file_shard(path)
             if shard is None:
-                split[nodeid] = self._split_tests_ms.get(nodeid, self._default_ms)
+                if nodeid in self._split_tests_ms:
+                    split[nodeid] = self._split_tests_ms[nodeid]
+                elif path in self._files_ms and file_tests.get(path):
+                    split[nodeid] = self._files_ms[path] // file_tests[path]
+                else:
+                    split[nodeid] = self._default_ms
             else:
                 assignments[nodeid] = shard
         return assignments | _pack(split, dict(self._loads))
@@ -86,7 +112,8 @@ def _plan(config: pytest.Config) -> ShardPlan:
         data = json.loads(_WEIGHTS.read_text(encoding="utf-8"))
         _, count = config.getoption("--ci-shard")
         config.stash[_PLAN] = ShardPlan(
-            data["files_ms"], data["split_tests_ms"], data["default_ms"], count
+            data["files_ms"], data["split_tests_ms"], data["default_ms"], count,
+            split_all=bool(config.getoption("--platform-subset", default=False)),
         )
     return config.stash[_PLAN]
 
@@ -112,6 +139,12 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     return True if _plan(config).file_shard(path) not in (None, spec[0]) else None
 
 
+def pytest_itemcollected(item: pytest.Item) -> None:
+    # Counts tests per file before --platform-subset deselects any, for per-test weights.
+    if item.config.getoption("--ci-shard") is not None:
+        item.config.stash.setdefault(_FILE_TESTS, Counter())[_relative(item.path, item.config)] += 1
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     spec = config.getoption("--ci-shard")
@@ -119,7 +152,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         return
     shard, count = spec
     plan = _plan(config)
-    assignments = plan.assign((_relative(item.path, config), item.nodeid) for item in items)
+    assignments = plan.assign(
+        ((_relative(item.path, config), item.nodeid) for item in items), config.stash.get(_FILE_TESTS, None)
+    )
     split = [item.nodeid for item in items if plan.file_shard(_relative(item.path, config)) is None]
     selected, deselected = [], []
     for item in items:

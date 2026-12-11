@@ -100,6 +100,22 @@ def test_measured_weights_balance_and_unknown_tests_are_deterministic():
     assert loads == {1: 12, 2: 12, 3: 12, 4: 12}
 
 
+def test_platform_subset_divides_selected_tests_by_their_file_mean_weight():
+    # "slow.py" keeps 2 of its 4 tests (40 ms each); whole-file packing would put both on
+    # one shard with every kept "fast.py" test.
+    files_ms = {"slow.py": 160, "fast.py": 40}
+    plan = pytest_shard.ShardPlan(files_ms, {}, default_ms=1, count=2, split_all=True)
+    nodes = [("slow.py", "slow.py::t0"), ("slow.py", "slow.py::t1")] + [
+        ("fast.py", f"fast.py::t{i}") for i in range(4)
+    ]
+    result = plan.assign(nodes, {"slow.py": 4, "fast.py": 4})
+    assert {plan.file_shard(path) for path in (*files_ms, "new.py")} == {None}
+    loads = Counter()
+    for path, nodeid in nodes:
+        loads[result[nodeid]] += files_ms[path] // 4
+    assert loads == {1: 60, 2: 60}
+
+
 def test_invalid_shard_index_is_a_usage_error(pytester):
     for option in (
         "--ci-shard", "--ci-shard=", "--ci-shard=1", "--ci-shard=0/2", "--ci-shard=3/2", "--ci-shard=two/2"
