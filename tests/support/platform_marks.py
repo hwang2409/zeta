@@ -112,7 +112,7 @@ PRODUCT_NEUTRAL = {
         ),
         "store lock file",
     ),
-    "zeta.core.project_context": "git discovery at every session start; its tests stub git",
+    "zeta.core.project_context": "git discovery; same behavior on both OSes, tests that run git directly are selected",
     "zeta.providers.anthropic": "darwin-gated keychain read; its tests set sys.platform",
     "zeta.remote_sync": "one git query and a lock file; the ssh transport is zeta.remote_sync.ssh",
     "zeta.tools._shared.background_task_owner": "reads signal numbers from exit codes only",
