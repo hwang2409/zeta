@@ -103,10 +103,12 @@ async def test_stalled_idle_child_tells_parent_model_it_will_not_wake(tmp_path, 
                 if message.metadata.get("zeta_event") == "agent_notifications"
                 for item in message.metadata["notifications"]
             ]
-            note_item, = [item for item in notifications if "milestone: PR opened" in item["text"]]
+            assert "milestone: PR opened" not in str([message.to_dict() for message in messages])
+            note_entry, = [entry for entry in store.agent_notifications(pending_only=False)
+                           if "milestone: PR opened" in entry.data["text"]]
+            assert note_entry.data["display_only"] is True
             idle_item, = [item for item in notifications if "ci is" in item["text"]]
             assert STALLED in idle_item["text"], "the parent model must see that the child will not wake"
-            assert STALLED not in note_item["text"], "a note is not a stall"
 
             stalled_entry, = [
                 entry for entry in _idle_notices(store, run_id) if "ci is" in entry.data["text"]

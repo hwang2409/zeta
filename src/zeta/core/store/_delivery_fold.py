@@ -48,6 +48,7 @@ class DeliveryFold:
         "last_message",
         "last_terminal_transition",
         "last_turn_end",
+        "latest_update_by_child",
         "notification_ids",
         "open_tool_calls",
         "presented",
@@ -72,6 +73,7 @@ class DeliveryFold:
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
         self.report_status_by_child: dict[str, str] = {}
+        self.latest_update_by_child: dict[str, str] = {}
         self.presented: set[str] = set()
         self.prompt_ids: set[str] = set()
         self.child_questions: dict[str, ConversationEntry] = {}
@@ -124,6 +126,7 @@ class DeliveryFold:
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
         new.report_status_by_child = dict(self.report_status_by_child)
+        new.latest_update_by_child = dict(self.latest_update_by_child)
         new.presented = set(self.presented)
         new.prompt_ids = set(self.prompt_ids)
         new.child_questions = dict(self.child_questions)
@@ -294,6 +297,8 @@ class DeliveryFold:
             and (report_status := entry.data.get("report_status")) in _REPORT_STATUSES
         ):
             self.report_status_by_child[handle] = report_status
+        if kind == "child_idle" and type(handle) is str:
+            self.latest_update_by_child[handle] = entry.data["text"]
 
     @staticmethod
     def _agent_receipt(result: ToolResult) -> tuple[str, str] | None:

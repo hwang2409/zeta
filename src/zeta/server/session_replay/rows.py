@@ -35,12 +35,13 @@ from ...core.store import (
     ApprovalRequest,
     ApprovalResolution,
     AssistantResponseAfter,
+    ConversationStore,
     DeliveredMessage,
     RecentRowKey,
     ToolResult,
     UserTurnMessageAfter,
 )
-from ...protocol.types import MessageOrigin
+from ...protocol.types import MessageOrigin, StreamEvent
 from ..event_contract import LIVE_NOTIFICATION_KINDS, NOTIFICATION_WIRE_EVENTS
 from ..protocol import EventDescriptor
 
@@ -58,6 +59,20 @@ class RowFacts:
     origin: MessageOrigin | None = None
     # the run that owns a frame when its fields do not name it
     agent: str | None = None
+
+
+def notification_row_facts(event: StreamEvent, root_store: ConversationStore | None) -> RowFacts:
+    """Keep the carried seq unless a display-only idle belongs to nested history."""
+    data = event.data
+    seq = event.row_seq
+    if (
+        seq is not None
+        and data.get("kind") == "child_idle"
+        and data.get("display_only") is True
+        and (root_store is None or data.get("notification_id") not in root_store.delivery_fold.notification_ids)
+    ):
+        seq = None
+    return RowFacts(seq=seq)
 
 
 # a publisher whose history write failed: the effect is live-only
@@ -154,7 +169,10 @@ def _approval_end(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
 
 
 def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
-    return "durable" if "notification_id" in _data(fields) else "display"
+    data = _data(fields)
+    if data.get("kind") == "child_idle" and data.get("display_only") is True and facts.seq is None:
+        return "display"
+    return "durable" if "notification_id" in data else "display"
 
 
 # every notification kind serve publishes is routed from the one kind table, so a

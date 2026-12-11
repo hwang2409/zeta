@@ -555,6 +555,7 @@ def read_status_result(
     store: ConversationStore,
     *,
     report_statuses: Mapping[str, str],
+    latest_updates: Mapping[str, str],
     requested_handle: str | None,
     offset: int,
     limit: int | None,
@@ -626,6 +627,7 @@ def read_status_result(
                     handle,
                     child_path,
                     report_status=report_statuses.get(handle),
+                    latest_update=latest_updates.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (

@@ -308,6 +308,10 @@ class NotificationStateMixin:
         """
         return MappingProxyType(self._delivery_fold.report_status_by_child)
 
+    def agent_latest_updates(self: ConversationStore) -> Mapping[str, str]:
+        """Snapshot the last durable child_idle text per child on the active branch."""
+        return MappingProxyType(self._delivery_fold.latest_update_by_child)
+
     def sync_agent_completion_notification(
         self: ConversationStore, child_instance_id: str
     ) -> ConversationEntry | None:

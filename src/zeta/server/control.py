@@ -62,7 +62,7 @@ from .protocol import (
     bounded,
 )
 from .session_replay.in_flight import InFlightReply
-from .session_replay.rows import RowFacts
+from .session_replay.rows import RowFacts, notification_row_facts
 
 if TYPE_CHECKING:
     from ..core.tool_dispatch import ToolBatchOutcome
@@ -1269,11 +1269,12 @@ class ServeControl:
             notification_event = event_contract.notification_wire_event(
                 event.data.get("kind", "agent_completion"), self._protocol_version()
             )
+            opened = getattr(self.runtime, "opened", None)
             await self._notify(
                 notification_event,
                 session_id,
                 data=event_contract.notification_payload(event.data),
-                replay_row=RowFacts(seq=event.row_seq),
+                replay_row=notification_row_facts(event, opened.store if opened else None),
             )
             return
         if kind is StreamEventType.ERROR:

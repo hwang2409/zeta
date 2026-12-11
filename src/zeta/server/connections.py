@@ -1178,7 +1178,10 @@ class ConnectionRegistry(ReplayOutput):
             item = lifecycle.value if isinstance(lifecycle, LoadedAgentLifecycle) else None
             row = None
             if item is not None:
-                item = project_agent_status(item, params["run_id"], notifications=())
+                item = project_agent_status(
+                    item, params["run_id"], notifications=(),
+                    latest_update=root_store.agent_latest_updates().get(params["run_id"]),
+                )
                 session_id, parent_run_id = run_row_identity(params["run_id"])
                 row = project_child_run_row(item, session_id=session_id, parent_run_id=parent_run_id, accepts_follow_ups=marker.get("accepts_follow_ups") is True)
             if row is None:

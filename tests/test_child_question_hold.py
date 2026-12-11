@@ -426,7 +426,7 @@ async def test_note_reaches_parent_as_notice_and_survives_finish(tmp_path, monke
             await await_or_fail(
                 loop._background_owner.wait(), what="child finishes without an answer"
             )
-            rows = store.agent_notifications()
+            rows = store.agent_notifications(pending_only=False)
             notes = [
                 row
                 for row in rows
@@ -435,6 +435,7 @@ async def test_note_reaches_parent_as_notice_and_survives_finish(tmp_path, monke
             assert [row.data["kind"] for row in notes] == ["child_idle"], (
                 "a note reaches the parent as a notice"
             )
+            assert notes[0].data["display_only"] is True
             assert "no reply" in notes[0].data["text"]
             assert not _cards(store), "a note is not an open child question"
             assert all(
