@@ -26,7 +26,13 @@ from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
-from .shared import MAX_CARD_LINES, MAX_RESULT, MAX_TOOL_SCAN_BYTES, scan_tool_output
+from .shared import (
+    MAX_CARD_LINES,
+    MAX_RESULT,
+    MAX_TOOL_SCAN_BYTES,
+    format_elapsed,
+    scan_tool_output,
+)
 
 if TYPE_CHECKING:
     from ..transcript.transcript import _ToolUnit
@@ -253,6 +259,9 @@ def _render_agent_send(
         result_content=result.content if result is not None else None,
         is_error=result.is_error if result is not None else False,
     )
+    structured = result.structured_content if result is not None else None
+    prompt_id = structured.get("prompt_id") if isinstance(structured, dict) else None
+    receipt = f"prompt {prompt_id}" if isinstance(prompt_id, str) else None
     return render_agent_message(
         agent_header(
             "send",
@@ -262,7 +271,7 @@ def _render_agent_send(
             answer_to=short_answer_id(message),
         ),
         body=message,
-        result=result.content if result is not None and result.is_error else None,
+        result=result.content if result is not None and result.is_error else receipt,
         state="error" if result is not None and result.is_error else state,
     )
 
@@ -357,6 +366,14 @@ def _agent_status_row(
     account = project_account_status(child.get("account_status"))
     if account is not None and account["held"]:
         row += "\n  " + account_status_text(account)
+    follow_ups = child.get("follow_ups")
+    counts = follow_ups.get("counts") if isinstance(follow_ups, Mapping) else None
+    if isinstance(counts, Mapping) and (parts := [
+        f"{count} {state}"
+        for state, count in counts.items()
+        if isinstance(state, str) and type(count) is int
+    ]):
+        row += "\n  follow-ups: " + " · ".join(parts)
     return row
 
 
@@ -409,7 +426,20 @@ def _render_agent_status(
         for value in accounts
         if (status := project_account_status(value)) is not None
     ] if isinstance(accounts, list) else []
-    body_rows = ([" · ".join(pagination)] if pagination else []) + account_rows + rows
+    recent = structured.get("recent_terminal")
+    recent_rows = [
+        "  " + " · ".join(
+            value for key in ("handle", "state", "finished_at", "description")
+            if isinstance(value := child.get(key), str) and value
+        )
+        for child in recent
+        if isinstance(child, Mapping)
+    ] if isinstance(recent, list) else []
+    if recent_rows:
+        recent_rows.insert(0, "recent finished (newest first):")
+    body_rows = (
+        ([" · ".join(pagination)] if pagination else []) + account_rows + rows + recent_rows
+    )
     body = "\n".join(body_rows) or "no children"
     return render_agent_message(header, body=body)
 
@@ -668,20 +698,14 @@ def _notification_stats(data: Mapping[str, Any]) -> list[str]:
     if not isinstance(stats, Mapping):
         return []
     parts: list[str] = []
-    elapsed = stats.get("elapsed")
-    if type(elapsed) in {int, float} and elapsed >= 0:
-        seconds = round(float(elapsed), 1)
-        if seconds >= 3600:
-            parts.append(f"{int(seconds // 3600)}h{int(seconds // 60) % 60:02d}m")
-        elif seconds >= 60:
-            minutes, remainder = divmod(int(seconds), 60)
-            parts.append(f"{minutes}m{remainder:02d}s")
-        else:
-            parts.append(f"{seconds:.1f}s")
+    # The same fields, order, and format as the agent row: "2 turns · 1m01s".
     turns = stats.get("turns_used")
     if type(turns) is int and turns >= 0:
         noun = "turn" if turns == 1 else "turns"
         parts.append(f"{turns} {noun}")
+    elapsed = stats.get("elapsed")
+    if type(elapsed) in {int, float} and elapsed >= 0:
+        parts.append(format_elapsed(float(elapsed)))
     return parts
 
 

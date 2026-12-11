@@ -20,6 +20,7 @@ from tests.support.fake_backend import FakeBackend, PerActorFakeBackend, Scripte
 from tests.support.owned import await_or_fail
 from tests.support.processes import wait_readable
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
+from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.agent.presets import AGENT_PRESETS
 from zeta.agent.receipt import encode_json
 from zeta.agent.tool_results import validated_tool_result
@@ -946,10 +947,102 @@ async def test_list_status_all_finished_reports_omission_summary(
     )
     assert status["structuredContent"]["children"] == []
     assert status["structuredContent"]["finished_omitted"] == 3
-    assert status["content"][0]["text"] == (
+    assert status["content"][0]["text"].startswith(
         "agent status: 0 children\n"
-        "3 finished children omitted (query by handle for results)"
+        "3 finished children omitted (query by handle for results)\n"
+        "recent finished children (newest first):"
     )
+
+
+def _settled_child(
+    store: ConversationStore, index: int, state: str, finished_at: str
+) -> tuple[ConversationStore, str]:
+    child = ConversationStore(store.session_dir / "agents", session_id=str(index))
+    handle = f"{store.session_id}:{index}"
+    child.start_agent_lifecycle(
+        model="offline", handle=handle,
+        started_at="2026-09-04T10:00:00+00:00",
+        depth=1,
+        agent_type="general",
+        description=f"child {index}",
+    )
+    child.finish_agent_lifecycle(
+        state, final_result="done", turns_used=1, finished_at=finished_at
+    )
+    return child, handle
+
+
+@pytest.mark.asyncio
+async def test_list_status_names_recent_terminal_children_newest_first(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path)
+    children: list[ConversationStore] = []
+    try:
+        live, live_handle = _new_live_child(store, 1)
+        damaged, damaged_handle = _new_live_child(store, 2)
+        children += [live, damaged]
+        damaged.agent_lifecycle_path.unlink()
+        _persist_finished_receipt(store, live, "agent-1", live_handle)
+        _persist_finished_receipt(store, damaged, "agent-2", damaged_handle)
+        # Twelve settled children; settlement order is the reverse of start order.
+        settled: dict[str, str] = {}
+        for index in range(3, 15):
+            state = ("completed", "failed", "canceled")[index % 3]
+            child, handle = _settled_child(
+                store, index, state, f"2026-09-04T11:00:{60 - index:02d}+00:00"
+            )
+            children.append(child)
+            settled[handle] = state
+            _persist_finished_receipt(store, child, f"agent-{index}", handle)
+        # A mirrored completion: the same child receipt reaches the parent twice.
+        _persist_finished_receipt(store, children[2], "agent-mirror", f"{store.session_id}:3")
+
+        def expect(status: dict[str, object]) -> None:
+            structured = status["structuredContent"]
+            assert [child["handle"] for child in structured["children"]] == [
+                live_handle, damaged_handle,
+            ]
+            assert structured["total"] == 2
+            assert structured["finished_omitted"] == 12
+            newest = [f"{store.session_id}:{index}" for index in range(3, 13)]
+            assert structured["recent_terminal"] == [
+                {
+                    "handle": handle,
+                    "state": settled[handle],
+                    "finished_at": f"2026-09-04T11:00:{60 - int(handle.rsplit(':', 1)[1]):02d}+00:00",
+                    "description": f"child {handle.rsplit(':', 1)[1]}",
+                }
+                for handle in newest
+            ]
+            text = status["content"][0]["text"]
+            assert "recent finished children (newest first):" in text
+            assert f"finished {store.session_id}:3: state: completed" in text
+            assert f"{store.session_id}:14" not in text
+
+        loop = AgentLoop(
+            FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(loop))
+        finally:
+            await loop.close()
+            store.close()
+
+        reopened = ConversationStore(tmp_path, session_id=store.session_id)
+        reopened_loop = AgentLoop(
+            FakeBackend([]), reopened, max_turns=1, skill_catalog=SkillCatalog.empty()
+        )
+        try:
+            expect(await _status(reopened_loop))
+            explicit = await _status(reopened_loop, f"{store.session_id}:3")
+            assert "recent_terminal" not in explicit["structuredContent"]
+        finally:
+            await reopened_loop.close()
+            reopened.close()
+    finally:
+        for child in children:
+            child.close()
 
 
 @pytest.mark.asyncio
@@ -1739,3 +1832,130 @@ async def test_last_progress_moves_on_progress_round_trips_and_old_records_repor
             assert f"last_progress: {items[handle]['seconds_since_progress']:.1f}s ago; " in text
         finally:
             await loop.close()
+
+
+class _FollowUpRig:
+    """A parent loop and one live background child that takes follow-ups."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.prompt_ids: list[str] = []
+        self.parent = ConversationStore(tmp_path, session_id="root")
+        child, self.handle = _new_live_child(self.parent, 1)
+        child.close()
+        _persist_finished_receipt(self.parent, child, "agent-1", self.handle)
+        call = ToolCall("agent-1", "agent", {"prompt": "inspect", "description": "agent-1"})
+        self.parent.register_agent_child(
+            call,
+            child_session_path=str(child.session_dir),
+            description="agent-1",
+            agent_type="worker",
+            background=True,
+            accepts_follow_ups=True,
+            child_instance_id=self.handle,
+        )
+        self._start()
+
+    def _start(self) -> None:
+        self.child = ConversationStore(self.parent.session_dir / "agents", session_id="1")
+        self.loop = AgentLoop(FakeBackend([]), self.parent, skill_catalog=SkillCatalog.empty())
+        owner = self.loop._background_owner
+        channel = owner.conversation_channel
+        channel.register_loop(self.handle)
+        self.flow = StepDeliveryFlow(
+            self.child, wake_sink=lambda _source: channel.wake(self.handle)
+        )
+        channel.register_delivery_flow(self.handle, self.flow)
+        # test-contract: seam placeholder task models a live child watcher
+        self.watcher = asyncio.create_task(asyncio.Event().wait())
+        owner.register(
+            self.handle, self.watcher.cancel, self.watcher,
+            parent_store=self.parent, active_store=self.child,
+        )
+
+    async def step(self, action: str) -> None:
+        if action == "send":
+            result = await self.loop.tool_registry.execute(
+                ToolCall(
+                    f"send-{len(self.prompt_ids)}",
+                    "agent_send",
+                    {"child_instance_id": self.handle, "message": "same follow-up"},
+                )
+            )
+            assert result["isError"] is False, result
+            prompt_id = result["structuredContent"]["prompt_id"]
+            assert f"queued follow-up {prompt_id} for {self.handle}" in result["content"][0]["text"]
+            self.prompt_ids.append(prompt_id)
+        elif action == "admit":
+            await self.flow.prepare_request("idle_start", [])
+        elif action == "settle":
+            await self.flow.acknowledge_active()
+        elif action == "cancel":
+            assert await self.child.cancel_explicit_child() is True
+            self.child.finish_agent_lifecycle("canceled", final_result="canceled")
+        elif action == "finish":
+            self.child.finish_agent_lifecycle("completed", final_result="done")
+        else:
+            assert action == "restart"
+            await self.close()
+            self.parent = ConversationStore(self.tmp_path, session_id="root", _must_exist=True)
+            self._start()
+
+    async def close(self) -> None:
+        self.watcher.cancel()
+        await await_or_fail(
+            asyncio.gather(self.watcher, return_exceptions=True), what="watcher drain"
+        )
+        await self.loop.close()
+        self.child.close()
+        self.parent.close()
+
+
+@pytest.mark.parametrize(
+    ("actions", "expected"),
+    [
+        pytest.param(["send"], ["queued"], id="enqueue"),
+        pytest.param(["send", "admit"], ["admitted"], id="admit"),
+        pytest.param(["send", "admit", "settle"], ["settled"], id="settle"),
+        pytest.param(["send", "cancel"], ["terminal_unread"], id="cancel"),
+        pytest.param(
+            ["send", "admit", "settle", "send", "restart"],
+            ["settled", "queued"],
+            id="restart",
+        ),
+        pytest.param(
+            ["send", "send", "admit", "settle"], ["settled", "queued"], id="duplicate"
+        ),
+        pytest.param(["send", "finish"], ["terminal_unread"], id="terminal-unread"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_status_reports_follow_up_transport_state(
+    tmp_path: Path, actions: list[str], expected: list[str]
+) -> None:
+    rig = _FollowUpRig(tmp_path)
+    try:
+        for action in actions:
+            await rig.step(action)
+        assert len(set(rig.prompt_ids)) == len(rig.prompt_ids) == len(expected)
+        recent = [
+            {"prompt_id": prompt_id, "state": state}
+            for prompt_id, state in zip(rig.prompt_ids, expected, strict=True)
+        ]
+        counts: dict[str, int] = {}
+        for state in expected:
+            counts[state] = counts.get(state, 0) + 1
+
+        status = await _status(rig.loop, rig.handle)
+        child = status["structuredContent"]["children"][0]
+        assert child["follow_ups"] == {"counts": counts, "recent": recent}
+        assert f"; follow_ups: {', '.join(f'{n} {s}' for s, n in counts.items())}" in (
+            status["content"][0]["text"]
+        )
+        listed = (await _status(rig.loop))["structuredContent"]["children"]
+        if child["state"] == "running":
+            assert listed[0]["follow_ups"] == child["follow_ups"]
+        else:
+            assert listed == []
+    finally:
+        await rig.close()

@@ -69,7 +69,9 @@ class _ToolDefinition(Protocol):
 
 
 class _ToolRegistry(Protocol):
-    definitions_by_name: Mapping[str, _ToolDefinition]
+    def definition_reference(self, name: str) -> _ToolDefinition | None: ...
+
+    def tool_is_allowed(self, name: str) -> bool: ...
 
     def execute(
         self,
@@ -89,6 +91,16 @@ class _ToolRegistry(Protocol):
     def is_mcp_tool(self, name: str) -> bool: ...
 
     def is_code_mode_call(self, name: str) -> bool: ...
+
+
+def _runs_in_parallel(registry: _ToolRegistry, name: str) -> bool:
+    # read-only reference: copying the schema per call costs ~0.4 ms (ZETA-479)
+    definition = registry.definition_reference(name)
+    return (
+        definition is not None and definition.parallel_safe
+        and registry.tool_is_allowed(name)
+        and not registry.is_code_mode_call(name)
+    )
 
 
 class _AgentLoop(Protocol):
@@ -347,24 +359,15 @@ async def dispatch_tool_calls(
                 continue
             parallel_calls: list[ToolCall] = []
             registry = loop.tool_registry
-            if registry is not None:
-                definition = registry.definitions_by_name.get(tool_call.name)
-                if (
-                    definition is not None and definition.parallel_safe
-                    and not registry.is_code_mode_call(tool_call.name)
-                ):
-                    parallel_calls.append(calls[call_index])
-                    while call_index + len(parallel_calls) < len(calls):
-                        next_call = calls[call_index + len(parallel_calls)]
-                        if not loop.plan_mode_allows(next_call):
-                            break
-                        next_definition = registry.definitions_by_name.get(next_call.name)
-                        if (
-                            next_definition is None or not next_definition.parallel_safe
-                            or registry.is_code_mode_call(next_call.name)
-                        ):
-                            break
-                        parallel_calls.append(next_call)
+            if registry is not None and _runs_in_parallel(registry, tool_call.name):
+                parallel_calls.append(calls[call_index])
+                while call_index + len(parallel_calls) < len(calls):
+                    next_call = calls[call_index + len(parallel_calls)]
+                    if not loop.plan_mode_allows(next_call):
+                        break
+                    if not _runs_in_parallel(registry, next_call.name):
+                        break
+                    parallel_calls.append(next_call)
             if len(parallel_calls) > 1:
                 async def run_parallel(tool_call: ToolCall) -> StructuredToolResult:
                     async with coordinator.slot(parallel_safe=True):

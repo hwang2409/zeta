@@ -679,7 +679,8 @@ class ConversationStore(
     def _append_many_unlocked(
         self, rows: list[tuple[str, dict[str, Any]]]
     ) -> list[ConversationEntry]:
-        prior_ids = set(self._entry_ids)
+        prior_ids = self._entry_ids
+        batch_ids: set[str] = set()
         parent_id = self._resident_rows.rows[-1].id if self._resident_rows.rows else None
         next_seq = self._resident_rows.rows[-1].seq + 1 if self._resident_rows.rows else 1
         entries: list[ConversationEntry] = []
@@ -687,11 +688,11 @@ class ConversationStore(
         for index, (entry_type, data) in enumerate(rows):
             self._validate_notification_write(entry_type, data)
             entry_id = uuid.uuid4().hex
-            if entry_id in prior_ids:
+            if entry_id in prior_ids or entry_id in batch_ids:
                 raise ConversationIntegrityError(
                     f"duplicate conversation id: {entry_id}"
                 )
-            prior_ids.add(entry_id)
+            batch_ids.add(entry_id)
             entry = ConversationEntry(
                 seq=next_seq + index,
                 id=entry_id,
@@ -706,22 +707,10 @@ class ConversationStore(
             )
             entries.append(entry)
             parent_id = entry_id
-        # Validate the complete candidate sequence before authoritative bytes
-        # reach disk. The authoritative approval overlay is built only when the
-        # batch actually touches an approval row (one scan), like the single-row
-        # and incremental paths; otherwise an empty overlay skips that scan.
-        touched = _ApprovalValidationOverlay.touched(entries)
-        approvals = (
-            self._full_branch_approval_overlay()
-            if touched
-            else _ApprovalValidationOverlay()
-        )
-        resident_length = len(self._resident_rows.rows)
-        self._resident_rows.extend(entries)
-        try:
-            self._validate_entries(approvals, {entry.id for entry in entries})
-        finally:
-            self._resident_rows.truncate_to(resident_length)
+        # The batch extends the validated active tip and this loop fixed its
+        # seq, ids and parents, so only its relations need checks before
+        # authoritative bytes reach disk.
+        self._validate_linear_tail(entries)
         encoded_rows = [encode_json(entry.to_dict()) + b"\n" for entry in entries]
         encoded = b"".join(encoded_rows)
         self._write_bytes(encoded)
@@ -1326,6 +1315,9 @@ class ConversationStore(
     def stream_rows(self, refs, *, batch=256):
         if self._owner_thread_id == threading.get_ident():
             raise RuntimeError("stream_rows must run off the owner thread")
+        if self._transcript_observation is not None:
+            entries = self._transcript_observation.entries
+            return (entries[ref.seq + 1] for ref in refs)
         return self._resident_rows.stream_rows(refs, batch=batch)
 
     def active_agent_receipts(self) -> tuple[tuple[str, str], ...]:

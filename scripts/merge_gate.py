@@ -15,6 +15,22 @@ with main, waits for the required checks (and macOS when the PR has the
 `gh pr merge --merge --match-head-commit`. Ownership is a kernel flock on an
 open file: a killed process frees it, and nothing takes over a live holder.
 
+Gate trains: the run that takes the merge lock (the captain) merges itself and
+the ready `run --head` entries queued after it (at most MAX_TRAIN; a hold or a
+run without --head never rides) as one PR, train/gate-<n>: a --no-ff merge of
+each head onto origin/main made with git merge-tree and commit-tree, so no
+checkout is touched. Ready: open at the queued head, required checks green on
+it, not held by red main macOS; a labeled member also needs macos_covers to
+accept the train head against its macOS-green head, else it stays queued for a
+solo turn (the reason lands in its receipt). A member that needs a hand merge
+exits 4; a second WRITER_EPOCH bumper stays queued. The captain waits for the
+required checks and `merge resolution` on the train, re-reads every member,
+merges the train PR, comments on each source PR and closes it. Members wait
+for the captain's outcome file and exit like the captain (0, 5, or 6). Any
+failure before the merge fails closed: the train PR is closed, a member whose
+head moved exits 1, every other member exits 3 with its queue place kept, and a
+red train marks them all solo. No bisect yet.
+
 Every merge leaves a durable receipt under receipts/: `merging` is written
 before the merge call, `verifying` (named by the merge sha) once the merge
 commit is known, then `green` or `red` (with the failing check names) when
@@ -119,6 +135,10 @@ MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the
 LOCK_RETRY_SECONDS = 0.05
 STOP_SECONDS = 30.0  # bound for a hold to start or to stop after SIGTERM
 HOLD_INTERVALS = ("poll_seconds", "queue_grace_seconds", "hold_seconds")  # take passes them to its hold
+MAX_TRAIN = 6  # PRs one gate train merges at most
+MERGE_RESOLUTION_CHECK = "merge resolution"  # not required on main; a gate train waits for it too
+EPOCH_FILE = "src/zeta/storage_format.py"  # two PRs that each bump WRITER_EPOCH never share a train
+EPOCH_LINE = re.compile(r"^WRITER_EPOCH: Final = (\d+)$", re.MULTILINE)
 RECEIPT_KEEP_SECONDS = 14 * 86400
 TERMINAL = ("green", "red")
 
@@ -239,8 +259,32 @@ class State:
     def verifier_lock(self, sha: str) -> Path:
         return self.path(f"receipts/{sha}.lock")
 
+    def outcome(self, pr: int) -> dict | None:
+        """How a gate train settled pr: written by the train's captain for the member's waiting run, or its re-run."""
+        return self._read(f"outcome-{pr}.json", lambda data: isinstance(data, dict) and isinstance(data.get("code"), int))
+
+    def write_outcome(self, pr: int, outcome: dict) -> None:
+        self._write(f"outcome-{pr}.json", {**outcome, "pr": pr, "at": time.time()})
+
+    def drop_outcome(self, pr: int) -> None:
+        self.path(f"outcome-{pr}.json").unlink(missing_ok=True)
+
+    def next_train(self) -> int:
+        """The number of a new gate train; call under state.lock."""
+        counter = self.path("train-counter")
+        try:
+            number = int(counter.read_text()) + 1
+        except (FileNotFoundError, ValueError):
+            number = 1
+        counter.write_text(str(number))
+        return number
+
     def prune(self) -> None:
-        """Drop old green and red receipts with their verifier lock; a live verifier keeps its receipt."""
+        """Drop old green and red receipts with their verifier lock (a live verifier keeps its receipt), and old
+        train outcomes."""
+        for path in self.root.glob("outcome-*.json"):
+            if time.time() - path.stat().st_mtime > RECEIPT_KEEP_SECONDS:
+                path.unlink(missing_ok=True)
         for key, receipt in self.receipts().items():
             if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
                 fd = try_flock(self.verifier_lock(key))
@@ -309,6 +353,8 @@ class Gate:
         self.merge_fd: int | None = None
         self.merge_started = False
         self.merged = False
+        self.times: dict[str, object] = {}  # queued_at, lock_at, and a solo reason of this turn, for the merge receipt
+        self.entry: dict = {}  # this run's queue entry when it took the merge lock
 
     # time
 
@@ -661,8 +707,19 @@ def macos_suspects(gate: Gate, red: str) -> list[int]:
         if index and macos_ran(gate, sha, gate.check_runs(sha).get(MACOS_CHECK)):
             break
         if match := re.match(r"Merge pull request #(\d+)", subject):
-            suspects.append(int(match.group(1)))
+            suspects += [int(match.group(1)), *train_members(gate, sha)]
     return suspects
+
+
+def train_members(gate: Gate, sha: str) -> list[int]:
+    """The member PRs of a gate train merged as sha, in queue order: from its merge receipt, else from the member
+    merge subjects on sha^1..sha^2; [] for any other merge."""
+    members = (gate.state.receipt(sha) or {}).get("members")
+    if isinstance(members, list):
+        return [m["pr"] for m in members if isinstance(m, dict) and isinstance(m.get("pr"), int)]
+    code, out = gate.git("log", "--first-parent", f"-{MAX_TRAIN}", "--format=%s", f"{sha}^1..{sha}^2")
+    found = re.findall(r"^Merge pull request #(\d+) \(\w+\) into train/gate-\d+$", out if not code else "", re.MULTILINE)
+    return [int(pr) for pr in reversed(found)]
 
 
 def main_macos_red(gate: Gate) -> tuple[str, dict] | None:
@@ -703,18 +760,28 @@ def failing_tests(gate: Gate, check: dict) -> set[str]:
     return files
 
 
-def macos_hold(gate: Gate, head: str, mac_head: str | None) -> None:
-    """Refuse a PR that changes a test file red main macOS fails, until a later main commit is green on macOS.
-    A PR green on macOS itself (the label route) is the fix path and passes."""
+def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
+    """Red main macOS as (what names it, its failing test files), or None when it holds nothing."""
     red = main_macos_red(gate)
     if red is None:
-        return
+        return None
     sha, check = red
     named = f"main macOS red on {sha[:12]} (merged in range: {', '.join(f'#{n}' for n in macos_suspects(gate, sha))})"
     tests = failing_tests(gate, check)
     if not tests:
         say(f"warning: {named}: no failing test file read from its job log; holding nothing")
+        return None
+    return named, tests
+
+
+def macos_hold(gate: Gate, head: str, mac_head: str | None, red: tuple[str, set[str]] | None | bool = True) -> None:
+    """Refuse a PR that changes a test file red main macOS fails, until a later main commit is green on macOS.
+    A PR green on macOS itself (the label route) is the fix path and passes. red: macos_red_tests when the caller
+    read it once for several PRs; True reads it here."""
+    red = macos_red_tests(gate) if red is True else red
+    if red is None:
         return
+    named, tests = red
     _, base = gate.git("merge-base", head, "origin/main")
     code, files = gate.git("diff", "--name-only", base, head)
     held = sorted(tests & set(files.split())) if not code else sorted(tests)
@@ -727,7 +794,7 @@ def macos_hold(gate: Gate, head: str, mac_head: str | None) -> None:
         say(f"{named} fails {', '.join(held)}; admitted: macOS green on {mac_head[:12]}")
 
 
-def join_queue(gate: Gate) -> None:
+def join_queue(gate: Gate, mac_head: str | None = None) -> None:
     queue = gate.state.queue()
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
@@ -735,8 +802,15 @@ def join_queue(gate: Gate) -> None:
         entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": now}
         queue.append(entry)
     entry["seen_at"] = now
-    if gate.args.command == "hold":
+    if gate.args.command == "run":
+        if entry.get("head") != gate.args.head:
+            entry.pop("solo", None)  # a new reviewed head earns a new chance to ride a train
+        entry["head"], entry["mac_head"] = gate.args.head, mac_head
+        gate.state.drop_outcome(gate.pr)  # a train that requeued or dropped this PR is settled by this run
+    if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
         entry["hold_pid"] = os.getpid()
+        entry.pop("head", None)
+        entry.pop("mac_head", None)
     gate.state.write_queue(queue)
 
 
@@ -755,6 +829,9 @@ def turn_once(gate: Gate) -> str | None:
         if e is mine or gate.state.live(e["pr"]) or now - e["seen_at"] <= gate.args.queue_grace_seconds
     ]
     if queue[0] is mine and gate.try_take():
+        gate.entry = mine
+        gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time(),
+                      **({"solo": mine["solo"]} if "solo" in mine else {})}
         queue.remove(mine)
         gate.state.write_queue(queue)
         return None
@@ -764,26 +841,33 @@ def turn_once(gate: Gate) -> str | None:
     return f"#{gate.pr} is #{queue.index(mine) + 1} in the queue; {holder}"
 
 
-def wait_turn(gate: Gate) -> None:
+def wait_turn(gate: Gate) -> dict | None:
+    """Wait for this run's turn: None once it took the merge lock, or the outcome a gate train's captain wrote
+    for this PR while it waited."""
     last = None
     while True:
         with gate.state.locked():
-            waiting = turn_once(gate)
+            settled = gate.state.outcome(gate.pr)
+            if settled and settled["code"] != 0:
+                gate.state.drop_outcome(gate.pr)  # only a merge outlives its waiting run, for a re-run to report
+            waiting = None if settled else turn_once(gate)
+        if settled:
+            return settled
         if waiting is None:
             say(f"#{gate.pr} took the merge lock")
-            return
+            return None
         if waiting != last:
             say(waiting)
             last = waiting
         gate.sleep(gate.args.poll_seconds)
 
 
-def bring_up_to_date(gate: Gate, head: str) -> str:
+def bring_up_to_date(gate: Gate, head: str, number: int | None = None) -> str:
     gate.fetch()
     if gate.is_ancestor("origin/main", head):
         return head
     say(f"{head[:12]} is behind main; updating the branch")
-    status, body = gate.api(f"pulls/{gate.pr}/update-branch", "PUT", (f"expected_head_sha={head}",))
+    status, body = gate.api(f"pulls/{number or gate.pr}/update-branch", "PUT", (f"expected_head_sha={head}",))
     message = str(body.get("message", "")) if isinstance(body, dict) else ""
     if status == 422 and "conflict" in message.lower():
         raise GateExit(NEEDS_MERGE, f"update-branch conflict: {message}; merge main into the branch by hand")
@@ -791,7 +875,7 @@ def bring_up_to_date(gate: Gate, head: str) -> str:
         raise GateExit(REFUSED, f"update-branch refused: HTTP {status} {message}")
     for _ in range(HEAD_MOVE_POLLS):
         gate.sleep(gate.args.github_poll_seconds)
-        new = gate.read_pr()["head"]["sha"]
+        new = gate.read_pr(number)["head"]["sha"]
         if new != head:
             gate.fetch()
             if not gate.is_ancestor("origin/main", new):
@@ -832,21 +916,24 @@ def macos_cover(gate: Gate, head: str) -> str | None:
     return None
 
 
-def macos_covers(gate: Gate, mac_head: str, head: str) -> bool:
-    """True when head is mac_head plus main merges only, and nothing merged since (the main that head contains, or a
-    merge's own edit) touches a PR file or a macOS test-environment file (MACOS_ENV_FILES). Main commits that head
-    does not contain yet do not count: they are not in what head tests, and the gate brings head up to date and
-    checks the cover again before it merges, so the merged head is judged against all of main."""
-    if mac_head == head:
+def macos_covers(gate: Gate, mac_head: str, head: str, final: str | None = None) -> bool:
+    """True when head is mac_head plus main merges only, and nothing between mac_head and final (default head: the
+    main that final contains, a merge's own edit, and in a gate train the other members) touches a PR file or a
+    macOS test-environment file (MACOS_ENV_FILES). Main commits that final does not contain yet do not count: they
+    are not in what final tests, and the gate brings final up to date and checks the cover again before it merges,
+    so the merged head is judged against all of main."""
+    final = final or head
+    if mac_head == head == final:
         return True
     code, _ = gate.git("merge-base", "--is-ancestor", mac_head, head)
     extra_code, extra = gate.git("rev-list", "--no-merges", f"{mac_head}..{head}", "^origin/main")
     base_code, mac_base = gate.git("merge-base", mac_head, "origin/main")
     pr_base_code, pr_base = gate.git("merge-base", head, "origin/main")
-    if code or extra_code or extra or base_code or pr_base_code:
+    final_base_code, final_base = gate.git("merge-base", final, "origin/main")
+    if code or extra_code or extra or base_code or pr_base_code or final_base_code:
         return False
-    main_code, main_files = gate.git("diff", "--name-only", mac_base, pr_base)
-    merged_code, merged_files = gate.git("diff", "--name-only", mac_head, head)
+    main_code, main_files = gate.git("diff", "--name-only", mac_base, final_base)
+    merged_code, merged_files = gate.git("diff", "--name-only", mac_head, final)
     pr_code, pr_files = gate.git("diff", "--name-only", pr_base, head)
     if main_code or merged_code or pr_code:
         return False
@@ -881,11 +968,11 @@ def required_checks(gate: Gate) -> list[str]:
     return contexts
 
 
-def rerun_cancelled(gate: Gate, head: str, runs: list[dict], attempt: int) -> None:
+def rerun_cancelled(gate: Gate, head: str, runs: list[dict], attempt: int, number: int | None = None) -> None:
     if attempt > MAX_CANCELLED_RERUNS:
         raise GateExit(REFUSED, f"required checks cancelled again after {MAX_CANCELLED_RERUNS} reruns")
     # a push cancels the old head's run; rerunning it would cancel the new head's CI in the same group
-    moved = gate.read_pr()["head"]["sha"]
+    moved = gate.read_pr(number)["head"]["sha"]
     if moved != head:
         raise GateExit(REFUSED, f"head moved to {moved[:12]} while waiting for checks")
     run_ids = set()
@@ -909,7 +996,7 @@ def classify(states: dict[str, str]) -> str:
     return "done" if values == {"success"} else "wait"
 
 
-def wait_required(gate: Gate, head: str, required: list[str]) -> None:
+def wait_required(gate: Gate, head: str, required: list[str], number: int | None = None) -> None:
     reruns = 0
     while True:
         gate.self_check()
@@ -924,31 +1011,33 @@ def wait_required(gate: Gate, head: str, required: list[str]) -> None:
             raise GateExit(REFUSED, f"required check failed: {', '.join(failed)}")
         if verdict == "rerun":
             reruns += 1
-            rerun_cancelled(gate, head, [runs[n] for n, s in states.items() if s == "cancelled"], reruns)
+            rerun_cancelled(gate, head, [runs[n] for n, s in states.items() if s == "cancelled"], reruns, number)
         gate.sleep(gate.args.github_poll_seconds)
 
 
-def verify_and_merge(gate: Gate, head: str) -> None:
+def verify_and_merge(gate: Gate, head: str, number: int | None = None, extra: dict | None = None) -> None:
     """Every check right before the merge call, with no wait between them."""
+    number = number or gate.pr
     if gate.remaining() < MERGE_RESERVE_SECONDS:
         raise GateExit(REQUEUE, "too close to the deadline to merge; re-run to keep the queue place")
     gate.self_check()
-    pr = gate.read_pr()
+    pr = gate.read_pr(number)
     if pr["head"]["sha"] != head or pr.get("state") != "open" or pr.get("draft"):
         raise GateExit(REFUSED, f"pull request changed before merge (head {pr['head']['sha'][:12]})")
     behind = gate.get(f"compare/main...{head}").get("behind_by")
     if behind != 0:
         raise GateExit(REFUSED, f"{head[:12]} is behind main by {behind}; re-run to update")
-    gate.state.write_receipt(
-        f"{gate.pr}-{head}", {"state": "merging", "pr": gate.pr, "head": head, "lane": gate.args.lane}
-    )
-    say(f"merging #{gate.pr} at head {head[:12]}")
+    key = f"{number}-{head}"
+    receipt = {"state": "merging", "pr": number, "head": head, "lane": gate.args.lane, **gate.times, **(extra or {})}
+    gate.state.write_receipt(key, receipt)
+    say(f"merging #{number} at head {head[:12]}")
     gate.merge_started = True
-    proc = gate.command(["gh", "pr", "merge", str(gate.pr), "--merge", "--match-head-commit", head])
+    proc = gate.command(["gh", "pr", "merge", str(number), "--merge", "--match-head-commit", head])
     if proc.returncode:
         raise GateExit(REFUSED, f"gh pr merge refused: {proc.stderr.strip()}")
     gate.merged = True
-    say(f"merged #{gate.pr} at head {head[:12]}")
+    gate.state.write_receipt(key, {**receipt, "merged_at": time.time()})
+    say(f"merged #{number} at head {head[:12]}")
 
 
 def hold(gate: Gate, mac_head: str | None) -> None:
@@ -961,6 +1050,312 @@ def hold(gate: Gate, mac_head: str | None) -> None:
     wait_required(gate, head, required_checks(gate))
     macos_hold(gate, head, mac_head)
     verify_and_merge(gate, head)
+
+
+# gate trains
+
+
+class Dropped(GateExit):
+    """A gate train member that cannot merge in its train: it exits with code (marked solo when solo is set), and
+    the train fails closed."""
+
+    def __init__(self, pr: int, code: int, message: str, solo: bool = False) -> None:
+        super().__init__(code, message)
+        self.pr = pr
+        self.solo = solo
+
+
+def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[str]] | None) -> str | None:
+    """Why a queue entry cannot ride a gate train now, or None: its PR must be open at the reviewed head, with the
+    required checks passed on that head (one read, no wait), and red main macOS must not hold it."""
+    try:
+        pr = gate.read_pr(entry["pr"])
+        if pr["head"]["sha"] != entry["head"] or pr.get("state") != "open" or pr.get("draft"):
+            return f"not open at its reviewed head {entry['head'][:12]}"
+        runs = gate.check_runs(entry["head"])
+        if classify({name: outcome(runs.get(name)) for name in required}) != "done":
+            return "required checks not green on its head"
+        macos_hold(gate, entry["head"], entry.get("mac_head"), red)
+    except GateExit as error:
+        if error.code != REFUSED:
+            raise
+        return str(error)
+    return None
+
+
+def train_candidates(gate: Gate) -> list[dict]:
+    """This run's entry and the ready queue entries after it, in queue order, at most MAX_TRAIN; [] for a solo
+    turn. Only `run --head` entries ride (the head is the post-review readiness record; holds never do), and
+    none marked solo. An entry that is not ready stays queued."""
+    if not gate.entry.get("head") or "solo" in gate.entry:
+        return []
+    with gate.state.locked():
+        others = [e for e in gate.state.queue()
+                  if e.get("head") and "hold_pid" not in e and "solo" not in e and gate.state.live(e["pr"])]
+    if not others:
+        return []
+    required, red = required_checks(gate), macos_red_tests(gate)
+    ready = []
+    for entry in [gate.entry, *others]:
+        reason = not_ready(gate, entry, required, red)
+        if reason is None:
+            ready.append(entry)
+        elif entry is gate.entry:
+            say(f"#{gate.pr} goes solo: {reason}")
+            return []
+        else:
+            say(f"#{entry['pr']} stays queued: {reason}")
+        if len(ready) == MAX_TRAIN:
+            break
+    return ready if len(ready) > 1 else []
+
+
+def writer_epoch(gate: Gate, rev: str) -> str | None:
+    code, text = gate.git("show", f"{rev}:{EPOCH_FILE}")
+    match = None if code else EPOCH_LINE.search(text)
+    return match.group(1) if match else None
+
+
+def bumps_epoch(gate: Gate, head: str) -> bool:
+    code, base = gate.git("merge-base", head, "origin/main")
+    return not code and writer_epoch(gate, head) != writer_epoch(gate, base)
+
+
+def drop_conflict(gate: Gate, member: dict, joined: list[dict]) -> None:
+    """A member whose merge needs a hand edit leaves the queue and goes back to its lane (exit 4)."""
+    pr, head = member["pr"], member["head"]
+    code, _ = gate.git("merge-tree", "--write-tree", "origin/main", head)
+    against = "main" if code == 1 else ", ".join(f"#{m['pr']}" for m in joined)
+    message = f"#{pr} conflicts with {against}; merge by hand, then re-run"
+    if member is gate.entry:
+        raise GateExit(NEEDS_MERGE, message)
+    say(f"#{pr} dropped from the gate train: {message}")
+    with gate.state.locked():
+        gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != pr])
+        gate.state.write_outcome(pr, {"head": head, "code": NEEDS_MERGE, "message": message})
+
+
+def build_train(gate: Gate, members: list[dict], branch: str) -> tuple[str, list[dict]]:
+    """Merge each member onto origin/main in queue order with a --no-ff merge commit, through git merge-tree and
+    commit-tree, so no checkout is touched. A member that needs a hand-made merge is dropped (drop_conflict); a
+    second WRITER_EPOCH bumper stays queued. Return the train head and the members in it."""
+    code, chain = gate.git("rev-parse", "origin/main")
+    if code:
+        raise GateExit(REFUSED, "cannot read origin/main")
+    joined: list[dict] = []
+    bumper = None
+    for member in members:
+        pr, head = member["pr"], member["head"]
+        bumps = bumps_epoch(gate, head)
+        if bumps and bumper:
+            say(f"#{pr} stays queued: #{bumper} in this train already bumps WRITER_EPOCH")
+            continue
+        code, tree = gate.git("merge-tree", "--write-tree", chain, head)
+        if code == 1:
+            drop_conflict(gate, member, joined)
+            continue
+        message = f"Merge pull request #{pr} ({head[:12]}) into {branch}"
+        code, chain = (code, "") if code else gate.git("commit-tree", tree.split()[0], "-p", chain, "-p", head,
+                                                        "-m", message)
+        if code:
+            raise GateExit(REFUSED, f"cannot build {branch} with #{pr}")
+        joined.append(member)
+        bumper = pr if bumps else bumper
+    return chain, joined
+
+
+def go_solo(gate: Gate, member: dict, reason: str) -> None:
+    """Keep member queued for a solo turn; its merge receipt records the reason."""
+    say(f"#{member['pr']} stays queued for a solo turn: {reason}")
+    if member is gate.entry:
+        gate.times["solo"] = reason
+        return
+    with gate.state.locked():
+        queue = gate.state.queue()
+        for entry in queue:
+            if entry["pr"] == member["pr"]:
+                entry["solo"] = reason
+        gate.state.write_queue(queue)
+
+
+def form_train(gate: Gate) -> tuple[str, str, list[dict]] | None:
+    """The gate train this run captains, as (branch, head, members with the captain first), or None to go solo.
+    A labeled member rides only when macos_covers accepts the train head against its macOS-green head (the other
+    members count like main commits); else it stays queued for a solo turn."""
+    members = train_candidates(gate)
+    if not members:
+        return None
+    gate.fetch()
+    if gate.git("fetch", "-q", "origin", *[f"refs/pull/{m['pr']}/head" for m in members])[0]:
+        raise GateExit(REFUSED, "git fetch of the train members failed")
+    with gate.state.locked():
+        branch = f"train/gate-{gate.state.next_train()}"
+    while len(members) > 1:
+        head, members = build_train(gate, members, branch)
+        uncovered = [m for m in members if m.get("mac_head") and not macos_covers(gate, m["mac_head"], m["head"], head)]
+        if not uncovered:
+            return (branch, head, members) if len(members) > 1 else None
+        for member in uncovered:
+            go_solo(gate, member, f"macOS green on {member['mac_head'][:12]} does not cover {branch}")
+        if any(m is gate.entry for m in uncovered):
+            return None
+        members = [m for m in members if not any(m is u for u in uncovered)]
+    return None
+
+
+def train_body(branch: str, base: str, members: list[dict]) -> str:
+    rows = "\n".join(f"| #{m['pr']} | {m.get('lane') or '?'} | `{m['head']}` | MERGE-READY (gate entry) |"
+                     for m in members)
+    return (f"Gate train `{branch}`, built by `scripts/merge_gate.py` from origin/main `{base}` with a `--no-ff` "
+            f"merge of each PR head. Each head is the one its lane queued with `merge_gate.py run --head` after "
+            f"its review.\n\n| PR | lane | head | review |\n|---|---|---|---|\n{rows}\n\n"
+            f"Each source PR gets a comment with this merge and is closed.")
+
+
+def close_train(gate: Gate, branch: str, number: int | None, why: str) -> None:
+    """Best effort: comment and close a train PR that failed, and delete its branch."""
+    with contextlib.suppress(GateExit):
+        if number:
+            gate.api(f"issues/{number}/comments", "POST", (f"body=Gate train failed closed: {why}",))
+            gate.api(f"pulls/{number}", "PATCH", ("state=closed",))
+        gate.git("push", "-q", "origin", "--delete", branch)
+
+
+def release_train(gate: Gate, members: list[dict], error: GateExit) -> None:
+    """Fail closed and raise: a Dropped member exits with its code; every other member exits requeue (3) with its
+    queue place kept, the captain first. A refused (red) train marks every member solo, for a solo turn each."""
+    culprit = error.pr if isinstance(error, Dropped) else None
+    red = f"gate train refused: {error}" if culprit is None and error.code == REFUSED else None
+    now = time.time()
+    with gate.state.locked():
+        queue = gate.state.queue()
+        for member in members:
+            pr = member["pr"]
+            code = error.code if pr == culprit else REQUEUE
+            solo = red or (str(error) if pr == culprit and error.solo else None)
+            marks = {"seen_at": now, **({"solo": solo} if solo else {})}
+            if member is gate.entry:
+                if code == REQUEUE:
+                    queue.insert(0, {**member, **marks})
+                continue
+            entry = next((e for e in queue if e["pr"] == pr), None)
+            if code != REQUEUE:
+                queue = [e for e in queue if e is not entry]
+            elif entry:
+                entry.update(marks)
+            message = str(error) if pr == culprit else f"gate train failed closed ({error}); re-run to keep the place"
+            gate.state.write_outcome(pr, {"head": member["head"], "code": code, "message": message})
+        gate.state.write_queue(queue)
+    if culprit == gate.pr:
+        raise error
+    raise GateExit(error.code if error.code > 128 else REQUEUE,
+                   f"gate train failed closed ({error}); queue place kept: re-run")
+
+
+def merge_train(gate: Gate, branch: str, head: str, members: list[dict]) -> dict:
+    """Push the train, open its PR, wait for its checks and merge resolution, and merge it under the merge lock;
+    any failure before the merge closes the train and releases its members (release_train). Return what the
+    steps after the lock need."""
+    number = pr_fd = None
+    base = gate.git("rev-parse", "origin/main")[1]
+    try:
+        if gate.git("push", "-q", "origin", f"{head}:refs/heads/{branch}")[0]:
+            raise GateExit(REFUSED, f"git push of {branch} failed")
+        prs = ", ".join(f"#{m['pr']}" for m in members)
+        status, body = gate.api("pulls", "POST", (f"title=chore(train): gate train {branch.rsplit('-', 1)[1]} ({prs})",
+                                                  f"head={branch}", "base=main", f"body={train_body(branch, base, members)}"))
+        if status != 201 or not isinstance(body, dict) or not isinstance(body.get("number"), int):
+            raise GateExit(REFUSED, f"github POST pulls for {branch}: HTTP {status}")
+        number = body["number"]
+        pr_fd = try_flock(gate.state.pr_lock(number))  # held through the merge: verify leaves its receipt alone
+        say(f"gate train #{number} ({branch}): {prs}")
+        final = bring_up_to_date(gate, head, number)
+        for member in members if final != head else []:
+            if member.get("mac_head") and not macos_covers(gate, member["mac_head"], member["head"], final):
+                raise Dropped(member["pr"], REQUEUE, f"macOS green on {member['mac_head'][:12]} does not cover "
+                              f"{branch} after main moved", solo=True)
+        wait_required(gate, final, [*required_checks(gate), MERGE_RESOLUTION_CHECK], number)
+        red = macos_red_tests(gate)
+        for member in members:
+            try:
+                macos_hold(gate, member["head"], member.get("mac_head"), red)
+            except GateExit as error:
+                raise Dropped(member["pr"], error.code, str(error)) if error.code == REFUSED else error
+            pr = gate.read_pr(member["pr"])
+            if pr["head"]["sha"] != member["head"] or pr.get("state") != "open" or pr.get("draft"):
+                raise Dropped(member["pr"], REFUSED, f"#{member['pr']} changed before the train merged "
+                              f"(head {pr['head']['sha'][:12]}, {pr.get('state')})")
+        records = [{"pr": m["pr"], "head": m["head"], "lane": m.get("lane"), "queued_at": m.get("joined_at"),
+                    **({"macos_covered_by": m["mac_head"]} if m.get("mac_head") else {})} for m in members]
+        verify_and_merge(gate, final, number, {"lane": "gate", "train": branch, "members": records})
+    except GateExit as error:
+        if pr_fd is not None:
+            os.close(pr_fd)
+        if not gate.merge_started:
+            close_train(gate, branch, number, str(error))
+        release_train(gate, members, error)
+    with gate.state.locked():
+        prs = {m["pr"] for m in members}
+        gate.state.write_queue([e for e in gate.state.queue() if e["pr"] not in prs])
+        for member in members:
+            gate.state.write_outcome(member["pr"], {
+                "head": member["head"], "code": 0, "train_pr": number, "train_head": final,
+                "message": f"#{member['pr']} merged in gate train #{number} ({branch})",
+            })
+    return {"number": number, "branch": branch, "members": members, "pr_fd": pr_fd}
+
+
+def close_sources(gate: Gate, train: dict, sha: str) -> list[int]:
+    """Comment the train merge on each member PR and close it unless GitHub marked it merged; return the PRs not
+    cleanly closed (a warning in the receipt, never a failure)."""
+    unclosed = []
+    for member in train["members"]:
+        pr = member["pr"]
+        note = f"body=Merged to main in #{train['number']} (gate train `{train['branch']}`) as {sha}."
+        try:
+            commented, _ = gate.api(f"issues/{pr}/comments", "POST", (note,))
+            closed = gate.read_pr(pr).get("merged") or gate.api(f"pulls/{pr}", "PATCH", ("state=closed",))[0] == 200
+        except GateExit as error:
+            say(f"warning: #{pr} not closed: {error}")
+            commented, closed = 0, False
+        if commented != 201 or not closed:
+            unclosed.append(pr)
+    return unclosed
+
+
+def finish_train(gate: Gate, train: dict) -> int:
+    """After the lock: settle the train's merge receipt, close its source PRs, and verify main."""
+    try:
+        gate.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
+        pr = gate.read_pr(train["number"])
+        if merged_sha(pr) is None:
+            raise GateExit(PENDING, "merge commit not visible yet")
+        sha, fd = reconcile(gate, train["number"], pr)
+    finally:
+        os.close(train["pr_fd"])
+    say(f"#{gate.pr} merged in gate train #{train['number']} as {sha}")
+    unclosed = close_sources(gate, train, sha)
+    if unclosed:
+        gate.state.write_receipt(sha, {**(gate.state.receipt(sha) or {}), "unclosed": unclosed})
+    return verify_held(gate, sha, fd)
+
+
+def train_result(gate: Gate, settled: dict) -> int:
+    """The exit of a member that a gate train settled; a merged one verifies main on the train's merge commit
+    once no other process does (usually the captain, which settles it first)."""
+    if settled["code"]:
+        raise GateExit(settled["code"], settled["message"])
+    say(settled["message"])
+    gate.merged = True
+    number, head = settled["train_pr"], settled["train_head"]
+    while True:
+        sha = next((key for key, receipt in gate.state.receipts().items()
+                    if receipt["pr"] == number and receipt.get("head") == head and receipt["state"] != "merging"), None)
+        fd = adopt(gate, sha) if sha else None
+        if fd is not None:
+            say(f"#{gate.pr} merged in gate train #{number} as {sha}")
+            return verify_held(gate, sha, fd)
+        gate.sleep(gate.args.poll_seconds)
 
 
 def cover_command(gate: Gate) -> int:
@@ -1261,6 +1656,9 @@ def verify_command(gate: Gate) -> int:
 
 def run(gate: Gate) -> int:
     pr = gate.read_pr()
+    settled = gate.state.outcome(gate.pr) if gate.args.head else None
+    if settled and settled["code"] == 0 and settled.get("head") == gate.args.head:
+        return train_result(gate, settled)  # a re-run after a gate train merged this head reports that merge
     # before claim: a refused run must not take over a hold and then leave its place, nor hold the merge lock
     mac_head = None
     if not merged_sha(pr):
@@ -1277,12 +1675,21 @@ def run(gate: Gate) -> int:
             gate.merged = True
             return verify_held(gate, *adopted)
         with gate.state.locked():
-            join_queue(gate)
-        wait_turn(gate)
+            join_queue(gate, mac_head)
+        settled = wait_turn(gate)
+        if settled:
+            return train_result(gate, settled)
+        train = None
         try:
-            hold(gate, mac_head)
+            formed = form_train(gate)
+            if formed:
+                train = merge_train(gate, *formed)
+            else:
+                hold(gate, mac_head)
         finally:
             gate.release()
+        if train:
+            return finish_train(gate, train)
         gate.sleep(gate.args.github_poll_seconds)  # shared api budget: one PR read a poll after the merge
         pr = gate.read_pr()
         if merged_sha(pr) is None:

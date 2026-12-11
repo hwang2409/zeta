@@ -133,7 +133,16 @@ def _span(trace: str, span: int, start: int, *, session: str | None = ROOT, oper
 
 
 async def _write(home: Path, rows: list[dict], *, clock_ns: Callable[[], int] = time.time_ns) -> Path:
-    """Commit rows through the receiver's real writer and its retention step."""
+    """Commit rows through the receiver's real writer and its retention step.
+
+    Ingest refuses a span older than raw retention, so such rows are committed first at a clock
+    just after their start, as a live receiver saw them; the later clock then prunes them to rollups.
+    """
+    cutoff = clock_ns() - store.RAW_DAYS * DAY
+    if early := [row for row in rows if row["start_ns"] < cutoff]:
+        latest = max(row["start_ns"] for row in early)
+        await _write(home, early, clock_ns=lambda: latest + HOUR)
+        rows = [row for row in rows if row["start_ns"] >= cutoff]
     path = home / "telemetry" / "telemetry.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     open_database(path)

@@ -2516,7 +2516,7 @@ def test_agent_notification_renders_one_compact_receipt_line() -> None:
     rendered = render_event(event)
 
     assert rendered is not None
-    assert rendered.plain == "⏺ inspect repository · completed · 4m02s · 12 turns"
+    assert rendered.plain == "⏺ inspect repository · completed · 12 turns · 4m02s"
     assert "full child result" not in rendered.plain
     assert "/tmp/child-session" not in rendered.plain
 
@@ -2567,13 +2567,13 @@ def _render_notification_transcript(
 
 def test_agent_notification_adds_one_blank_line_before_receipt() -> None:
     assert _render_notification_transcript() == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_agent_notification_does_not_double_existing_blank_line() -> None:
     assert _render_notification_transcript(preceding_blank=True) == (
-        "pr link\n\n⏺ inspect repository · completed · 1.0s · 1 turn"
+        "pr link\n\n⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2589,15 +2589,15 @@ def test_first_agent_notification_has_no_leading_blank_line() -> None:
     presenter.print_unit(render_event(_agent_notification_event()), blank_before=True)
 
     assert Text.from_ansi(transcript.render(120)).plain == (
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
 def test_consecutive_agent_notifications_have_one_blank_line_between_receipts() -> None:
     assert _render_notification_transcript(receipts=2) == (
         "pr link\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn\n\n"
-        "⏺ inspect repository · completed · 1.0s · 1 turn"
+        "⏺ inspect repository · completed · 1 turn · 1.0s\n\n"
+        "⏺ inspect repository · completed · 1 turn · 1.0s"
     )
 
 
@@ -2605,7 +2605,7 @@ def test_tool_card_then_agent_notification_has_one_blank_line() -> None:
     rendered = _render_notification_transcript(tool_card=True)
 
     assert "read README.md" in rendered
-    assert "\n\n⏺ inspect repository · completed · 1.0s · 1 turn" in rendered
+    assert "\n\n⏺ inspect repository · completed · 1 turn · 1.0s" in rendered
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
@@ -2710,7 +2710,7 @@ def test_agent_notification_wide_name_reserves_status_and_stats() -> None:
     )
 
     assert rendered is not None
-    assert "completed · 1.0s · 2 turns" in rendered.plain
+    assert "completed · 2 turns · 1.0s" in rendered.plain
     assert cell_len(rendered.plain) <= 78
 
 
@@ -6158,7 +6158,7 @@ def test_agent_running_card_counts_turns_used_like_its_receipt() -> None:
     ))
 
     plain = renderable_plain(rendered)
-    assert "task research · 4.2s · 2 turns" in plain
+    assert "task research · 2 turns · 4.2s" in plain
     assert "canceled · 2 turns" in renderable_plain(receipt)
     assert "tool: read" in plain
     assert "README.md" in plain
@@ -6198,6 +6198,39 @@ def test_agent_receipts_show_success_and_canceled_status() -> None:
     assert "error=" not in canceled_plain
     assert "canceled=" not in canceled_plain
     assert "depth 2" in canceled_plain
+
+
+def test_agent_row_and_completion_card_show_one_duration_in_one_order() -> None:
+    from zeta.tools.agent import agent_result
+
+    call = ToolCall("agent-61", "agent", {"prompt": "x", "description": "sleep child"})
+    stats = {"turns_used": 2, "elapsed": 61.0, "tool_calls": 1}
+    payload = agent_result(
+        "PONG", error=False, turns_used=2, child_session_path="", status="completed",
+        child_instance_id="root:2", description="sleep child", stats=stats,
+    )
+    row = render_agent_receipt(StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(
+            call.id, payload["content"][0]["text"], structured_content=payload["structuredContent"]
+        ),
+    ))
+    card = render_event(StreamEvent(
+        StreamEventType.AGENT_NOTIFICATION,
+        data={
+            "background_owner": "background_macro",
+            "description": "sleep child",
+            "status": "completed",
+            "text": "PONG",
+            "stats": stats,
+        },
+    ))
+
+    assert card is not None
+    # Was "2 turns · 61.0s" on the row and "1m01s · 2 turns" on the card.
+    assert "completed · 2 turns · 1m01s" in renderable_plain(row)
+    assert "completed · 2 turns · 1m01s" in card.plain
 
 
 _CHILD_PATH = "/home/u/.zeta/sessions/s/agents/41"
@@ -8364,6 +8397,48 @@ async def test_status_card_wraps_complete_project_context_health(
 
         assert expected in compact
         assert all(cell_len(line) <= width for line in rendered_lines)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_status_names_a_fresh_home_without_the_registry_error_code(tmp_path: Path) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+    )
+    session = app._make_session()
+    app._active_session = session
+    app._install_full_screen_layout(session)
+    # A fresh zeta home has no projects directory yet: a normal state, not an error.
+    registry_root = tmp_path / "fresh-home" / "projects"
+    projection = await await_or_fail(
+        asyncio.to_thread(lambda: ProjectRegistry(registry_root).project_context_projection(None)),
+        what="fresh-home project projection",
+    )
+    app.loop.project_context_health = projection.health
+
+    try:
+        await await_or_fail(app._slash_commands.dispatch_async(app, "/status"), what="/status")
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        app._status_card.bottom()
+        screen = render_full_screen(session, 80, height=60)
+        with set_app(session.app):
+            screen.draw_all_floats()
+        rows = [
+            "".join(screen.data_buffer[row][column].char for column in range(80)).strip(" │")
+            for row in range(60)
+        ]
+
+        assert "project_context_health: no project registry yet" in rows
+        assert not any("project_registry_unavailable" in row for row in rows)
     finally:
         await app.close()
 
@@ -10910,7 +10985,7 @@ async def test_exit_during_replay_cleans_up_full_screen_session(
 def test_tui_heap_policy_freezes_full_collection_survivors_and_bounds_frozen_garbage() -> None:
     # A subprocess keeps the frozen generation out of the pytest process.
     script = """
-import gc, weakref
+import gc, sys, weakref
 from zeta.core.gc_policy import tui_heap_policy
 
 class Node:
@@ -10927,14 +11002,75 @@ with tui_heap_policy():
     del node
     gc.collect()
     assert ref() is not None, "a frozen cycle waits for the rescan"
-    grown = [[] for _ in range(baseline)]
+    grown = [[] for _ in range(sys.getallocatedblocks())]
     gc.collect()
     gc.collect()
-    assert gc.get_freeze_count() == 0, "frozen growth past the bound starts a rescan"
+    assert gc.get_freeze_count() == 0, "heap growth past the bound starts a rescan"
     gc.collect()
     assert ref() is None, "the rescan reclaims cycles that died while frozen"
     assert gc.get_freeze_count() > 0
 assert gc.get_freeze_count() == 0 and len(gc.callbacks) == callbacks
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_does_not_rescan_for_frozen_survivors_that_were_freed() -> None:
+    # ZETA-466: survivors frozen by one full collection and freed afterwards are
+    # not heap growth; counting them made the policy rescan the whole heap often.
+    script = """
+import gc
+from zeta.core.gc_policy import tui_heap_policy
+
+whole_heap_scans = []
+def watch(phase, info):
+    if phase == "start" and info["generation"] == 2:
+        whole_heap_scans.append(gc.get_freeze_count() == 0)
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    gc.callbacks.insert(0, watch)
+    for _ in range(6):
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn
+    gc.callbacks.remove(watch)
+    assert not any(whole_heap_scans), f"whole-heap rescans: {whole_heap_scans}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_tui_heap_policy_frees_dead_frozen_cycles_whose_payload_adds_no_blocks() -> None:
+    # A dead cycle that holds a large bytes payload adds almost no pymalloc
+    # blocks, so heap growth alone never starts a rescan; the backstop must.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
+
+class Node:
+    pass
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    blocks = sys.getallocatedblocks()
+    refs = []
+    for _ in range(12):
+        node = Node()
+        node.cycle = node
+        node.payload = bytes(200_000)
+        refs.append(weakref.ref(node))
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn, node
+    assert sys.getallocatedblocks() < blocks * 1.5, "the block count stays flat"
+    assert refs[0]() is None, "dead frozen payload cycles are freed within a bounded number of checks"
 """
     result = subprocess.run(
         [sys.executable, "-c", script], check=False, capture_output=True, text=True
@@ -11686,7 +11822,7 @@ def test_full_stream_hostile_inline_markers_finish_within_timeout() -> None:
             app = TUIApp(
                 AgentLoop(
                     FakeBackend([]),
-                    ConversationStore(Path(directory)),
+                    ConversationStore(Path(directory) / "home" / "sessions"),
                     skill_catalog=SkillCatalog.empty(),
                 ),
                 provider="codex",
@@ -12296,6 +12432,36 @@ async def test_agent_list_highlight_tracks_focus_in_full_layout(
         )
     )
     assert "> Agent 1" in refocused_text
+
+
+@pytest.mark.asyncio
+async def test_agent_list_up_and_down_stop_at_the_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_terminal_env(monkeypatch, tmp_path / "zeta-home")
+    app, session = _agent_list_session(tmp_path, 2)
+    navigation = app._agent_navigation
+    navigation.bind_layout(session.layout, session.default_buffer)
+
+    def press(key: Keys) -> str:
+        with set_app(session.app):
+            session.app.key_processor.feed(KeyPress(key))
+            session.app.key_processor.process_keys()
+        return navigation.entries[navigation.selected_index].label
+
+    try:
+        press(Keys.Down)
+        assert navigation.list_focused()
+        # main, Agent 1, Agent 2: Up on the first row and Down on the last row do not wrap.
+        assert [press(Keys.Up), press(Keys.Up)] == ["main", "main"]
+        assert [press(Keys.Down), press(Keys.Down), press(Keys.Down)] == [
+            "Agent 1",
+            "Agent 2",
+            "Agent 2",
+        ]
+        assert navigation.list_focused()
+    finally:
+        await app.close()
 
 
 @pytest.mark.asyncio

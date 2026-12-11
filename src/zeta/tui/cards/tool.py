@@ -171,7 +171,8 @@ def read_tool_card(event: StreamEvent, running: bool) -> RenderableType:
 
 
 def cap_diff_lines(lines: list[str]) -> tuple[list[str], int]:
-    visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
+    head = diff_head(lines, MAX_CARD_LINES, free_hunks=False)
+    visible = [line[:MAX_CARD_COLUMNS] for line in head]
     return visible, max(0, len(lines) - len(visible))
 
 
@@ -347,36 +348,45 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
     return None
 
 
+def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int] | None:
+    """The diff an edit call's arguments describe, or None when they hold no edit."""
+
+    old = arguments.get("old_string")
+    new = arguments.get("new_string")
+    if isinstance(old, str) and isinstance(new, str):
+        visible, omitted = bounded_unified_diff(old, new)
+        return unnumbered_hunks(visible), "", omitted
+    edits = arguments.get("edits")
+    if isinstance(edits, list):
+        lines: list[str] = []
+        omitted = 0
+        for index, edit in enumerate(edits, start=1):
+            if not isinstance(edit, dict):
+                continue
+            old = edit.get("old_string")
+            new = edit.get("new_string")
+            if not isinstance(old, str) or not isinstance(new, str):
+                continue
+            snippet, skipped = bounded_unified_diff(old, new)
+            if snippet:
+                body = unnumbered_hunks(snippet)
+                if body[:1] == ["@@"]:
+                    body = body[1:]
+                lines.extend((f"@@ replacement {index} @@", *body))
+                omitted += skipped
+        visible, hidden = cap_diff_lines(lines)
+        return visible, f"{len(edits)} replacements", omitted + hidden
+    return None
+
+
 def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
     call = event.tool_call
     result = event.tool_result
     assert call is not None and result is not None
     if call.name.strip().lower() == "edit":
-        old = call.arguments.get("old_string")
-        new = call.arguments.get("new_string")
-        if isinstance(old, str) and isinstance(new, str):
-            visible, omitted = bounded_unified_diff(old, new)
-            return unnumbered_hunks(visible), "", omitted
-        edits = call.arguments.get("edits")
-        if isinstance(edits, list):
-            lines: list[str] = []
-            omitted = 0
-            for index, edit in enumerate(edits, start=1):
-                if not isinstance(edit, dict):
-                    continue
-                old = edit.get("old_string")
-                new = edit.get("new_string")
-                if not isinstance(old, str) or not isinstance(new, str):
-                    continue
-                snippet, skipped = bounded_unified_diff(old, new)
-                if snippet:
-                    body = unnumbered_hunks(snippet)
-                    if body[:1] == ["@@"]:
-                        body = body[1:]
-                    lines.extend((f"@@ replacement {index} @@", *body))
-                    omitted += skipped
-            visible, hidden = cap_diff_lines(lines)
-            return visible, f"{len(edits)} replacements", omitted + hidden
+        edit_diff = edit_argument_diff(call.arguments)
+        if edit_diff is not None:
+            return edit_diff
     structured_diff = diff_from_structured(result, path)
     if structured_diff is not None:
         return structured_diff
@@ -425,19 +435,67 @@ def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
     return rendered
 
 
+def _run_length(lines: list[str], start: int, prefix: str) -> int:
+    end = start
+    while end < len(lines) and lines[end].startswith(prefix):
+        end += 1
+    return end - start
+
+
+def diff_head(lines: list[str], budget: int, *, free_hunks: bool) -> list[str]:
+    """Head of a diff in at most ``budget`` rows; ``free_hunks`` rows of '@@' cost none.
+
+    A replace too long for the budget keeps the head of its removed rows and of its
+    added rows, so the head shows what was written as well as what was removed.
+    """
+
+    preview: list[str] = []
+    index = 0
+    while index < len(lines) and budget > 0:
+        if free_hunks and lines[index].startswith("@@"):
+            preview.append(lines[index])
+            index += 1
+            continue
+        removed = _run_length(lines, index, "-")
+        added = _run_length(lines, index + removed, "+")
+        if removed and removed + added > budget:
+            keep_removed = min(removed, budget - min(added, budget // 2))
+            keep_added = min(added, budget - keep_removed)
+            added_start = index + removed
+            preview += lines[index : index + keep_removed]
+            preview += lines[added_start : added_start + keep_added]
+            return preview
+        preview.append(lines[index])
+        index += 1
+        budget -= 1
+    return preview
+
+
 def short_diff(lines: list[str]) -> list[str]:
     """Head of a diff with SHORT_DIFF_LINES change rows; header rows are not counted."""
 
-    leading = 0
-    while leading < len(lines) and lines[leading].startswith(("--- ", "+++ ")):
-        leading += 1
-    shown = 0
-    for end in range(leading, len(lines)):
-        if not lines[end].startswith("@@"):
-            shown += 1
-            if shown == SHORT_DIFF_LINES:
-                return lines[: end + 1]
-    return lines
+    index = 0
+    while index < len(lines) and lines[index].startswith(("--- ", "+++ ")):
+        index += 1
+    return lines[:index] + diff_head(lines[index:], SHORT_DIFF_LINES, free_hunks=True)
+
+
+def diff_preview(
+    lines: list[str], note: str, omitted: int, *, hint_style: str = theme.AFFORDANCE
+) -> tuple[Text, bool]:
+    """The folded view of a diff, and whether it hides any of the diff's rows.
+
+    ``hint_style`` styles the hidden-rows count: a view with no fold to open passes a plain style.
+    """
+
+    preview = short_diff(lines)
+    hidden = len(lines) + omitted - len(preview)
+    short = render_diff(preview, "")
+    if hidden > 0:
+        short.append(f"\n… +{hidden} lines", style=hint_style)
+    if note:
+        short.append(f"\n{note}", style=theme.DIM)
+    return short, hidden > 0
 
 
 @register_tool_card("write", "edit")
@@ -460,15 +518,10 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (" · diff", theme.DIM),
     )
     card = tool_panel(call, render_diff(lines, note, omitted), header=header)
-    preview = short_diff(lines)
-    hidden = len(lines) + omitted - len(preview)
-    if hidden <= 0:
-        return card
     # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
-    short = render_diff(preview, "")
-    short.append(f"\n… +{hidden} lines", style=theme.AFFORDANCE)
-    if note:
-        short.append(f"\n{note}", style=theme.DIM)
+    short, folded = diff_preview(lines, note, omitted)
+    if not folded:
+        return card
     return Fold(
         ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
     )

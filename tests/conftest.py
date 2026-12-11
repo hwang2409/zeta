@@ -510,7 +510,10 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
         home = root
         while home.name != "sessions" and home != home.parent:
             home = home.parent
-        ensure_format(home.parent if home.name == "sessions" else root.parent)
+        # A store given a lease never opens its own home; pre-opening one here
+        # would make a snapshot's temp parent (often the temp root) a home.
+        if kwargs.get("_storage_lease") is None:
+            ensure_format(home.parent if home.name == "sessions" else root.parent)
         store_init(store, *args, **kwargs)
         caller = Path(sys._getframe(1).f_code.co_filename).resolve()
         if _is_repository_test_path(caller):
@@ -560,7 +563,8 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
         home = session_dir.parent
         while home.name != "sessions" and home != home.parent:
             home = home.parent
-        ensure_format(home.parent if home.name == "sessions" else session_dir.parent)
+        if kwargs.get("storage_lease") is None:
+            ensure_format(home.parent if home.name == "sessions" else session_dir.parent)
         workspace_init(workspace, *args, **kwargs)
         workspaces.append(workspace)
 
@@ -863,3 +867,34 @@ def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None
         return FakeInteractiveBackend(delay=0, model=selected), selected
 
     monkeypatch.setattr(tui_app, "build_backend", build_backend)
+
+
+_STORE_HOME_MARKERS = (
+    "storage-format.json",
+    ".storage-format.lock",
+    ".storage-format-shape-locks",
+)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def system_temp_root_is_not_a_zeta_home() -> Generator[None, None, None]:
+    """Fail when a store treats the run's temp root as its zeta home.
+
+    ConversationStore(dir) uses dir.parent as the home, so a store in a bare
+    TemporaryDirectory() writes the home's format files into the shared temp
+    root, where a later run on another WRITER_EPOCH refuses them.
+    """
+    import tempfile
+
+    root = Path(tempfile.gettempdir())
+    before = {name for name in _STORE_HOME_MARKERS if (root / name).exists()}
+    yield
+    added = sorted(
+        name
+        for name in _STORE_HOME_MARKERS
+        if name not in before and (root / name).exists()
+    )
+    assert not added, (
+        f"a test used the temp root {root} as a zeta home and wrote {added}; "
+        "put the store under its own home, e.g. Path(d) / 'home' / 'sessions'"
+    )

@@ -1010,7 +1010,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
         )
         assert isinstance(lifecycle_read, agent_tools.LoadedAgentLifecycle)
         return agent_tools._project_agent_status(
-            lifecycle_read.value, "parent:1", child.session_dir, notifications=()
+            lifecycle_read.value, "parent:1", child.session_dir
         )
 
     first = asyncio.create_task(asyncio.to_thread(read_status))
@@ -1918,10 +1918,10 @@ async def test_visited_child_with_undecodable_payload_still_fails(
             store = original(path, **kwargs)
             if path.absolute() == child_dir:
 
-                def undecodable(_ref: object) -> object:
+                def undecodable(_refs: object, **_kwargs: object) -> object:
                     raise ConversationIntegrityError("payload cannot be decoded")
 
-                store.entry = undecodable
+                store.stream_rows = undecodable
             return store
 
         # test-contract: seam a payload that fails to decode after a valid open
@@ -1979,10 +1979,10 @@ async def test_unauthenticated_started_child_with_undecodable_payload_is_skipped
             store = original(path, **kwargs)
             if path.absolute() == broken_dir:
 
-                def undecodable(_ref: object) -> object:
+                def undecodable(_refs: object, **_kwargs: object) -> object:
                     raise ConversationIntegrityError("payload cannot be decoded")
 
-                store.entry = undecodable
+                store.stream_rows = undecodable
             return store
 
         # test-contract: seam a payload that fails to decode after a valid open

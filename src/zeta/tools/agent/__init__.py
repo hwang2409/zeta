@@ -77,6 +77,7 @@ from ...skills.agent_catalog import AgentCatalog
 from ...worktrees.child import read_record as read_worktree_record
 from ..agent_send import (  # noqa: F401
     AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
+    FollowUpQueued,
     _agent_send,
     send_to_run,
 )
@@ -495,7 +496,7 @@ def _project_agent_status(
     handle: str,
     child_path: Path,
     *,
-    notifications: Sequence[ConversationEntry],
+    report_status: str | None = None,
     requested_handle: str | None = None,
 ) -> dict[str, StructuredContentValue]:
     if type(lifecycle) is not dict:
@@ -571,16 +572,7 @@ def _project_agent_status(
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
             item["idle_since"] = idle_since
-    report_status = next(
-        (
-            entry.data.get("report_status")
-            for entry in reversed(notifications)
-            if entry.data.get("child_instance_id") == handle
-            and entry.data.get("report_status") in {"done", "blocked", "failed"}
-        ),
-        None,
-    )
-    if isinstance(report_status, str):
+    if report_status is not None:
         item["report_status"] = report_status
     final_result = (
         _status_text(lifecycle.get("final_result", _MISSING), "final_result")
@@ -606,6 +598,49 @@ def _is_finished_agent_status(child: dict[str, StructuredContentValue]) -> bool:
             isinstance(reason, str)
             and reason.startswith(("lost:", "unreadable:"))
         )
+    )
+
+
+_RECENT_TERMINAL_LIMIT = 10
+_RECENT_TERMINAL_DESCRIPTION_BYTES = 120
+
+
+def _settled_at(child: dict[str, StructuredContentValue]) -> datetime:
+    settled = datetime.fromisoformat(str(child["finished_at"]))
+    return settled if settled.tzinfo is not None else settled.replace(tzinfo=UTC)
+
+
+def _recent_terminal(
+    finished: Sequence[dict[str, StructuredContentValue]],
+) -> list[dict[str, StructuredContentValue]]:
+    """The newest settled children, newest first, so a caller can find their handles.
+
+    Lost and unreadable children stay in the active listing instead: they need
+    attention and have no settlement time.
+    """
+    newest = sorted(
+        finished, key=lambda child: (_settled_at(child), str(child["handle"])), reverse=True
+    )
+    return [
+        {
+            "handle": child["handle"],
+            "state": child["state"],
+            "finished_at": child["finished_at"],
+            "description": _truncate_status_text(
+                str(child.get("description", "")), _RECENT_TERMINAL_DESCRIPTION_BYTES
+            ),
+        }
+        for child in newest[:_RECENT_TERMINAL_LIMIT]
+    ]
+
+
+def _recent_terminal_text(recent: Sequence[dict[str, StructuredContentValue]]) -> str:
+    if not recent:
+        return ""
+    return "\nrecent finished children (newest first):" + "".join(
+        f"\nfinished {child['handle']}: state: {child['state']}; "
+        f"finished_at: {child['finished_at']}; description: {child['description']}"
+        for child in recent
     )
 
 
@@ -643,6 +678,14 @@ def _provider_switch_text(record: object) -> str:
     return f"; provider_switch: {record.get('state')}" + (f" from {source}" if source else "")
 
 
+def _follow_ups_text(record: object) -> str:
+    if type(record) is not dict:
+        return ""
+    counts = ", ".join(f"{count} {state}" for state, count in record["counts"].items())
+    recent = ", ".join(f"{item['prompt_id']} {item['state']}" for item in record["recent"])
+    return f"; follow_ups: {counts} (newest: {recent})"
+
+
 def _status_response(
     children: list[dict[str, StructuredContentValue]],
     *,
@@ -653,6 +696,7 @@ def _status_response(
     finished_omitted: int,
     idle_usage: dict[str, object] | None = None,
     session_accounts: Sequence[AccountStatus] = (),
+    recent_terminal: Sequence[dict[str, StructuredContentValue]] = (),
 ) -> dict[str, object]:
     details = "\n".join(
         (
@@ -687,6 +731,7 @@ def _status_response(
         ) is not None else "")
         + (f"; model: {child['model']}" if child.get("model") else "")
         + _provider_switch_text(child.get("provider_switch"))
+        + _follow_ups_text(child.get("follow_ups"))
         for child in children
     )
     omission_notice = (
@@ -711,7 +756,7 @@ def _status_response(
     )
     content_text = (
         f"agent status: {len(children)} children{resource_text}{account_text}"
-        f"{details_text}{notice}{omission_notice}"
+        f"{details_text}{notice}{omission_notice}{_recent_terminal_text(recent_terminal)}"
     )
     structured: dict[str, object] = {
         "children": children,
@@ -725,6 +770,8 @@ def _status_response(
         structured.update(idle_usage)
     if finished_omitted:
         structured["finished_omitted"] = finished_omitted
+    if recent_terminal:
+        structured["recent_terminal"] = list(recent_terminal)
     if truncated and next_offset is not None:
         structured["next_offset"] = next_offset
     return {
@@ -860,10 +907,7 @@ def _read_agent_status(
     if requested_handle is not None and requested_handle not in active_receipts:
         raise ValueError("unknown child handle")
     children: list[dict[str, StructuredContentValue]] = []
-    # One transcript snapshot for all children; the caller runs this in a worker.
-    notifications = getattr(store, "agent_notifications", lambda **_kwargs: [])(
-        pending_only=False
-    )
+    report_statuses = getattr(store, "agent_report_statuses", dict)()
     for handle, child_path in active_receipts.items():
         if requested_handle is not None and handle != requested_handle:
             continue
@@ -888,7 +932,7 @@ def _read_agent_status(
                     lifecycle,
                     handle,
                     child_path,
-                    notifications=notifications,
+                    report_status=report_statuses.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -940,6 +984,9 @@ async def _agent_status(
         return await asyncio.to_thread(
             read_status_result,
             registry.session_store,
+            # Read on the owner thread: an O(1) reference to the installed
+            # fold's immutable index, not a reopen of this transcript.
+            report_statuses=registry.session_store.agent_report_statuses(),
             requested_handle=requested,
             offset=offset,
             limit=limit,
@@ -1303,7 +1350,10 @@ def register(registry: ToolRegistry) -> None:
             "Inspect child agents from this session. Pass a child handle for "
             "one child, or omit it to list unfinished children plus terminal "
             "lost or unreadable records. Other finished children are omitted from "
-            "list responses; query by handle for their results. "
+            "list responses; their count comes from lifecycle records and includes "
+            "every finished descendant of a finished child, and a finished child with "
+            "a damaged transcript counts as finished there. Query by handle for their "
+            "results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
             "child moves to another account of its provider with cached headroom; "
