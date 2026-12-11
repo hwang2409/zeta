@@ -54,7 +54,7 @@ def _truncated_progress(update: dict[str, Any], size: int) -> dict[str, Any]:
 
 
 class ACPError(RuntimeError):
-    """A bounded failure. Peer text reaches a field only through `session._offered`."""
+    """A bounded failure. Peer text reaches a field only through `session._offered` or `session._error_text`."""
 
     def __init__(self, kind: str, reason: str = "") -> None:
         self.kind = kind

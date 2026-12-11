@@ -5,6 +5,8 @@ import json
 import os
 import sys
 import threading
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -12,7 +14,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.owned import await_or_fail
-from zeta.acp import client
+from zeta.acp import client, quota
 from zeta.acp.client import ACPError
 from zeta.acp.config import ACPAgentConfig
 from zeta.acp.session import NEON_CHOICES, ACPSession
@@ -186,6 +188,68 @@ async def test_wire_rejection(agent, scenario, kind, reason, rpc_error):
         assert fake.methods() == ["initialize"]
     if scenario == "early_commands_mismatch":
         assert fake.methods() == ["initialize", "session/new"]
+
+
+async def test_agent_error_keeps_a_bounded_printable_reason(agent):
+    fake = agent("agent-error")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    reason = failure.value.reason
+    assert failure.value.kind == "acp_agent_error", "an agent's own turn error is not a protocol failure"
+    assert reason.startswith("code -32603: Internal error RESOURCE_EXHAUSTED:[31m quota xxx"), reason
+    assert len(reason) == 300 and reason.endswith("..."), "the kept reason is bounded"
+    assert reason.isprintable(), "the kept reason is one line without control characters"
+
+
+def _usage(gemini=(0.5, 0.5), other=(1, 1), reset=True):
+    def bucket(name, fraction, hours):
+        stamp = {"reset_time": f"2030-01-01T{hours:02d}:00:00Z"} if reset else {}
+        return {"id": name, "remaining_fraction": fraction, **stamp}
+
+    return json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [bucket("gemini-weekly", gemini[0], 9), bucket("gemini-5h", gemini[1], 3)]},
+        {"name": "Claude and GPT models", "buckets": [bucket("3p-weekly", other[0], 12), bucket("3p-5h", other[1], 1)]},
+    ]}}})
+
+
+def _at(hours):
+    return datetime(2030, 1, 1, hours, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize(("usage", "model", "expected"), [
+    (_usage(gemini=(0, 0)), "gemini-4-neon-high", _at(3)),
+    (_usage(gemini=(0, 0.2)), "gemini-4-neon-high", _at(9)),
+    (_usage(), "gemini-4-neon-high", None),
+    (_usage(other=(0, 0)), "gemini-4-neon-high", None),
+    (_usage(other=(0, 0.5)), None, _at(12)),
+    (_usage(gemini=(0, 0), reset=False), "gemini-4-neon-high", None),
+    ("not json", "gemini-4-neon-high", None),
+    (None, "gemini-4-neon-high", None),
+])
+async def test_quota_reset_reads_agy_usage(tmp_path, usage, model, expected):
+    if usage is not None:
+        (tmp_path / "usage.json").write_text(usage)
+    config = ACPAgentConfig(sys.executable, (str(FAKE), "acp", "--dangerously-skip-permissions"))
+    assert await asyncio.to_thread(quota.quota_reset, config, str(tmp_path), model) == expected
+    assert (tmp_path / "wire.jsonl").read_text().count('"usage"') == 1, "usage runs once, from the configured command"
+
+
+async def test_quota_reset_without_acp_launch_runs_nothing(tmp_path):
+    (tmp_path / "usage.json").write_text(_usage(gemini=(0, 0)))
+    config = ACPAgentConfig(sys.executable, (str(FAKE), "normal"))
+    assert await asyncio.to_thread(quota.quota_reset, config, str(tmp_path), None) is None
+    assert not (tmp_path / "wire.jsonl").exists()
+
+
+async def test_hung_usage_is_killed_and_not_a_quota(tmp_path, monkeypatch):
+    (tmp_path / "usage.json").write_text(_usage(gemini=(0, 0)))
+    (tmp_path / "usage-hang").touch()
+    # test-contract: latency shrink the production usage deadline
+    monkeypatch.setattr(quota, "USAGE_SECONDS", 0.2)
+    config = ACPAgentConfig(sys.executable, (str(FAKE), "acp"))
+    started = time.monotonic()
+    assert await asyncio.to_thread(quota.quota_reset, config, str(tmp_path), None) is None
+    assert time.monotonic() - started < 5, "a hung usage command must not hold the turn"
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])
