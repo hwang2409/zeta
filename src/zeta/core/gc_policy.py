@@ -12,6 +12,10 @@ from typing import Any
 # heap grows by half bounds that garbage without paying a whole-heap pause on
 # every full collection.
 RESCAN_GROWTH = 1.5
+# Allocated blocks count only small objects: a dead cycle that holds a large
+# bytes or str payload adds almost none. Rescanning on every Nth growth check
+# anyway bounds that garbage too, at a fraction of the old rescan rate.
+RESCAN_EVERY_CHECKS = 4
 
 
 class _FreezeAfterFullCollection:
@@ -21,6 +25,7 @@ class _FreezeAfterFullCollection:
         self.baseline = 0  # allocated blocks after the last whole-heap scan
         self.budget = 0  # survivors to freeze before the next growth check
         self.survivors = 0
+        self.checks = 0  # growth checks since the last whole-heap scan
 
     def __call__(self, phase: str, info: dict[str, Any]) -> None:
         if phase != "stop" or info["generation"] != 2:
@@ -30,7 +35,11 @@ class _FreezeAfterFullCollection:
             # growth. Allocated blocks are: they include cycles that died while
             # frozen. The check walks pool headers, so it runs only per budget.
             self.survivors = 0
-            if sys.getallocatedblocks() > self.baseline * RESCAN_GROWTH:
+            self.checks += 1
+            if (
+                self.checks >= RESCAN_EVERY_CHECKS
+                or sys.getallocatedblocks() > self.baseline * RESCAN_GROWTH
+            ):
                 # The next full collection scans the whole heap and freezes again.
                 gc.unfreeze()
                 self.baseline = 0
@@ -43,6 +52,7 @@ class _FreezeAfterFullCollection:
             self.survivors += survivors
         else:
             self.baseline = sys.getallocatedblocks()
+            self.checks = 0
             self.budget = int(survivors * (RESCAN_GROWTH - 1))
 
 
@@ -52,8 +62,11 @@ def tui_heap_policy() -> Iterator[None]:
 
     Long sessions retain millions of objects (child loops, transcripts), so a
     default full collection blocks the TUI for seconds. Freezing what survived
-    a full collection keeps later ones short; the bounded rescan keeps cycles
-    that die while frozen from growing memory without limit.
+    a full collection keeps later ones short. Cycles that die while frozen wait
+    for a whole-heap rescan, which runs when allocated blocks grow by half or
+    at the latest on every RESCAN_EVERY_CHECKS-th survivor-budget check. So the
+    objects frozen between rescans stay under about twice the survivors of the
+    last whole-heap scan, whatever payload they hold.
     """
 
     policy = _FreezeAfterFullCollection()

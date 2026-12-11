@@ -10930,6 +10930,38 @@ with tui_heap_policy():
     assert result.returncode == 0, result.stderr
 
 
+def test_tui_heap_policy_frees_dead_frozen_cycles_whose_payload_adds_no_blocks() -> None:
+    # A dead cycle that holds a large bytes payload adds almost no pymalloc
+    # blocks, so heap growth alone never starts a rescan; the backstop must.
+    script = """
+import gc, sys, weakref
+from zeta.core.gc_policy import tui_heap_policy
+
+class Node:
+    pass
+
+with tui_heap_policy():
+    gc.collect()
+    baseline = gc.get_freeze_count()
+    blocks = sys.getallocatedblocks()
+    refs = []
+    for _ in range(12):
+        node = Node()
+        node.cycle = node
+        node.payload = bytes(200_000)
+        refs.append(weakref.ref(node))
+        churn = [[] for _ in range(baseline // 3)]
+        gc.collect()
+        del churn, node
+    assert sys.getallocatedblocks() < blocks * 1.5, "the block count stays flat"
+    assert refs[0]() is None, "dead frozen payload cycles are freed within a bounded number of checks"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_rebuild_transcript_matches_character_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
