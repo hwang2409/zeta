@@ -1015,7 +1015,10 @@ async def test_crash_after_index_reservation_leaves_an_empty_slot_nothing_lists(
             assert list(store.agent_children()) == [run_id]
             assert [row["handle"] for row in read_agent_status(store)] == [run_id]
             assert [row["run_id"] for row in child_run_rows(store)] == [run_id]
-            assert [item[0] for item in read_child_run_metadata(store.directory_fd, store.session_dir, session_id)] == [run_id]
+            assert sorted(
+                (item[0], item[1] is not None)
+                for item in read_child_run_metadata(store.directory_fd, store.session_dir, session_id)
+            ) == [(f"{session_id}:1", False), (run_id, True)]
             assert agent_child_paths(store.session_dir, None) == (store.session_dir / "agents" / "2",)
             assert list((store.session_dir / "agents" / "1").iterdir()) == []
             assert store.allocate_agent_index() == 3
