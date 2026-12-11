@@ -265,3 +265,56 @@ async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, 
         release.set()
         await asyncio.wait_for(asyncio.to_thread(writer.close), hang_guard(10))
     assert not writer._thread.is_alive()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_owner", [False, True], ids=["absent", "replaced"])
+async def test_recorder_worker_drops_replaced_owner_before_send(tmp_path, replace_owner):
+    """New recorder seam: no behavioral fail-first on the slice 1a base."""
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    owner = _owner(tmp_path, "session")
+    recorder = await await_or_fail(asyncio.to_thread(ObservationRecorder.capture, tmp_path, "session"), what="capture root owner")
+    assert recorder is not None
+    sent = []
+    assert await await_or_fail(asyncio.to_thread(recorder.submit_on_worker, sent.append), what="send live observation") == "submitted"
+    assert sent == [owner]
+    release = threading.Event()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def queued_send():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(hang_guard(10)), "test never released the worker"
+        return recorder.submit_on_worker(sent.append)
+
+    worker = asyncio.create_task(asyncio.to_thread(queued_send))
+    try:
+        await await_or_fail(started.wait(), what="reach queued worker gate")
+        _move_to_trash(tmp_path, "session")
+        if replace_owner:
+            assert _owner(tmp_path, "session") != owner
+    finally:
+        release.set()
+        result = await await_or_fail(worker, what="finish queued observation")
+    assert result == ("source_replaced" if replace_owner else "source_absent")
+    assert sent == [owner], "queued work must not reach redaction or send after owner loss"
+
+
+def test_slice_1_uses_incarnation_not_deletion_coordination():
+    from pathlib import Path
+
+    from zeta.core.session_metadata import META_VERSION
+    from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, writer_epoch
+
+    assert writer_epoch() == 16
+    assert META_VERSION == 1
+    assert {feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == 16} == {
+        StorageFeature.SESSION_INCARNATION,
+    }
+    product = Path(__file__).resolve().parents[2] / "src" / "zeta"
+    obsolete = ("OwnerClosureRegistry", "SessionDeletionCoordinator", "owner_closed", "closure_receipt")
+    for source in product.rglob("*.py"):
+        text = source.read_text(encoding="utf-8")
+        assert not any(symbol in text for symbol in obsolete), source.relative_to(product)

@@ -27,6 +27,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.storage_homes import initialize_storage_home
+from tests.support.telemetry_deletion import STATES, deletion_environment
 from zeta import remote_sync as remote_sync_module
 from zeta import storage_format
 from zeta.cli.main import main as cli_main
@@ -3505,11 +3506,17 @@ def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> N
 @pytest.mark.platform
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["local-push", "local-pull", "ssh-push", "ssh-pull"])
-@pytest.mark.parametrize("operation", ["delete-stopped", "same-history", "force-during-purge"])
-async def test_republication_never_reveals_displaced_content(tmp_path, monkeypatch, route, operation):
+@pytest.mark.parametrize(
+    ("operation", "telemetry_state"),
+    [pytest.param("delete-stopped", state, id=f"delete-republish-{state}") for state in STATES]
+    + [pytest.param("same-history", None, id="same-history"),
+       pytest.param("force-during-purge", None, id="force-during-purge")],
+)
+async def test_republication_never_reveals_displaced_content(tmp_path, monkeypatch, route, operation, telemetry_state):
     from tests.support.owned import await_or_fail, hang_guard
     from zeta.telemetry.receiver import content, reader, store
     from zeta.telemetry.receiver.paths import database_path
+    from zeta.telemetry.recorder import ObservationRecorder
 
     source, remote, target = (tmp_path / name for name in ("source", "remote", "target"))
     for home in (source, remote, target):
@@ -3546,9 +3553,17 @@ async def test_republication_never_reveals_displaced_content(tmp_path, monkeypat
         def publish(*, force=False):
             push_session(source, transport, session_id=sid, force=force)
 
+    def remove_and_republish():
+        with deletion_environment(target, telemetry_state, monkeypatch):
+            SessionManager(target).delete(sid)
+            assert original.liveness(target) == "source_absent"
+            publish()
+
     await off_loop(publish)
     original = current_owner(target, sid)
     assert original is not None
+    recorder = await off_loop(ObservationRecorder.capture, target, sid)
+    assert recorder is not None
     path = database_path(target)
     path.parent.mkdir()
     writer = store.Writer(path)
@@ -3586,9 +3601,7 @@ async def test_republication_never_reveals_displaced_content(tmp_path, monkeypat
             assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="reach a committed purge chunk")
         else:
             await await_or_fail(asyncio.to_thread(writer.close), what="stop receiver before publication")
-            if operation == "delete-stopped":
-                await off_loop(lambda: SessionManager(target).delete(sid))
-                assert read(original) == ("deleted", None)
+
         if operation == "same-history":
             def resume():
                 resumed = SessionManager(target).open(sid)
@@ -3601,11 +3614,17 @@ async def test_republication_never_reveals_displaced_content(tmp_path, monkeypat
             assert read(original) == ("available", "old content")
         # Resume and transfer may rewrite cwd and hints without changing the
         # history. Force the reinstall when the destination still exists.
-        await off_loop(publish, force=operation != "delete-stopped")
+        if operation == "delete-stopped":
+            await off_loop(remove_and_republish)
+        else:
+            await off_loop(publish, force=True)
         current = current_owner(target, sid)
         assert current is not None and current != original
         assert read(original) == ("deleted", None)
         assert read(current) == ("unavailable", None)
+        sent = []
+        assert await off_loop(recorder.submit_on_worker, sent.append) == "source_replaced"
+        assert sent == []
     finally:
         release.set()
         await await_or_fail(asyncio.to_thread(writer.close), what="shut down test receiver")

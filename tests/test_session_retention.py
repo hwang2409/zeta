@@ -17,6 +17,12 @@ from pathlib import Path
 import pytest
 
 from tests.support.storage_homes import initialize_storage_home
+from tests.support.telemetry_deletion import (
+    STATES,
+    assert_observations,
+    deletion_environment,
+    seed_observation,
+)
 from zeta import session_retention
 from zeta.attention_records import AttentionStore
 from zeta.core.session import SessionManager, SessionMetadata
@@ -1911,34 +1917,29 @@ def test_cleanup_removes_done_record_its_sender_never_observed(tmp_path):
     assert all(row["id"] != message_id for row in sent)
 
 
-def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path):
-    from contextlib import closing
-
-    from zeta.telemetry.receiver import content, reader, store
-    from zeta.telemetry.receiver.paths import database_path
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
+def test_quarantine_cleanup_stops_when_id_is_republished(tmp_path, monkeypatch, telemetry_state):
+    from zeta.telemetry.receiver import reader
 
     manager = _manager(tmp_path)
     with ExitStack() as stack:
         root = _create_closed(manager, stack)
-        original = current_owner(tmp_path, root)
-        assert original is not None
-        path = database_path(tmp_path)
-        path.parent.mkdir()
-        store.open_database(path)
-        with closing(store._connect(path)) as db:
-            content.insert(db, tmp_path, content.Observation(original, "call", "acp", 0, "old content"), time.time_ns())
-        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("available", "old content")
+        original = seed_observation(tmp_path, root)
+        assert_observations(tmp_path, original, deleted=False)
         lease = stack.enter_context(_opened_lease(tmp_path))
-        planner = _arm_and_quarantine(tmp_path, stack, root, lease)
-        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("deleted", None)
+        with deletion_environment(tmp_path, telemetry_state, monkeypatch):
+            planner = _arm_and_quarantine(tmp_path, stack, root, lease)
+        assert_observations(tmp_path, original, deleted=True)
         replacement = tmp_path / "sessions" / root
         replacement.mkdir()
         create_incarnation(replacement)
-        result = planner.run_pass(days=30)
+        with deletion_environment(tmp_path, telemetry_state, monkeypatch):
+            result = planner.run_pass(days=30)
         new = current_owner(tmp_path, root)
         assert new is not None and new != original
-        assert reader.observation_content(tmp_path, original, "call", "acp", 0) == ("deleted", None)
-        assert reader.observation_content(tmp_path, new, "call", "acp", 0) == ("unavailable", None)
+        assert_observations(tmp_path, original, deleted=True)
+        assert reader.observation_content(tmp_path, new, "root", "tool", 0) == ("unavailable", None)
 
     assert result.reasons[0].reason == "id_republished"
     assert _retention_manifest(tmp_path)[1]["stage"] == "id_republished"
@@ -2182,6 +2183,7 @@ def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeyp
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     details = _arm_fault_fixture(fixture)
+    observation_owner = seed_observation(fixture, details["root"])
     assert _external_reference_state(fixture, details) == (True,) * 5
 
     uninterrupted = tmp_path / "uninterrupted"
@@ -2210,6 +2212,7 @@ def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeyp
             f"durable fault {fail_at} advanced its stage after failure"
         )
         root_exists = (home / "sessions" / details["root"]).exists()
+        assert_observations(home, observation_owner, deleted=not root_exists)
         references = _external_reference_state(home, details)
         if root_exists:
             assert references == (True,) * 5, (
@@ -2229,6 +2232,7 @@ def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeyp
                         transcript_path=str(home / "sessions" / details["root"]),
                     )
         recovered_stages = _finish_fault_recovery(home, details)
+        assert_observations(home, observation_owner, deleted=True)
         ranks = {
             None: -1,
             "quarantined": 0,

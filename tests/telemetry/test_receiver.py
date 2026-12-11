@@ -698,3 +698,58 @@ def test_only_the_auto_started_receiver_idle_exits(tmp_path, monkeypatch, argume
     idle = IdleTimer(served[0], clock)
     clock.now = 10.0**12
     assert idle.expired() is exits_when_idle
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_owner", [False, True], ids=["delete", "replace"])
+async def test_receiver_rejects_delete_or_replace_during_ingest(tmp_path, monkeypatch, replace_owner):
+    """The slice 1a pre-commit guard already exists; this proves the writer's reply."""
+    import asyncio
+    import shutil
+
+    from tests.support.owned import await_or_fail
+    from zeta.session_incarnation import create_incarnation, current_owner
+    from zeta.telemetry.receiver import content
+    from zeta.telemetry.receiver.paths import database_path
+
+    root = tmp_path / "sessions" / "session"
+    root.mkdir(parents=True)
+    create_incarnation(root)
+    original = current_owner(tmp_path, root.name)
+    assert original is not None
+    path = database_path(tmp_path)
+    path.parent.mkdir()
+    connect = store_module._connect
+    changed = []
+
+    def trace(statement):
+        if statement.startswith("INSERT INTO content_refs") and not changed:
+            shutil.rmtree(root)
+            if replace_owner:
+                root.mkdir()
+                create_incarnation(root)
+            changed.append(current_owner(tmp_path, root.name))
+
+    def connect_with_race(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(trace)
+        return connection
+
+    # test-contract: seam inject owner loss at an actual SQL write before commit
+    monkeypatch.setattr(store_module, "_connect", connect_with_race)
+    writer = store_module.Writer(path)
+    try:
+        await await_or_fail(asyncio.to_thread(writer.start), what="start content writer")
+        item = content.Observation(original, "call", "acp", 0, "private")
+        error = "source_replaced" if replace_owner else "source_absent"
+        with pytest.raises(content.ContentRefused, match=f"^{error}$"):
+            await await_or_fail(writer.submit_content(item), what="reject stale owner")
+        assert len(changed) == 1 and changed[0] != original
+        assert (changed[0] is not None) == replace_owner
+        with pytest.raises(content.ContentRefused, match=f"^{error}$"):
+            await await_or_fail(writer.submit_content(item), what="reject already stale owner")
+        for table in ("content_observations", "content_refs", "content_blobs"):
+            assert _rows(path, table) == [], f"writer committed {table} after {error}"
+    finally:
+        await await_or_fail(asyncio.to_thread(writer.close), what="close content writer")
