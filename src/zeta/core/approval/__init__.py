@@ -1287,10 +1287,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if state is not None:
                 if state[0] != tool_call:
                     raise ValueError(f"approval request tool call mismatch: {request_id}")
-                if state[1] is None and not abort_signal.is_set():
-                    # The row was stored with its model reply, so an /always answer
-                    # to an earlier call of that reply came after this call's check.
-                    # Decide again with the current rules, as for a call made now.
+                retained = self._retained(key)
+                if (state[1] is None and not abort_signal.is_set() and retained is not None
+                        and retained.decision is ApprovalDecision.ASK):
+                    # This policy stored the row with its model reply, so an /always
+                    # answer to an earlier call of that reply came after this call's
+                    # check. Decide again with the current rules, as for a call made
+                    # now. A row left open by an earlier process has no retained
+                    # check here and still asks.
                     current = await self._evaluate_now(
                         capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
                     )
