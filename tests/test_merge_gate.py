@@ -763,6 +763,45 @@ def test_a_long_queue_wait_does_not_count_against_the_lock_hold_bound(gate: Harn
     assert [argv[5] for argv in gate.merges()] == [h11, new]
 
 
+def put_train_success(gate: Harness, member_head: str) -> None:
+    # Publish the receipt first, then the outcome that wakes the train member.
+    put_receipt(gate, merge_sha(TRAIN), "verifying", TRAIN)
+    tmp = gate.state / "outcome-12.tmp"
+    tmp.write_text(json.dumps({"code": 0, "head": member_head, "train_pr": TRAIN, "train_head": "e" * 40,
+                               "message": f"#12 merged in gate train #{TRAIN}"}))
+    tmp.replace(gate.state / "outcome-12.json")
+
+
+def test_a_train_member_near_queue_expiry_can_verify_for_almost_50_minutes(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    main = merge_sha(TRAIN)
+    gate.set(f"GET commits/{main}/check-runs", PENDING, GREEN)
+    gate.state.mkdir()
+    with (gate.state / "merge.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # One 2000 s queue sleep leaves 40 s; main goes green after 2990 s of verification.
+        member = gate.start("run", "12", "--head", head, "--queue-max-min", "34", fake_clock=True,
+                            poll_seconds=2000, github_poll_seconds=2990)
+        member.wait_for("#12 is #1 in the queue")
+        put_train_success(gate, head)
+        assert member.finish() == 0, member.output
+    assert gate.receipt(main)["state"] == "green"
+
+
+def test_a_rerun_on_a_successful_train_outcome_stops_verifying_at_50_minutes(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    main = merge_sha(TRAIN)
+    put_train_success(gate, head)
+    # Main would be green at 3000 s, outside the verification bound but inside the 180 min queue bound.
+    gate.set(f"GET commits/{main}/check-runs", PENDING, PENDING, PENDING, GREEN)
+    code, output = gate.run("run", "12", "--head", head, fake_clock=True, github_poll_seconds=1000)
+    assert code == 5, output
+    assert "deadline reached; merged, main not verified yet: run verify" in output
+    assert gate.receipt(main)["state"] == "verifying"
+
+
 def test_a_queue_wait_past_the_queue_bound_exits_before_the_lock_and_records_why(gate: Harness) -> None:
     h11 = gate.repo.pull(11, {"d.txt": "d"})
     h12 = gate.repo.pull(12, {"b.txt": "b"})

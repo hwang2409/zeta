@@ -361,7 +361,7 @@ class Gate:
         self.args = args
         self.pr = getattr(args, "pr", None)
         # two clocks for `run`: deadline bounds the time without the merge lock (--queue-max-min: queued, parked for
-        # macOS, verifying), paused while it holds the lock; hold_deadline (--deadline-min) restarts at each lock
+        # macOS), paused while it holds the lock; hold_deadline (--deadline-min) restarts at each lock
         # acquisition and covers the hold, then the main verification after a merge. Other commands: deadline only.
         bound = getattr(args, "queue_max_min", None) or getattr(args, "deadline_min", 50)
         self.deadline = time.monotonic() + bound * 60
@@ -889,8 +889,6 @@ def wait_turn(gate: Gate, head: str) -> dict | None:
                 gate.state.drop_outcome(gate.pr)  # only a merge outlives its waiting run, for a re-run to report
             waiting = None if settled else turn_once(gate)
         if settled:
-            if not settled["code"]:  # merged in a train: verify main on the hold bound, like the captain
-                gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)
             return settled
         if waiting is None:
             gate.start_hold()
@@ -1436,6 +1434,7 @@ def train_result(gate: Gate, settled: dict) -> int:
         raise GateExit(settled["code"], settled["message"])
     say(settled["message"])
     gate.merged = True
+    gate.deadline = time.monotonic() + gate.args.deadline_min * 60  # a fresh bound for main verification, not queue time
     number, head = settled["train_pr"], settled["train_head"]
     while True:
         sha = next((key for key, receipt in gate.state.receipts().items()
