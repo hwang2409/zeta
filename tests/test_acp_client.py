@@ -236,6 +236,20 @@ async def test_quota_reset_reads_agy_usage(tmp_path, usage, model, expected):
     assert (tmp_path / "wire.jsonl").read_text().count('"usage"') == 1, "usage runs once, from the configured command"
 
 
+async def test_exhausted_until_deeply_nested_json_returns_none():
+    from zeta.acp import quota
+
+    assert quota.exhausted_until(b"[" * 100_000 + b"]" * 100_000, "gemini-4-neon-high") is None
+
+
+async def test_exhausted_until_non_gemini_model_reads_only_3p_buckets():
+    from zeta.acp import quota
+
+    assert quota.exhausted_until(_usage(gemini=(0, 0)).encode(), "claude-sonnet-4") is None
+    assert quota.exhausted_until(_usage(gemini=(0, 0), other=(0.5, 0)).encode(), "claude-sonnet-4") == _at(1)
+    assert quota.exhausted_until(_usage(other=(0, 0.5)).encode(), "claude-sonnet-4") == _at(12)
+
+
 async def test_quota_reset_without_acp_launch_runs_nothing(tmp_path):
     from zeta.acp import quota
 
