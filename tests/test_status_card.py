@@ -566,6 +566,9 @@ class _StatusOnlyTelemetry:
     def status(self) -> TelemetryStatus:
         return self._status
 
+    def exporter_health(self) -> None:
+        return None
+
     def shutdown(self) -> None:
         return None
 

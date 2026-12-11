@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -22,9 +23,11 @@ from ..protocol.types import (
     TextContent,
     ToolCall,
 )
+from ..providers.rate_limit_hold import subscription_limit_wait
 from ..runtime.offload import await_joined_offload
 from ..tools.finish import submit_report, validated_report
 from .config import ACPAgentConfig, ACPConfigError, load_acp_config
+from .quota import QuotaHold, quota_reset
 
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
@@ -135,8 +138,14 @@ class _ExternalChild:
                 await checkpoint(prompt_seq=sequence, prompt_state="pending")
                 try:
                     return await session.prompt(text, on_tool, on_text)
-                except Exception:
+                except Exception as exc:
                     await checkpoint(prompt_state="failed")
+                    if isinstance(exc, ACPError) and exc.kind == "acp_agent_error" and self.harness == "agy":
+                        until = await await_joined_offload(
+                            quota_reset, self.config, str(child_store.cwd), self.selected_model,
+                        )
+                        if until is not None:
+                            raise QuotaHold(self.harness, until, exc.reason) from exc
                     raise
 
             if self.ready is not None and not self.ready.done():
@@ -176,10 +185,24 @@ async def _turn(
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
     # Vendor text reaches the live child stream as it arrives; the stored reply is the whole message once.
-    result = await send_prompt(
-        text, partial(tool_step, "external_operation"),
-        lambda delta: observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=delta)),
-    )
+    while True:
+        try:
+            result = await send_prompt(
+                text, partial(tool_step, "external_operation"),
+                lambda delta: observe(StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=delta)),
+            )
+            break
+        except QuotaHold as exc:
+            hold = exc
+        # The native subscription-limit hold: the parent gets one child_hold, then the
+        # same turn runs again in the same vendor session after the reset.
+        wait = subscription_limit_wait(hold.until, time.time())
+        yield StreamEvent(StreamEventType.RETRY, data={
+            "kind": "provider_rate_limit_hold", "limit": "subscription", "provider": hold.harness,
+            "until": hold.until, "retry_after": wait, "delay": wait, "reason": hold.reason,
+            "text": f"{hold.harness} quota exhausted ({hold.reason}); retrying this turn after the reset",
+        })
+        await asyncio.sleep(wait)
     reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
     await child.store.append_message_async(reply)
     await checkpoint(prompt_state="complete")

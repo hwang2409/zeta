@@ -12,7 +12,9 @@ from typing import Any
 import pytest
 
 from tests.support.owned import await_or_fail
+from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import reader, store
+from zeta.telemetry.receiver.paths import database_size
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
 
@@ -64,7 +66,7 @@ def test_rollups_survive_raw_age_pruning_and_duplicates_do_not_change_them(tmp_p
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
         assert db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone() == before
-    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None})
+    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None, "health": health_view()})
     assert status["oldest_raw_ns"] == recent["start_ns"]
     assert status["oldest_rollup_ns"] is not None
 
@@ -96,7 +98,7 @@ A, B = "a" * 32, "b" * 32
 
 
 def _measured_minus_one(path: Path) -> int:
-    return store._database_bytes(path) - 1
+    return database_size(path).total - 1
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,7 @@ CASES = (
     Case("size chunk deletes raw spans first", seed=(span(1, NOW - DAY), span(3, NOW - DAY)), chunk=1, cap=_measured_minus_one, steps=1,
          expect={"spans": 1, "span_fingerprints": 2}, result={"size_family": "raw", "size_rows": 1}),
     Case("cap counts WAL and SHM bytes", seed=(span(1, NOW - DAY),), cap=lambda path: path.stat().st_size + 1, steps=1,
-         expect={"span_fingerprints": 1}, result={"over_cap": True}),
+         expect={"span_fingerprints": 1}, result={"over_cap": True, "cap_state": "pruning"}),
     Case("stall at a 172,031-byte cap keeps the other families", seed=(span(1, NOW - DAY, session=A),), cap=lambda path: 172_031, steps=1,
          expect={"spans": 0, "traces": 0, "sessions": 0, "span_fingerprints": 1, "hourly_series": 3},
          result={"size_family": "raw", "over_cap": True, "stalled": True}),
@@ -143,6 +145,9 @@ CASES = (
          cap=_measured_minus_one, steps=1, expect={"spans": 200}, result={"size_rows": 200, "stalled": False}),
     Case("orphan sweep is bounded by the chunk", orphans=3, chunk=1, steps=1, expect={"traces": 2, "sessions": 2}),
     Case("orphan sweep completes over steps", orphans=3, chunk=1, steps=3, expect={"traces": 0, "sessions": 0}),
+    Case("logical age and orphan cleanup is idempotent", seed=(span(1, NOW - 15 * DAY, session=A),), orphans=2, steps=5,
+         expect={"spans": 0, "span_fingerprints": 0, "traces": 0, "sessions": 0, "hourly_series": 3},
+         result={"age_rows": 0, "size_rows": 0, "caught_up": True, "cap_state": "within_cap"}),
     Case("a clean key before an orphan does not end startup catch-up", seed=(span(1, NOW - DAY, session=A),), early_orphans=1,
          chunk=1, expect={"spans": 1, "traces": 1, "sessions": 1}),
     Case("expired span removes its session projection in the same step",
@@ -270,3 +275,147 @@ def test_storage_bounds_contract(case: Case, tmp_path: Path, monkeypatch) -> Non
     assert actual == case.expect
     # migration and catch-up ran on the writer thread, never on the event loop, and the loop kept running meanwhile
     assert startup_calls and set(startup_calls) == {(True, True)}
+
+
+def test_legacy_oversize_does_not_delete_fresh_raw_to_free_physical_space(tmp_path, monkeypatch):
+    path = tmp_path / "telemetry.sqlite3"
+    _old_database(path, 2, (span(1, NOW - DAY),))
+    monkeypatch.setattr(store, "VACUUM_MAX_BYTES", 0)
+    monkeypatch.setattr(store, "MAX_BYTES", path.stat().st_size - 1)
+    writer = Writer(path, clock_ns=lambda: NOW)
+    writer.start()
+    try:
+        assert writer._connection.execute("SELECT count(*) FROM spans").fetchone()[0] == 1, "logical size pruning cannot shrink a legacy database"
+    finally:
+        writer.close()
+
+
+def test_size_pressure_does_not_delete_unexpired_rollups(tmp_path, monkeypatch):
+    path = tmp_path / "telemetry.sqlite3"
+    asyncio.run(write(path, [span(1, NOW - 30 * DAY)], 0))
+    asyncio.run(write(path, [], NOW))
+    monkeypatch.setattr(store, "MAX_BYTES", 1)
+    writer = Writer(path, clock_ns=lambda: NOW)
+    writer.start()
+    try:
+        assert writer._connection.execute("SELECT count(*) FROM hourly_series").fetchone()[0] == 3, "size pressure must not erase 90-day rollups"
+    finally:
+        writer.close()
+
+
+@pytest.fixture
+def reclaimable_db(tmp_path, monkeypatch):
+    from zeta.telemetry.receiver import reclaim
+
+    monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    directory = tmp_path / "telemetry"
+    directory.mkdir()
+    path = directory / "telemetry.sqlite3"
+    _old_database(path, 2, (span(1, NOW - DAY, session=A),))
+    monkeypatch.setattr(store, "VACUUM_MAX_BYTES", 0)
+    asyncio.run(write(path, [span(3, NOW - DAY, session=B)], NOW))
+    compact_upper_bound = path.stat().st_size + (64 << 10)
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE bloat(payload BLOB)")
+        db.execute("INSERT INTO bloat VALUES(zeroblob(4 * 1024 * 1024))")
+        db.execute("DROP TABLE bloat")
+    monkeypatch.setattr(store, "MAX_BYTES", compact_upper_bound)
+    monkeypatch.setattr(reclaim, "MAX_BYTES", compact_upper_bound)
+    return path
+
+
+@pytest.mark.platform
+def test_offline_reclaim_compacts_legacy_database_and_preserves_rows(reclaimable_db, capsys):
+    import json
+
+    from starlette.testclient import TestClient
+
+    from zeta.cli.main import main
+    from zeta.telemetry.health import receiver_health
+    from zeta.telemetry.receiver.app import create_app
+
+    path = reclaimable_db
+    def health_storage():
+        app = create_app(path.parent, "f" * 32)
+        app.state.writer._clock_ns = lambda: NOW
+        with TestClient(app, base_url="http://127.0.0.1:4323") as client:
+            payload = client.get("/health").json()
+            status = payload["storage"]
+            db, wal, shm = database_size(path)
+            assert (status["db_bytes"], status["wal_bytes"], status["shm_bytes"]) == (db, wal, shm)
+            assert status["used_bytes"] == db + wal + shm
+            assert status["max_bytes"] == store.MAX_BYTES
+            _, projected = receiver_health(payload)
+            assert projected["cap_state"] == status["cap_state"]
+            assert projected["logical_bytes"] > 0
+            return status["cap_state"]
+
+    def retained_rows():
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            return [db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+                    for table in ("spans", "traces", "sessions", "span_fingerprints", "hourly_series", "viewer_meta")]
+
+    before = retained_rows()
+    assert health_storage() == "over_cap_reclaim_required"
+    inode, original_size = path.stat().st_ino, path.stat().st_size
+    assert main(["otel", "reclaim"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "reclaimed"
+    assert result["bytes_before"] == original_size > store.MAX_BYTES >= result["bytes_after"] == path.stat().st_size
+    assert path.stat().st_ino == inode
+    assert retained_rows() == before
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert health_storage() == "within_cap"
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("obstruction", ["space", "receiver", "reader", "symlink"])
+def test_offline_reclaim_refuses_without_rewriting(reclaimable_db, capsys, monkeypatch, obstruction):
+    import fcntl
+    import json
+    import os
+    import shutil
+    from types import SimpleNamespace
+
+    from zeta.cli.main import main
+    from zeta.telemetry.receiver.process import open_receiver_lock
+
+    path = reclaimable_db
+    with contextlib.ExitStack() as stack:
+        if obstruction == "space":
+            monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+        elif obstruction == "receiver":
+            lock = open_receiver_lock(path.parent)
+            stack.callback(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif obstruction == "reader":
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(path)))
+            db.execute("BEGIN")
+            db.execute("SELECT * FROM spans").fetchall()
+        else:
+            alias = path.with_suffix(".target")
+            path.rename(alias)
+            path.symlink_to(alias)
+        before = path.read_bytes()
+        assert main(["otel", "reclaim"]) != 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == "refused"
+        assert {"space": "free bytes", "receiver": "stop the receiver", "reader": "busy", "symlink": "regular file"}[obstruction] in result["error"]
+        assert path.read_bytes() == before
+
+
+@pytest.mark.platform
+def test_offline_reclaim_does_not_claim_success_when_still_over_cap(reclaimable_db, capsys, monkeypatch):
+    import json
+
+    from zeta.cli.main import main
+    from zeta.telemetry.receiver import reclaim
+
+    monkeypatch.setattr(reclaim, "MAX_BYTES", 1)
+    assert main(["otel", "reclaim"]) != 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "still_over_cap"
+    assert 1 < result["bytes_after"] == reclaimable_db.stat().st_size < result["bytes_before"]
