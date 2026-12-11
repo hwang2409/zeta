@@ -2593,20 +2593,29 @@ tool call ID.
 
 An ACP child permission is a delegated approval whose `tool_call.name` is
 `external_operation`. Its arguments expose the vendor's `tool_call` and all
-offered `options`. `approve` and `deny` return only the unambiguous offered
-`allow_once` and `reject_once` option IDs, respectively. Canceled requests and
-missing or ambiguous matches (including always-only offers) return `cancelled`;
-unknown option kinds fail validation. Zeta never infers vendor-always scope
-or remembers these decisions as Zeta rules. Zeta decides the request without
-asking, like its own tools, in two cases. When a deny rule names
-`external_operation` (in every approval mode, including under
+offered `options`, plus `subject` when the request has one: an `execute`
+request's command line (`rawInput.CommandLine`, else its title), or
+`<kind>:<title>` for any other kind. A subject that is empty, longer than 1000
+characters, or not one printable line is absent. Approval rules match the
+subject like `bash(...)` rules match a command: `external_operation(git status*)`
+allows an `execute` request only when every simple command in it matches an
+allow rule, and a deny or ask rule matches when any simple command matches.
+Other kinds match the whole subject. `approve` and `deny` return only the
+unambiguous offered `allow_once` and `reject_once` option IDs, respectively.
+Canceled requests and missing or ambiguous matches (including always-only
+offers) return `cancelled`; unknown option kinds fail validation. Zeta never
+infers vendor-always scope; the TUI's `/always` on a request with a single
+readable command or a non-`execute` subject stores the session grant
+`external_operation(<subject>)` in zeta, and the vendor still gets only
+`allow_once`. `scope: "always_tool"` stays unavailable for these delegated
+requests. Zeta decides the request without asking, like its own tools, in two
+cases. When a deny rule matches (in every approval mode, including under
 `enforce_approvals`) or the session's effective approval mode is `deny` and no
-allow or ask rule names `external_operation` (such a rule makes it prompt), zeta
-selects the one unambiguous offered `reject_once`,
-or returns `cancelled` when there is none. When the session's effective
-approval mode is `allow` (never under `enforce_approvals`), no ask rule names
-`external_operation`, and the request offers one unambiguous `allow_once`,
-zeta selects it. In both cases no `approval_request` or `approval_end` is sent
+allow or ask rule matches (an ask rule makes it prompt), zeta selects the one
+unambiguous offered `reject_once`, or returns `cancelled` when there is none.
+When an allow rule matches or the session's effective approval mode is `allow`
+(never under `enforce_approvals`), no ask rule matches, and the request offers
+one unambiguous `allow_once`, zeta selects it. In both cases no `approval_request` or `approval_end` is sent
 and no approval is stored. The operation shows as a child tool step instead
 (`child_progress` with `child.current_step`); a denied operation the vendor
 did not already announce shows once with ` (denied)` after its title, also

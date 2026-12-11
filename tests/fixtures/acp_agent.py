@@ -301,8 +301,14 @@ def run():
             options[2]["kind"] = "future_kind"
         if scenario == "announced":
             update("tool_call", content=[], toolCallId="one", title="Inspect workspace", status="pending")
-        permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
-                                  "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
+        if scenario == "command":
+            # The observed agy shape: the command line is rawInput.CommandLine and the title.
+            line = Path("command-line").read_text()
+            permission(options, call={"toolCallId": "one", "title": line, "kind": "execute",
+                                      "rawInput": {"CommandLine": line, "WaitMsBeforeAsync": 5000}})
+        else:
+            permission(options, call={"toolCallId": "one", "title": "Inspect workspace", "kind": "execute",
+                                      "locations": [{"path": "sample.txt"}], "rawInput": {"command": "fake-op"}})
         if scenario == "restart":
             # Keep the old leader attributable after serve loses its ACP pipes.
             signal.pause()

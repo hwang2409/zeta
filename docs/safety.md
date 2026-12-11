@@ -76,6 +76,18 @@ ask = ["bash(git push*)"]
 deny = ["bash(rm *)"]
 ```
 
+An external (`agy`) child's permission requests use the tool name
+`external_operation`, never `bash` or `edit`: the vendor runs outside zeta's
+sandbox. The rule subject of an `execute` request is its command line, split
+into simple commands like `bash`: `external_operation(git status*)` allows
+`git status` but asks for `git status; rm -rf x`, and
+`external_operation(rm*)` denies `ls && rm x`. Any other request's subject is
+`<kind>:<title>`, such as `external_operation(edit:*)`. `/always` on a single
+command remembers only that exact subject. A request with no readable subject
+matches every `external_operation` deny or ask rule, with or without a pattern,
+but only an allow rule without a pattern; otherwise the default mode decides it.
+`/always` cannot remember it.
+
 Bash deny and ask rules match the command text, so they are best-effort. When a
 bash deny or ask rule exists, a command that Zeta cannot read reliably (it
 contains `$`, a backtick, `\`, `#`, `bash -c`, `sh -c`, or `eval`) asks instead

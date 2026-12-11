@@ -33,7 +33,7 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
-from ._rule import ApprovalRule, parse_approval_rule
+from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
@@ -124,6 +124,7 @@ class ApprovalRequest:
     action: str | None = None
     capability_resolved: bool = True
     harness: str | None = None
+    subject: str | None = None
 
     @property
     def key(self) -> str | tuple[str, str]:
@@ -157,13 +158,12 @@ class ApprovalRequest:
         return self.request_id, self.tool_call, self.audit_facts(), self.audit_display()
 
     def always_allow_rule(self) -> ApprovalRule:
-        """Return the tool/action session grant offered for this request."""
+        """Return the session grant offered for this request: its tool/action, or its exact subject."""
 
         if not self.capability_resolved:
-            raise ValueError(
-                f"cannot resolve persisted tool call: {self.tool_call.name}"
-            )
-        return ApprovalRule(self.tool_call.name, action=self.action)
+            raise ValueError(f"cannot resolve persisted tool call: {self.tool_call.name}")
+        pattern = None if self.subject is None else exact_pattern(self.subject)
+        return ApprovalRule(self.tool_call.name, pattern, action=self.action)
 
 @dataclass(frozen=True, slots=True)
 class BashApprovalBatch:
@@ -527,7 +527,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
         if self._mutates_sessions(capability):
             return ApprovalDecision.DENY
-        if capability.tool == "bash":
+        if capability.tool == "bash" or isinstance(capability.subject_value, BashApprovalBatch):
             decision, _ = self._decide_bash(capability)
             return decision
         if str(capability.binding) == "path":
