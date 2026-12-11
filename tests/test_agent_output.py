@@ -1010,7 +1010,7 @@ async def test_concurrent_status_calls_cannot_regress_projection(
         )
         assert isinstance(lifecycle_read, agent_tools.LoadedAgentLifecycle)
         return agent_tools._project_agent_status(
-            lifecycle_read.value, "parent:1", child.session_dir, notifications=()
+            lifecycle_read.value, "parent:1", child.session_dir
         )
 
     first = asyncio.create_task(asyncio.to_thread(read_status))

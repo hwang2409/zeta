@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     from ._incremental_validation import _ApprovalValidationOverlay
 
 
+_REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+
+
 class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
@@ -53,6 +56,7 @@ class DeliveryFold:
         "question_cards",
         "queue_closed",
         "recoveries_by_id",
+        "report_status_by_child",
         "tool_result_receipts",
         "tool_result_seqs",
     )
@@ -67,6 +71,7 @@ class DeliveryFold:
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.completions_by_child: dict[str, ConversationEntry] = {}
+        self.report_status_by_child: dict[str, str] = {}
         self.presented: set[str] = set()
         self.prompt_ids: set[str] = set()
         self.child_questions: dict[str, ConversationEntry] = {}
@@ -118,6 +123,7 @@ class DeliveryFold:
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.completions_by_child = dict(self.completions_by_child)
+        new.report_status_by_child = dict(self.report_status_by_child)
         new.presented = set(self.presented)
         new.prompt_ids = set(self.prompt_ids)
         new.child_questions = dict(self.child_questions)
@@ -281,6 +287,13 @@ class DeliveryFold:
             and type(child_id := entry.data.get("child_instance_id")) is str
         ):
             self.completions_by_child.setdefault(child_id, entry)
+        # The last explicit finish report per child, for agent_status: a
+        # resumed child that completed twice shows its latest report.
+        if (
+            type(handle) is str
+            and (report_status := entry.data.get("report_status")) in _REPORT_STATUSES
+        ):
+            self.report_status_by_child[handle] = report_status
 
     @staticmethod
     def _agent_receipt(result: ToolResult) -> tuple[str, str] | None:
