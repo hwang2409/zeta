@@ -82,6 +82,8 @@ def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> st
     until = datetime.fromtimestamp(data["until"]).astimezone()
     today = datetime.now().astimezone().date()
     stamp = until.strftime("%H:%M" if until.date() == today else "%b %d %H:%M")
+    if data.get("provider") == "agy":
+        return f"agy quota exhausted; waiting for the agy quota reset at {stamp}"
     if data.get("limit") == "subscription":
         recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
         return f"subscription limit until {stamp}; {recovery}"
