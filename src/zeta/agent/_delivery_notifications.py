@@ -36,15 +36,6 @@ def notification_batch_id(
     ).encode()
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
-def _message_notification_ids(message: Message) -> frozenset[str]:
-    identity = message.metadata.get("zeta.step_delivery")
-    if not isinstance(identity, Mapping):
-        return frozenset()
-    ids = identity.get("notification_ids")
-    if not isinstance(ids, list) or any(type(item) is not str for item in ids):
-        return frozenset()
-    return frozenset(ids)
-
 def _bounded_text(value: object, limit: int) -> str:
     return str(value or "")[:limit]
 
@@ -149,41 +140,24 @@ def _select_notification_delivery(
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
 ) -> tuple[list[ConversationEntry], Message | None, bool]:
-    persisted = _reuse_persisted_notification_delivery(
-        store.delivery_fold.delivery_message,
-        pending,
-        notification_budget,
-        token_counter,
-    )
-    if persisted is not None:
-        return persisted
+    if notification_budget == 0:
+        return [], None, False
+    pending_by_id = {entry.id: entry for entry in pending}
+    for batch in store.delivery_fold.staged_notification_batches.newest_first:
+        selected = [
+            pending_by_id[item] for item in batch.notification_ids if item in pending_by_id
+        ]
+        if not selected:
+            continue
+        projected = _restore_persisted_delivery_context(
+            _notification_message(selected), batch.message
+        )
+        if _notification_fits(projected, notification_budget, token_counter):
+            return selected, projected, True
     selected, message = _largest_fitting_notification_delivery(
-        pending,
-        notification_budget,
-        token_counter,
+        pending, notification_budget, token_counter
     )
     return selected, message, False
-
-
-def _reuse_persisted_notification_delivery(
-    persisted: Message | None,
-    pending: Sequence[ConversationEntry],
-    notification_budget: int | None,
-    token_counter: Callable[[Sequence[Message]], int] | None,
-) -> tuple[list[ConversationEntry], Message, bool] | None:
-    if persisted is None or notification_budget == 0:
-        return None
-    represented = _message_notification_ids(persisted)
-    pending_ids = {entry.id for entry in pending}
-    if not represented or not represented.issubset(pending_ids):
-        return None
-    selected = [entry for entry in pending if entry.id in represented]
-    projected = _restore_persisted_delivery_context(
-        _notification_message(selected), persisted
-    )
-    if not _notification_fits(projected, notification_budget, token_counter):
-        return None
-    return selected, projected, True
 
 
 def _restore_persisted_delivery_context(
