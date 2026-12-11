@@ -116,10 +116,12 @@ _DISCOVERY_ROW_TYPES = frozenset(
 
 
 def _read_snapshot(store: ConversationStore) -> _Snapshot:
+    # One transcript descriptor for every row not in the payload cache, and
+    # no change to a live caller store's cache from this worker thread.
     entries = tuple(
-        store.entry(ref)
-        for ref in store.branch_refs()
-        if ref.type in _DISCOVERY_ROW_TYPES
+        store.stream_rows(
+            ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES
+        )
     )
     return _Snapshot(
         started=tuple(entry for entry in entries if entry.type == "child_run_started"),
