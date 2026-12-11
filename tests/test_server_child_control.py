@@ -8,6 +8,7 @@ import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
@@ -551,7 +552,7 @@ async def _external_session(tmp_path, scenario, task="offline probe", *, follow_
     )
     fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
     (tmp_path / "acp.json").write_text(json.dumps({"agents": {
-        "agy": {"command": sys.executable, "args": [str(fixture), scenario]},
+        "agy": {"command": sys.executable, "args": [str(fixture), "acp", scenario]},
     }}))
     backend = FakeBackend([ScriptedTurn([TextContent("noted")]) for _ in range(5)])
     spawn = {"agent_type": "external-fixture", "model": "gemini-4-neon-high", "task": task}
@@ -1220,6 +1221,59 @@ async def test_one_shot_external_owner_loss_settles_failed(tmp_path):
     finally:
         await client.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage", ["exhausted", "available", "missing", "hang"])
+async def test_external_quota_error_holds_until_reset_or_fails_with_reason(tmp_path, monkeypatch, usage):
+    from zeta.acp import _child
+
+    reset = "2030-01-01T03:00:00Z"
+    fractions = {"exhausted": (0.4, 0), "available": (0.4, 0.9)}.get(usage, (0, 0))
+    (tmp_path / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [{"buckets": [
+        {"id": "gemini-weekly", "remaining_fraction": fractions[0], "reset_time": reset},
+        {"id": "gemini-5h", "remaining_fraction": fractions[1], "reset_time": reset},
+    ]}]}}}))
+    if usage == "missing":
+        (tmp_path / "usage.json").unlink()
+    if usage == "hang":
+        (tmp_path / "usage-hang").touch()
+        # test-contract: latency shrink the production usage deadline
+        monkeypatch.setattr("zeta.acp.quota.USAGE_SECONDS", 0.2)
+    waits = []
+
+    def short_wait(until, now):
+        waits.append(until)
+        return 0.05
+
+    # test-contract: latency the production hold waits until the reset; the test retries at once
+    monkeypatch.setattr(_child, "subscription_limit_wait", short_wait, raising=False)
+    async with _external_session(tmp_path, "agent-error") as (server, client, scope, run_id, _output, _tui):
+        loop = server.controllers.attached().runtime.loop
+        ended = await client.event("child_ended", {"run_id": run_id})
+        history = await client.request(5, "session_history", scope)
+        holds = [row["notification"] for row in history["result"]["messages"]
+                 if row.get("notification", {}).get("kind") == "child_hold"]
+        prompts = [entry for entry in _journal(tmp_path) if entry.get("frame", {}).get("method") == "session/prompt"]
+        probes = [entry for entry in _journal(tmp_path) if entry.get("usage")]
+        if usage == "exhausted":
+            assert ended["child"]["status"] == "completed", ended
+            assert len(prompts) == 2, "the held turn runs again in the same agy session after the reset"
+            assert "after reset" in ended["child"]["final_result"], ended
+            hold, = holds
+            assert (hold["reason"], hold["provider"], hold["child_instance_id"]) == ("subscription_limit", "agy", run_id)
+            assert hold["until"] == "2030-01-01T03:00:00+00:00"
+            assert waits == [datetime(2030, 1, 1, 3, tzinfo=UTC).timestamp()]
+            [notice] = [entry.data for entry in loop.store.agent_notifications(pending_only=False)
+                        if entry.data.get("kind") == "child_hold"]
+            card = StringIO()
+            Console(file=card, width=400).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice)))
+            assert "subscription limit" in card.getvalue() and "agy" in card.getvalue(), card.getvalue()
+        else:
+            assert ended["child"]["status"] == "failed", ended
+            assert len(prompts) == 1 and holds == [] and waits == []
+            assert "acp_agent_error: code -32603: Internal error RESOURCE_EXHAUSTED" in ended["child"]["final_result"], ended
+        assert len(probes) == 1, "one failed prompt runs agy usage once"
 
 
 def _questions(history, run_id):
