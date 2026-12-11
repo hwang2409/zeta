@@ -32,7 +32,6 @@ from ..checkpoints import (
     _now,
     load_session_json,
 )
-from ..checkpoints.entry_types import sent_message_receipts
 from ..session_files import open_session_file
 from ..transcript_recovery import (
     TranscriptFailureKind,
@@ -102,6 +101,28 @@ class _PhysicalRow:
     terminated: bool
     final: bool
     torn: bool = False
+
+
+def _encode_with_member(value: dict[str, Any], key: str, encoded: bytes) -> bytes:
+    """``encode_json(value)`` where ``encoded`` is ``encode_json(value[key])``.
+
+    With sorted keys and fixed separators an object encodes as its members in
+    key order, and a member value encodes the same wherever it sits. ``key``
+    is a plain ASCII name, so it needs no escaping.
+    """
+    before = {name: item for name, item in value.items() if name < key}
+    after = {name: item for name, item in value.items() if name > key}
+    members = [encode_json(before)[1:-1]] if before else []
+    members.append(b'"' + key.encode() + b'":' + encoded)
+    if after:
+        members.append(encode_json(after)[1:-1])
+    return b"{" + b",".join(members) + b"}"
+
+
+def _message_entry_line(entry: ConversationEntry, message_json: bytes) -> bytes:
+    """``_encoded_entry_line(entry)``, reusing ``encode_json`` of its message."""
+    data = _encode_with_member(entry.data, "message", message_json)
+    return _encode_with_member(entry.to_dict(), "data", data) + b"\n"
 
 
 class _FullLoadValidator:
@@ -269,8 +290,13 @@ class _FullLoadValidator:
                 )
             except ConversationIntegrityError as exc:
                 self._warm_semantic_error = (row, exc)
+        # One encode of the message serves its identity digest and its line.
+        message_json = (
+            encode_json(entry.data["message"]) if entry.type == "message" else None
+        )
         self.state._resident_rows.append_loaded(
-            entry, offset=row.byte_offset, length=row.length
+            entry, offset=row.byte_offset, length=row.length,
+            message_json=message_json,
         )
         metadata = (
             entry.data["message"].get("metadata", {})
@@ -284,10 +310,17 @@ class _FullLoadValidator:
         self.by_id[entry.id] = self.state._resident_rows.rows[-1]
         self.rows_by_id[entry.id] = replace(row, value=None)
         self.state._entry_ids.add(entry.id)
-        self.state._record_entry_prefix(self.state._encoded_entry_line(entry))
+        self.state._record_entry_prefix(
+            self.state._encoded_entry_line(entry)
+            if message_json is None
+            else _message_entry_line(entry, message_json)
+        )
         if len(self.state._resident_rows.rows) == self.baseline[0]:
             self._digest_at_baseline = self.state._entry_prefix_digest
-        self.state._sent_message_receipts.extend(sent_message_receipts(entry))
+        facts = self.state._resident_rows.rows[-1].facts
+        if isinstance(facts, MessageFacts):
+            # `sent_message_receipts(entry)`, already computed for the row facts.
+            self.state._sent_message_receipts.extend(facts.receipts)
         self.state._record_physical_entry(entry)
         return entry
 

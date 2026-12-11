@@ -249,6 +249,12 @@ def test_shared_session_json_depth_limit() -> None:
         excessive = opening + allowed + closing
         with pytest.raises(ConversationIntegrityError, match="depth"):
             load_session_json(excessive.encode())
+    # The deep branch is found wherever it sits among its siblings.
+    deep = "[" * MAX_SESSION_JSON_DEPTH + "]" * MAX_SESSION_JSON_DEPTH
+    for wide in (f'{{"a":{deep},"b":[1,{{}}]}}', f'[[1],{deep},"x"]', f'[{deep}]'):
+        with pytest.raises(ConversationIntegrityError, match="depth"):
+            load_session_json(wide.encode())
+    assert load_session_json(f'{{"a":{deep[1:-1]},"b":[]}}'.encode())["b"] == []
     # Brackets and escaped quotes inside strings do not contribute to depth.
     text = json.dumps({"text": '[\\"' * 500})
     assert load_session_json(text.encode()) == json.loads(text)
