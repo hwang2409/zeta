@@ -12,20 +12,22 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
+from ..health import STORAGE_NUMBERS, CapState
 from ..runtime import _SESSION_ID
 from .page import keyset_page
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, used_bytes
-from .process import OTLP_URL, receiver_ready
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, database_size
+from .process import OTLP_URL, home_health
 from .store import (
     BUSY_TIMEOUT_MS,
     DAY_NS,
     HOUR_NS,
     SCHEMA_VERSION,
+    storage_usage,
 )
 
 DEFAULT_RANGE_NS = 24 * 3600 * 10**9
@@ -95,17 +97,17 @@ class SchemaMismatch(Exception):
 Fits = Callable[[dict[str, Any]], bool]
 
 
-def status(home: Path, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def status(home: Path, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """``TelemetryStatus``; ``endpoint`` is the configured ``[otel].endpoint``, ``live`` the serve process's
     receiver and export snapshot. Without a supervised receiver, this checks the receiver's health itself.
 
     Never raises for a missing database: enabled means configured and a database exists.
     """
+    live = with_receiver_health(home, live)
     try:
-        oldest = _snapshot(home, _oldest)
+        return _snapshot(home, lambda connection: _status(home, endpoint, live, connection))
     except Unavailable:
-        oldest = None
-    return _status(home, endpoint, live, oldest)
+        return _status(home, endpoint, live, None)
 
 
 def sessions(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
@@ -181,7 +183,7 @@ def trace(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
     return _snapshot(home, read)
 
 
-def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: dict[str, Any]) -> dict[str, Any]:
+def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | None, live: Mapping[str, Any]) -> dict[str, Any]:
     """Status, range totals, model/tool key counts, and one page of ``bucket`` points ordered by start."""
     _only(params, {"start_ns", "end_ns", "bucket", "limit", "cursor"})
     bucket = params.get("bucket", "hour")
@@ -194,6 +196,8 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
     begin, end = start.pinned
     size = _BUCKETS[bucket]
 
+    live = with_receiver_health(home, live)
+
     def read(connection: sqlite3.Connection) -> dict[str, Any]:
         split = _split(connection, begin, end)
         sql, args = _series(split, "none", size)
@@ -201,7 +205,7 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
         row = connection.execute(totals_sql + " SELECT * FROM series", totals_args).fetchone()
         totals = _point(row, begin, end) if row else _point(None, begin, end)
         head = {
-            "status": _status(home, endpoint, live, _oldest(connection)),
+            "status": _status(home, endpoint, live, connection),
             "totals": totals,
             "active_models": _active(connection, split, "model"),
             "active_tools": _active(connection, split, "tool"),
@@ -549,12 +553,49 @@ def _oldest(connection: sqlite3.Connection) -> tuple[int | None, int | None]:
     )
 
 
-def _status(home: Path, endpoint: str | None, live: dict[str, Any], oldest: tuple[int | None, int | None] | None) -> dict[str, Any]:
-    """``oldest`` is ``(oldest_raw_ns, oldest_rollup_ns)``, or None when there is no database."""
-    used = used_bytes(home)
+def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
+    if live["receiver"] is not None:
+        return live
+    receiver = home_health(home)
+    if receiver is None:
+        return {**live, "receiver": "stopped"}
+    return {**live, "receiver": receiver.state, "health": {
+        **live["health"], "receiver": receiver.health, "storage": receiver.storage,
+    }}
+
+
+def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
+    path = database_path(home)
+    size = database_size(path)
+    if not size.db_bytes and connection is None:
+        return None
+    sample = live["health"]["storage"]
+    usage = {} if connection is None else storage_usage(connection, oldest_raw_ns, time.time_ns())
+    cap = CapState.OVER_CAP if size.total > MAX_BYTES else CapState.WITHIN_CAP
+    if cap == CapState.OVER_CAP and sample and sample["cap_state"] in (CapState.PRUNING, CapState.RECLAIM_REQUIRED):
+        cap = sample["cap_state"]
+    return {**dict.fromkeys(STORAGE_NUMBERS), **(sample or {}), **size._asdict(), **usage, "cap_state": cap}
+
+
+def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Enrich a /status snapshot on its worker; a locked or old DB cannot break the card."""
+    live = with_receiver_health(home, live)
+    if live["health"]["storage"] is not None:
+        return live
+    try:
+        storage = _snapshot(home, lambda c: _storage(home, live, c, _oldest(c)[0]), busy_timeout_ms=0)
+    except (Unavailable, SchemaMismatch, sqlite3.Error):
+        storage = _storage(home, live, None, None)
+    return {**live, "health": {**live["health"], "storage": storage}}
+
+
+def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connection: sqlite3.Connection | None) -> dict[str, Any]:
+    oldest_raw, oldest_rollup = (None, None) if connection is None else _oldest(connection)
+    storage = _storage(home, live, connection, oldest_raw)
+    used = 0 if storage is None else sum(storage[key] for key in ("db_bytes", "wal_bytes", "shm_bytes"))
     return {
-        "enabled": oldest is not None and endpoint is not None,
-        "receiver": live["receiver"] or ("ready" if receiver_ready(home) else "stopped"),
+        "enabled": connection is not None and endpoint is not None,
+        "receiver": live["receiver"],
         "endpoint": None if endpoint is None else "builtin" if endpoint == OTLP_URL else "external",
         "last_export": live["last_export"],
         "last_export_ns": live["last_export_ns"],
@@ -562,13 +603,14 @@ def _status(home: Path, endpoint: str | None, live: dict[str, Any], oldest: tupl
         "rollup_days": ROLLUP_DAYS,
         "max_bytes": MAX_BYTES,
         "used_bytes": used,
-        "oldest_raw_ns": None if oldest is None else oldest[0],
-        "oldest_rollup_ns": None if oldest is None else oldest[1],
+        "oldest_raw_ns": oldest_raw,
+        "oldest_rollup_ns": oldest_rollup,
         "over_cap": used > MAX_BYTES,
+        "health": {**live["health"], "storage": storage},
     }
 
 
-def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T]) -> T:
+def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> T:
     """Run ``read`` in one read transaction after checking the schema. Never creates the file."""
     path = database_path(home)
     try:
@@ -579,7 +621,7 @@ def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T]) -> T:
         raise Unavailable from None
     try:
         connection.row_factory = sqlite3.Row
-        connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
         connection.execute("BEGIN")
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]

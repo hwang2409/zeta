@@ -1283,7 +1283,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1301,10 +1301,63 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 - `oldest_raw_ns`: the earliest stored span start, or `null`.
 - `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
 - `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
-  spans; its retention deletes the oldest raw spans first, then rollups.
+  spans; cap-driven pruning removes only raw spans. Rollups and dedup
+  fingerprints still expire by age.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
+
+#### telemetry self-health
+
+`health` is also shown in TUI `/status`. A missing measurement is `null`, not
+zero. Process stats and lifecycle timestamps reset when their owner restarts.
+Receiver process stats come from the last same-home `/health` sample, not
+from the age or contents of the database. Older receivers have no process
+stats. An external collector does not expose its own health through zeta.
+
+- `receiver` and `exporter`: `null` when unavailable. Each has `version`,
+  `build_sha` (installed VCS revision or editable checkout HEAD at startup;
+  `null` if unknown), `process_generation` (opaque hex ID), `uptime_ns`
+  (monotonic elapsed time since telemetry initialized), `queue_depth`,
+  `queue_byte_high_water`, `last_ingest_ns`, and `observations`.
+  Receiver queue depth counts pending writer requests, and byte high-water
+  measures the sum of their original protobuf body sizes, not heap use.
+  Exporter queue depth counts pending SDK spans; its byte high-water is
+  not measured. Neither queue gauge includes work already dequeued.
+  `last_ingest_ns` is receipt at the receiver ingest handler, including refused
+  requests; it is not a commit and is always `null` for the exporter.
+- `observations`: sparse count rows `{kind, outcome, reason, count}`. Kinds
+  are `otlp_request` and `span`; outcomes are `accepted`, `rejected`,
+  `dropped`, and `failed`. Reasons are closed enums in the schema: `ok`,
+  `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
+  `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
+  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`.
+  Counts are in-memory since the receiver/exporter started. A request
+  row and a span row are different stages, not additive totals. Receiver
+  accepted spans include deduplicated receipts, not only new rows. Exporter
+  acceptance is the SDK's successful batch result; foreign-home and expired
+  spans are counted at the receiver. Queue admission failures and ingest
+  transaction failures count every projected span in the affected batch.
+  Counts never carry raw errors, IDs,
+  URLs, or span names.
+- `storage`: `null` without a database sample. `db_bytes`, `wal_bytes`,
+  and `shm_bytes` are physical file sizes; absent sidecars count as zero.
+  `logical_bytes` is allocated SQLite pages minus freelist pages times page
+  size. `raw_cutoff_ns` is the last writer maintenance pass's age-policy
+  cutoff, not a claim that every older span has been removed. `raw_retained_ns`
+  is the sampled age of the oldest raw span (`null` when there are none).
+  `last_commit_ns` is the last successful ingest commit; `last_prune_ns`
+  records an actual retention or orphan deletion; `last_reclaim_ns` records
+  observed byte reduction during checkpoint/incremental vacuum, not a full
+  rebuild. `orphan_count` is zero only after a clean pass of the scalar
+  trace/session projections; it is unknown while the pass is incomplete.
+- `storage.cap_state`: `within_cap` when physical usage is at or below the
+  cap, `pruning` while over the cap without a known need for offline reclaim
+  (including a pinned WAL), `over_cap_reclaim_required` when the database
+  file alone exceeds the cap and incremental reclaim is stalled or unavailable,
+  or `over_cap`
+  when usage exceeds the cap but current writer progress is unknown. This
+  does not imply that admission stopped or that future content reserves apply.
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.
@@ -2371,12 +2424,14 @@ first. `state` uses the same values as the top-level `state`, and
 is not listed. Without the feature, the key is omitted.
 
 With `telemetry_read_v1`, the result also has `telemetry`:
-`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null}`.
+`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null, "health": TelemetryHealth}`.
 `receiver` is this serve process's latest view of the built-in receiver, or
 `null` when its `[otel].endpoint` is not the built-in one. `last_export` is the
 result of this process's latest export batch and `last_export_ns` when it
-finished; both are `null` before the first batch. `telemetry_status` returns
-the same values. Reading them does no I/O. Without the feature, the key is
+finished; both are `null` before the first batch. `health` has the shape
+described under `telemetry_status`, but carries cached values only. `status`
+never reads the receiver or disk for telemetry; `telemetry_status` may also
+measure local storage and check an unsupervised receiver off-loop. Without the feature, the key is
 omitted.
 
 With the negotiated `approval_reconnect` feature, `pending_approvals` is the live

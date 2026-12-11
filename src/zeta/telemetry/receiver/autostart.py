@@ -14,14 +14,16 @@ this home's receiver. Every launched child is reaped by a daemon thread, so none
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from subprocess import DEVNULL, Popen
+from typing import Any
 
 from ...core.process_env import subprocess_env
 from .. import ReceiverState, TelemetryError
+from ..health import receiver_health
 from . import process
 from .process import HOST, OTLP_URL, PORT, _home_id
 
@@ -48,17 +50,17 @@ def supervisor_for(home: Path, endpoint: str) -> ReceiverSupervisor | None:
     return ReceiverSupervisor(home, home_id)
 
 
-def _health() -> str | None:
+def _health() -> dict[str, Any] | None:
     """The home id the receiver on the fixed port reports; blocks up to the health timeout."""
-    return process._running_home_id(HOST, PORT)
+    return process.running_health(HOST, PORT)
 
 
-def _launch(home: Path) -> subprocess.Popen:
+def _launch(home: Path) -> Popen:
     # no pipes: the receiver outlives this process, and a write to a closed pipe would kill it
-    return subprocess.Popen(
+    return Popen(
         [sys.executable, "-c", _COMMAND, "otel", "receiver", "--idle-exit"],
         env=subprocess_env({"ZETA_HOME": str(home)}),
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
         start_new_session=True,  # a terminal's SIGINT or SIGHUP to this process group does not reach it
     )
 
@@ -71,7 +73,6 @@ class ReceiverSupervisor:
         self._home = home
         self.home_id = home_id  # exported as the zeta.home.id resource attribute
         self._state = ReceiverState("starting")
-        self.dropped_spans = 0  # spans refused because this home's receiver was not confirmed
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._run, name="zeta-otel-receiver", daemon=True)
 
@@ -81,16 +82,16 @@ class ReceiverSupervisor:
     def snapshot(self) -> ReceiverState:
         return self._state
 
-    def may_export(self, spans: int) -> bool:
+    def may_export(self) -> bool:
         """True only when a health check confirmed this home's receiver, so no span reaches another home's.
 
         Until the supervisor confirms it, the caller (the SDK exporter thread, never an event loop) makes
-        one bounded check of its own; a refused batch is dropped and counted in ``dropped_spans``.
+        one bounded check of its own.
         """
-        if self._state.state == "ready" or _health() == self.home_id:
+        if self._state.state == "ready":
             return True
-        self.dropped_spans += spans
-        return False
+        payload = _health()
+        return payload is not None and payload["home_id"] == self.home_id
 
     def stop(self) -> None:
         """Stop supervising and wait for the in-flight check or launch; the receiver process keeps running."""
@@ -104,7 +105,11 @@ class ReceiverSupervisor:
             running = _health()
             if running is not None:
                 failures = 0
-                self._state = ReceiverState("ready") if running == self.home_id else ReceiverState("error", FOREIGN_HOME)
+                if running["home_id"] == self.home_id:
+                    health, storage = receiver_health(running)
+                    self._state = ReceiverState("ready", health=health, storage=storage)
+                else:
+                    self._state = ReceiverState("error", FOREIGN_HOME)
                 self._stopped.wait(POLL_SECONDS)
                 continue
             if failures >= MAX_LAUNCHES:

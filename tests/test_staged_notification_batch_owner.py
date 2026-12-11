@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from tests.support.notification_fixtures import notification_payloads
+from tests.support.owned import await_or_fail, hang_guard
+from zeta.agent._delivery_notifications import _select_notification_delivery
+from zeta.agent.pending_delivery import NotificationInput, StepDeliveryFlow
+from zeta.core.checkpoints import ConversationEntry
+from zeta.core.checkpoints.mutation import ConversationGenerationConflict
+from zeta.core.store import ConversationStore
+from zeta.core.store._step_delivery import StagedDelivery
+from zeta.protocol.types import Message, MessageRole, TextContent
+
+CASES = (
+    ("partial-overlap", None, None, 0),
+    ("disjoint-and-nested", None, None, 0),
+    ("duplicate-stage", None, None, 0),
+    ("duplicate-ack", None, None, 0),
+    ("coalesced-remainder", None, None, 0),
+    ("stage-lock", "stage", "lock", 0),
+    ("ack-lock", "ack", "lock", 0),
+    ("stage-before-start", "stage", "before-start", 1),
+    ("ack-before-start", "ack", "before-start", 1),
+    ("stage-after-start", "stage", "after-start", 1),
+    ("ack-after-start", "ack", "after-start", 1),
+    ("stage-before-install", "stage", "before-install", 1),
+    ("ack-before-install", "ack", "before-install", 1),
+    ("generation-retry", "stage", "retry", 1),
+    ("stage-publication-failure", "stage", "publication-failure", 0),
+    ("ack-publication-failure", "ack", "publication-failure", 0),
+    ("stage-install-failure", "stage", "install-failure", 1),
+    ("ack-install-failure", "ack", "install-failure", 1),
+)
+
+
+def _receipt_ids(message: Message) -> tuple[str, ...]:
+    return tuple(message.metadata["zeta.step_delivery"]["notification_ids"])
+
+
+def _text(message: Message) -> str:
+    return "\n".join(block.text for block in message.content if isinstance(block, TextContent))
+
+
+async def _stage(
+    store: ConversationStore,
+    context: str,
+    budget: int | None = None,
+    *,
+    only: tuple[str, ...] = (),
+    reject_context: str = "",
+) -> StagedDelivery:
+    def count(messages: Sequence[Message]) -> int:
+        if reject_context and any(_text(msg).startswith(reject_context) for msg in messages):
+            return 100
+        return sum(len(_receipt_ids(message)) for message in messages)
+
+    def select(writer, pending, limit, counter, include_update_digest):
+        relevant = [entry for entry in pending if not only or entry.id in only]
+        return _select_notification_delivery(writer, relevant, limit, counter, include_update_digest)
+
+    return await store.stage_delivery_request(
+        budget, count, select,
+        Message(MessageRole.SYSTEM, [TextContent(context)], metadata={"turn_context": True}),
+    )
+
+
+async def _publish(store: ConversationStore, name: str) -> ConversationEntry:
+    result = await StepDeliveryFlow(store).produce(
+        NotificationInput(
+            "child_question",
+            {
+                **notification_payloads()["child_question"],
+                "child_instance_id": f"child-{name}",
+                "question_id": f"question-{name}",
+                "question": f"exact question {name}",
+            },
+            dedupe_key=f"question-{name}",
+        )
+    )
+    return result.entries[0]
+
+
+async def _interrupt(
+    store: ConversationStore,
+    invoke: Callable[[], Awaitable[object]],
+    seam: str,
+    patch: pytest.MonkeyPatch,
+) -> None:
+    # test-contract: hooks stop the production write at a precise lifecycle seam.
+    if seam == "publication-failure":
+        def fail_publish(_writer, _data):
+            raise OSError("publication-failure")
+
+        # test-contract: seam fails the exact byte-publication operation
+        patch.setattr(ConversationStore, "_write_bytes", fail_publish)
+    elif seam == "install-failure":
+        async def fail_install():
+            raise OSError("install-failure")
+
+        # test-contract: seam fails after durable publication
+        patch.setattr(store, "_before_committed_install", fail_install)
+    if seam.endswith("-failure"):
+        with pytest.raises(OSError, match=seam):
+            await invoke()
+        return
+
+    reached = asyncio.Event()
+    release_async = asyncio.Event()
+    release_worker = threading.Event()
+    cancellation_seen = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    attempts = 0
+
+    def pause_worker():
+        nonlocal attempts
+        attempts += 1
+        if seam == "retry" and attempts == 1:
+            raise ConversationGenerationConflict(0, 1)
+        loop.call_soon_threadsafe(reached.set)
+        assert release_worker.wait(timeout=hang_guard())
+
+    async def pause_install():
+        reached.set()
+        await await_or_fail(release_async.wait(), what="release resident install")
+
+    async def call_public():
+        if seam == "lock":
+            reached.set()
+        return await invoke()
+
+    if seam == "before-install":
+        # test-contract: seam gates the precise cancellation phase
+        patch.setattr(store, "_before_committed_install", pause_install)
+    elif seam == "before-start":
+        # test-contract: seam gates the precise cancellation phase
+        patch.setattr(store, "_before_committed_mutation", pause_worker)
+    elif seam != "lock":
+        # test-contract: seam gates the precise cancellation phase
+        patch.setattr(store, "_after_committed_mutation_started", pause_worker)
+    # test-contract: seam gates the precise cancellation phase
+    patch.setattr(store, "_submitted_mutation_cancelled", lambda _: cancellation_seen.set())
+
+    if seam == "lock":
+        await store._async_write_lock.acquire()
+    task = asyncio.create_task(call_public())
+    try:
+        await await_or_fail(reached.wait(), what=f"reach {seam}")
+        task.cancel()
+        if seam != "lock":
+            await await_or_fail(cancellation_seen.wait(), what="observe submitted cancellation")
+            assert not task.done()  # Submitted stage/ack must finalize, even before write-start.
+        release_worker.set()
+        release_async.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(task, what="finish interrupted delivery")
+        if seam == "retry":
+            assert attempts == 2
+    finally:
+        release_worker.set()
+        release_async.set()
+        if seam == "lock":
+            store._async_write_lock.release()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="drain delivery task")
+
+
+def _batches(store: ConversationStore) -> list[tuple[tuple[str, ...], dict]]:
+    return [
+        (batch.notification_ids, batch.message.to_dict())
+        for batch in store.delivery_fold.staged_notification_batches.newest_first
+    ]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(("case", "operation", "seam", "writes"), CASES, ids=[row[0] for row in CASES])
+@pytest.mark.asyncio
+async def test_staged_notification_batch_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    case: str, operation: str | None, seam: str | None, writes: int,
+) -> None:
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    store = await asyncio.to_thread(open_store)
+    notifications: dict[str, ConversationEntry] = {}
+
+    async def restart(*active: str, installed: bool = True, durable_head: int | None = None):
+        nonlocal store
+        before = (store.active_branch_head_sequence(), _batches(store), store.agent_notifications())
+        await asyncio.to_thread(store.close)
+        store = await asyncio.to_thread(open_store)
+        if installed:
+            assert (store.active_branch_head_sequence(), _batches(store), store.agent_notifications()) == before
+        if durable_head is not None:
+            assert store.active_branch_head_sequence() == durable_head
+        assert [entry.id for entry in store.agent_notifications()] == list(active)
+        assert {item for ids, _ in _batches(store) for item in ids} == set(active)
+        history = await asyncio.to_thread(store.agent_notifications, pending_only=False)
+        assert {entry.id: entry for entry in history} == notifications
+
+    async def publish(name: str) -> str:
+        entry = await _publish(store, name)
+        notifications[entry.id] = entry
+        return entry.id
+
+    async def recover(expected: tuple[str, ...], context: str) -> None:
+        before = store.active_branch_head_sequence()
+        recovered = await _stage(store, "retry context")
+        assert recovered.notification_ids == expected
+        assert store.active_branch_head_sequence() == before, "recovery must not append a third receipt"
+        message = recovered.notification_message
+        if not expected:
+            assert message is None
+            return
+        assert message is not None
+        assert _receipt_ids(message) == expected
+        text = _text(message)
+        assert text.startswith(f"{context}\n")
+        assert {
+            item for item, entry in notifications.items() if entry.data["question"] in text
+        } == set(expected)
+
+    try:
+        a, b = await publish("A"), await publish("B")
+        first = await _stage(store, "first context")
+        assert first.notification_ids == (a, b)
+        await restart(a, b)
+
+        if seam is not None:
+            head = store.active_branch_head_sequence()
+            invoke = (
+                partial(_stage, store, "newer context", 1)
+                if operation == "stage" else partial(store.acknowledge_staged_delivery, None, (a,))
+            )
+            with monkeypatch.context() as patch:
+                await _interrupt(store, invoke, seam, patch)
+            if seam == "install-failure":
+                assert store.active_branch_head_sequence() == head
+                assert [ids for ids, _ in _batches(store)] == [(a, b)]
+            already_acked = operation == "ack" and writes == 1
+            await restart(
+                *((b,) if already_acked else (a, b)),
+                installed=seam != "install-failure", durable_head=head + writes,
+            )
+            # A retry completes an uncommitted write or reuses the durable result.
+            if operation == "stage":
+                head = store.active_branch_head_sequence()
+                assert (await _stage(store, "newer context", 1)).notification_ids == (a,)
+                assert store.active_branch_head_sequence() == head + (1 - writes)
+                await restart(a, b)
+            head = store.active_branch_head_sequence()
+            await store.acknowledge_staged_delivery(None, (a,))
+            assert store.active_branch_head_sequence() == head + (not already_acked)
+            await restart(b)
+        elif case in {"disjoint-and-nested", "coalesced-remainder"}:
+            c = await publish("C")
+            crossed = await _stage(store, "crossed context", only=(b, c), reject_context="first context", budget=2)
+            assert crossed.notification_ids == (b, c)
+            if case == "coalesced-remainder":
+                # Both overlap sources become [B]; the newer source wins.
+                await restart(a, b, c)
+                await store.acknowledge_staged_delivery(None, (a, c))
+                await restart(b)
+                assert [ids for ids, _ in _batches(store)] == [(b,)]
+                await recover((b,), "crossed context")
+                await store.acknowledge_staged_delivery(None, (b,))
+                await restart()
+                await recover((), "")
+                return
+            d = await publish("D")
+            disjoint = await _stage(store, "disjoint context", only=(d,))
+            assert disjoint.notification_ids == (d,)
+            await restart(a, b, c, d)
+            nested = await _stage(store, "nested context", budget=1, only=(b,), reject_context="crossed context")
+            assert nested.notification_ids == (b,)
+            await restart(a, b, c, d)
+            await store.acknowledge_staged_delivery(None, nested.notification_ids)
+            await restart(a, c, d)
+            for ids, context, active in [
+                ((d,), "disjoint context", (a, c)),
+                ((c,), "crossed context", (a,)),
+                ((a,), "first context", ()),
+            ]:
+                await recover(ids, context)
+                await store.acknowledge_staged_delivery(None, ids)
+                await restart(*active)
+        elif case == "duplicate-stage":
+            head = store.active_branch_head_sequence()
+            second = await _stage(store, "newer context", 2, reject_context="first context")
+            assert second.notification_ids == (a, b)
+            assert store.active_branch_head_sequence() == head + 1
+            await restart(a, b)
+            assert [ids for ids, _ in _batches(store)] == [(a, b)]
+            await recover((a, b), "newer context")
+            await store.acknowledge_staged_delivery(None, (a, b))
+            await restart()
+        else:
+            newer = await _stage(store, "newer context", budget=1)
+            assert newer.notification_ids == (a,)
+            await restart(a, b)
+            head = store.active_branch_head_sequence()
+            ids = (a, a) if case == "duplicate-ack" else newer.notification_ids
+            delivered = await store.acknowledge_staged_delivery(None, ids)
+            assert tuple(entry.id for entry in delivered.notifications) == (a,)
+            assert store.active_branch_head_sequence() == head + 1
+            await restart(b)
+            if case == "duplicate-ack":
+                repeated = await store.acknowledge_staged_delivery(None, ids)
+                assert not repeated.notifications
+                await restart(b, durable_head=head + 1)
+
+        if b in store.delivery_fold.active_notifications:
+            await recover((b,), "first context")
+            await restart(b)
+            await store.acknowledge_staged_delivery(None, (b,))
+            await restart()
+        await recover((), "")
+    finally:
+        await asyncio.to_thread(store.close)

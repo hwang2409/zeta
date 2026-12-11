@@ -18,9 +18,11 @@ installs the writer's fold on the ``replace_entries`` refresh route.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
@@ -33,10 +35,52 @@ if TYPE_CHECKING:
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
 
 
+def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
+    """Read ordered ids from the existing step-delivery receipt metadata."""
+    identity = metadata.get("zeta.step_delivery")
+    ids = identity.get("notification_ids") if isinstance(identity, Mapping) else None
+    if not isinstance(ids, list) or any(type(item) is not str for item in ids):
+        return ()
+    return tuple(dict.fromkeys(ids))
+
+
 @dataclass(frozen=True, slots=True)
 class StagedNotificationBatch:
     message: Message
-    ids: frozenset[str]
+    notification_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StagedNotificationBatches:
+    """Active receipt remainders, in newest-first publication order."""
+
+    newest_first: tuple[StagedNotificationBatch, ...] = ()
+
+    def staged(self, message: Message, active_ids: AbstractSet[str]) -> StagedNotificationBatches:
+        ids = tuple(
+            item for item in staged_notification_ids(message.metadata) if item in active_ids
+        )
+        if not ids:
+            return self
+        represented = frozenset(ids)
+        older = tuple(
+            batch for batch in self.newest_first
+            if not represented.issuperset(batch.notification_ids)
+        )
+        return StagedNotificationBatches((StagedNotificationBatch(message, ids), *older))
+
+    def acknowledged(self, notification_id: str) -> StagedNotificationBatches:
+        if not any(notification_id in batch.notification_ids for batch in self.newest_first):
+            return self
+        remaining: dict[tuple[str, ...], StagedNotificationBatch] = {}
+        for batch in self.newest_first:
+            ids = tuple(item for item in batch.notification_ids if item != notification_id)
+            if ids and ids not in remaining:
+                remaining[ids] = (
+                    batch if ids == batch.notification_ids
+                    else StagedNotificationBatch(batch.message, ids)
+                )
+        return StagedNotificationBatches(tuple(remaining.values()))
 
 
 class DeliveryFold:
@@ -95,9 +139,7 @@ class DeliveryFold:
         self.active_prompts: dict[str, ConversationEntry] = {}
         self.prompt_messages: dict[str, Message] = {}
         self.queue_closed = False
-        self.staged_notification_batches: dict[
-            Literal["priority", "digest", "cleanup"], StagedNotificationBatch
-        ] = {}
+        self.staged_notification_batches = StagedNotificationBatches()
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
         self.completed_inbox_message_ids: frozenset[str] = frozenset()
@@ -153,7 +195,7 @@ class DeliveryFold:
         new.active_prompts = dict(self.active_prompts)
         new.prompt_messages = dict(self.prompt_messages)
         new.queue_closed = self.queue_closed
-        new.staged_notification_batches = dict(self.staged_notification_batches)
+        new.staged_notification_batches = self.staged_notification_batches
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
         new.completed_inbox_message_ids = self.completed_inbox_message_ids
@@ -197,7 +239,9 @@ class DeliveryFold:
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
             del self.active_notifications[notification_id]
-            self._prune_staged_batches(notification_id)
+            self.staged_notification_batches = self.staged_notification_batches.acknowledged(
+                notification_id
+            )
             if (ordinary := self.active_ordinary_updates.pop(notification_id, None)) is not None:
                 self.last_digested_update_by_child[ordinary.data["child_instance_id"]] = ordinary.data["text"]
         elif entry_type == "notification_tui_presented":
@@ -265,9 +309,15 @@ class DeliveryFold:
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:
             self.prompt_messages[prompt_id] = message
-        identity = message.metadata.get("zeta.step_delivery")
-        if isinstance(identity, dict) and identity.get("notification_ids"):
-            self._record_staged_batch(message)
+        self.staged_notification_batches = self.staged_notification_batches.staged(
+            message, self.active_notifications.keys()
+        )
+        if staged_notification_ids(message.metadata):
+            from ...agent._delivery_notifications import update_digest_prepared_at
+
+            prepared_at = update_digest_prepared_at(message)
+            if prepared_at is not None and (self.last_digest_at is None or prepared_at > self.last_digest_at):
+                self.last_digest_at = prepared_at
         tool_result = message.tool_result
         if tool_result is not None:
             self.tool_result_seqs[tool_result.tool_call_id] = entry.seq
@@ -291,34 +341,6 @@ class DeliveryFold:
             self.open_tool_calls.discard(tool_result.tool_call_id)
             if tool_result.tool_call_id in self.agent_call_ids:
                 self._record_agent_receipt(tool_result)
-
-    def _record_staged_batch(self, message: Message) -> None:
-        from ...agent._delivery_notifications import (
-            _message_notification_ids,
-            update_digest_prepared_at,
-        )
-
-        ids = _message_notification_ids(message)
-        prepared_at = update_digest_prepared_at(message)
-        if prepared_at is not None and (self.last_digest_at is None or prepared_at > self.last_digest_at):
-            self.last_digest_at = prepared_at
-        if not ids or not ids.issubset(self.active_notifications):
-            return
-        batch = StagedNotificationBatch(message, ids)
-        # Priority-only staging cannot take ownership of an ordinary receipt.
-        if prepared_at is not None:
-            self.staged_notification_batches["digest"] = batch
-        elif ids.isdisjoint(self.active_ordinary_updates):
-            self.staged_notification_batches["priority"] = batch
-        else:
-            self.staged_notification_batches["cleanup"] = batch
-
-    def _prune_staged_batches(self, notification_id: str) -> None:
-        # After any represented id is consumed the original receipt cannot be reused.
-        batches = self.staged_notification_batches
-        for kind, batch in tuple(batches.items()):
-            if notification_id in batch.ids:
-                del batches[kind]
 
     def _apply_notification(self, entry: ConversationEntry) -> None:
         handle = entry.data.get("child_instance_id")

@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...project_inbox import KINDS
+from ...telemetry.health import (
+    STORAGE_NUMBERS,
+    CapState,
+    Kind,
+    Outcome,
+    Reason,
+)
 from ...telemetry.receiver import reader as telemetry
 from ..handlers import project_state
 from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
@@ -236,9 +243,28 @@ _STATE = {
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 _RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": _CURSOR}
+_PROCESS_HEALTH = _object({
+    "build_sha": _nullable({"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}),
+    "version": {"type": "string", "maxLength": 128},
+    "process_generation": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    **dict.fromkeys(("uptime_ns", "queue_depth", "queue_byte_high_water", "last_ingest_ns"), _NS),
+    "observations": {
+        "type": "array", "maxItems": len(Kind) * len(Outcome) * len(Reason),
+        "items": _object({"kind": _enum(*Kind), "outcome": _enum(*Outcome),
+                          "reason": _enum(*Reason), "count": _OFFSET}),
+    },
+})
+DEFS["telemetry_health"] = _object({
+    "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),
+    "storage": _nullable(_object({**dict.fromkeys(STORAGE_NUMBERS, _NS), "cap_state": _nullable(_enum(*CapState))})),
+})
+_TELEMETRY_LIVE = {
+    "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),
+    "last_export": _nullable(_enum("ok", "error")), "last_export_ns": _NS,
+    "health": _ref("telemetry_health"),
+}
 _TELEMETRY_STATUS = _object({
-    "enabled": BOOLEAN, "receiver": _nullable(STRING), "endpoint": _nullable(STRING),
-    "last_export": _nullable(STRING), "last_export_ns": _nullable(INTEGER), "raw_days": INTEGER,
+    **_TELEMETRY_LIVE, "enabled": BOOLEAN, "endpoint": _nullable(STRING), "raw_days": INTEGER,
     "rollup_days": INTEGER, "max_bytes": INTEGER, "used_bytes": _nullable(INTEGER),
     "oldest_raw_ns": _nullable(INTEGER), "oldest_rollup_ns": _nullable(INTEGER), "over_cap": BOOLEAN,
 })
@@ -367,7 +393,8 @@ _SESSION = {
                 "pending_approvals": _array(_ref("StatusPendingApproval")), "usage": OBJECT,
                 "compaction_markers": INTEGER,
             },
-            {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT)},
+            {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
+             "telemetry": _object(_TELEMETRY_LIVE)},
         ),
     ),
     "send": (

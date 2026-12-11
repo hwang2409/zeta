@@ -556,24 +556,22 @@ def _acknowledge_staged_delivery(
         prompt_entry = store._delivery_fold.active_prompts.get(prompt_id or "")
         if prompt_entry is not None:
             rows.append(("pending_prompt_ack", {"prompt_id": prompt_id}))
-        live_ids = {
+        live_ids = [
             entry_id
-            for entry_id in notification_ids
+            for entry_id in dict.fromkeys(notification_ids)
             if entry_id in store._delivery_fold.active_notifications
-        }
+        ]
         notifications = tuple(
             store._snapshot_entry(store._delivery_fold.active_notifications[entry_id])
-            for entry_id in notification_ids
-            if entry_id in live_ids
-            and store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
+            for entry_id in live_ids
+            if store._delivery_fold.active_notifications[entry_id].data.get("display_only") is not True
         )
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
         )
         rows.extend(
             ("notification_ack", {"notification_id": entry_id})
-            for entry_id in notification_ids
-            if entry_id in live_ids
+            for entry_id in live_ids
         )
         if rows:
             store._append_many_unlocked(rows)

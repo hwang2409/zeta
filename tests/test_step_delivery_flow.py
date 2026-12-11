@@ -245,6 +245,7 @@ async def test_combined_digest_recovers_only_ordinary_after_priority_ack(tmp_pat
     from zeta.core.store import ConversationStore
 
     prepared_at = datetime(2026, 12, 11, 12, tzinfo=UTC)
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
     monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: prepared_at)
     idle = notification_payloads()["child_idle"]
     with ConversationStore(tmp_path) as store:
@@ -271,6 +272,7 @@ async def test_combined_digest_recovers_only_ordinary_after_priority_ack(tmp_pat
         assert "ordinary boundary payload" not in notice.content[0].text
         await flow.acknowledge_active()
 
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
     monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: prepared_at + timedelta(minutes=1))
     with ConversationStore(tmp_path, session_id=session_id) as store:
         assert set(store.delivery_fold.active_notifications) == {ordinary.id}
@@ -307,6 +309,7 @@ async def test_partial_ordinary_digest_renders_newest_unacknowledged_owned_updat
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import TextContent
 
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
     monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: datetime(2026, 12, 11, 12, tzinfo=UTC))
     idle = notification_payloads()["child_idle"]
     with ConversationStore(tmp_path) as store:
@@ -343,6 +346,7 @@ async def test_partial_ordinary_digest_renders_newest_unacknowledged_owned_updat
             ), False
 
         with monkeypatch.context() as patch:
+            # test-contract: seam seed only the overlapping subset; real stage and ack remain in use.
             patch.setattr(pending_delivery, "_select_notification_delivery", select_overlap)
             flow = StepDeliveryFlow(store)
             overlap = await flow.prepare_request("after_tools", [], include_update_digest=True)
