@@ -2521,6 +2521,54 @@ async def test_a_wake_turn_completion_card_precedes_its_answer_live_and_after_a_
 
 
 @pytest.mark.asyncio
+async def test_a_finished_background_child_shows_its_reply_once_live_and_after_a_reload(
+    root_home: RootHome,
+) -> None:
+    """ZETA-480: the spawn card is painted from stored rows, so the view no longer tracks it."""
+    from zeta.agent.receipt import receipt_tool_result
+    from zeta.tools.agent import agent_result
+
+    call = ToolCall("zzspawn", "agent", {"prompt": "inspect", "description": "zzchild", "background": True})
+
+    def receipt(text: str, status: str) -> ToolResult:
+        turns = 0 if status == "running" else 3
+        return receipt_tool_result(call.id, agent_result(
+            text, error=False, turns_used=turns, child_session_path=str(root_home.home / "zzchild"),
+            status=status, stats={"turns_used": turns, "elapsed": 5.0, "tool_calls": 2},
+        ))
+
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("answer zz-wake")])])
+    async with running_tui(root_home, backend) as driver:
+        app = driver.app
+        store = app.loop.store
+        await driver.until(lambda: not app._startup_replay_active, what="startup did not finish")
+        started = receipt("background agent started", "running")
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(Message(MessageRole.TOOL_RESULT, [TextContent(started.content)], tool_result=started))
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("answer zz-spawned")]))
+        app._rebuild_transcript()
+        await driver.until(lambda: "answer zz-spawned" in driver.screen(), what="the stored spawn rows")
+        note = seed_completion(store, "zzchild", child_session_path=str(root_home.home / "zzchild"),
+                               description="zzchild", status="completed", text="zz done")
+        app._handle_background_event(StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=receipt("zz done", "completed"),
+            data={"notification_id": note.id},
+        ))
+        app.loop.notify_background_persisted()
+        await driver.until(lambda: "answer zz-wake" in driver.screen(), what="the wake answer")
+        await driver.until(lambda: app._loop_state == "idle", what="the end of the turn")
+        await driver.settle("idle after the turn")
+
+        def replies() -> int:
+            return sum("zz done" in line for line in _lines(driver))
+
+        assert replies() == 1, f"the reply shows more than once live:\n{driver.screen()}"
+        app._rebuild_transcript()
+        await driver.settle("idle after the reload")
+        assert replies() == 1, f"the reply shows more than once after a reload:\n{driver.screen()}"
+
+
+@pytest.mark.asyncio
 async def test_an_approval_row_and_a_wake_card_keep_their_place_after_a_reload_and_a_resume(
     root_home: RootHome,
 ) -> None:

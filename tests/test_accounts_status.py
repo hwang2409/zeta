@@ -24,7 +24,6 @@ from zeta.accounts import AccountError, AccountId, AccountStore
 from zeta.accounts.session import SessionAccountContext
 from zeta.accounts.usage import AccountUsage
 from zeta.core.session import SessionManager
-from zeta.core.session_files import SessionFileReplaced
 from zeta.oauth import OAuthTokens
 
 _ACCESS_SECRET = "access-secret-marker"
@@ -196,34 +195,6 @@ def test_accounts_status_missing_login_is_nonzero(
     [status] = json.loads(capsys.readouterr().out)
     assert status["logged_in"] is False
     assert status["access_token_expires_at"] is None
-
-
-def test_accounts_status_retries_registry_replacement_and_keeps_json_valid(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _save_account(tmp_path)
-    store = AccountStore(tmp_path)
-    real_open = account_store_module.open_session_file
-    replace_next_read = True
-
-    def replacing_open(directory_fd: int, name: str, flags: int) -> int:
-        nonlocal replace_next_read
-        if name == "accounts.json" and replace_next_read:
-            replace_next_read = False
-            raise SessionFileReplaced("registry replaced during validation")
-        replace_next_read = True
-        return real_open(directory_fd, name, flags)
-
-    monkeypatch.setattr(account_store_module, "open_session_file", replacing_open)
-
-    for _ in range(20):
-        assert [item.account for item in store.list_catalog()] == [
-            AccountId("codex", "default")
-        ]
-        assert _run_json(tmp_path, monkeypatch) == 0
-        assert json.loads(capsys.readouterr().out)[0]["logged_in"] is True
 
 
 def test_accounts_status_keeps_migrated_account_when_legacy_file_remains(

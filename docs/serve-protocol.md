@@ -826,6 +826,17 @@ is in the child's conversation, delivery not yet closed), `settled` (admitted,
 then closed), or `terminal_unread` (closed or the child ended before it entered
 the conversation). Old sessions without these fields are unchanged.
 
+An `agent_status` call without a `handle` lists only children that still need
+attention and counts the finished ones in `finished_omitted`. When any child
+has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
+`structured_content` adds
+`recent_terminal: [{"handle":"...","state":"...","finished_at":"...","description":"..."}]`:
+the newest ten by `finished_at`, newest first, with `description` cut to 120
+bytes. Lost and unreadable children are not in it; they stay in `children`.
+A finished child below a finished child with no unfinished descendant is
+counted in `finished_omitted` but not listed, because the list call does not
+read that finished parent's transcript, which links it. Query a handle from it for the child's result.
+
 Inside `code`, `agent` starts only background children (`background: true`),
 and a script may make at most 10 `agent` calls (a refused call counts); other
 calls get a catchable error result. A headless run does not offer `agent` to
