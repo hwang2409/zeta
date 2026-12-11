@@ -20,6 +20,8 @@ import errno
 import hashlib
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,7 @@ from ..core.session_files import (
     SessionError,
     flock_with_deadline,
     open_session_file,
+    read_session_file,
     require_off_loop_lock,
     write_session_file,
 )
@@ -86,7 +89,8 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
     require_off_loop_lock("home settings")
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        lock_fd = _open_file(home_fd, LOCK_NAME, os.O_RDWR | os.O_CREAT)
+        with _unsafe_file_errors():
+            lock_fd = open_session_file(home_fd, LOCK_NAME, os.O_RDWR | os.O_CREAT)
         try:
             if not flock_with_deadline(lock_fd, LOCK_SECONDS):
                 raise HomeSettingsError("settings_busy", retryable=True)
@@ -153,10 +157,11 @@ def _revision(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _open_file(home_fd: int, name: str, flags: int) -> int:
-    """Open a regular, unshared file; never follow a link or block on a FIFO."""
+@contextmanager
+def _unsafe_file_errors() -> Iterator[None]:
+    """Report a link, FIFO, or shared file as ``settings_unsafe``; keep a missing file."""
     try:
-        return open_session_file(home_fd, name, flags)
+        yield
     except FileNotFoundError:
         raise
     except SessionError:
@@ -169,11 +174,10 @@ def _open_file(home_fd: int, name: str, flags: int) -> int:
 
 def _read(home_fd: int) -> bytes:
     try:
-        fd = _open_file(home_fd, SETTINGS_FILENAME, os.O_RDONLY)
+        with _unsafe_file_errors():
+            return read_session_file(home_fd, SETTINGS_FILENAME)
     except FileNotFoundError:
         return b""
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
 
 
 def _read_home(home: Path) -> bytes:

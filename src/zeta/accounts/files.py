@@ -6,25 +6,19 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from ..core.session_files import open_session_file
+from ..core.session_files import read_session_file
 
 
 def read_optional_bytes(directory_fd: int, name: str) -> bytes | None:
     try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
+        return read_session_file(directory_fd, name)
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
 
 
 def read_optional(directory_fd: int, name: str) -> str | None:
-    try:
-        fd = open_session_file(directory_fd, name, os.O_RDONLY)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd) as handle:
-        return handle.read()
+    raw = read_optional_bytes(directory_fd, name)
+    return None if raw is None else raw.decode()
 
 
 def exists(directory_fd: int, name: str) -> bool:
