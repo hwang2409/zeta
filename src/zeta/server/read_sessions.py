@@ -90,6 +90,8 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
 
 def _agent_rows(fd, path, session_id):
     for run_id, lifecycle, background in read_child_run_metadata(fd, path, session_id):
+        if lifecycle is None:
+            continue
         session_id, parent_run_id = run_row_identity(run_id)
         status = {"completed": "finished", "canceled": "cancelled", "finishing": "waiting"}.get(
             lifecycle["state"], lifecycle["state"],
