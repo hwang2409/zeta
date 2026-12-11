@@ -922,6 +922,25 @@ class ApprovalLifecycle:
             gate = self._start_settlement(key, settlement)
         return _Deferred(lambda: self._abort_outcome(gate))
 
+    async def settle_rule_allow(self, request_id: str) -> dict[str, str] | None:
+        """Allow one open foreground row that the current rules now allow.
+
+        The core re-checks a row stored with its model reply after an /always
+        answer. A client may have seen it pending on reconnect, so it settles
+        here and publishes its approval_end. None leaves the row to the core's
+        ask: a record already settling, an unhealthy session, or a failed write.
+        """
+        policy = self._policy()
+        record = None if policy is None else await self._record_for_decision(request_id, policy)
+        record = None if record is None else self._reserve(record, "allow")
+        if record is None:
+            return None
+        settlement = self._start_settlement(record, self._settle_record(record, "allow"))
+        self._change(record, settlement=settlement)
+        if not await self._task_owner.join(settlement):
+            return None
+        return settlement.result()
+
     async def _abort_outcome(
         self, gate: asyncio.Future[dict[str, str] | None]
     ) -> dict[str, str] | None:

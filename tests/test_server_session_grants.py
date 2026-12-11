@@ -403,10 +403,23 @@ async def test_always_grant_covers_a_later_call_from_the_same_reply(
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     reader, writer = await _connect(server)
+    observer_writer = None
     try:
-        await _hello_and_create(reader, writer)
+        _, session_id = await _hello_and_create(reader, writer)
         await _request(reader, writer, 3, "send", {"text": "first"})
         assert (await _event(reader, "approval_request"))["request_id"] == "call-1"
+        # A client that joins while call-1 waits sees call-2 pending from its stored row.
+        observer_reader, observer_writer = await _observer(
+            server, 10, ["serve_observers", "approval_reconnect", "session_replay_seq"]
+        )
+        joined = (
+            await _request(
+                observer_reader, observer_writer, 11,
+                "session_history_and_subscribe", {"session_id": session_id},
+            )
+        )[-1]["result"]
+        pending = [row["request_id"] for row in joined["status"]["pending_approvals"]]
+        assert pending == ["call-1", "call-2"]
         await approve_and_collect_grant(
             reader, writer, 4, "call-1", "always_tool", ["bash"]
         )
@@ -417,13 +430,28 @@ async def test_always_grant_covers_a_later_call_from_the_same_reply(
             lambda frame: frame.get("params", {}).get("event") in decisive,
             what="call-2's approval request or the turn end",
         )
-        first = next(f["params"] for f in frames if f.get("params", {}).get("event") in decisive)
-        assert first["event"] == "turn_end", (
-            f"a call covered by the always grant asked again: {first}"
+        decided = next(f["params"] for f in frames if f.get("params", {}).get("event") in decisive)
+        assert decided["event"] == "turn_end", (
+            f"a call covered by the always grant asked again: {decided}"
         )
         store = server.controllers.attached().runtime.loop.store
         assert store.approval_state_now("call-2") == (second, "allow")
+        observed = await read_until(
+            observer_reader,
+            lambda frame: frame.get("params", {}).get("event") == "turn_end",
+            what="the observer's turn end",
+        )
+        ends = {
+            f["params"]["request_id"]: f["params"]["data"]["decision"]
+            for f in observed if f.get("params", {}).get("event") == "approval_end"
+        }
+        assert ends == {"call-1": "allow", "call-2": "allow"}, (
+            f"the joined client kept a settled call pending: {ends}"
+        )
     finally:
+        if observer_writer is not None:
+            observer_writer.close()
+            await observer_writer.wait_closed()
         await close_serve(server, writer)
 
 
