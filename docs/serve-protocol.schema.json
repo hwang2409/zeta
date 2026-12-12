@@ -3106,6 +3106,11 @@
               "origin": {
                 "const": "notification"
               },
+              "orphaned_from": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
               "provider": {
                 "minLength": 1,
                 "type": "string"
@@ -3202,6 +3207,11 @@
               },
               "origin": {
                 "const": "notification"
+              },
+              "orphaned_from": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
               },
               "status": {
                 "const": "child_idle"
@@ -3362,6 +3372,11 @@
               },
               "origin": {
                 "const": "notification"
+              },
+              "orphaned_from": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
               },
               "question": {
                 "type": "string"
@@ -3589,6 +3604,11 @@
               },
               "origin": {
                 "const": "notification"
+              },
+              "orphaned_from": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
               },
               "stalled_seconds": {
                 "type": "integer"
@@ -4673,6 +4693,11 @@
                   "origin": {
                     "const": "notification"
                   },
+                  "orphaned_from": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
                   "report_status": {
                     "enum": [
                       "done",
@@ -4754,6 +4779,11 @@
                   },
                   "origin": {
                     "const": "notification"
+                  },
+                  "orphaned_from": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
                   },
                   "status": {
                     "const": "child_idle"
@@ -4904,6 +4934,11 @@
                   "origin": {
                     "const": "notification"
                   },
+                  "orphaned_from": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
                   "provider": {
                     "minLength": 1,
                     "type": "string"
@@ -4983,6 +5018,11 @@
                   },
                   "origin": {
                     "const": "notification"
+                  },
+                  "orphaned_from": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
                   },
                   "stalled_seconds": {
                     "type": "integer"
@@ -5132,6 +5172,11 @@
                   },
                   "origin": {
                     "const": "notification"
+                  },
+                  "orphaned_from": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
                   },
                   "question": {
                     "type": "string"

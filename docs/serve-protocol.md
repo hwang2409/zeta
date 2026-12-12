@@ -2717,6 +2717,12 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
+notices delivered to a live ancestor after the direct lead ends include optional
+`orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
+and `session_history`. A completion mirrored to root for display before a
+terminal reroute may lack the field on that display-only row.
+
 A `child_idle` `data.text` that starts with
 `child <child_instance_id> notes (no reply needed; it keeps working): ` is a
 no-reply note; the child keeps running. The prefixes

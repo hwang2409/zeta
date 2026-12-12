@@ -144,3 +144,35 @@ def seed_child_question(store, *, child_instance_id, question_id, question):
         "question_id": question_id,
         "question": question,
     })
+
+
+ORPHAN_NOTICE_KINDS = (
+    "child_idle", "child_question", "child_hold", "child_stall", "agent_completion",
+)
+
+
+async def publish_child_notice(channel, kind, child_id, child_path):
+    common = {"child_instance_id": child_id, "child_session_path": child_path, "description": "worker"}
+    if kind == "child_idle":
+        await channel.publish_idle(**common, text="waiting")
+    elif kind == "child_question":
+        await channel.publish_question(
+            child_instance_id=child_id, question_id="q-orphan", question="Continue?", options=None,
+        )
+    elif kind == "child_hold":
+        await channel.publish_hold(
+            **common, hold={"until": 2_000_000_000, "provider": "codex", "retry_after": 60},
+            account=None,
+        )
+    elif kind == "child_stall":
+        await channel.publish_stall(
+            **common, last_progress_at="2026-12-12T19:00:00+00:00",
+            stalled_seconds=600, current_step="waiting", text="no progress",
+        )
+    else:
+        assert kind == "agent_completion"
+        await channel.publish_completion(
+            **common, marker_key=child_id, status="completed", text="done",
+            stats=None, killed_task_ids=None, killed_task_count=None,
+            killed_task_ids_truncated=False,
+        )

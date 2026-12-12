@@ -418,7 +418,8 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
     routed = root.agent_notifications()
     assert [entry.data["question_id"] for entry in routed] == ["adopted"]
     assert routed[0].data["agent_description"] == "background task"
-    assert "next live ancestor" in routed[0].data["routing_note"]
+    assert routed[0].data["orphaned_from"] == "root:1"
+    assert "routing_note" not in routed[0].data
     child_task.cancel()
 
 

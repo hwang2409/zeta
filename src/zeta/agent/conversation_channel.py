@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -518,10 +518,20 @@ class ConversationChannel:
         payload can reflect the ancestor actually chosen.
         """
 
+        from .pending_delivery import NotificationInput
+
         for _ in range(len(self._delivery_targets) + 1):
             store, parent_id = self._live_parent(child_instance_id)
             try:
-                return await self.produce_to(parent_id, build(store)), store
+                item = build(store)
+                original_parent = self._owner.original_parent_instance_id(child_instance_id)
+                if (
+                    original_parent is not None and original_parent != parent_id
+                    and isinstance(item, NotificationInput)
+                    and item.kind in {"child_completion", "child_idle", "child_question", "child_hold", "child_stall"}
+                ):
+                    item = replace(item, data={**item.data, "orphaned_from": original_parent})
+                return await self.produce_to(parent_id, item), store
             except TerminalTargetSealedError:
                 continue
         raise TerminalTargetSealedError(child_instance_id)
@@ -840,14 +850,8 @@ class ConversationChannel:
             **({"options": list(options)} if options is not None else {}),
         })
 
-        def build(store: ConversationStore) -> NotificationInput:
-            parent_id = self._target_for_store(store)
-            data = base.copy()
-            if parent_id != self._owner.original_parent_instance_id(child_instance_id):
-                data["routing_note"] = (
-                    "direct parent is no longer alive; routed to the next live ancestor"
-                )
-            return NotificationInput("child_question", data, dedupe_key=question_id)
+        def build(_store: ConversationStore) -> NotificationInput:
+            return NotificationInput("child_question", base, dedupe_key=question_id)
 
         if owner.durable_questions and existing is not None:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
@@ -911,9 +915,7 @@ class ConversationChannel:
                 continue
             if kind == "child_question":
                 data = dict(entry.data)
-                data["routing_note"] = (
-                    "direct parent is no longer alive; routed to the next live ancestor"
-                )
+                data.pop("routing_note", None)  # Do not copy the legacy annotation.
                 def build(_store, data=data):
                     return NotificationInput("child_question", data, dedupe_key=str(data["question_id"]))
 
@@ -938,9 +940,7 @@ class ConversationChannel:
                     ),
                 )
             else:
-                # Re-publish the idle/hold with its payload unchanged: both
-                # validators are strict, so adding a routing note would be
-                # rejected. Then ack it in the dead store.
+                # Re-publish the notice, then ack it in the dead store.
                 await self.produce_to_live_parent(
                     child_id,
                     lambda _store, k=kind, e=entry: NotificationInput(k, dict(e.data)),
