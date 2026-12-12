@@ -1995,23 +1995,24 @@ async def test_unauthenticated_started_child_with_undecodable_payload_is_skipped
 async def test_agent_output_single_read_handles_normal_and_torn_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from zeta.core import session_files
     from zeta.core.transcript_recovery import stream as stream_module
-    from zeta.tools.agent import subtree
 
     parent = ConversationStore(tmp_path, session_id="parent")
     child = ConversationStore(parent.session_dir / "agents", session_id="1")
+    loop = None
     try:
         child.append_message(Message(MessageRole.ASSISTANT, [TextContent("valid prefix")]))
         _record_output_child(parent, child)
         child_inode = child.path.stat().st_ino
         opens = 0
         decoded_rows = 0
-        original_open = subtree.open_session_file
+        original_open = session_files._open_session_file
         original_load = stream_module.load_session_json
 
-        def counted_open(directory_fd: int, name: str, flags: int) -> int:
+        def counted_open(directory_fd: int, name: str, flags: int, *, whole_read: bool) -> int:
             nonlocal opens
-            fd = original_open(directory_fd, name, flags)
+            fd = original_open(directory_fd, name, flags, whole_read=whole_read)
             if name == "conversation.jsonl" and os.fstat(fd).st_ino == child_inode:
                 opens += 1
             return fd
@@ -2021,17 +2022,13 @@ async def test_agent_output_single_read_handles_normal_and_torn_tail(
             decoded_rows += 1
             return original_load(row)
 
-        # test-contract: seam count child transcript opens and JSON decodes per call
-        monkeypatch.setattr(subtree, "open_session_file", counted_open)
+        # test-contract: seam count child transcript opens through both file readers
+        monkeypatch.setattr(session_files, "_open_session_file", counted_open)
+        # test-contract: seam count JSON decodes in the transcript stream
         monkeypatch.setattr(stream_module, "load_session_json", counted_load)
 
-        registry = SimpleNamespace(
-            max_output_chars=10_000,
-            session_store=parent,
-            _agent_output_cache=OrderedDict(),
-            _agent_output_cache_chars=0,
-        )
-        normal = await agent_tools._agent_output(registry, {"handle": "parent:1"}, object())
+        loop = AgentLoop(FakeBackend([]), parent, max_turns=1, skill_catalog=SkillCatalog.empty())
+        normal = await loop.tool_registry.execute(ToolCall("normal", "agent_output", {"handle": "parent:1"}))
         assert normal["isError"] is False
         assert normal["content"][0]["text"] == "assistant: valid prefix\n"
         assert opens == 1
@@ -2042,11 +2039,13 @@ async def test_agent_output_single_read_handles_normal_and_torn_tail(
             handle.write(b'{"seq": 2, "id": "torn"')
         opens = 0
         decoded_rows = 0
-        torn = await agent_tools._agent_output(registry, {"handle": "parent:1"}, object())
+        torn = await loop.tool_registry.execute(ToolCall("torn", "agent_output", {"handle": "parent:1"}))
         assert torn["isError"] is False
         assert torn["content"][0]["text"] == "assistant: valid prefix\n"
         assert opens == 1
         assert decoded_rows == 3  # header + 1 message + 1 torn final row, each once
     finally:
+        if loop is not None:
+            await loop.close()
         child.close()
         parent.close()
