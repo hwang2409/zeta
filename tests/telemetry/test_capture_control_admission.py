@@ -97,11 +97,32 @@ def test_raw_hello_cannot_bypass_control_drain(tmp_path, cut):
 def test_locked_receiver_owns_and_unlinks_capture_socket():
     # Keep the production lock and lifespan; only let the OS pick the HTTP port.
     script = """\
+import os
 import socket
+import sqlite3
 import sys
+import threading
 from pathlib import Path
 from zeta.telemetry.receiver import process
 
+home = Path(sys.argv[1])
+connect = sqlite3.connect
+serial = 0
+
+def observe_writer(*args, **kwargs):
+    global serial
+    db = connect(*args, **kwargs)
+    serial += 1
+    connection = serial
+    def trace(sql):
+        for table in ("capture_incarnations", "capture_commits", "content_attempts"):
+            if sql.startswith(f"INSERT INTO {table} ") or sql.startswith(f"INSERT INTO {table}("):
+                with (home / "test-writer-effects").open("a") as log:
+                    print(table, os.getpid(), threading.get_ident(), connection, file=log)
+    db.set_trace_callback(trace)
+    return db
+
+sqlite3.connect = observe_writer
 bind = socket.create_server
 def bind_ephemeral(address):
     listener = bind((address[0], 0))
@@ -109,13 +130,18 @@ def bind_ephemeral(address):
     return listener
 
 process.socket.create_server = bind_ephemeral
-raise SystemExit(process.run_receiver(Path(sys.argv[1])))
+raise SystemExit(process.run_receiver(home))
 """
     # A short real home works with both Linux and macOS sockaddr_un limits.
     with TemporaryDirectory(prefix="zcap-", dir="/tmp") as home_name:
         home = Path(home_name)
         path = home / "telemetry" / "capture-v2.sock"
         (home / "settings.toml").write_text('[otel]\nendpoint = "http://127.0.0.1:4323/v1/traces"\n')
+        root = home / "sessions" / "session"
+        root.mkdir(parents=True)
+        create_incarnation(root)
+        owner = current_owner(home, "session")
+        assert owner is not None
         command = [sys.executable, "-c", script, str(home)]
         with subprocess.Popen(
             command, env={**os.environ, "ZETA_HOME": str(home)}, stdout=subprocess.PIPE,
@@ -130,6 +156,23 @@ raise SystemExit(process.run_receiver(Path(sys.argv[1])))
                     response.read()
                 assert path.is_socket(), "running receiver did not start its home capture worker"
                 assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                from zeta.telemetry.capture_client import BytesBodyRef, start_capture
+
+                raw = b"{}"
+                for seq in range(2):
+                    facts = CaptureFacts("POST", "messages", "application/json", "v2", len(raw), "session",
+                                         seq, "writer-proof")
+                    capture = start_capture(home=home, owner=owner, attempt_id=f"audit-{seq}",
+                                            body_ref=BytesBodyRef(raw), facts=facts, socket_path=path)
+                    assert capture.wait(timeout=hang_guard()).status == "available"
+                effects = [line.split() for line in (home / "test-writer-effects").read_text().splitlines()]
+                assert [effect[0] for effect in effects] == [
+                    "capture_incarnations", "content_attempts", "capture_commits", "content_attempts",
+                ]
+                assert {pid for _, pid, _, _ in effects} == {str(receiver.pid)}
+                assert len({(thread, conn) for _, _, thread, conn in effects}) == 1, (
+                    "lease, terminal and content writes must share one receiver thread and SQLite connection"
+                )
             finally:
                 receiver.terminate()
                 try:
