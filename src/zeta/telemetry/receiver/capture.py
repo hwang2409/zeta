@@ -15,6 +15,7 @@ import socket
 import stat
 import threading
 from collections.abc import Callable
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,6 +55,8 @@ from . import content
 from .paths import MAX_BYTES
 from .store import Writer
 
+_MAX_CAPTURE_CONNECTIONS = 32
+
 
 @dataclass(slots=True)
 class _AttemptRecord:
@@ -62,8 +65,6 @@ class _AttemptRecord:
     status: str = "in_flight"
     redacted_hash: str | None = None
     canonical_bytes: int | None = None
-    cancel_flag: threading.Event = field(default_factory=threading.Event)
-    active_sock: socket.socket | None = None
 
 
 class CaptureServer:
@@ -93,7 +94,10 @@ class CaptureServer:
         self._lock = threading.Lock()
         self._idle_cond = threading.Condition(self._lock)
         self._attempts: dict[tuple[str, str, str, str], _AttemptRecord] = {}
-        self._workers: set[threading.Thread] = set()
+        # A connection can submit at most one job and stays registered until
+        # that job finishes. The connection limit also bounds the executor queue.
+        self._connections: dict[threading.Thread, socket.socket] = {}
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zeta-capture-v2-transform")
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self._listener: socket.socket | None = None
@@ -151,7 +155,7 @@ class CaptureServer:
                 or stat.S_IMODE(after.st_mode) != 0o600
             ):
                 raise UnsafeSpoolError(f"capture socket {sock_path} mode/owner verification failed")
-            listener.listen(32)
+            listener.listen(_MAX_CAPTURE_CONNECTIONS)
             listener.setblocking(False)
         except BaseException:
             listener.close()
@@ -177,22 +181,32 @@ class CaptureServer:
                         conn, _ = self._listener.accept()
                     except OSError:
                         continue
-                    conn.setblocking(True)
-                    conn.settimeout(30.0)
-                    worker = threading.Thread(
-                        target=self._handle_connection,
-                        args=(conn,),
-                        name="zeta-capture-v2-worker",
-                        daemon=True,
-                    )
-                    with self._lock:
-                        if self._stopping.is_set():
-                            conn.close()
-                            continue
-                        self._workers.add(worker)
-                    worker.start()
+                    self._admit_connection(conn)
         finally:
             selector.close()
+
+    def _admit_connection(self, conn: socket.socket) -> None:
+        with self._lock:
+            if self._stopping.is_set():
+                conn.close()
+                return
+            if len(self._connections) < _MAX_CAPTURE_CONNECTIONS:
+                conn.settimeout(30.0)
+                handler = threading.Thread(
+                    target=self._handle_connection,
+                    args=(conn,),
+                    name="zeta-capture-v2-connection",
+                    daemon=True,
+                )
+                self._connections[handler] = conn
+                handler.start()
+                return
+        # Refusal must not block the accept loop on an overloaded peer.
+        conn.setblocking(False)
+        try:
+            self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
+        finally:
+            conn.close()
 
     def _handle_connection(self, conn: socket.socket) -> None:
         try:
@@ -205,14 +219,14 @@ class CaptureServer:
             except OSError:
                 pass
             with self._lock:
-                self._workers.discard(threading.current_thread())
-                if not self._workers:
+                self._connections.pop(threading.current_thread(), None)
+                if not self._connections:
                     self._idle_cond.notify_all()
 
     def wait_idle(self, *, timeout: float = 5.0) -> bool:
-        """Wait until all active connection workers have finished and purged spools."""
+        """Wait until all active connection handlers have finished and purged spools."""
         with self._idle_cond:
-            return self._idle_cond.wait_for(lambda: not self._workers, timeout=timeout)
+            return self._idle_cond.wait_for(lambda: not self._connections, timeout=timeout)
 
     def _send_error(self, conn: socket.socket, reason: str, *, frame_type: FrameType = FrameType.ERROR) -> None:
         try:
@@ -264,7 +278,6 @@ class CaptureServer:
         conn: socket.socket,
         *,
         owner: SessionOwner,
-        record: _AttemptRecord,
         chunk_type: FrameType,
         end_type: FrameType,
         feed: Callable[[bytes], None],
@@ -274,7 +287,7 @@ class CaptureServer:
         expected_seq = 0
         expected_offset = 0
         while True:
-            if self._stopping.is_set() or record.cancel_flag.is_set():
+            if self._stopping.is_set():
                 raise CaptureCancelledError("cancelled")
             state = owner.liveness(self._home)
             if state != "live":
@@ -305,41 +318,66 @@ class CaptureServer:
             return
         owner, attempt_id, facts = admitted
         facts_json = facts.to_safe_json()
-        owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         key = (owner.source_session_id, owner.source_incarnation_id, attempt_id, self._generation_hex)
-
         with self._lock:
             existing = self._attempts.get(key)
-            if existing is not None:
-                is_owner_worker = False
-                record = existing
-            else:
-                record = _AttemptRecord(facts_json=facts_json, active_sock=conn)
-                self._attempts[key] = record
-                is_owner_worker = True
+            if existing is None:
+                record = self._attempts[key] = _AttemptRecord(facts_json=facts_json)
 
-        if not is_owner_worker:
-            if record.facts_json != facts_json:
-                self._send_error(conn, "redacted_conflict", frame_type=FrameType.REFUSE)
-                return
-            record.done.wait(timeout=30.0)
-            state = owner.liveness(self._home)
-            if state != "live":
-                self._send_error(conn, state)
-                return
-            if record.status == "available" and record.redacted_hash is not None and record.canonical_bytes is not None:
-                self._send_complete(conn, record.redacted_hash, record.canonical_bytes)
-            else:
-                self._send_error(conn, record.status)
+        if existing is not None:
+            self._reply_to_duplicate(conn, owner, existing, facts_json)
             return
 
+        try:
+            if self._fault_hook is not None:
+                self._fault_hook("after_hello", {"attempt_id": attempt_id})
+            with self._lock:
+                if self._stopping.is_set():
+                    record.status = "cancelled"
+                    return
+                work = self._executor.submit(self._run_transform, conn, owner, attempt_id, facts, record)
+            work.result()
+        except CancelledError:
+            record.status = "cancelled"
+        finally:
+            with self._lock:
+                if not record.done.is_set():
+                    if record.status == "in_flight":
+                        record.status = "connection_lost"
+                    record.done.set()
+                # Retain only active attempts. The writer checks finalized
+                # redacted content on a subsequent replay.
+                self._attempts.pop(key, None)
+
+    def _reply_to_duplicate(
+        self, conn: socket.socket, owner: SessionOwner, record: _AttemptRecord, facts_json: str,
+    ) -> None:
+        if record.facts_json != facts_json:
+            self._send_error(conn, "redacted_conflict", frame_type=FrameType.REFUSE)
+            return
+        if not record.done.wait(timeout=30.0):
+            return  # no terminal result to replay on this socket
+        state = owner.liveness(self._home)
+        if state != "live":
+            self._send_error(conn, state)
+        elif record.status == "available" and record.redacted_hash is not None and record.canonical_bytes is not None:
+            self._send_complete(conn, record.redacted_hash, record.canonical_bytes)
+        else:
+            self._send_error(conn, record.status)
+
+    def _run_transform(
+        self, conn: socket.socket, owner: SessionOwner, attempt_id: str,
+        facts: CaptureFacts, record: _AttemptRecord,
+    ) -> None:
+        """Own body credits, parser/staging files, and terminal publication on the one executor."""
+        owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         session: TwoPassTransformSession | None = None
         finalized: FinalizedContent | None = None
         terminal_status = "connection_lost"
         pass2_complete = False
 
         def check_active() -> None:
-            if self._stopping.is_set() or record.cancel_flag.is_set():
+            if self._stopping.is_set():
                 raise CaptureCancelledError("cancelled")
             if pass2_complete:
                 try:
@@ -374,8 +412,11 @@ class CaptureServer:
                 pass
 
         try:
-            if self._fault_hook is not None:
-                self._fault_hook("after_hello", {"attempt_id": attempt_id})
+            check_active()
+            # The client cannot send body data before ADMIT. Readability here
+            # means it cancelled or left while waiting, or violated framing.
+            if select.select([conn], [], [], 0.0)[0]:
+                raise CaptureCancelledError("cancelled")
             send_json_frame(
                 conn,
                 FrameType.ADMIT,
@@ -404,7 +445,6 @@ class CaptureServer:
             declared1 = self._recv_pass(
                 conn,
                 owner=owner,
-                record=record,
                 chunk_type=FrameType.PASS1_CHUNK,
                 end_type=FrameType.PASS1_END,
                 feed=session.feed_pass1,
@@ -428,7 +468,6 @@ class CaptureServer:
             declared2 = self._recv_pass(
                 conn,
                 owner=owner,
-                record=record,
                 chunk_type=FrameType.PASS2_CHUNK,
                 end_type=FrameType.PASS2_END,
                 feed=session.feed_pass2,
@@ -462,7 +501,7 @@ class CaptureServer:
                 canonical_bytes=finalized.canonical_bytes,
                 compressed_bytes=finalized.compressed_bytes,
                 compressed_fd=finalized.compressed_file.fd,
-                safe_facts_json=facts_json,
+                safe_facts_json=record.facts_json,
                 representation_version=REPRESENTATION_VERSION,
             )
             self._writer.submit_finalized_sync(obs, fault_hook=self._fault_hook, check_active=check_active)
@@ -496,17 +535,12 @@ class CaptureServer:
         except content.ContentRefused as exc:
             fail_and_reply(str(exc) or "content_invalid")
         except (EOFError, OSError, ProtocolFrameError):
-            terminal_status = "cancelled" if record.cancel_flag.is_set() else "connection_lost"
+            terminal_status = "cancelled" if self._stopping.is_set() else "connection_lost"
         finally:
             cleanup_attempt()
-            with self._lock:
-                record.active_sock = None
-                if not record.done.is_set():
-                    record.status = terminal_status
-                    record.done.set()
-                # Only coalesce while an attempt is active. The sole writer
-                # compares finalized redacted content on a subsequent replay.
-                self._attempts.pop(key, None)
+            if not record.done.is_set():
+                record.status = terminal_status
+                record.done.set()
 
     def close(self) -> None:
         self._stopping.set()
@@ -516,18 +550,17 @@ class CaptureServer:
             except OSError:
                 pass
         with self._lock:
-            for rec in self._attempts.values():
-                rec.cancel_flag.set()
-                if rec.active_sock is not None:
-                    try:
-                        rec.active_sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-            workers = list(self._workers)
+            handlers = list(self._connections)
+            for conn in self._connections.values():
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=5.0)
-        for worker in workers:
-            worker.join(timeout=5.0)
+        self._executor.shutdown(cancel_futures=True)
+        for handler in handlers:
+            handler.join(timeout=5.0)
         if self._listener is not None:
             try:
                 self._listener.close()

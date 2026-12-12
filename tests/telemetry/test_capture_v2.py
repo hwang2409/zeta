@@ -1804,3 +1804,41 @@ def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
         assert not _scratch_files(directory)
     finally:
         ledger.close()
+
+
+def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
+    first_in_transform = threading.Event()
+    second_admitted = threading.Event()
+    transform_threads: list[threading.Thread] = []
+    release_first = threading.Event()
+
+    def hook(point: str, data: dict[str, object]) -> None:
+        if point == "after_hello" and data.get("attempt_id") == "second":
+            second_admitted.set()
+        if point == "pass1_chunk":
+            transform_threads.append(threading.current_thread())
+            if not first_in_transform.is_set():
+                first_in_transform.set()
+                if not release_first.wait(timeout=hang_guard(15)):
+                    raise OSError("test did not release the first transform")
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        body = b'{"safe":"independent capture"}'
+
+        def start(label: str):
+            return env.recorder.begin_final_body(
+                env.owner, label, BytesBodyRef(body), _facts(len(body), group_id=label), socket_path=env.socket_path,
+            )
+
+        first = start("first")
+        try:
+            assert first_in_transform.wait(timeout=hang_guard()), "first attempt did not start its transform"
+            second = start("second")
+            assert second_admitted.wait(timeout=hang_guard()), "socket admission stalled behind transform work"
+        finally:
+            release_first.set()
+        assert first.wait(timeout=hang_guard()).status == "available"
+        assert second.wait(timeout=hang_guard()).status == "available"
+        assert len(transform_threads) == 2
+        assert transform_threads[0] is transform_threads[1], "distinct captures must share the sole transform worker"
+        _assert_zero_spools(env)
