@@ -44,15 +44,27 @@ if TYPE_CHECKING:
 MAX_ERROR_MESSAGE = 400
 
 
-async def observed_completion(
-    completion: AsyncIterator[StreamEvent],
-    on_started: Callable[[], Awaitable[None]],
-) -> AsyncIterator[StreamEvent]:
-    """Run ``on_started`` when provider consumption starts."""
+class ObservedCompletion:
+    """Publish steering, then observe failures from the provider iterator only."""
 
-    await on_started()
-    async for event in completion:
-        yield event
+    def __init__(self) -> None:
+        self.failure: Exception | None = None
+
+    async def events(
+        self,
+        completion: AsyncIterator[StreamEvent],
+        on_started: Callable[[], Awaitable[None]],
+    ) -> AsyncIterator[StreamEvent]:
+        await on_started()
+        try:
+            async for event in completion:
+                yield event
+        except Exception as exc:
+            self.failure = exc
+            raise
+
+    def error_info(self, exc: Exception) -> ErrorInfo:
+        return _error_info(exc, provider_error=getattr(exc, "provider_error", exc is self.failure))
 
 
 def _is_permission_error(error: BaseException) -> bool:
@@ -70,7 +82,7 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
-def _classify_error(error: BaseException) -> str:
+def _classify_error(error: BaseException, *, provider_error: bool) -> str:
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -92,13 +104,13 @@ def _classify_error(error: BaseException) -> str:
             return "transport_error"
         if isinstance(current, OSError):
             return "os_error"
-    return "backend_error"
+    return "backend_error" if provider_error else "harness_error"
 
 
 def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorInfo:
-    """Normalize provider and transport failures for the transcript."""
+    """Normalize turn failures for the transcript."""
 
-    code = _classify_error(error)
+    code = _classify_error(error, provider_error=provider_error)
     try:
         message = str(error).strip()
     except Exception:  # noqa: BLE001 - malformed exception text is recoverable

@@ -109,7 +109,6 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.providers.transport import cleanup_transport
 from zeta.runtime.loop import AgentLoop
-from zeta.runtime.loop._completion import observed_completion
 from zeta.runtime.loop.empty_turn import empty_turn_tool_error
 from zeta.runtime.loop.tool_schema import canonical_tool_schemas
 from zeta.runtime.prompt import RuntimePrompt
@@ -132,6 +131,7 @@ from zeta.tui.app import TUIApp
 from zeta.tui.render import (
     project_agent_notification,
     render_approval_card,
+    render_error_card,
     render_event,
 )
 from zeta.tui.session_prompt_history import SessionPromptHistory
@@ -157,6 +157,8 @@ async def _bounded_event_wait(event: asyncio.Event) -> None:
 async def test_observed_completion_does_not_leave_a_producer_task(
     tmp_path: Path, close: bool
 ) -> None:
+    from zeta.runtime.loop._completion import ObservedCompletion
+
     store = ConversationStore(tmp_path)
     store.queue_client_steering(
         with_message_origin(
@@ -175,7 +177,7 @@ async def test_observed_completion_does_not_leave_a_producer_task(
             completion_closed.set()
 
     before = set(asyncio.all_tasks())
-    stream = observed_completion(completion(), lambda: store.deliver_client_steering(steering))
+    stream = ObservedCompletion().events(completion(), lambda: store.deliver_client_steering(steering))
     event = await await_or_fail(anext(stream), what="first observed completion event")
     if close:
         await await_or_fail(stream.aclose(), what="observed completion close")
@@ -1917,6 +1919,7 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
     def __init__(self, *, background_child: bool = False) -> None:
         self.background_child = background_child
         self.child_nested = False
+        self.notification_tool: ToolCall | None = None
         self.grandchild_started = asyncio.Event()
         self.release_grandchild = asyncio.Event()
         self.child_notification_started = asyncio.Event()
@@ -1959,12 +1962,14 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
             blocks = [ToolUseContent(grandchild)]
         elif last_user == "grandchild prompt":
             self.grandchild_started.set()
-            await self.release_grandchild.wait()
+            await await_or_fail(self.release_grandchild.wait(), what="release grandchild")
             blocks = [TextContent("grandchild complete")]
-        elif self.background_child and notification:
+        elif self.background_child and notification and (
+            self.notification_tool is None or not self.child_notification_started.is_set()
+        ):
             self.child_notification_started.set()
-            await self.release_child_notification.wait()
-            blocks = [TextContent("child complete")]
+            await await_or_fail(self.release_child_notification.wait(), what="release child notification")
+            blocks = [ToolUseContent(self.notification_tool)] if self.notification_tool else [TextContent("child complete")]
         else:
             blocks = [TextContent("child complete")]
         yield StreamEvent(StreamEventType.MESSAGE_START)
@@ -8819,6 +8824,226 @@ async def test_background_grandchild_keeps_its_own_notification(tmp_path: Path) 
                         child_store.close()
                 finally:
                     store.close()
+
+
+@pytest.mark.asyncio
+async def test_native_child_reuses_settled_notification_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = ForegroundNestedBackgroundBackend(background_child=True)
+    backend.notification_tool = ToolCall("inspect-nested", "agent_status", {})
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    prepare_context = ContextAssembler.prepare_context
+    receipts: list[Message] = []
+
+    async def evict_after_notification(assembler, **kwargs):
+        if (
+            assembler.store.session_dir == store.session_dir / "agents" / "1"
+            and backend.child_notification_started.is_set() and not receipts
+        ):
+            # Force real eviction instead of filling the token window. The regular
+            # assembly immediately after this preparation must reuse the marker.
+            context = await assembler.assemble_context(force=True)
+            receipts.extend(m for m in context.messages if m.metadata.get("zeta.notification_bundle"))
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", evict_after_notification)
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(backend.grandchild_started.wait(), what="grandchild begins")
+        backend.release_grandchild.set()
+        await await_or_fail(backend.child_notification_started.wait(), what="child receives completion")
+        backend.release_child_notification.set()
+        await wait_background_owner(loop)
+        (receipt,) = receipts
+        assert receipt.metadata["zeta.notification_unresolved_count"] == 0
+        with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+            final = branch_messages(child)[-1]
+            assert FAILED_TURN_ERROR not in final.metadata, final.metadata.get(FAILED_TURN_ERROR)
+            assert final.content == [TextContent("child complete")]
+    finally:
+        backend.release_child_notification.set()
+        backend.release_grandchild.set()
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_child_context_runtime_error_keeps_harness_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(tool_calls=[_agent_call()])])
+    prepare_context = ContextAssembler.prepare_context
+    detail = "local context assembly failed"
+
+    async def fail_child_context(assembler, **kwargs):
+        if assembler.store.session_id == "1":
+            raise RuntimeError(detail)
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_child_context)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+                failure = branch_messages(child)[-1].metadata[FAILED_TURN_ERROR]
+            assert failure == {"code": "harness_error", "message": detail}
+            result = next(m.tool_result for m in branch_messages(store) if m.tool_result)
+            assert result.is_error and detail in result.content
+            assert "stream error" not in result.content
+            assert len(backend.calls) == 1
+            card = _rendered_text(render_error_card(
+                StreamEvent(StreamEventType.ERROR, error=ErrorInfo.from_dict(failure)),
+            ))
+            assert "error · harness_error" in card and detail in card
+            assert "provider failure" not in card and "retry: ctrl+y" not in card
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_notification_lanes import deliver
+    from zeta.agent import resume_child
+    from zeta.context_eviction.notification_lanes import is_notification_receipt
+
+    class ActiveTreeBackend(OfflineBackend):
+        provider, model = "codex", "gpt-5.6-sol"
+
+        def __init__(self) -> None:
+            self.descendant_running = asyncio.Event()
+            self.lead_waiting = asyncio.Event()
+            self.release = asyncio.Event()
+            self.lead_spawned = False
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            prompt = next(m.content[0].text for m in reversed(messages) if m.role is MessageRole.USER)
+            if prompt == "start":
+                call = _background_agent_call("lead")
+                call.arguments["prompt"] = "lead work"
+            elif prompt == "lead work" and not self.lead_spawned:
+                self.lead_spawned = True
+                call = _background_agent_call("descendant")
+                call.arguments["prompt"] = "descendant work"
+            else:
+                waiting = self.descendant_running if prompt == "descendant work" else self.lead_waiting
+                waiting.set()
+                await await_or_fail(self.release.wait(), what="release original child tree")
+                return
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [ToolUseContent(call)],
+            ))
+
+    backend = ActiveTreeBackend()
+    monkeypatch.setattr(agent_runner_module, "resolve_child_backend", lambda *a, **kw: (backend, None))
+    sessions = tmp_path / "sessions"
+    with ConversationStore(sessions, cwd=tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            await await_or_fail(backend.descendant_running.wait(), what="grandchild runs before restart")
+            await await_or_fail(backend.lead_waiting.wait(), what="lead resumes after spawning grandchild")
+            (lead_id, lead_marker), = store.agent_children().items()
+            lead_path = Path(lead_marker["child_session_path"])
+            sid = store.session_id
+        finally:
+            try:
+                await loop.close()
+            finally:
+                backend.release.set()
+
+    # Create a genuine eviction marker from an earlier completed sibling's
+    # receipt on the suspended lead's store, before acquiring the recovery lease.
+    with ConversationStore(lead_path.parent, session_id=lead_path.name) as lead:
+        (descendant_id,) = lead.agent_children()
+        await deliver(lead, "agent_completion", f"{lead_id}:99")
+        context = await ContextAssembler(lead, token_budget=24_000).assemble_context(force=True)
+        (bundle,) = [m for m in context.messages if is_notification_receipt(m)]
+
+    class ResumedBackend(OfflineBackend):
+        provider, model = backend.provider, backend.model
+
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.calls: list[list[Message]] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            self.calls.append(list(messages))
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent(self.reply)],
+            ))
+
+    lead_backend = ResumedBackend("lead resumed")
+    descendant_backend = ResumedBackend("descendant resumed")
+
+    def resolve(parent, *args, **kwargs):
+        return (lead_backend if parent.agent_instance_id is None else descendant_backend), None
+
+    monkeypatch.setattr(resume_child, "resolve_child_backend", resolve)
+    with ConversationStore(sessions, session_id=sid, cwd=tmp_path) as reopened:
+        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty())
+        tree = loop._background_owner
+        reconcile = ChildRunTransitionOwner.reconcile_questions
+        recovery_order: list[tuple[str, bool, bool]] = []
+
+        async def observe_reconcile(owner):
+            lead = tree._child_stores[lead_id]
+            before = tree.pending_for_view(lead, False).recovery_ready
+            await reconcile(owner)
+            recovery_order.append((owner.run_id, before, tree.pending_for_view(lead, False).recovery_ready))
+
+        # test-contract: observe the real reconciliation calls before their activation gates.
+        monkeypatch.setattr(ChildRunTransitionOwner, "reconcile_questions", observe_reconcile)
+        try:
+            await await_or_fail(loop.activate(), what="recover the native child tree")
+            await wait_background_owner(loop)
+            assert recovery_order[:2] == [(descendant_id, False, False), (lead_id, False, False)]
+            assert descendant_backend.calls, "the descendant did not resume"
+            with ConversationStore(lead_path.parent, session_id=lead_path.name, _read_only=True) as lead:
+                final = branch_messages(lead)[-1]
+                assert FAILED_TURN_ERROR not in final.metadata, final.metadata.get(FAILED_TURN_ERROR)
+                assert final.content == [TextContent("lead resumed")]
+            assert bundle in lead_backend.calls[0]
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_runtime_error_after_output_keeps_provider_classification(tmp_path: Path) -> None:
+    class RetryableFailure(RuntimeError):
+        retryable = True
+
+    class BrokenStream(OfflineBackend):
+        calls = 0
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            self.calls += 1
+            yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="partial response")
+            raise RetryableFailure("provider iterator failed")
+
+    backend = BrokenStream()
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        try:
+            events = await _collect(loop.run_turn(
+                "start", origin=MessageOrigin.USER, allow_assistant_reset=False,
+            ))
+            (failure,) = [event.error for event in events if event.type is StreamEventType.ERROR]
+            assert failure == ErrorInfo("backend_error", "provider iterator failed", provider_error=True)
+            assert not any(event.type in {StreamEventType.RETRY, StreamEventType.ASSISTANT_RESET} for event in events)
+            assert backend.calls == 1  # no redispatch after visible output without reset support
+            final = branch_messages(store)[-1]
+            assert final.content == [TextContent("partial response")]
+            assert final.metadata[FAILED_TURN_ERROR] == failure.to_dict()
+        finally:
+            await loop.close()
 
 
 @pytest.mark.asyncio

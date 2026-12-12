@@ -145,6 +145,10 @@ def _once_per_owner(summaries: list[str], owners: list[object | None]) -> list[s
 class SummaryCompletionError(RuntimeError):
     """The no-tools completion did not produce a usable summary."""
 
+    def __init__(self, message: str, *, provider_error: bool = False) -> None:
+        super().__init__(message)
+        self.provider_error = provider_error
+
 
 class SummaryInputTooLarge(SummaryCompletionError):
     """The source range is too large for a safe summary request."""
@@ -630,6 +634,7 @@ class CompactionPolicy:
         summary_usage: dict[str, Any] = {}
         model: str | None = None
         completion = None
+        reading_provider = True
         try:
             try:
                 completion = completion_backend.complete(
@@ -643,6 +648,7 @@ class CompactionPolicy:
                     ),
                 )
                 async for event in completion:
+                    reading_provider = False
                     if event.type is StreamEventType.ASSISTANT_RESET:
                         partial.clear()
                         completed = None
@@ -672,7 +678,7 @@ class CompactionPolicy:
                                 "provider emitted an invalid error event",
                             )
                         )
-                        failure = SummaryCompletionError(info.message)
+                        failure = SummaryCompletionError(info.message, provider_error=True)
                         failure.code = info.code
                         failure.status_code = info.status_code
                         raise failure
@@ -686,6 +692,7 @@ class CompactionPolicy:
                         and event.message is not None
                     ):
                         completed = event.message
+                    reading_provider = True
             except Exception as exc:
                 if isinstance(
                     exc,
@@ -696,13 +703,16 @@ class CompactionPolicy:
                     ),
                 ):
                     raise
+                if not reading_provider:
+                    raise
+                provider_error = getattr(exc, "provider_error", True)
                 code = getattr(exc, "code", None)
                 if type(code) is str:
-                    failure = SummaryCompletionError(str(exc))
+                    failure = SummaryCompletionError(str(exc), provider_error=provider_error)
                     failure.code = code
                     failure.status_code = getattr(exc, "status_code", None)
                     raise failure from exc
-                raise SummaryCompletionError("summary completion failed") from exc
+                raise SummaryCompletionError("summary completion failed", provider_error=provider_error) from exc
         except BaseException:
             close = getattr(completion, "aclose", None)
             if close is not None:
@@ -722,11 +732,11 @@ class CompactionPolicy:
             on_usage(summary_usage)
         result = completed or Message(MessageRole.ASSISTANT, partial)
         if _has_tool_call(result):
-            raise SummaryCompletionError("summary completion returned a tool call")
+            raise SummaryCompletionError("summary completion returned a tool call", provider_error=True)
         summary = _text_from_message(result).strip()
         if not summary:
             failure = SummaryCompletionError(
-                "summary completion returned an empty summary"
+                "summary completion returned an empty summary", provider_error=True
             )
             failure.code = "empty_summary"
             raise failure

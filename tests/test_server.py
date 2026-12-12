@@ -8271,6 +8271,38 @@ async def test_recovery_storage_and_error_codes_respect_wire_version(tmp_path, v
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.0", "1.1"])
+async def test_local_context_failure_reaches_serve_as_harness_error(tmp_path, monkeypatch, version):
+    from zeta.core.context import ContextAssembler
+
+    detail = "local context assembly failed"
+
+    async def fail_context(*args, **kwargs):
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_context)
+    backend = FakeBackend([])
+    server = ZetaServer(
+        home=tmp_path,
+        port=0,
+        provider="claude",
+        model="claude-sonnet-4-6",
+        backend_factory=lambda provider, model, home: (backend, model),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": version})
+        await _request(reader, writer, 2, "new_session")
+        await _request(reader, writer, 3, "send", {"text": "start"})
+        failure = (await _event(reader, "error"))["error"]
+        assert failure == {"code": "harness_error", "message": detail}
+        await _event(reader, "agent_end")
+        assert not backend.calls
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_return_to_fallback_does_not_restore_itself(tmp_path):
     from zeta.codex import CodexHTTPError
 

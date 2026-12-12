@@ -579,7 +579,8 @@ def test_error_info_explicit_cause_cycle_terminates() -> None:
     first.__cause__ = second
     second.__cause__ = first
 
-    assert _error_info(first).code == "backend_error"
+    assert _error_info(first).code == "harness_error"
+    assert _error_info(first, provider_error=True).code == "backend_error"
 
 
 @pytest.mark.asyncio
