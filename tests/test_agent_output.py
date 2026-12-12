@@ -630,7 +630,6 @@ async def test_agent_output_does_not_cache_append_during_read(
     _record_output_child(parent, child)
     from zeta.tools.agent import subtree
 
-    # test-contract: seam inject an append between read and post-read fstat
     original_open = subtree._open_snapshot
     injected = False
     child_dir = child.session_dir.absolute()
@@ -643,6 +642,7 @@ async def test_agent_output_does_not_cache_append_during_read(
             child.append_message(Message(MessageRole.ASSISTANT, [TextContent("new")]))
         return store
 
+    # test-contract: seam inject an append between read and post-read fstat
     monkeypatch.setattr(subtree, "_open_snapshot", open_and_append)
     registry = SimpleNamespace(
         max_output_chars=10_000,
