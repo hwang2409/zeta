@@ -504,8 +504,9 @@ class CaptureServer:
                 if not record.done.is_set():
                     record.status = terminal_status
                     record.done.set()
-                if record.status != "available":
-                    self._attempts.pop(key, None)
+                # Only coalesce while an attempt is active. The sole writer
+                # compares finalized redacted content on a subsequent replay.
+                self._attempts.pop(key, None)
 
     def close(self) -> None:
         self._stopping.set()

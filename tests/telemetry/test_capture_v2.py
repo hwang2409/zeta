@@ -1316,6 +1316,14 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
         try:
             o1 = recorder.begin_final_body(owner, "dup-restart-att", BytesBodyRef(raw), _facts(len(raw)), socket_path=sock_path).wait(timeout=hang_guard(20))
             assert o1.status == "available"
+            assert s1.wait_idle(timeout=hang_guard(10))
+            # The active entry has retired. Same-size different content must
+            # not be answered using the first attempt's in-memory receipt.
+            changed = raw.replace(b"dup-restart", b"new-content")
+            conflicted = recorder.begin_final_body(
+                owner, "dup-restart-att", BytesBodyRef(changed), _facts(len(raw)), socket_path=sock_path,
+            ).wait(timeout=hang_guard(20))
+            assert conflicted.status == "redacted_conflict"
         finally:
             s1.close()
             w1.close()
