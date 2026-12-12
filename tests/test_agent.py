@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
 from functools import wraps
 from io import StringIO
@@ -44,7 +44,9 @@ from tests.support.fake_backend import (
     ScriptedTurn,
 )
 from tests.support.notification_fixtures import (
+    ORPHAN_NOTICE_KINDS,
     bind_notice_owner,
+    publish_child_notice,
     seed_child_idle,
     seed_child_question,
     seed_completion,
@@ -4302,6 +4304,7 @@ async def test_child_finish_gate_explicit_handoff_adopts_grandchild(
     notification = store.agent_notifications(pending_only=False)[-1]
     assert notification.data["status"] == "completed"
     assert notification.data["text"].startswith("evidence ready")
+    assert notification.data["orphaned_from"] == f"{store.session_id}:1"
     await loop.close()
 
 
@@ -11631,7 +11634,7 @@ async def test_terminal_reroute_moves_running_grandchild_idle_to_effective_paren
     ``drain_terminal`` runs at finalize. On main it moves only questions,
     so a running grandchild's idle (kept durable by settle_terminal) would reach
     no model once its direct parent ends. The fix also moves idle and hold to the
-    effective parent, with the payload unchanged, and acks them in the dead store.
+    effective parent and acks them in the dead store.
     """
 
     root_store = ConversationStore(tmp_path / "root", session_id="root")
@@ -11777,6 +11780,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         # agent_notifications() excludes display-only rows.
         assert len(root_completions) == 1
         assert root_completions[0].data.get("display_only") is not True
+        assert root_completions[0].data["orphaned_from"] == "child"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"
@@ -11787,6 +11791,60 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
     finally:
         root_store.close()
         child_store.close()
+
+
+@pytest.mark.parametrize("kind", ORPHAN_NOTICE_KINDS)
+@pytest.mark.asyncio
+async def test_orphan_notices_route_to_nearest_live_ancestor(tmp_path: Path, kind: str) -> None:
+    ancestor, ended, lead, worker, cousin = (
+        "root:1", "root:1:2", "root:1:2:3", "root:1:2:3:4", "root:1:5",
+    )
+    with ExitStack() as stack:
+        stores = {}
+        for handle in (None, ancestor, ended, lead, worker, cousin):
+            store = ConversationStore(tmp_path / (handle or "root"))
+            stack.callback(store.close)
+            stores[handle] = store
+        owner = BackgroundAgentOwner(stores[None])
+        channel = owner.conversation_channel
+        for handle in (None, ancestor, ended, lead, cousin):
+            channel.register_delivery_flow(
+                handle, pending_delivery_module.StepDeliveryFlow(stores[handle])
+            )
+        watcher = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(watcher, what="fixture watcher")
+        for handle, parent in ((ancestor, None), (ended, ancestor), (lead, ended),
+                               (worker, lead), (cousin, ancestor)):
+            owner.register(
+                handle, lambda: None, watcher, parent_store=stores[parent], parent_instance_id=parent,
+            )
+        for handle in (ancestor, lead, cousin):
+            channel.register_loop(handle)
+        bind_notice_owner(owner, stores[worker], worker)
+        args = channel, kind, worker, str(stores[worker].session_dir)
+        if kind in {"agent_completion", "child_question"}:
+            # A notice accepted just before the direct lead seals must move, too.
+            await publish_child_notice(*args)
+            original, = stores[lead].agent_notifications()
+            assert "orphaned_from" not in original.data
+            assert await channel.drain_terminal(stores[lead]) == 1
+            assert await channel.drain_terminal(stores[lead]) == 0
+        else:
+            await channel.drain_terminal(stores[lead])
+            await publish_child_notice(*args)
+
+        accepted, = stores[ancestor].agent_notifications()
+        assert accepted.data["kind"] == kind
+        assert accepted.data.get("orphaned_from") == lead
+        for handle in (None, ended, lead, cousin):
+            assert not stores[handle].agent_notifications()
+        mirrors = stores[None].agent_notifications(pending_only=False)
+        if kind == "agent_completion":
+            mirror, = mirrors
+            assert mirror.data["display_only"] is True
+            assert "orphaned_from" not in mirror.data
+        else:
+            assert not mirrors
 
 
 @pytest.mark.parametrize("kind", ["completion", "idle", "hold", "question"])
@@ -22173,7 +22231,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
             and entry.data.get("kind") == "child_question"
         ]
         assert len(questions) == 1
-        assert questions[0].data.get("routing_note") is None
+        assert "orphaned_from" not in questions[0].data
         question_data = questions[0].data
         assert isinstance(await send_to_run(
             lead_store, worker_handle, f"Re {question_data['question_id']}: continue",
@@ -24413,6 +24471,97 @@ async def test_adoption_moves_live_mutation_control_to_current_owner(tmp_path: P
         grandchild.close()
         child.close()
         root.close()
+
+
+@pytest.mark.asyncio
+async def test_rehomed_child_tools_stay_with_nearest_ancestor(tmp_path: Path) -> None:
+    async with AsyncExitStack() as stack:
+        root = ConversationStore(tmp_path, session_id="root")
+        stack.callback(root.close)
+
+        def child(parent, number, handle):
+            store = ConversationStore(parent.session_dir / "agents", session_id=number)
+            stack.callback(store.close)
+            store.start_agent_lifecycle(
+                handle=handle, started_at="2026-12-12T19:00:00Z", depth=handle.count(":"),
+                agent_type="general", description=handle, model="test-model",
+            )
+            call = ToolCall(handle, "agent", {"prompt": "work"})
+            parent.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            parent.register_agent_child(
+                call,
+                child_session_path=str(store.session_dir), description=handle,
+                background=True, accepts_follow_ups=True, child_instance_id=handle,
+            )
+            return store
+
+        ancestor = child(root, "1", "root:1")
+        lead = child(ancestor, "1", "root:1:1")
+        sibling_lead = child(ancestor, "2", "root:1:2")
+        cousin = child(sibling_lead, "1", "root:1:2:1")
+        unrelated = child(root, "2", "root:2")
+        handle = "root:1:1:1"
+        worker = child(lead, "1", handle)
+        owner = BackgroundAgentOwner(root)
+        channel = owner.conversation_channel
+        # test-contract: placeholder watcher stays live until the tool cancels it
+        watcher = asyncio.create_task(asyncio.wait_for(asyncio.Event().wait(), timeout=hang_guard()))
+
+        async def stop_watcher():
+            watcher.cancel()
+            await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="watcher cleanup")
+
+        stack.push_async_callback(stop_watcher)
+        owner.register("root:1", lambda: None, watcher, parent_store=root)
+        owner.register(
+            "root:1:1", lambda: None, watcher, parent_store=ancestor, parent_instance_id="root:1",
+        )
+        owner.register(
+            handle, watcher.cancel, watcher, parent_store=lead, parent_instance_id="root:1:1",
+            active_store=worker,
+        )
+        for address, store in (("root:1", ancestor), (handle, worker)):
+            channel.register_loop(address)
+            channel.register_delivery_flow(address, pending_delivery_module.StepDeliveryFlow(store))
+        bind_notice_owner(owner, worker, handle)
+
+        def registry(store):
+            tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+            tools._agent_owner = owner
+            stack.push_async_callback(tools.close)
+            return tools
+
+        async def invoke(tools, name):
+            args = {"handle": handle} if name != "agent_send" else {
+                "child_instance_id": handle, "message": "Re q-orphan: Continue.",
+            }
+            return await tools.execute(ToolCall(name, name, args))
+
+        ancestor_tools = registry(ancestor)
+        assert (await invoke(ancestor_tools, "agent_send"))["isError"] is True
+        assert (await invoke(ancestor_tools, "agent_cancel"))["isError"] is True
+        transferred = await lead.finalize_background_agent(
+            parent_store=ancestor, terminal_state="failed", final_result="lead failed",
+            turns_used=1, killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
+        )
+        assert transferred == (handle,)
+        for child_id in transferred:
+            owner.adopt(child_id, ancestor, "root:1")
+        owner.unregister("root:1:1")
+        await publish_child_notice(channel, "child_question", handle, str(worker.session_dir))
+        question, = ancestor.agent_notifications()
+        assert question.data["orphaned_from"] == "root:1:1"
+        assert channel.has_pending_question(handle)
+
+        for outsider in (registry(cousin), registry(unrelated)):
+            for tool in ("agent_status", "agent_output", "agent_send", "agent_cancel"):
+                assert (await invoke(outsider, tool))["isError"] is True, tool
+        for tool in ("agent_status", "agent_output", "agent_send", "agent_cancel"):
+            result = await invoke(ancestor_tools, tool)
+            assert result["isError"] is False, (tool, result)
+        prompt, = await asyncio.to_thread(worker.pending_prompts)
+        assert prompt.data["text"] == "Re q-orphan: Continue."
+        assert watcher.cancelling()
 
 
 @pytest.mark.asyncio
