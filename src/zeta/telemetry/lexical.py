@@ -71,9 +71,7 @@ def _build_ac_dfa(words: tuple[str, ...]) -> tuple[tuple[dict[str, int], ...], t
             state = nxt
         out[state] = True
     fail = [0] * len(goto)
-    queue: deque[int] = deque()
-    for ch, nxt in goto[0].items():
-        queue.append(nxt)
+    queue: deque[int] = deque(goto[0].values())
     while queue:
         state = queue.popleft()
         for ch, nxt in goto[state].items():
@@ -84,7 +82,6 @@ def _build_ac_dfa(words: tuple[str, ...]) -> tuple[tuple[dict[str, int], ...], t
             fail[nxt] = goto[f].get(ch, 0)
             if out[fail[nxt]]:
                 out[nxt] = True
-    # Precompute full fallback transitions only for letters appearing in the alphabet.
     alphabet = sorted({ch for word in words for ch in word})
     dfa: list[dict[str, int]] = []
     for state in range(len(goto)):
@@ -100,13 +97,81 @@ def _build_ac_dfa(words: tuple[str, ...]) -> tuple[tuple[dict[str, int], ...], t
     return tuple(dfa), tuple(out)
 
 
+def _build_prefix_trie(words: tuple[str, ...]) -> tuple[tuple[dict[str, int], ...], tuple[bool, ...]]:
+    """Build a deterministic anchored prefix trie (state 0 = idle)."""
+    goto: list[dict[str, int]] = [{}]
+    accept: list[bool] = [False]
+    for word in words:
+        state = 0
+        for ch in word:
+            nxt = goto[state].get(ch)
+            if nxt is None:
+                nxt = len(goto)
+                goto[state][ch] = nxt
+                goto.append({})
+                accept.append(False)
+            state = nxt
+        accept[state] = True
+    return tuple(goto), tuple(accept)
+
+
+def _kmp_prefix(pattern: str) -> tuple[int, ...]:
+    table = [0] * len(pattern)
+    j = 0
+    for i in range(1, len(pattern)):
+        while j > 0 and pattern[i] != pattern[j]:
+            j = table[j - 1]
+        if pattern[i] == pattern[j]:
+            j += 1
+        table[i] = j
+    return tuple(table)
+
+
 _SENSITIVE_DFA, _SENSITIVE_OUT = _build_ac_dfa(_SENSITIVE_KEYWORDS)
+_AUTH_TRIE, _AUTH_ACCEPT = _build_prefix_trie(("basic", "bearer"))
+_SPACE_KEY_TRIE, _SPACE_KEY_ACCEPT = _build_prefix_trie(("api key", "access token"))
+_AWS_TRIE, _AWS_ACCEPT = _build_prefix_trie(("AKIA", "ASIA"))
+_SLACK_PREFIXES = (
+    "xoxa-",
+    "xoxb-",
+    "xoxc-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "xapp-",
+    "xoxe-",
+    "xoxe.xoxb-",
+    "xoxe.xoxp-",
+)
+_SLACK_TRIE, _SLACK_ACCEPT = _build_prefix_trie(_SLACK_PREFIXES)
+# Also allow restarting a standalone xox[abcprs]/xoxe/xapp prefix right after "xoxe."
+# when the char after "xoxe.xox" is c/r/s/e or after "xoxe.x" is 'a'.
+_SLACK_RESTART_AFTER_DOT: dict[int, int] = {}
+_PEM_BEGIN = "-----begin "
+_PEM_END_LABEL = "private key"
+_PEM_END_KMP = _kmp_prefix(_PEM_END_LABEL)
+
+
+def _init_slack_restarts() -> None:
+    """Wire fallback transitions for ``xoxe.<other-slack-prefix>`` inside ``_SLACK_TRIE``."""
+    # Map states reached along "xoxe.x", "xoxe.xo", "xoxe.xox" to the root "x", "xo", "xox" states.
+    def walk(prefix: str) -> int:
+        s = 0
+        for ch in prefix:
+            s = _SLACK_TRIE[s][ch]
+        return s
+
+    for tail in ("x", "xo", "xox"):
+        _SLACK_RESTART_AFTER_DOT[walk("xoxe." + tail)] = walk(tail)
+
+
+_init_slack_restarts()
 
 
 class SensitiveNameMatcher:
     """Streaming fixed-state equivalent of ``_sensitive(key)``."""
 
-    __slots__ = ("_state", "_pct_state", "_pct_h1", "matched")
+    __slots__ = ("_pct_h1", "_pct_state", "_state", "matched")
 
     def __init__(self) -> None:
         self._state = 0
@@ -123,8 +188,7 @@ class SensitiveNameMatcher:
     def _feed_letter(self, ch: str) -> None:
         if self.matched:
             return
-        low = ch.lower()
-        nxt = _SENSITIVE_DFA[self._state].get(low, 0)
+        nxt = _SENSITIVE_DFA[self._state].get(ch.lower(), 0)
         self._state = nxt
         if _SENSITIVE_OUT[nxt]:
             self.matched = True
@@ -138,7 +202,6 @@ class SensitiveNameMatcher:
                 self._pct_state = 2
                 return
             self._pct_state = 0
-            # '%' was literal (non-letter); process current char normally.
         elif self._pct_state == 2:
             if ch in _HEX_DIGITS:
                 byte = int(self._pct_h1 + ch, 16)
@@ -152,7 +215,6 @@ class SensitiveNameMatcher:
             self._pct_h1 = ""
             if h1 in _ASCII_LETTERS:
                 self._feed_letter(h1)
-            # Fall through to process current char normally.
         if ch == "%":
             self._pct_state = 1
         elif ch in _ASCII_LETTERS:
@@ -174,40 +236,13 @@ class SensitiveNameMatcher:
         return self.matched
 
 
-def is_sensitive_name(name: str) -> bool:
-    """Return whether a normalized name belongs to the sensitive-name language."""
-    matcher = SensitiveNameMatcher()
-    matcher.feed(name)
-    return matcher.finish()
-
-
-# KMP prefix table for "private key" (lowercase).
-_PEM_BEGIN = "-----begin "
-_PEM_END_LABEL = "private key"
-
-
-def _kmp_prefix(pattern: str) -> tuple[int, ...]:
-    table = [0] * len(pattern)
-    j = 0
-    for i in range(1, len(pattern)):
-        while j > 0 and pattern[i] != pattern[j]:
-            j = table[j - 1]
-        if pattern[i] == pattern[j]:
-            j += 1
-        table[i] = j
-    return tuple(table)
-
-
-_PEM_END_KMP = _kmp_prefix(_PEM_END_LABEL)
-
-
 class _PrivateKeyDetector:
     """Detect ``-----BEGIN [^-\r\n]*PRIVATE KEY`` (case-insensitive) in fixed state."""
 
     __slots__ = ("_phase", "_pos", "matched")
 
     def __init__(self) -> None:
-        self._phase = 0  # 0: matching _PEM_BEGIN, 1: scanning [^-\r\n]* for "private key"
+        self._phase = 0
         self._pos = 0
         self.matched = False
 
@@ -227,13 +262,10 @@ class _PrivateKeyDetector:
                     self._phase = 1
                     self._pos = 0
             elif low == "-":
-                # Six or more consecutive hyphens keep the 5-hyphen prefix; after
-                # any letter of "begin ", a hyphen begins a fresh 1-hyphen prefix.
                 self._pos = 5 if self._pos == 5 else 1
             else:
                 self._pos = 0
             return False
-        # Phase 1: inside label between "-----BEGIN " and "PRIVATE KEY".
         if low == "-":
             self._phase = 0
             self._pos = 1
@@ -257,10 +289,10 @@ class _PrivateKeyDetector:
 class _HeaderDetector:
     """Detect ``^[ \\t+\\-]*[\\w-]+:`` where the header name satisfies ``_sensitive``."""
 
-    __slots__ = ("_state", "_matcher", "matched")
+    __slots__ = ("_matcher", "_state", "matched")
 
     def __init__(self) -> None:
-        self._state = 0  # 0: line start/leading prefix, 1: in name, 2: rest of line
+        self._state = 0  # 0=line_start, 1=in_name, 2=rest_of_line
         self._matcher = SensitiveNameMatcher()
         self.matched = False
 
@@ -287,16 +319,12 @@ class _HeaderDetector:
                 return False
             self._state = 2
             return False
-        # _state == 1: in header name ([\w-]+)
         if _is_word(ch) or ch == "-":
             self._matcher.feed_char(ch)
             return False
-        if ch == ":":
-            if self._matcher.finish():
-                self.matched = True
-                return True
-            self._state = 2
-            return False
+        if ch == ":" and self._matcher.finish():
+            self.matched = True
+            return True
         self._state = 2
         return False
 
@@ -304,159 +332,114 @@ class _HeaderDetector:
 class _AuthDetector:
     """Detect ``\\b(?:basic|bearer)\\s+[A-Za-z0-9._~+/=-]+`` (case-insensitive)."""
 
-    __slots__ = ("_state", "matched")
+    __slots__ = ("_phase", "_state", "matched")
 
-    # States: 0=idle, 1=b, 2=ba, 3=bas, 4=basi, 5=be, 6=bea, 7=bear, 8=beare, 9=word_done, 10=ws
+    # _phase: 0=trie, 1=after_word, 2=after_ws
     def __init__(self) -> None:
+        self._phase = 0
         self._state = 0
         self.matched = False
 
     def reset(self) -> None:
+        self._phase = 0
         self._state = 0
         self.matched = False
 
     def feed_char(self, ch: str, prev_is_word: bool) -> bool:
         if self.matched:
             return True
-        st = self._state
-        if st == 10:
+        if self._phase == 2:
             if ch.isspace():
                 return False
             if ch in _AUTH_CRED:
                 self.matched = True
                 return True
+            self._phase = 0
             self._state = 0
             return False
-        if st == 9:
+        if self._phase == 1:
             if ch.isspace():
-                self._state = 10
+                self._phase = 2
                 return False
+            self._phase = 0
             self._state = 0
             return False
         low = ch.lower()
-        if st == 1:
-            if low == "a":
-                self._state = 2
+        if self._state:
+            nxt = _AUTH_TRIE[self._state].get(low, 0)
+            if nxt:
+                if _AUTH_ACCEPT[nxt]:
+                    self._phase = 1
+                    self._state = 0
+                else:
+                    self._state = nxt
                 return False
-            if low == "e":
-                self._state = 5
-                return False
-        elif st == 2 and low == "s":
-            self._state = 3
-            return False
-        elif st == 3 and low == "i":
-            self._state = 4
-            return False
-        elif st == 4 and low == "c":
-            self._state = 9
-            return False
-        elif st == 5 and low == "a":
-            self._state = 6
-            return False
-        elif st == 6 and low == "r":
-            self._state = 7
-            return False
-        elif st == 7 and low == "e":
-            self._state = 8
-            return False
-        elif st == 8 and low == "r":
-            self._state = 9
-            return False
-        self._state = 1 if (not prev_is_word and low == "b") else 0
+            self._state = 0
+        if not prev_is_word:
+            self._state = _AUTH_TRIE[0].get(low, 0)
         return False
 
 
 class _SpaceKeyStartDetector:
     """Detect ``\\b(?:\\w*_|)(?:api key|access token)[\"']?\\s*[:=]\\s*(?=\\S)``."""
 
-    __slots__ = ("_state", "matched")
+    __slots__ = ("_phase", "_state", "matched")
 
-    # Tracks exact transitions for "api key" and "access token" after \b or _.
-    # States:
-    # 0=idle, 1=a, 2=ap, 3=api, 4='api ', 5='api k', 6='api ke',
-    # 7=ac, 8=acc, 9=acce, 10=acces, 11=access, 12='access ', 13='access t',
-    # 14='access to', 15='access tok', 16='access toke',
-    # 17=key_done, 18=after_quote, 19=after_ws, 20=after_sep
+    # _phase: 0=trie, 1=key_done, 2=after_quote, 3=after_ws, 4=after_sep
     def __init__(self) -> None:
+        self._phase = 0
         self._state = 0
         self.matched = False
 
     def reset(self) -> None:
+        self._phase = 0
         self._state = 0
         self.matched = False
 
     def feed_char(self, ch: str, prev_is_word: bool, prev_ch: str) -> bool:
         if self.matched:
             return True
-        st = self._state
-        if st == 20:
+        ph = self._phase
+        if ph == 4:
             if ch.isspace():
                 return False
             self.matched = True
             return True
-        if st == 17:
-            if ch in ("'", '"'):
-                self._state = 18
-                return False
+        if ph in (1, 2, 3):
             if ch in (":", "="):
-                self._state = 20
+                self._phase = 4
+                return False
+            if ph == 1 and ch in ("'", '"'):
+                self._phase = 2
                 return False
             if ch.isspace():
-                self._state = 19
+                self._phase = 3
                 return False
-            self._state = 0
-        elif st == 18:
-            if ch in (":", "="):
-                self._state = 20
-                return False
-            if ch.isspace():
-                self._state = 19
-                return False
-            self._state = 0
-        elif st == 19:
-            if ch in (":", "="):
-                self._state = 20
-                return False
-            if ch.isspace():
-                return False
+            self._phase = 0
             self._state = 0
         else:
             low = ch.lower()
-            next_map = {
-                1: {"p": 2, "c": 7},
-                2: {"i": 3},
-                3: {" ": 4},
-                4: {"k": 5},
-                5: {"e": 6},
-                6: {"y": 17},
-                7: {"c": 8},
-                8: {"e": 9},
-                9: {"s": 10},
-                10: {"s": 11},
-                11: {" ": 12},
-                12: {"t": 13},
-                13: {"o": 14},
-                14: {"k": 15},
-                15: {"e": 16},
-                16: {"n": 17},
-            }
-            nxt = next_map.get(st, {}).get(low)
-            if nxt is not None:
-                self._state = nxt
-                return False
-            self._state = 0
-        # Can start at word boundary or right after '_'.
-        if (not prev_is_word or prev_ch == "_") and ch.lower() == "a":
-            self._state = 1
+            if self._state:
+                nxt = _SPACE_KEY_TRIE[self._state].get(low, 0)
+                if nxt:
+                    if _SPACE_KEY_ACCEPT[nxt]:
+                        self._phase = 1
+                        self._state = 0
+                    else:
+                        self._state = nxt
+                    return False
+                self._state = 0
+        if not prev_is_word or prev_ch == "_":
+            self._state = _SPACE_KEY_TRIE[0].get(ch.lower(), 0)
         return False
 
 
 class _AssignmentDetector:
     """Detect sensitive-key ``key[\"']?\\s*[:=]\\s*(?=\\S)`` and ``_KEY_START``."""
 
-    __slots__ = ("_state", "_matcher", "_space_key", "matched")
+    __slots__ = ("_matcher", "_space_key", "_state", "matched")
 
-    # States: 0=idle, 1=in_key, 2=after_quote, 3=after_key_ws, 4=expect_non_ws
+    # _state: 0=idle, 1=in_key, 2=after_quote, 3=after_key_ws, 4=expect_non_ws
     def __init__(self) -> None:
         self._state = 0
         self._matcher = SensitiveNameMatcher()
@@ -472,7 +455,10 @@ class _AssignmentDetector:
     def feed_char(self, ch: str, prev_is_word: bool, prev_ch: str) -> bool:
         if self.matched:
             return True
-        if self._space_key.feed_char(ch, prev_is_word, prev_ch):
+        sk = self._space_key
+        if (sk._phase or sk._state or ((not prev_is_word or prev_ch == "_") and ch in "aA")) and sk.feed_char(
+            ch, prev_is_word, prev_ch
+        ):
             self.matched = True
             return True
         st = self._state
@@ -486,29 +472,23 @@ class _AssignmentDetector:
                 self._matcher.feed_char(ch)
                 return False
             if ch in (":", "="):
-                if self._matcher.finish():
-                    self._state = 4
-                else:
-                    self._state = 0
+                self._state = 4 if self._matcher.finish() else 0
+                if not self._state:
                     self._matcher.reset()
                 return False
             if ch in ("'", '"'):
-                if self._matcher.finish():
-                    self._state = 2
-                else:
-                    self._state = 0
+                self._state = 2 if self._matcher.finish() else 0
+                if not self._state:
                     self._matcher.reset()
                 return False
             if ch.isspace():
-                if self._matcher.finish():
-                    self._state = 3
-                else:
-                    self._state = 0
+                self._state = 3 if self._matcher.finish() else 0
+                if not self._state:
                     self._matcher.reset()
                 return False
             self._state = 0
             self._matcher.reset()
-        elif st == 2:
+        elif st in (2, 3):
             if ch in (":", "="):
                 self._state = 4
                 return False
@@ -517,15 +497,6 @@ class _AssignmentDetector:
                 return False
             self._state = 0
             self._matcher.reset()
-        elif st == 3:
-            if ch in (":", "="):
-                self._state = 4
-                return False
-            if ch.isspace():
-                return False
-            self._state = 0
-            self._matcher.reset()
-        # Start a new key scan at any word boundary (\b\w).
         if not prev_is_word and _is_word(ch):
             self._state = 1
             self._matcher.reset()
@@ -536,15 +507,17 @@ class _AssignmentDetector:
 class _AwsTokenDetector:
     """Detect ``\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b`` (case-sensitive)."""
 
-    __slots__ = ("_state", "_count", "matched")
+    __slots__ = ("_count", "_phase", "_state", "matched")
 
-    # 0=idle, 1=A, 2=AK/AS, 3=AKI/ASI, 4=body(count 0..16), 5=wait_boundary
+    # _phase: 0=trie, 1=body(0..16), 2=wait_boundary
     def __init__(self) -> None:
+        self._phase = 0
         self._state = 0
         self._count = 0
         self.matched = False
 
     def reset(self) -> None:
+        self._phase = 0
         self._state = 0
         self._count = 0
         self.matched = False
@@ -552,40 +525,40 @@ class _AwsTokenDetector:
     def feed_char(self, ch: str, prev_is_word: bool) -> bool:
         if self.matched:
             return True
-        st = self._state
-        if st == 5:
+        if self._phase == 2:
             if not _is_word(ch):
                 self.matched = True
                 return True
+            self._phase = 0
             self._state = 0
             self._count = 0
             return False
-        if st == 4:
+        if self._phase == 1:
             if ch in _AWS_BODY:
                 self._count += 1
                 if self._count == 16:
-                    self._state = 5
+                    self._phase = 2
+                return False
+            self._phase = 0
+            self._state = 0
+            self._count = 0
+        elif self._state:
+            nxt = _AWS_TRIE[self._state].get(ch, 0)
+            if nxt:
+                if _AWS_ACCEPT[nxt]:
+                    self._phase = 1
+                    self._state = 0
+                    self._count = 0
+                else:
+                    self._state = nxt
                 return False
             self._state = 0
-            self._count = 0
-        elif st == 1 and ch in ("K", "S"):
-            self._state = 2
-            return False
-        elif st == 2 and ch == "I":
-            self._state = 3
-            return False
-        elif st == 3 and ch == "A":
-            self._state = 4
-            self._count = 0
-            return False
-        else:
-            self._state = 0
-        if not prev_is_word and ch == "A":
-            self._state = 1
+        if not prev_is_word:
+            self._state = _AWS_TRIE[0].get(ch, 0)
         return False
 
     def finish(self) -> bool:
-        if self._state == 5:
+        if self._phase == 2:
             self.matched = True
         return self.matched
 
@@ -594,33 +567,23 @@ class _OpenAiGitHubTokenDetector:
     """Detect ``_TOKEN_PATTERNS[2]`` including the ``sk-learn-<w>-<w>-<w>`` exception."""
 
     __slots__ = (
-        "_phase",
-        "_ppos",
-        "_kind",
         "_count",
-        "_last_word",
-        "_internal_boundary",
         "_ex_active",
         "_ex_stage",
-        "_ex_word_len",
         "_ex_tail_len",
+        "_ex_word_len",
+        "_internal_boundary",
+        "_kind",
+        "_last_word",
+        "_phase",
+        "_ppos",
         "matched",
     )
 
     # _phase: 0=idle, 1=matching prefix, 2=body
     # _kind: 0=none, 1=sk(exact lower), 2=sk(other case), 3=ghp, 4=gh[ousr], 5=github_pat
     def __init__(self) -> None:
-        self._phase = 0
-        self._ppos = 0
-        self._kind = 0
-        self._count = 0
-        self._last_word = False
-        self._internal_boundary = False
-        self._ex_active = False
-        self._ex_stage = 0
-        self._ex_word_len = 0
-        self._ex_tail_len = 0
-        self.matched = False
+        self.reset()
 
     def reset(self) -> None:
         self._phase = 0
@@ -641,7 +604,7 @@ class _OpenAiGitHubTokenDetector:
         self._last_word = False
         self._internal_boundary = False
         self._ex_active = exact_sk_dash
-        self._ex_stage = 0  # 0..5 matching "learn-", 6=w1, 7=w2, 8=w3
+        self._ex_stage = 0
         self._ex_word_len = 0
         self._ex_tail_len = 0
 
@@ -672,13 +635,12 @@ class _OpenAiGitHubTokenDetector:
 
     def _end_body(self, next_ch: str | None) -> bool:
         next_is_word = _is_word(next_ch) if next_ch is not None else False
-        next_is_word_or_dash = next_is_word or next_ch == "-"
         is_exception = (
             self._ex_active
             and self._ex_stage == 8
             and 1 <= self._ex_word_len <= 12
             and 1 <= self._ex_tail_len <= 31
-            and not next_is_word_or_dash
+            and not (next_is_word or next_ch == "-")
         )
         end_boundary = self._count >= 16 and (self._last_word != next_is_word)
         if not is_exception and (self._internal_boundary or end_boundary):
@@ -703,7 +665,6 @@ class _OpenAiGitHubTokenDetector:
                 return False
             if self._end_body(ch):
                 return True
-            # Fall through to check if ch starts a new prefix.
         elif self._phase == 1:
             low = ch.lower()
             k = self._kind
@@ -717,41 +678,36 @@ class _OpenAiGitHubTokenDetector:
                 if p == 2 and ch in ("-", "_"):
                     self._enter_body(exact_sk_dash=(k == 1 and ch == "-"))
                     return False
-            elif k == 3:  # started with 'g'/'G'
-                if p == 1:
-                    if low == "h":
-                        self._ppos = 2
-                        # Track whether 'gh' was exact lowercase for gh[ousr]_.
-                        self._kind = 4 if (self._ex_active and ch == "h") else 3
-                        return False
-                    if low == "i":
-                        self._kind = 5
-                        self._ppos = 2
-                        return False
-                elif p == 2:
-                    if low == "p":
-                        self._ppos = 3
-                        return False
-                elif p == 3 and ch == "_":
+            elif k == 3:
+                if p == 1 and low == "h":
+                    self._ppos = 2
+                    self._kind = 4 if (self._ex_active and ch == "h") else 3
+                    return False
+                if p == 1 and low == "i":
+                    self._kind = 5
+                    self._ppos = 2
+                    return False
+                if p == 2 and low == "p":
+                    self._ppos = 3
+                    return False
+                if p == 3 and ch == "_":
                     self._enter_body(exact_sk_dash=False)
                     return False
-            elif k == 4:  # exact lowercase "gh"
-                if p == 2:
-                    if low == "p":
-                        self._kind = 3
-                        self._ppos = 3
-                        return False
-                    if ch in ("o", "u", "s", "r"):
-                        self._ppos = 3
-                        return False
-                elif p == 3 and ch == "_":
+            elif k == 4:
+                if p == 2 and low == "p":
+                    self._kind = 3
+                    self._ppos = 3
+                    return False
+                if p == 2 and ch in ("o", "u", "s", "r"):
+                    self._ppos = 3
+                    return False
+                if p == 3 and ch == "_":
                     self._enter_body(exact_sk_dash=False)
                     return False
-            elif k == 5:  # "github_pat_"
-                target = "github_pat_"
-                if p < len(target) and low == target[p]:
+            elif k == 5:
+                if p < 11 and low == "github_pat_"[p]:
                     self._ppos = p + 1
-                    if self._ppos == len(target):
+                    if self._ppos == 11:
                         self._enter_body(exact_sk_dash=False)
                     return False
             self._phase = 0
@@ -766,7 +722,7 @@ class _OpenAiGitHubTokenDetector:
                 self._phase = 1
                 self._ppos = 1
                 self._kind = 3
-                self._ex_active = ch == "g"  # reuse slot to remember lowercase 'g'
+                self._ex_active = ch == "g"
         return False
 
     def finish(self) -> bool:
@@ -778,18 +734,16 @@ class _OpenAiGitHubTokenDetector:
 class _SlackTokenDetector:
     """Detect ``\\b(?:xox[abcprs]-|xapp-|xoxe(?:\\.xox[bp])?-)[A-Za-z0-9-]{16,}``."""
 
-    __slots__ = ("_state", "_count", "matched")
+    __slots__ = ("_count", "_in_body", "_state", "matched")
 
-    # States:
-    # 0=idle, 1=x, 2=xo, 3=xox, 4=xox[abcprs], 5=xoxe,
-    # 6=xoxe., 7=xoxe.x, 8=xoxe.xo, 9=xoxe.xox,
-    # 10=xa, 11=xap, 12=xapp, 13=body
     def __init__(self) -> None:
+        self._in_body = False
         self._state = 0
         self._count = 0
         self.matched = False
 
     def reset(self) -> None:
+        self._in_body = False
         self._state = 0
         self._count = 0
         self.matched = False
@@ -797,96 +751,31 @@ class _SlackTokenDetector:
     def feed_char(self, ch: str, prev_is_word: bool) -> bool:
         if self.matched:
             return True
-        st = self._state
-        if st == 13:
+        if self._in_body:
             if ch in _SLACK_BODY:
                 self._count += 1
                 if self._count >= 16:
                     self.matched = True
                     return True
                 return False
+            self._in_body = False
             self._state = 0
             self._count = 0
-        elif st == 1:
-            if ch == "o":
-                self._state = 2
-                return False
-            if ch == "a":
-                self._state = 10
-                return False
-            self._state = 0
-        elif st == 2:
-            if ch == "x":
-                self._state = 3
-                return False
-            self._state = 0
-        elif st == 3:
-            if ch in "abcprs":
-                self._state = 4
-                return False
-            if ch == "e":
-                self._state = 5
+        elif self._state:
+            nxt = _SLACK_TRIE[self._state].get(ch, 0)
+            if not nxt and self._state in _SLACK_RESTART_AFTER_DOT:
+                nxt = _SLACK_TRIE[_SLACK_RESTART_AFTER_DOT[self._state]].get(ch, 0)
+            if nxt:
+                if _SLACK_ACCEPT[nxt]:
+                    self._in_body = True
+                    self._state = 0
+                    self._count = 0
+                else:
+                    self._state = nxt
                 return False
             self._state = 0
-        elif st == 4:
-            if ch == "-":
-                self._state = 13
-                self._count = 0
-                return False
-            self._state = 0
-        elif st == 5:
-            if ch == "-":
-                self._state = 13
-                self._count = 0
-                return False
-            if ch == ".":
-                self._state = 6
-                return False
-            self._state = 0
-        elif st == 6:
-            if ch == "x":
-                self._state = 7
-                return False
-            self._state = 0
-        elif st == 7:
-            if ch == "o":
-                self._state = 8
-                return False
-            if ch == "a":
-                self._state = 10
-                return False
-            self._state = 0
-        elif st == 8:
-            if ch == "x":
-                self._state = 9
-                return False
-            self._state = 0
-        elif st == 9:
-            if ch in "abcprs":
-                self._state = 4
-                return False
-            if ch == "e":
-                self._state = 5
-                return False
-            self._state = 0
-        elif st == 10:
-            if ch == "p":
-                self._state = 11
-                return False
-            self._state = 0
-        elif st == 11:
-            if ch == "p":
-                self._state = 12
-                return False
-            self._state = 0
-        elif st == 12:
-            if ch == "-":
-                self._state = 13
-                self._count = 0
-                return False
-            self._state = 0
-        if not prev_is_word and ch == "x":
-            self._state = 1
+        if not prev_is_word:
+            self._state = _SLACK_TRIE[0].get(ch, 0)
         return False
 
 
@@ -895,9 +784,6 @@ class _JwtTokenDetector:
 
     __slots__ = ("_seg1", "_seg2", "_seg3", "matched")
 
-    # _seg1: -1=none, -2=e, -3=ey, 0..10=eyJ + n chars (capped at 10)
-    # _seg2: -1=none, 0..8=chars in seg2 (capped at 8)
-    # _seg3: -1=none, 0..16=chars in seg3
     def __init__(self) -> None:
         self._seg1 = -1
         self._seg2 = -1
@@ -924,7 +810,7 @@ class _JwtTokenDetector:
                 if self._seg3 >= 16:
                     self.matched = True
                     return True
-            if self._seg2 >= 0 and self._seg2 < 8:
+            if 0 <= self._seg2 < 8:
                 self._seg2 += 1
             s1 = self._seg1
             if s1 >= 0:
@@ -939,16 +825,14 @@ class _JwtTokenDetector:
             else:
                 self._seg1 = -1
             return False
-        self._seg1 = -1
-        self._seg2 = -1
-        self._seg3 = -1
+        self._seg1 = self._seg2 = self._seg3 = -1
         return False
 
 
 class _PercentUtf8Decoder:
     """Strict incremental percent + UTF-8 decoder with fixed state (at most 2 hex + 3 UTF-8 bytes)."""
 
-    __slots__ = ("_pct_state", "_pct_h1", "_utf8", "plus_as_space", "invalid")
+    __slots__ = ("_pct_h1", "_pct_state", "_utf8", "invalid", "plus_as_space")
 
     def __init__(self, *, plus_as_space: bool = False) -> None:
         self._pct_state = 0
@@ -963,6 +847,15 @@ class _PercentUtf8Decoder:
         self._utf8.reset()
         self.plus_as_space = plus_as_space
         self.invalid = False
+
+    def _flush_utf8(self) -> str:
+        try:
+            out = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError:
+            self.invalid = True
+            return ""
+        self._utf8.reset()
+        return out
 
     def feed_char(self, ch: str) -> str:
         if self.invalid:
@@ -989,15 +882,10 @@ class _PercentUtf8Decoder:
         if ch == "%":
             self._pct_state = 1
             return ""
-        # Any unencoded character must not appear mid-UTF-8-percent-sequence.
-        try:
-            flushed = self._utf8.decode(b"", final=True)
-        except UnicodeDecodeError:
-            self.invalid = True
+        flushed = self._flush_utf8()
+        if self.invalid:
             return ""
-        self._utf8.reset()
-        out = " " if (self.plus_as_space and ch == "+") else ch
-        return flushed + out
+        return flushed + (" " if (self.plus_as_space and ch == "+") else ch)
 
     def finish(self) -> str:
         if self.invalid:
@@ -1005,13 +893,7 @@ class _PercentUtf8Decoder:
         if self._pct_state != 0:
             self.invalid = True
             return ""
-        try:
-            out = self._utf8.decode(b"", final=True)
-        except UnicodeDecodeError:
-            self.invalid = True
-            return ""
-        self._utf8.reset()
-        return out
+        return self._flush_utf8()
 
 
 class _UrlDetector:
@@ -1023,42 +905,29 @@ class _UrlDetector:
     """
 
     __slots__ = (
-        "_phase",
-        "_auth_len",
-        "_auth_ipv6",
         "_auth_after_ipv6",
+        "_auth_ipv6",
+        "_auth_len",
         "_auth_port",
-        "_auth_port_val",
         "_auth_port_digits",
-        "_query_has_any",
-        "_query_has_eq",
-        "_query_field_len",
-        "_query_fields",
+        "_auth_port_val",
         "_decoder",
         "_key_matcher",
+        "_phase",
+        "_query_fields",
+        "_query_has_any",
         "_sub",
         "matched",
     )
 
-    # _phase:
-    # 0=idle, 1=scheme, 2=colon, 3=slash1,
-    # 4=authority_start, 5=authority, 6=path, 7=query_key, 8=query_val, 9=fragment_empty
+    # _phase: 0=idle, 1=scheme, 2=colon, 3=slash1, 4=auth_start, 5=authority, 6=path, 7=qkey, 8=qval, 9=frag
     def __init__(self) -> None:
         self._phase = 0
-        self._auth_len = 0
-        self._auth_ipv6 = 0  # 0=no, 1=inside [...], 2=closed ]
-        self._auth_after_ipv6 = False
-        self._auth_port = False
-        self._auth_port_val = 0
-        self._auth_port_digits = 0
-        self._query_has_any = False
-        self._query_has_eq = False
-        self._query_field_len = 0
-        self._query_fields = 0
         self._decoder = _PercentUtf8Decoder()
         self._key_matcher = SensitiveNameMatcher()
         self._sub = LexicalSuppressor(_allow_url=False)
         self.matched = False
+        self._reset_url_parts()
 
     def reset(self) -> None:
         self._phase = 0
@@ -1073,8 +942,6 @@ class _UrlDetector:
         self._auth_port_val = 0
         self._auth_port_digits = 0
         self._query_has_any = False
-        self._query_has_eq = False
-        self._query_field_len = 0
         self._query_fields = 0
         self._decoder.reset()
         self._key_matcher.reset()
@@ -1084,83 +951,50 @@ class _UrlDetector:
         self.matched = True
         return True
 
-    def _flush_authority(self) -> bool:
-        flushed = self._decoder.finish()
-        if self._decoder.invalid:
-            return self._suppress()
-        if flushed:
-            if "@" in flushed:
-                return self._suppress()
-            self._sub.feed(flushed)
-        if self._sub.finish() == LexicalDecision.SUPPRESS:
-            return self._suppress()
-        if self._auth_ipv6 == 1:
-            return self._suppress()
-        if self._auth_port and (self._auth_port_digits == 0 or self._auth_port_val > 65535):
-            return self._suppress()
-        self._sub.reset()
-        return False
-
-    def _flush_path(self) -> bool:
-        flushed = self._decoder.finish()
-        if self._decoder.invalid:
-            return self._suppress()
-        if flushed:
-            self._sub.feed(flushed)
-        if self._sub.finish() == LexicalDecision.SUPPRESS:
-            return self._suppress()
-        self._sub.reset()
-        return False
-
-    def _flush_query_key_to_val(self) -> bool:
-        flushed = self._decoder.finish()
-        if self._decoder.invalid:
-            return self._suppress()
-        if flushed:
-            self._key_matcher.feed(flushed)
-            self._sub.feed(flushed)
-        if self._key_matcher.finish() or self._sub.finish() == LexicalDecision.SUPPRESS:
-            return self._suppress()
+    def _enter_query(self) -> None:
+        self._phase = 7
+        self._query_has_any = False
+        self._query_fields = 0
+        self._decoder.reset(plus_as_space=True)
         self._key_matcher.reset()
         self._sub.reset()
-        self._decoder.reset(plus_as_space=True)
-        return False
 
-    def _flush_query_val(self) -> bool:
+    def _flush_segment(self, *, check_at: bool = False, check_key: bool = False, reset_plus: bool = False) -> bool:
         flushed = self._decoder.finish()
         if self._decoder.invalid:
             return self._suppress()
         if flushed:
+            if check_at and "@" in flushed:
+                return self._suppress()
+            if check_key:
+                self._key_matcher.feed(flushed)
             self._sub.feed(flushed)
-        if self._sub.finish() == LexicalDecision.SUPPRESS:
+        if (check_key and self._key_matcher.finish()) or self._sub.finish() == LexicalDecision.SUPPRESS:
             return self._suppress()
+        if check_key:
+            self._key_matcher.reset()
         self._sub.reset()
-        self._decoder.reset(plus_as_space=True)
+        if reset_plus:
+            self._decoder.reset(plus_as_space=True)
+        return False
+
+    def _flush_authority(self) -> bool:
+        if self._flush_segment(check_at=True):
+            return True
+        if self._auth_ipv6 == 1 or (self._auth_port and (self._auth_port_digits == 0 or self._auth_port_val > 65535)):
+            return self._suppress()
         return False
 
     def _end_url(self) -> bool:
         phase = self._phase
-        if phase == 4:
-            # Bare "scheme://" with 0 chars after "://" is not a _URL match.
-            self._phase = 0
-            self._reset_url_parts()
-            return False
-        if phase == 5:
-            if self._flush_authority():
-                return True
-        elif phase == 6:
-            if self._flush_path():
-                return True
-        elif phase == 7:
-            # Query ended while reading key: valid only if the entire query was empty ("?").
-            if self._query_has_any:
-                return self._suppress()
-        elif phase == 8:
-            if self._flush_query_val():
-                return True
-        elif phase == 9:
-            # Empty fragment ("#") is safe.
-            pass
+        if phase == 5 and self._flush_authority():
+            return True
+        if phase == 6 and self._flush_segment():
+            return True
+        if phase == 7 and self._query_has_any:
+            return self._suppress()
+        if phase == 8 and self._flush_segment(reset_plus=True):
+            return True
         self._phase = 0
         self._reset_url_parts()
         return False
@@ -1173,8 +1007,7 @@ class _UrlDetector:
             if ch.isspace() or ch in _URL_TERMINATORS:
                 return self._end_url()
             if phase == 4:
-                self._phase = 5
-                phase = 5
+                self._phase = phase = 5
             if phase == 5:
                 return self._step_authority(ch)
             if phase == 6:
@@ -1183,16 +1016,13 @@ class _UrlDetector:
                 return self._step_query_key(ch)
             if phase == 8:
                 return self._step_query_val(ch)
-            if phase == 9:
-                # Any non-terminator character after '#' is a non-empty fragment -> suppress.
-                return self._suppress()
+            return self._suppress()  # phase 9: any char after '#' is a non-empty fragment
         if phase == 1:
             if ch in _SCHEME_TAIL:
                 return False
-            if ch == ":":
-                self._phase = 2
+            self._phase = 2 if ch == ":" else 0
+            if self._phase:
                 return False
-            self._phase = 0
         elif phase == 2:
             if ch == "/":
                 self._phase = 3
@@ -1209,67 +1039,47 @@ class _UrlDetector:
         return False
 
     def _step_authority(self, ch: str) -> bool:
-        if ch == "/":
+        if ch in ("/", "?", "#"):
             if self._flush_authority():
                 return True
-            self._phase = 6
-            self._decoder.reset(plus_as_space=False)
-            self._sub.reset()
-            self._sub.feed("/")
-            return False
-        if ch == "?":
-            if self._flush_authority():
-                return True
-            self._phase = 7
-            self._query_has_any = False
-            self._query_has_eq = False
-            self._query_field_len = 0
-            self._query_fields = 0
-            self._decoder.reset(plus_as_space=True)
-            self._key_matcher.reset()
-            self._sub.reset()
-            return False
-        if ch == "#":
-            if self._flush_authority():
-                return True
-            self._phase = 9
+            if ch == "/":
+                self._phase = 6
+                self._decoder.reset(plus_as_space=False)
+                self._sub.feed("/")
+            elif ch == "?":
+                self._enter_query()
+            else:
+                self._phase = 9
             return False
         if ch == "@" or ord(ch) < 0x20 or ord(ch) == 0x7F:
             return self._suppress()
         if self._auth_port:
-            if ch in _ASCII_DIGITS:
-                self._auth_port_digits += 1
-                self._auth_port_val = min(self._auth_port_val * 10 + (ord(ch) - 48), 65536)
-                if self._auth_port_digits > 5 or self._auth_port_val > 65535:
-                    return self._suppress()
-            else:
+            if ch not in _ASCII_DIGITS:
+                return self._suppress()
+            self._auth_port_digits += 1
+            self._auth_port_val = min(self._auth_port_val * 10 + (ord(ch) - 48), 65536)
+            if self._auth_port_digits > 5 or self._auth_port_val > 65535:
                 return self._suppress()
         elif self._auth_ipv6 == 1:
             if ch == "]":
                 self._auth_ipv6 = 2
                 self._auth_after_ipv6 = True
-            elif ch == "[":
-                return self._suppress()
-            elif ch not in _IPV6_CHARS and ch != "%" and ch not in _HEX_DIGITS:
+            elif ch == "[" or (ch not in _IPV6_CHARS and ch != "%" and ch not in _HEX_DIGITS):
                 return self._suppress()
         elif self._auth_after_ipv6:
-            if ch == ":":
-                self._auth_port = True
-                self._auth_port_val = 0
-                self._auth_port_digits = 0
-            else:
+            if ch != ":":
                 return self._suppress()
-        else:
-            if ch == "[":
-                if self._auth_len != 0:
-                    return self._suppress()
-                self._auth_ipv6 = 1
-            elif ch == "]":
+            self._auth_port = True
+            self._auth_port_val = self._auth_port_digits = 0
+        elif ch == "[":
+            if self._auth_len != 0:
                 return self._suppress()
-            elif ch == ":":
-                self._auth_port = True
-                self._auth_port_val = 0
-                self._auth_port_digits = 0
+            self._auth_ipv6 = 1
+        elif ch == "]":
+            return self._suppress()
+        elif ch == ":":
+            self._auth_port = True
+            self._auth_port_val = self._auth_port_digits = 0
         self._auth_len = min(self._auth_len + 1, 2)
         decoded = self._decoder.feed_char(ch)
         if self._decoder.invalid:
@@ -1283,22 +1093,13 @@ class _UrlDetector:
         return False
 
     def _step_path(self, ch: str) -> bool:
-        if ch == "?":
-            if self._flush_path():
+        if ch in ("?", "#"):
+            if self._flush_segment():
                 return True
-            self._phase = 7
-            self._query_has_any = False
-            self._query_has_eq = False
-            self._query_field_len = 0
-            self._query_fields = 0
-            self._decoder.reset(plus_as_space=True)
-            self._key_matcher.reset()
-            self._sub.reset()
-            return False
-        if ch == "#":
-            if self._flush_path():
-                return True
-            self._phase = 9
+            if ch == "?":
+                self._enter_query()
+            else:
+                self._phase = 9
             return False
         decoded = self._decoder.feed_char(ch)
         if self._decoder.invalid:
@@ -1316,20 +1117,17 @@ class _UrlDetector:
             self._phase = 9
             return False
         if ch == "&":
-            # Empty field or field without '=' fails strict query parsing.
             return self._suppress()
         if ch == "=":
             self._query_has_any = True
             self._query_fields += 1
             if self._query_fields > _MAX_QUERY_FIELDS:
                 return self._suppress()
-            if self._flush_query_key_to_val():
+            if self._flush_segment(check_key=True, reset_plus=True):
                 return True
             self._phase = 8
-            self._query_has_eq = True
             return False
         self._query_has_any = True
-        self._query_field_len = min(self._query_field_len + 1, 2)
         decoded = self._decoder.feed_char(ch)
         if self._decoder.invalid:
             return self._suppress()
@@ -1343,20 +1141,15 @@ class _UrlDetector:
         return False
 
     def _step_query_val(self, ch: str) -> bool:
-        if ch == "#":
-            if self._flush_query_val():
+        if ch in ("#", "&"):
+            if self._flush_segment(reset_plus=True):
                 return True
-            self._phase = 9
-            return False
-        if ch == "&":
-            if self._flush_query_val():
-                return True
-            # Require another non-empty field after '&' (trailing '&' fails strict parse_qsl).
-            self._phase = 7
-            self._query_has_any = True
-            self._query_has_eq = False
-            self._query_field_len = 0
-            self._key_matcher.reset()
+            if ch == "#":
+                self._phase = 9
+            else:
+                self._phase = 7
+                self._query_has_any = True
+                self._key_matcher.reset()
             return False
         decoded = self._decoder.feed_char(ch)
         if self._decoder.invalid:
@@ -1381,17 +1174,17 @@ class LexicalSuppressor:
     """
 
     __slots__ = (
-        "_suppressed",
-        "_prev_is_word",
-        "_prev_ch",
-        "_pem",
-        "_header",
-        "_auth",
         "_assignment",
+        "_auth",
         "_aws",
-        "_openai_gh",
-        "_slack",
+        "_header",
         "_jwt",
+        "_openai_gh",
+        "_pem",
+        "_prev_ch",
+        "_prev_is_word",
+        "_slack",
+        "_suppressed",
         "_url",
     )
 
@@ -1444,19 +1237,19 @@ class LexicalSuppressor:
         prev_ch = self._prev_ch
         for ch in chunk:
             if (
-                pem.feed_char(ch)
-                or header.feed_char(ch)
-                or auth.feed_char(ch, prev_is_word)
+                ((pem._phase or pem._pos or ch == "-") and pem.feed_char(ch))
+                or ((header._state != 2 or ch == "\n") and header.feed_char(ch))
+                or ((auth._phase or auth._state or (not prev_is_word and ch in "bB")) and auth.feed_char(ch, prev_is_word))
                 or assignment.feed_char(ch, prev_is_word, prev_ch)
-                or aws.feed_char(ch, prev_is_word)
-                or openai_gh.feed_char(ch, prev_is_word)
-                or slack.feed_char(ch, prev_is_word)
-                or jwt.feed_char(ch, prev_is_word)
-                or (url is not None and url.feed_char(ch, prev_is_word))
+                or ((aws._phase or aws._state or (not prev_is_word and ch == "A")) and aws.feed_char(ch, prev_is_word))
+                or ((openai_gh._phase or (not prev_is_word and ch in "sSgG")) and openai_gh.feed_char(ch, prev_is_word))
+                or ((slack._in_body or slack._state or (not prev_is_word and ch == "x")) and slack.feed_char(ch, prev_is_word))
+                or ((jwt._seg1 != -1 or jwt._seg2 != -1 or jwt._seg3 != -1 or (not prev_is_word and ch == "e")) and jwt.feed_char(ch, prev_is_word))
+                or (url is not None and (url._phase or (not prev_is_word and ch in _ASCII_LETTERS)) and url.feed_char(ch, prev_is_word))
             ):
                 self._suppressed = True
                 return
-            prev_is_word = _is_word(ch)
+            prev_is_word = ch.isalnum() or ch == "_"
             prev_ch = ch
         self._prev_is_word = prev_is_word
         self._prev_ch = prev_ch

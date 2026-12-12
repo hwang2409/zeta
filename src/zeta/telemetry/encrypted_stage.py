@@ -15,7 +15,7 @@ import os
 import secrets
 import struct
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
@@ -41,7 +41,7 @@ MAX_CANONICAL_COUNTER = (1 << 62) - 1
 TX_COUNTER_BASE = 1 << 63
 MAX_TX_COUNTER = (1 << 64) - 2
 
-_CANONICAL_MARKER_BYTES = f'"{REDACTED_SECRET}"'.encode("utf-8")
+_CANONICAL_MARKER_BYTES = f'"{REDACTED_SECRET}"'.encode()
 _ZERO_PAD = b"\x00" * PAYLOAD_BYTES
 
 # Fast ASCII JSON escape table for compact UTF-8 canonical escaping.
@@ -63,6 +63,14 @@ class TransformIntegrityError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("transform_integrity_failed")
+
+
+class CaptureCancelledError(RuntimeError):
+    """Raised when an active transform is cancelled or its owner is no longer live."""
+
+    def __init__(self, reason: str = "cancelled") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +171,7 @@ class EncryptedCanonicalStage:
         receiver_generation: bytes,
         *,
         fault_hook: FaultCallback | None = None,
+        check_active: Callable[[], None] | None = None,
         force_tx_spill: bool = False,
     ) -> None:
         if len(receiver_generation) != 16:
@@ -172,6 +181,7 @@ class EncryptedCanonicalStage:
         self._attempt_id = attempt_id
         self._receiver_generation = receiver_generation
         self._fault_hook = fault_hook
+        self._check_active = check_active
         self._force_tx_spill = force_tx_spill
 
         self._staging_id = secrets.token_bytes(16)
@@ -255,13 +265,14 @@ class EncryptedCanonicalStage:
             raise TransformIntegrityError()
         if flag == FLAG_FINAL and used >= PAYLOAD_BYTES:
             raise TransformIntegrityError()
-        if used < PAYLOAD_BYTES:
+        if used < PAYLOAD_BYTES and pt[HEADER_BYTES + used :] != _ZERO_PAD[: PAYLOAD_BYTES - used]:
             # Verify unused padding bytes are strictly zero.
-            if pt[HEADER_BYTES + used :] != _ZERO_PAD[: PAYLOAD_BYTES - used]:
-                raise TransformIntegrityError()
+            raise TransformIntegrityError()
         return flag, pt[HEADER_BYTES : HEADER_BYTES + used]
 
     def _write_canonical_record(self, flag: int, payload: bytes | bytearray | memoryview) -> None:
+        if self._check_active is not None:
+            self._check_active()
         aead = self._require_writable()
         if self._canon_counter >= MAX_CANONICAL_COUNTER:
             raise TransformIntegrityError()
@@ -274,6 +285,8 @@ class EncryptedCanonicalStage:
         self._canon_counter += 1
         if self._fault_hook is not None:
             self._fault_hook("pass2_stage_append", {"frame_index": counter, "flag": flag})
+        if self._check_active is not None:
+            self._check_active()
 
     def append(self, data: bytes | bytearray | memoryview) -> None:
         """Append provisional canonical v2 bytes into authenticated ciphertext staging."""
@@ -295,6 +308,8 @@ class EncryptedCanonicalStage:
     # -- Private scalar / deferred transactions -----------------------------------------
 
     def _flush_tx_record(self, tx: ScalarTx, *, final: bool) -> None:
+        if self._check_active is not None:
+            self._check_active()
         aead = self._require_writable()
         if not tx._active:
             raise TransformIntegrityError()
@@ -320,6 +335,8 @@ class EncryptedCanonicalStage:
         self._tx_slot_count += 1
         if self._fault_hook is not None:
             self._fault_hook("pass2_scalar_staged", {"tx_id": tx._tx_id, "final": final})
+        if self._check_active is not None:
+            self._check_active()
 
     def begin_scalar(self) -> ScalarTx:
         """Start a private encrypted scalar or deferred canonical transaction."""
@@ -442,12 +459,11 @@ class EncryptedCanonicalStage:
         tx._buf.clear()
         del tx._slots[:]
 
-    def consume_tx_chunks(self, tx: ScalarTx) -> list[bytes]:
-        """Authenticate and yield bounded chunks from a private internal transaction, then discard it."""
+    def iter_tx_chunks(self, tx: ScalarTx) -> Iterator[bytes]:
+        """Authenticate and stream bounded chunks from a private internal transaction, then discard it."""
         aead = self._require_writable()
         if not tx._active:
             raise TransformIntegrityError()
-        chunks: list[bytes] = []
         if tx._slots:
             if len(tx._buf) == PAYLOAD_BYTES:
                 self._flush_tx_record(tx, final=False)
@@ -456,8 +472,10 @@ class EncryptedCanonicalStage:
             tx_file = self._tx_file
             if tx_file is None:
                 raise TransformIntegrityError()
-            total_slots = len(tx._slots)
-            for seq, slot_idx in enumerate(tx._slots):
+            slots = array.array("I", tx._slots)
+            del tx._slots[:]
+            total_slots = len(slots)
+            for seq, slot_idx in enumerate(slots):
                 counter = TX_COUNTER_BASE + slot_idx
                 ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, slot_idx * CIPHERTEXT_RECORD_BYTES)
                 aad = _tx_aad(self._staging_id, self._receiver_generation, tx._tx_id, seq, counter)
@@ -466,15 +484,14 @@ class EncryptedCanonicalStage:
                 if (is_last and flag != FLAG_FINAL) or (not is_last and flag != FLAG_DATA):
                     raise TransformIntegrityError()
                 if pt:
-                    chunks.append(pt)
-            del tx._slots[:]
-            return chunks
+                    yield pt
+            return
         self._pop_tx(tx)
         if tx._buf:
-            chunks.append(bytes(tx._buf))
+            chunk = bytes(tx._buf)
             tx._buf[:] = b"\x00" * len(tx._buf)
             tx._buf.clear()
-        return chunks
+            yield chunk
 
     # -- Validation barrier, finalize, and abort ----------------------------------------
 
@@ -537,6 +554,8 @@ class EncryptedCanonicalStage:
                     raise TransformIntegrityError()
                 if self._fault_hook is not None:
                     self._fault_hook("finalize_frame", {"frame_index": expected_counter})
+                if self._check_active is not None:
+                    self._check_active()
                 aad = _canonical_aad(self._staging_id, self._receiver_generation, expected_counter)
                 flag, pt = self._decrypt_record(aead, ct, expected_counter, aad)
                 if flag == FLAG_DATA:
@@ -576,18 +595,18 @@ class EncryptedCanonicalStage:
                 redacted_file=redacted_file,
                 compressed_file=compressed_file,
             )
-        except CapacityRefused:
+        except (CapacityRefused, TransformIntegrityError, CaptureCancelledError):
             self._cleanup_outputs(redacted_file, compressed_file)
             self.abort()
             raise
-        except TransformIntegrityError:
-            self._cleanup_outputs(redacted_file, compressed_file)
-            self.abort()
-            raise
-        except BaseException:
+        except Exception:  # noqa: BLE001 - mask internal finalize details behind generic integrity error
             self._cleanup_outputs(redacted_file, compressed_file)
             self.abort()
             raise TransformIntegrityError() from None
+        except BaseException:
+            self._cleanup_outputs(redacted_file, compressed_file)
+            self.abort()
+            raise
 
     def _cleanup_outputs(
         self,

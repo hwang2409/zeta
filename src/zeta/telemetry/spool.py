@@ -300,11 +300,6 @@ class SpoolLedger:
         with self._lock:
             return [f.fd for f in self._files.values() if not f.closed and f.fd >= 0]
 
-    def active_paths(self) -> list[Path]:
-        """Return currently linked spool file paths (for inspection tests)."""
-        with self._lock:
-            return [self._directory / f.name for f in self._files.values() if not f.unlinked]
-
     def create_file(
         self,
         kind: str,
@@ -320,9 +315,8 @@ class SpoolLedger:
             raise ValueError("negative reservation")
         with self._lock:
             dir_fd = self._ensure_dir_fd_locked()
-            if initial_reserve:
-                if self._total_accounted_locked() + initial_reserve > self._max_bytes:
-                    raise CapacityRefused("capacity_refused")
+            if initial_reserve and self._total_accounted_locked() + initial_reserve > self._max_bytes:
+                raise CapacityRefused("capacity_refused")
             file_id = secrets.token_hex(12)
             ext = "enc" if kind in ("stage", "tx", "keys") else "bin"
             name = f"{SPOOL_PREFIX}{kind}-{file_id}.{ext}"
@@ -435,15 +429,6 @@ class SpoolLedger:
                 f for f in self._files.values()
                 if f.owner_tag == owner_tag and f.attempt_id == attempt_id
             ]
-            for item in targets:
-                self._purge_locked(item)
-                self._files.pop(item.file_id, None)
-            return len(targets)
-
-    def purge_owner(self, owner_tag: tuple[str, str]) -> int:
-        """Close and unlink every spool file belonging to ``owner_tag``."""
-        with self._lock:
-            targets = [f for f in self._files.values() if f.owner_tag == owner_tag]
             for item in targets:
                 self._purge_locked(item)
                 self._files.pop(item.file_id, None)

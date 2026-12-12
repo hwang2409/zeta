@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import resource
+import selectors
 import shutil
 import signal
 import sqlite3
@@ -28,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
-from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, FinalBodyLease
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -37,13 +38,17 @@ from zeta.telemetry.encrypted_stage import (
     TransformIntegrityError,
 )
 from zeta.telemetry.lexical import REDACTED_SECRET, LexicalDecision, LexicalSuppressor
-from zeta.telemetry.metadata import RECORD_BYTES, RECORD_STRUCT, RecordKind, ScalarDecisionCode
+from zeta.telemetry.metadata import (
+    RECORD_BYTES,
+    RECORD_STRUCT,
+    RecordKind,
+    ScalarDecisionCode,
+)
 from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
 from zeta.telemetry.spool import (
-    CapacityRefused,
     SpoolLedger,
     UnsafeSpoolError,
     disable_core_dumps,
@@ -300,7 +305,7 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
             '"marker":"[secret omitted]",'
             '"nums":[-0,0,42,-7,1.5],'
             '"flags":[true,false,null]}'
-        ).encode("utf-8"),
+        ).encode(),
         expected_content=[
             "o",
             [
@@ -319,7 +324,7 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
     ),
     _BodyCase(
         name="safe-text-plain",
-        raw="hello café 🚀 safe text".encode("utf-8"),
+        raw="hello café 🚀 safe text".encode(),
         media_type="text/plain",
         expected_content="hello café 🚀 safe text",
         chunk_variants=(65_536, (7, 1, 1, 2, 3), 1),
@@ -447,6 +452,7 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
             ],
         ],
         forbidden_secrets=(b"SECRET-UQ1", b"SECRET-UQ2", b"SECRET-UP3", b"AKIAIOSFODNN7EXAMPLE"),
+        chunk_variants=(65_536, (18, 2, 1, 2, 1, 3), 1),
     ),
     # 5. Auth, assignments, shared-end _KEY_START witness
     _BodyCase(
@@ -507,8 +513,9 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
             "jwt_early": _JWT_EARLY,
             "jwt_fallback": _JWT_FALLBACK,
             "touching": "AKIAIOSFODNN7EXAMPLE-sk-1234567890abcdef",
+            "equal_bound": "password=AKIAIOSFODNN7EXAMPLE",
             "nested": 'password="https://user:SECRET-NEST@host#frag"',
-        }).encode("utf-8"),
+        }).encode(),
         expected_content=[
             "o",
             [
@@ -525,7 +532,8 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
                 [10, "jwt_early", REDACTED_SECRET],
                 [11, "jwt_fallback", REDACTED_SECRET],
                 [12, "touching", REDACTED_SECRET],
-                [13, "nested", REDACTED_SECRET],
+                [13, "equal_bound", REDACTED_SECRET],
+                [14, "nested", REDACTED_SECRET],
             ],
         ],
         forbidden_secrets=(
@@ -801,6 +809,20 @@ def _stage_file_path(telemetry_dir: Path) -> Path:
     return files[0]
 
 
+def _read_signal_line(proc: subprocess.Popen[str], timeout: float) -> str:
+    assert proc.stdout is not None
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        ready = sel.select(timeout=timeout)
+    finally:
+        sel.close()
+    assert ready, f"subprocess did not emit readiness signal within {timeout}s (rc={proc.poll()})"
+    line = proc.stdout.readline()
+    assert line, f"subprocess closed stdout unexpectedly (rc={proc.poll()})"
+    return line.strip()
+
+
 def _run_crash_subprocess_scenario(tmp_path: Path) -> None:
     """Spawn a real receiver subprocess, pause mid-stage, SIGKILL it, inspect disk, restart & verify cleanup."""
     short_ctx = tempfile.TemporaryDirectory(prefix="zcrash-")
@@ -811,42 +833,38 @@ def _run_crash_subprocess_scenario(tmp_path: Path) -> None:
         os.chmod(telemetry_dir, 0o700)
         owner = _make_owner(home, "session")
         sock_path = telemetry_dir / "capture-v2.sock"
-        ready_flag = home / "ready.flag"
-        paused_flag = home / "paused.flag"
 
         # Real child process running CaptureServer + Writer; pauses mid-stage after writing ciphertext.
         child_code = f"""
-import os, sys, threading, time
+import threading
 from pathlib import Path
 from zeta.telemetry.receiver.store import Writer
 from zeta.telemetry.receiver.capture import CaptureServer
 
 home = Path({str(home)!r})
 tdir = home / "telemetry"
-ready = Path({str(ready_flag)!r})
-paused = Path({str(paused_flag)!r})
 
 def hook(cut, info):
     if cut == "pass2_stage_append":
-        paused.write_text("paused")
-        # Wait until SIGKILL terminates this process mid-stage.
+        print("PAUSED", flush=True)
         threading.Event().wait()
 
 writer = Writer(tdir / "telemetry.sqlite3")
 writer.start()
 server = CaptureServer(tdir, writer, home=home, socket_path=tdir / "capture-v2.sock", fault_hook=hook, force_tx_spill=True)
 server.start()
-ready.write_text(server.generation)
+print("READY:" + server.generation, flush=True)
 threading.Event().wait()
 """
-        proc = subprocess.Popen([sys.executable, "-c", child_code])
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
         try:
-            deadline = time.monotonic() + hang_guard(20)
-            while not ready_flag.exists():
-                assert time.monotonic() < deadline, "crash-test receiver subprocess failed to start"
-                assert proc.poll() is None, f"receiver exited early with {proc.returncode}"
-                # test-contract: latency waiting on child readiness file from separate subprocess
-                time.sleep(0.01)
+            ready_line = _read_signal_line(proc, hang_guard(20))
+            assert ready_line.startswith("READY:"), ready_line
+            first_gen = ready_line.split(":", 1)[1]
 
             secret = b"CRASH-SECRET-PLAINTEXT-999"
             # >65 KiB payload guarantees at least one canonical encrypted stage frame flushes before pause.
@@ -864,12 +882,8 @@ threading.Event().wait()
                 owner, "crash-att-1", lease, _facts(len(body)), socket_path=sock_path,
             )
 
-            deadline = time.monotonic() + hang_guard(20)
-            while not paused_flag.exists():
-                assert time.monotonic() < deadline, "receiver subprocess did not reach pass2_stage_append"
-                assert proc.poll() is None, f"receiver exited early with {proc.returncode}"
-                # test-contract: latency waiting on child mid-stage pause file from separate subprocess
-                time.sleep(0.01)
+            paused_line = _read_signal_line(proc, hang_guard(20))
+            assert paused_line == "PAUSED", paused_line
 
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=hang_guard(10))
@@ -893,7 +907,7 @@ threading.Event().wait()
             try:
                 removed = server2.start()
                 assert removed >= len(retained_spools)
-                assert server2.generation != ready_flag.read_text().strip()
+                assert server2.generation != first_gen
                 leftovers = [
                     p.name for p in telemetry_dir.iterdir()
                     if p.name.startswith("capture-") and p.name != "capture-v2.sock"
@@ -997,7 +1011,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
         else:
             secret = b"SECRET-LATE-EMB-999"
             inner = '{"a":"' + "a" * 512 + " password=" + secret.decode() + '"}'
-            raw = json.dumps({"safe": "ok", "emb": inner}).encode("utf-8")
+            raw = json.dumps({"safe": "ok", "emb": inner}).encode()
 
         paused = threading.Event()
         resume = threading.Event()
@@ -1187,11 +1201,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             outcome = handle.wait(timeout=hang_guard(20))
             assert outcome.status in ("cancelled", "connection_lost")
             assert lease.released
-            # Wait for server worker thread to finish its cleanup block cleanly.
-            deadline = time.monotonic() + hang_guard(10)
-            while env.server.ledger.snapshot()["file_count"] > 0 and time.monotonic() < deadline:
-                # test-contract: latency brief yield while cancelled server worker finishes unlink
-                time.sleep(0.01)
+            assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
@@ -1467,7 +1477,7 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
         # 1. Giant 1.5 MiB assignment/URL/embedded-JSON scalars
         giant_safe = "S" * (700 * 1024)
         giant_secret = "A" * (700 * 1024) + " password=GIANT-SECRET-TAIL"
-        raw_giant = json.dumps({"safe": giant_safe, "payload": giant_secret}).encode("utf-8")
+        raw_giant = json.dumps({"safe": giant_safe, "payload": giant_secret}).encode()
         lease = BytesBodyRef(raw_giant)
 
         tracemalloc.start()
@@ -1512,6 +1522,25 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
             cur = cur[1][0]
         assert cur == REDACTED_SECRET
         _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"DEEP-SECRET",))
+        _assert_zero_spools(env)
+
+        # 3. Large object (>1,024 keys) exercising spilled encrypted duplicate-key merge (unique + duplicate)
+        raw_many_ok = ("{" + ",".join(f'"k{i}":{i}' for i in range(1100)) + "}").encode()
+        lease_many = BytesBodyRef(raw_many_ok)
+        out_many = env.recorder.begin_final_body(
+            env.owner, "many-ok-att", lease_many, _facts(len(raw_many_ok), group_id="many-ok", attempt_ordinal=2),
+            socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(30))
+        assert out_many.status == "available" and lease_many.read_passes == 2
+        _assert_zero_spools(env)
+
+        raw_many_dup = ("{" + ",".join(f'"k{i}":{i}' for i in range(1100)) + ',"k0":999}').encode()
+        out_dup = env.recorder.begin_final_body(
+            env.owner, "many-dup-att", BytesBodyRef(raw_many_dup),
+            _facts(len(raw_many_dup), group_id="many-dup", attempt_ordinal=3),
+            socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(30))
+        assert out_dup.status == "content_invalid"
         _assert_zero_spools(env)
 
 

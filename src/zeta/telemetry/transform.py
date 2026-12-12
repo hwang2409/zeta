@@ -12,18 +12,16 @@ import codecs
 import json
 import math
 import secrets
+from collections.abc import Callable
 from typing import Literal
 
 from ._json_stream import (
     _DIGITS,
-    _EMB_ACTIVE,
-    _EMB_FAILED,
-    _EMB_LEAD_WS,
-    _EMB_NONE,
     _HEX_DIGITS,
     _MARKER_JSON,
     REPRESENTATION_VERSION,
     ContentInvalidError,
+    _EmbeddedJsonSpeculator,
     _PathAllocator,
     _StreamingJsonParser,
     is_supported_media_type,
@@ -37,7 +35,6 @@ from .encrypted_stage import (
 )
 from .lexical import LexicalDecision, LexicalSuppressor, SensitiveNameMatcher
 from .metadata import (
-    EMBEDDED_JSON_STEP,
     BodyChangedError,
     MetadataTapeVerifier,
     MetadataTapeWriter,
@@ -45,8 +42,6 @@ from .metadata import (
     RecordKind,
     ScalarDecisionCode,
     StructuralReason,
-    TapeCheckpoint,
-    pack_record,
 )
 from .spool import SpoolLedger
 
@@ -70,12 +65,7 @@ class _StreamingScalarRunner:
         allow_embedded: bool = True,
         target: ScalarTx | None = None,
     ) -> None:
-        self._ledger = ledger
-        self._owner_tag = owner_tag
-        self._attempt_id = attempt_id
-        self._attempt_key = attempt_key
         self._tape = tape
-        self._path_alloc = path_alloc
         self._stage = stage
         self._path_id = path_id
         self._parent_path = parent_path
@@ -83,102 +73,31 @@ class _StreamingScalarRunner:
         self._target = target
         self._lex = LexicalSuppressor()
         self._tx = stage.begin_scalar() if stage is not None else None
-        self._emb_state = _EMB_LEAD_WS if allow_embedded else _EMB_NONE
-        self._emb_parser: _StreamingJsonParser | None = None
-        self._emb_tx: ScalarTx | None = None
-        self._emb_cp: TapeCheckpoint | None = None
-        self._emb_saved_path_id = 0
+        self._emb = _EmbeddedJsonSpeculator(
+            ledger=ledger,
+            owner_tag=owner_tag,
+            attempt_id=attempt_id,
+            attempt_key=attempt_key,
+            tape=tape,
+            path_alloc=path_alloc,
+            stage=stage,
+        )
+        self._emb.arm(path_id, parent_path, step, enabled=allow_embedded)
         tape.emit(RecordKind.NODE, NodeKind.STRING, path_id, parent_path, step)
 
-    def _abort_embedded(self) -> None:
-        if self._emb_parser is not None:
-            self._emb_parser.cleanup()
-            self._emb_parser = None
-        if self._emb_tx is not None and self._stage is not None:
-            self._stage.discard_tx(self._emb_tx)
-            self._emb_tx = None
-        if isinstance(self._tape, MetadataTapeWriter):
-            if self._emb_cp is not None:
-                self._tape.rollback(self._emb_cp)
-                self._emb_cp = None
-        elif self._emb_state == _EMB_ACTIVE:
-            self._tape.rollback_speculative()
-        self._path_alloc.next_id = self._emb_saved_path_id
-        self._emb_state = _EMB_FAILED
-
     def feed_text(self, text: str) -> None:
-        for ch in text:
-            self._lex.feed(ch)
-            if self._emb_state == _EMB_LEAD_WS:
-                if ch.isspace():
-                    pass
-                elif ch in ("{", "["):
-                    self._emb_saved_path_id = self._path_alloc.next_id
-                    if isinstance(self._tape, MetadataTapeWriter):
-                        self._emb_cp = self._tape.checkpoint()
-                    else:
-                        self._tape.begin_speculative()
-                    if self._stage is not None:
-                        self._emb_tx = self._stage.begin_scalar()
-                    self._emb_parser = _StreamingJsonParser(
-                        ledger=self._ledger,
-                        owner_tag=self._owner_tag,
-                        attempt_id=self._attempt_id,
-                        attempt_key=self._attempt_key,
-                        tape=self._tape,
-                        path_alloc=self._path_alloc,
-                        stage=self._stage,
-                        root_parent_path=self._path_id,
-                        root_step=EMBEDDED_JSON_STEP,
-                        root_target=self._emb_tx,
-                    )
-                    self._emb_state = _EMB_ACTIVE
-                    try:
-                        self._emb_parser.feed_text(ch)
-                    except ContentInvalidError:
-                        self._abort_embedded()
-                else:
-                    self._emb_state = _EMB_NONE
-            elif self._emb_state == _EMB_ACTIVE:
-                assert self._emb_parser is not None
-                try:
-                    self._emb_parser.feed_text(ch)
-                except ContentInvalidError:
-                    self._abort_embedded()
-            if self._tx is not None and not self._lex.suppressed:
-                assert self._stage is not None
-                self._stage.append_decoded(self._tx, ch.encode("utf-8"))
+        if not text:
+            return
+        if self._tx is not None and not self._lex.suppressed:
+            assert self._stage is not None
+            self._stage.append_decoded(self._tx, text.encode())
+        self._lex.feed(text)
+        self._emb.feed_text(text)
 
     def finish(self) -> None:
-        if self._emb_state == _EMB_ACTIVE:
-            assert self._emb_parser is not None
-            try:
-                self._emb_parser.finish_text()
-            except ContentInvalidError:
-                self._abort_embedded()
-            else:
-                self._emb_parser.cleanup()
-                self._emb_parser = None
-                suffix = pack_record(
-                    RecordKind.EMBEDDED_JSON, 1, self._path_id, self._parent_path, self._step
-                )
-                if isinstance(self._tape, MetadataTapeWriter):
-                    self._tape.emit(RecordKind.EMBEDDED_JSON, 1, self._path_id, self._parent_path, self._step)
-                    self._emb_cp = None
-                else:
-                    self._tape.commit_speculative(suffix)
-                if self._stage is not None:
-                    if self._tx is not None:
-                        self._stage.discard_tx(self._tx)
-                        self._tx = None
-                    assert self._emb_tx is not None
-                    self._stage.commit_safe(self._emb_tx, json_escape=True, target=self._target)
-                    self._emb_tx = None
-                return
-
-        if self._emb_state == _EMB_FAILED:
-            self._tape.emit(RecordKind.EMBEDDED_JSON, 0, self._path_id, self._parent_path, self._step)
-
+        if self._emb.try_commit(self._tx, self._target):
+            self._tx = None
+            return
         decision = self._lex.finish()
         self._tape.emit(
             RecordKind.SCALAR,
@@ -195,16 +114,10 @@ class _StreamingScalarRunner:
             self._tx = None
 
     def cleanup(self) -> None:
-        if self._emb_parser is not None:
-            self._emb_parser.cleanup()
-            self._emb_parser = None
-        if self._stage is not None:
-            if self._tx is not None:
-                self._stage.discard_tx(self._tx)
-                self._tx = None
-            if self._emb_tx is not None:
-                self._stage.discard_tx(self._emb_tx)
-                self._emb_tx = None
+        self._emb.cleanup()
+        if self._stage is not None and self._tx is not None:
+            self._stage.discard_tx(self._tx)
+            self._tx = None
 
 
 class _StreamingTextParser:
@@ -222,7 +135,6 @@ class _StreamingTextParser:
         stage: EncryptedCanonicalStage | None,
     ) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
-        pid = path_alloc.alloc()
         self._scalar = _StreamingScalarRunner(
             ledger=ledger,
             owner_tag=owner_tag,
@@ -231,7 +143,7 @@ class _StreamingTextParser:
             tape=tape,
             path_alloc=path_alloc,
             stage=stage,
-            path_id=pid,
+            path_id=path_alloc.alloc(),
             parent_path=0,
             step=0,
             allow_embedded=True,
@@ -293,8 +205,22 @@ class _StreamingFormParser:
         self._pct_h1 = ""
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._key_sens = SensitiveNameMatcher()
-        self._cur_key_sensitive = False
         self._cur_scalar: _StreamingScalarRunner | None = None
+
+    def _new_scalar(self, path_id: int, step: int) -> _StreamingScalarRunner:
+        return _StreamingScalarRunner(
+            ledger=self._ledger,
+            owner_tag=self._owner_tag,
+            attempt_id=self._attempt_id,
+            attempt_key=self._attempt_key,
+            tape=self._tape,
+            path_alloc=self._path_alloc,
+            stage=self._stage,
+            path_id=path_id,
+            parent_path=self._cur_pair_path,
+            step=step,
+            allow_embedded=True,
+        )
 
     def _begin_pair(self) -> None:
         if self._ordinal > 0 and self._stage is not None:
@@ -304,21 +230,7 @@ class _StreamingFormParser:
         if self._stage is not None:
             self._stage.append(b'["a",[')
         self._key_sens.reset()
-        self._cur_key_sensitive = False
-        key_pid = self._path_alloc.alloc()
-        self._cur_scalar = _StreamingScalarRunner(
-            ledger=self._ledger,
-            owner_tag=self._owner_tag,
-            attempt_id=self._attempt_id,
-            attempt_key=self._attempt_key,
-            tape=self._tape,
-            path_alloc=self._path_alloc,
-            stage=self._stage,
-            path_id=key_pid,
-            parent_path=self._cur_pair_path,
-            step=0,
-            allow_embedded=True,
-        )
+        self._cur_scalar = self._new_scalar(self._path_alloc.alloc(), 0)
         self._in_val = False
         self._pct_state = 0
         self._utf8.reset()
@@ -382,34 +294,15 @@ class _StreamingFormParser:
                         self._cur_scalar.feed_text(tail)
                     self._cur_scalar.finish()
                     self._cur_scalar = None
-                    self._cur_key_sensitive = self._key_sens.finish()
                     if self._stage is not None:
                         self._stage.append(b",")
                     val_pid = self._path_alloc.alloc()
-                    if self._cur_key_sensitive:
-                        self._tape.emit(
-                            RecordKind.REDACT_NODE,
-                            StructuralReason.SENSITIVE_PAIR,
-                            val_pid,
-                            self._cur_pair_path,
-                            1,
-                        )
+                    if self._key_sens.finish():
+                        self._tape.emit(RecordKind.REDACT_NODE, StructuralReason.SENSITIVE_PAIR, val_pid, self._cur_pair_path, 1)
                         if self._stage is not None:
                             self._stage.append(_MARKER_JSON)
                     else:
-                        self._cur_scalar = _StreamingScalarRunner(
-                            ledger=self._ledger,
-                            owner_tag=self._owner_tag,
-                            attempt_id=self._attempt_id,
-                            attempt_key=self._attempt_key,
-                            tape=self._tape,
-                            path_alloc=self._path_alloc,
-                            stage=self._stage,
-                            path_id=val_pid,
-                            parent_path=self._cur_pair_path,
-                            step=1,
-                            allow_embedded=True,
-                        )
+                        self._cur_scalar = self._new_scalar(val_pid, 1)
                     self._in_val = True
                     continue
                 decoded = self._decode_char(ch)
@@ -467,6 +360,7 @@ class TwoPassTransformSession:
         receiver_generation: bytes,
         *,
         fault_hook: FaultCallback | None = None,
+        check_active: Callable[[], None] | None = None,
         force_tx_spill: bool = False,
     ) -> None:
         self._ledger = ledger
@@ -477,6 +371,7 @@ class TwoPassTransformSession:
             raise ContentInvalidError(f"unsupported media type: {self._media_type}")
         self._receiver_generation = receiver_generation
         self._fault_hook = fault_hook
+        self._check_active = check_active
         self._force_tx_spill = force_tx_spill
         self._attempt_key = secrets.token_bytes(32)
 
@@ -495,36 +390,20 @@ class TwoPassTransformSession:
         tape: MetadataTapeWriter | MetadataTapeVerifier,
         stage: EncryptedCanonicalStage | None,
     ) -> _StreamingJsonParser | _StreamingTextParser | _StreamingFormParser:
-        alloc = _PathAllocator()
+        kwargs = {
+            "ledger": self._ledger,
+            "owner_tag": self._owner_tag,
+            "attempt_id": self._attempt_id,
+            "attempt_key": self._attempt_key,
+            "tape": tape,
+            "path_alloc": _PathAllocator(),
+            "stage": stage,
+        }
         if self._media_type == "application/json" or self._media_type.endswith("+json"):
-            return _StreamingJsonParser(
-                ledger=self._ledger,
-                owner_tag=self._owner_tag,
-                attempt_id=self._attempt_id,
-                attempt_key=self._attempt_key,
-                tape=tape,
-                path_alloc=alloc,
-                stage=stage,
-            )
+            return _StreamingJsonParser(**kwargs)
         if self._media_type == "text/plain":
-            return _StreamingTextParser(
-                ledger=self._ledger,
-                owner_tag=self._owner_tag,
-                attempt_id=self._attempt_id,
-                attempt_key=self._attempt_key,
-                tape=tape,
-                path_alloc=alloc,
-                stage=stage,
-            )
-        return _StreamingFormParser(
-            ledger=self._ledger,
-            owner_tag=self._owner_tag,
-            attempt_id=self._attempt_id,
-            attempt_key=self._attempt_key,
-            tape=tape,
-            path_alloc=alloc,
-            stage=stage,
-        )
+            return _StreamingTextParser(**kwargs)
+        return _StreamingFormParser(**kwargs)
 
     def begin_pass1(self) -> None:
         if self._phase != "init":
@@ -569,6 +448,7 @@ class TwoPassTransformSession:
             self._attempt_id,
             self._receiver_generation,
             fault_hook=self._fault_hook,
+            check_active=self._check_active,
             force_tx_spill=self._force_tx_spill,
         )
         self._parser = self._make_parser(self._tape_verifier, stage=self._stage)
@@ -584,7 +464,6 @@ class TwoPassTransformSession:
         try:
             self._parser.feed_bytes(chunk)
         except ContentInvalidError:
-            # Pass 1 accepted the input; a parse error in pass 2 means the body changed.
             raise BodyChangedError() from None
 
     def end_pass2(self, declared_wire_bytes: int) -> FinalizedContent:
@@ -614,9 +493,10 @@ class TwoPassTransformSession:
 
         if self._fault_hook is not None:
             self._fault_hook("after_pass2_end", {"record_count": count})
+        if self._check_active is not None:
+            self._check_active()
 
         self._stage.seal_validated()
-        # Pass-1 metadata is no longer needed once validated; purge before finalize reservations.
         self._tape_writer.purge()
         self._tape_writer = None
 
@@ -732,7 +612,6 @@ def _parse_canonical_v2_iterative(text: str) -> object:
             raise ValueError("non-canonical -0")
         return int(raw)
 
-    # Stack entries: ("o", members_list, expected_ord, member_slot) or ("a", items_list)
     stack: list[list[object]] = []
     root_assigned = False
     root: object = None
@@ -767,7 +646,6 @@ def _parse_canonical_v2_iterative(text: str) -> object:
         pos += len(lit)
 
     while True:
-        # Parse next value at pos
         if pos >= n:
             raise ValueError("unexpected EOF")
         ch = text[pos]
@@ -785,7 +663,6 @@ def _parse_canonical_v2_iterative(text: str) -> object:
                 stack.append(["a", []])
                 continue
             else:
-                # Parse first object member header: [0,"key",
                 expect_literal("[0,")
                 key = parse_string()
                 expect_literal(",")
@@ -807,7 +684,6 @@ def _parse_canonical_v2_iterative(text: str) -> object:
         else:
             raise ValueError("invalid canonical v2 value")
 
-        # Unwind completed containers
         while stack:
             frame = stack[-1]
             if frame[0] == "a":
@@ -845,3 +721,13 @@ def validate_canonical_v2_bytes(data: bytes) -> object:
     except UnicodeDecodeError as exc:
         raise ValueError("invalid UTF-8 in canonical v2") from exc
     return _parse_canonical_v2_iterative(text)
+
+
+__all__ = [
+    "REPRESENTATION_VERSION",
+    "ContentInvalidError",
+    "TwoPassTransformSession",
+    "is_supported_media_type",
+    "normalize_media_type",
+    "validate_canonical_v2_bytes",
+]

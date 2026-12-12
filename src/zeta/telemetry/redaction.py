@@ -57,7 +57,7 @@ def _validate_python_value(value: object) -> bytes:
             continue
         raise ContentInvalidError("unsupported content value")
     try:
-        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     except (TypeError, ValueError, OverflowError) as exc:
         raise ContentInvalidError(str(exc)) from exc
 

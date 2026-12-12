@@ -562,7 +562,7 @@ _SWEEP_START: dict[str, bytes | str] = {"traces": b"", "sessions": ""}
 _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
-type _FinalizedTask = tuple[content.FinalizedObservation, FaultCallback | None]
+type _FinalizedTask = tuple[content.FinalizedObservation, FaultCallback | None, Callable[[], None] | None]
 type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
@@ -650,6 +650,7 @@ class Writer:
         observation: content.FinalizedObservation,
         *,
         fault_hook: FaultCallback | None = None,
+        check_active: Callable[[], None] | None = None,
         timeout: float = 30.0,
     ) -> None:
         """Submit finalized canonical v2 content to the sole SQLite writer thread and await commit."""
@@ -662,7 +663,7 @@ class Writer:
             box.append(outcome)
             done.set()
 
-        self._queue.put(((observation, fault_hook), reply, observation.compressed_bytes), timeout=timeout)
+        self._queue.put(((observation, fault_hook, check_active), reply, observation.compressed_bytes), timeout=timeout)
         if not done.wait(timeout=timeout):
             raise TimeoutError("sole writer commit timed out")
         outcome = box[0]
@@ -733,12 +734,13 @@ class Writer:
                 if database_size(self._path).total >= self._max_bytes - (128 << 20):
                     raise content.ContentRefused("content_stalled")
                 outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
-            elif isinstance(rows, tuple) and len(rows) == 2 and isinstance(rows[0], content.FinalizedObservation):
-                finalized, fault_hook = rows
+            elif isinstance(rows, tuple) and len(rows) == 3 and isinstance(rows[0], content.FinalizedObservation):
+                finalized, fault_hook, check_active = rows
                 if database_size(self._path).total + finalized.compressed_bytes > self._max_bytes:
                     raise CapacityRefused("capacity_refused")
                 outcome = content.insert_finalized(
-                    self._connection, self._home, finalized, self._clock_ns(), fault_hook=fault_hook,
+                    self._connection, self._home, finalized, self._clock_ns(),
+                    fault_hook=fault_hook, check_active=check_active,
                 )
             else:
                 outcome = self._commit(rows)

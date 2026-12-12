@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -133,7 +133,7 @@ class TranscriptRef:
             if label is not None and (
                 not label
                 or len(label) > 256
-                or canonicalize(label).data != json.dumps(label, ensure_ascii=False).encode("utf-8")
+                or canonicalize(label).data != json.dumps(label, ensure_ascii=False).encode()
             ):
                 raise ValueError("invalid source identity")
 
@@ -237,50 +237,56 @@ def _stream_compress_bytes(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _stream_decompress_and_verify(payload: bytes, expected_hash: str, expected_uncompressed: int) -> bytes:
+def _decompress_and_verify(
+    chunks: Iterator[bytes],
+    expected_hash: str,
+    expected_uncompressed: int,
+    *,
+    collect_plain: bool,
+) -> bytes:
     """Bounded chunked zlib decompression with streaming SHA-256 and exact length verification."""
     if expected_uncompressed < 0:
         raise ValueError("negative uncompressed size")
     decompressor = zlib.decompressobj()
     hasher = hashlib.sha256()
-    out = bytearray()
-    view = memoryview(payload)
-    offset = 0
-    total_in = len(view)
-    while offset < total_in:
-        part = view[offset : offset + _DECOMPRESS_CHUNK]
-        offset += len(part)
-        # Bound each expansion step to avoid unbounded memory expansion on corrupt blobs.
-        remaining = expected_uncompressed - len(out) + 1
-        chunk = decompressor.decompress(part, max(1, remaining))
-        if chunk:
-            if len(out) + len(chunk) > expected_uncompressed:
-                raise ValueError("decompressed payload exceeded declared size")
-            hasher.update(chunk)
-            out.extend(chunk)
-        while decompressor.unconsumed_tail:
-            remaining = expected_uncompressed - len(out) + 1
-            chunk = decompressor.decompress(decompressor.unconsumed_tail, max(1, remaining))
-            if chunk:
-                if len(out) + len(chunk) > expected_uncompressed:
-                    raise ValueError("decompressed payload exceeded declared size")
-                hasher.update(chunk)
-                out.extend(chunk)
-            else:
-                break
-    tail = decompressor.flush()
-    if tail:
-        if len(out) + len(tail) > expected_uncompressed:
+    out = bytearray() if collect_plain else None
+    total_uncompressed = 0
+
+    def accept(piece: bytes) -> None:
+        nonlocal total_uncompressed
+        if not piece:
+            return
+        total_uncompressed += len(piece)
+        if total_uncompressed > expected_uncompressed:
             raise ValueError("decompressed payload exceeded declared size")
-        hasher.update(tail)
-        out.extend(tail)
+        hasher.update(piece)
+        if out is not None:
+            out.extend(piece)
+
+    for part in chunks:
+        accept(decompressor.decompress(part, max(1, expected_uncompressed - total_uncompressed + 1)))
+        while decompressor.unconsumed_tail:
+            piece = decompressor.decompress(
+                decompressor.unconsumed_tail,
+                max(1, expected_uncompressed - total_uncompressed + 1),
+            )
+            if not piece:
+                break
+            accept(piece)
+    accept(decompressor.flush())
     if not decompressor.eof or decompressor.unused_data:
         raise ValueError("incomplete or trailing zlib data")
-    if len(out) != expected_uncompressed:
+    if total_uncompressed != expected_uncompressed:
         raise ValueError("uncompressed byte count mismatch")
     if hasher.hexdigest() != expected_hash:
         raise ValueError("redacted hash mismatch")
-    return bytes(out)
+    return bytes(out) if out is not None else b""
+
+
+def _stream_decompress_and_verify(payload: bytes, expected_hash: str, expected_uncompressed: int) -> bytes:
+    view = memoryview(payload)
+    chunks = (bytes(view[off : off + _DECOMPRESS_CHUNK]) for off in range(0, len(view), _DECOMPRESS_CHUNK))
+    return _decompress_and_verify(chunks, expected_hash, expected_uncompressed, collect_plain=True)
 
 
 def _verify_compressed_spool_stream(
@@ -291,11 +297,9 @@ def _verify_compressed_spool_stream(
 ) -> bytes:
     """Read compressed spool in bounded chunks and verify hash + uncompressed size before commit."""
     os.lseek(fd, 0, os.SEEK_SET)
-    decompressor = zlib.decompressobj()
-    hasher = hashlib.sha256()
     compressed_buf = bytearray()
-    total_uncompressed = 0
-    try:
+
+    def iter_fd() -> Iterator[bytes]:
         while True:
             raw_in = read_exact(fd, _DECOMPRESS_CHUNK)
             if not raw_in:
@@ -303,39 +307,13 @@ def _verify_compressed_spool_stream(
             compressed_buf.extend(raw_in)
             if len(compressed_buf) > expected_compressed:
                 raise TransformIntegrityError()
-            part = decompressor.decompress(raw_in, max(1, expected_uncompressed - total_uncompressed + 1))
-            if part:
-                total_uncompressed += len(part)
-                if total_uncompressed > expected_uncompressed:
-                    raise TransformIntegrityError()
-                hasher.update(part)
-            while decompressor.unconsumed_tail:
-                part = decompressor.decompress(
-                    decompressor.unconsumed_tail,
-                    max(1, expected_uncompressed - total_uncompressed + 1),
-                )
-                if part:
-                    total_uncompressed += len(part)
-                    if total_uncompressed > expected_uncompressed:
-                        raise TransformIntegrityError()
-                    hasher.update(part)
-                else:
-                    break
-        tail = decompressor.flush()
-        if tail:
-            total_uncompressed += len(tail)
-            if total_uncompressed > expected_uncompressed:
-                raise TransformIntegrityError()
-            hasher.update(tail)
-    except (OSError, zlib.error):
+            yield raw_in
+
+    try:
+        _decompress_and_verify(iter_fd(), expected_hash, expected_uncompressed, collect_plain=False)
+    except (OSError, ValueError, zlib.error):
         raise TransformIntegrityError() from None
-    if (
-        len(compressed_buf) != expected_compressed
-        or not decompressor.eof
-        or decompressor.unused_data
-        or total_uncompressed != expected_uncompressed
-        or hasher.hexdigest() != expected_hash
-    ):
+    if len(compressed_buf) != expected_compressed:
         raise TransformIntegrityError()
     return bytes(compressed_buf)
 
@@ -383,6 +361,7 @@ def insert_finalized(
     now_ns: int,
     *,
     fault_hook: FaultCallback | None = None,
+    check_active: Callable[[], None] | None = None,
 ) -> None:
     """Writer-thread only. Commits a finalized canonical v2 capture idempotently."""
     owner = item.owner
@@ -439,9 +418,8 @@ def insert_finalized(
             f"SELECT blob_hash FROM content_refs WHERE {_MATCH}",
             item.key,
         ).fetchone()
-        if existing_ref is not None:
-            if existing_ref[0] != item.redacted_hash:
-                raise RedactedConflictError()
+        if existing_ref is not None and existing_ref[0] != item.redacted_hash:
+            raise RedactedConflictError()
 
         connection.execute(
             "INSERT OR IGNORE INTO content_blobs "
@@ -475,6 +453,8 @@ def insert_finalized(
         )
         if fault_hook is not None:
             fault_hook("before_commit_sql", {"attempt_id": item.attempt_id})
+        if check_active is not None:
+            check_active()
         state = owner.liveness(home)
         if state != "live":
             raise ContentRefused(state)

@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import os
 import secrets
+import select
 import selectors
 import socket
 import stat
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,7 +29,12 @@ from ..capture_client import (
     send_json_frame,
     unpack_chunk_payload,
 )
-from ..encrypted_stage import FaultCallback, FinalizedContent, TransformIntegrityError
+from ..encrypted_stage import (
+    CaptureCancelledError,
+    FaultCallback,
+    FinalizedContent,
+    TransformIntegrityError,
+)
 from ..metadata import BodyChangedError
 from ..spool import (
     CAPTURE_SOCKET_NAME,
@@ -84,6 +91,7 @@ class CaptureServer:
         self._generation_bytes = secrets.token_bytes(16)
         self._generation_hex = self._generation_bytes.hex()
         self._lock = threading.Lock()
+        self._idle_cond = threading.Condition(self._lock)
         self._attempts: dict[tuple[str, str, str, str], _AttemptRecord] = {}
         self._workers: set[threading.Thread] = set()
         self._stopping = threading.Event()
@@ -106,10 +114,7 @@ class CaptureServer:
         return self._ledger
 
     def start(self) -> int:
-        """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen.
-
-        Returns the number of leftover spool files removed during startup cleanup.
-        """
+        """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen."""
         disable_core_dumps()
         removed = self._ledger.open_and_cleanup()
         self._bind_socket()
@@ -189,21 +194,6 @@ class CaptureServer:
         finally:
             selector.close()
 
-    def cancel_owner(self, owner: SessionOwner) -> int:
-        """Cancel every active capture attempt belonging to ``owner``."""
-        cancelled = 0
-        with self._lock:
-            for (sid, inc, _, _), rec in self._attempts.items():
-                if (sid, inc) == (owner.source_session_id, owner.source_incarnation_id) and not rec.done.is_set():
-                    rec.cancel_flag.set()
-                    if rec.active_sock is not None:
-                        try:
-                            rec.active_sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                    cancelled += 1
-        return cancelled
-
     def _handle_connection(self, conn: socket.socket) -> None:
         try:
             self._serve_one(conn)
@@ -216,14 +206,17 @@ class CaptureServer:
                 pass
             with self._lock:
                 self._workers.discard(threading.current_thread())
+                if not self._workers:
+                    self._idle_cond.notify_all()
+
+    def wait_idle(self, *, timeout: float = 5.0) -> bool:
+        """Wait until all active connection workers have finished and purged spools."""
+        with self._idle_cond:
+            return self._idle_cond.wait_for(lambda: not self._workers, timeout=timeout)
 
     def _send_error(self, conn: socket.socket, reason: str, *, frame_type: FrameType = FrameType.ERROR) -> None:
         try:
-            send_json_frame(
-                conn,
-                frame_type,
-                {"reason": reason, "receiver_generation": self._generation_hex},
-            )
+            send_json_frame(conn, frame_type, {"reason": reason, "receiver_generation": self._generation_hex})
         except OSError:
             pass
 
@@ -239,37 +232,78 @@ class CaptureServer:
             },
         )
 
-    def _serve_one(self, conn: socket.socket) -> None:
+    def _recv_hello(self, conn: socket.socket) -> tuple[SessionOwner, str, CaptureFacts] | None:
         if self._stopping.is_set():
             self._send_error(conn, "stopping", frame_type=FrameType.REFUSE)
-            return
-
+            return None
         ftype, payload = recv_frame(conn)
         if ftype != FrameType.HELLO:
             self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
-            return
+            return None
         hello = decode_json_payload(payload)
         try:
-            owner = SessionOwner(
-                str(hello["source_session_id"]),
-                str(hello["source_incarnation_id"]),
-            )
+            owner = SessionOwner(str(hello["source_session_id"]), str(hello["source_incarnation_id"]))
             attempt_id = str(hello["attempt_id"])
             if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
                 raise ValueError("invalid attempt_id")
             facts = CaptureFacts.from_safe_dict(hello["facts"])
         except (KeyError, TypeError, ValueError):
             self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
-            return
-
+            return None
         state = owner.liveness(self._home)
         if state != "live":
             self._send_error(conn, state, frame_type=FrameType.REFUSE)
-            return
+            return None
         if not is_supported_media_type(normalize_media_type(facts.media_type)):
             self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
-            return
+            return None
+        return owner, attempt_id, facts
 
+    def _recv_pass(
+        self,
+        conn: socket.socket,
+        *,
+        owner: SessionOwner,
+        record: _AttemptRecord,
+        chunk_type: FrameType,
+        end_type: FrameType,
+        feed: Callable[[bytes], None],
+        expected_wire_bytes: int,
+        chunk_hook: str | None = None,
+    ) -> int:
+        expected_seq = 0
+        expected_offset = 0
+        while True:
+            if self._stopping.is_set() or record.cancel_flag.is_set():
+                raise CaptureCancelledError("cancelled")
+            state = owner.liveness(self._home)
+            if state != "live":
+                raise CaptureCancelledError(state)
+            ftype, payload = recv_frame(conn)
+            if ftype == FrameType.CANCEL:
+                raise CaptureCancelledError("cancelled")
+            if ftype == chunk_type:
+                seq, offset, data = unpack_chunk_payload(payload)
+                if seq != expected_seq or offset != expected_offset or len(data) > MAX_CHUNK_BYTES:
+                    raise BodyChangedError()
+                feed(data)
+                expected_seq += 1
+                expected_offset += len(data)
+                if chunk_hook is not None and self._fault_hook is not None:
+                    self._fault_hook(chunk_hook, {"seq": seq, "offset": offset})
+                continue
+            if ftype == end_type:
+                declared = int(decode_json_payload(payload).get("total_wire_bytes", -1))
+                if declared != expected_offset or declared != expected_wire_bytes:
+                    raise BodyChangedError()
+                return declared
+            raise BodyChangedError()
+
+    def _serve_one(self, conn: socket.socket) -> None:
+        admitted = self._recv_hello(conn)
+        if admitted is None:
+            return
+        owner, attempt_id, facts = admitted
         facts_json = facts.to_safe_json()
         owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         key = (owner.source_session_id, owner.source_incarnation_id, attempt_id, self._generation_hex)
@@ -285,7 +319,6 @@ class CaptureServer:
                 is_owner_worker = True
 
         if not is_owner_worker:
-            # Coalesce duplicate (owner, attempt_id, receiver_generation) without re-reading raw bytes.
             if record.facts_json != facts_json:
                 self._send_error(conn, "redacted_conflict", frame_type=FrameType.REFUSE)
                 return
@@ -303,6 +336,21 @@ class CaptureServer:
         session: TwoPassTransformSession | None = None
         finalized: FinalizedContent | None = None
         terminal_status = "connection_lost"
+        pass2_complete = False
+
+        def check_active() -> None:
+            if self._stopping.is_set() or record.cancel_flag.is_set():
+                raise CaptureCancelledError("cancelled")
+            if pass2_complete:
+                try:
+                    readable, _, _ = select.select([conn], [], [], 0.0)
+                except (OSError, ValueError):
+                    raise CaptureCancelledError("cancelled") from None
+                if readable:
+                    raise CaptureCancelledError("cancelled")
+            state = owner.liveness(self._home)
+            if state != "live":
+                raise CaptureCancelledError(state)
 
         def cleanup_attempt() -> None:
             nonlocal session, finalized
@@ -331,11 +379,7 @@ class CaptureServer:
             send_json_frame(
                 conn,
                 FrameType.ADMIT,
-                {
-                    "receiver_generation": self._generation_hex,
-                    "chunk_size": MAX_CHUNK_BYTES,
-                    "credits": 16,
-                },
+                {"receiver_generation": self._generation_hex, "chunk_size": MAX_CHUNK_BYTES, "credits": 16},
             )
 
             session = TwoPassTransformSession(
@@ -345,115 +389,55 @@ class CaptureServer:
                 media_type=facts.media_type,
                 receiver_generation=self._generation_bytes,
                 fault_hook=self._fault_hook,
+                check_active=check_active,
                 force_tx_spill=self._force_tx_spill,
             )
 
-            # -- Pass 1 --
             ftype, payload = recv_frame(conn)
             if ftype == FrameType.CANCEL:
-                terminal_status = "cancelled"
-                return
+                raise CaptureCancelledError("cancelled")
             if ftype != FrameType.PASS1_BEGIN:
-                fail_and_reply("body_changed")
-                return
-            p1_meta = decode_json_payload(payload)
-            p1_gen = p1_meta.get("generation")
+                raise BodyChangedError()
+            p1_gen = decode_json_payload(payload).get("generation")
 
             session.begin_pass1()
-            expected_seq = 0
-            expected_offset = 0
-            while True:
-                if self._stopping.is_set() or record.cancel_flag.is_set():
-                    fail_and_reply("cancelled")
-                    return
-                state = owner.liveness(self._home)
-                if state != "live":
-                    fail_and_reply(state)
-                    return
-                ftype, payload = recv_frame(conn)
-                if ftype == FrameType.CANCEL:
-                    terminal_status = "cancelled"
-                    return
-                if ftype == FrameType.PASS1_CHUNK:
-                    seq, offset, data = unpack_chunk_payload(payload)
-                    if seq != expected_seq or offset != expected_offset or len(data) > MAX_CHUNK_BYTES:
-                        raise BodyChangedError()
-                    session.feed_pass1(data)
-                    expected_seq += 1
-                    expected_offset += len(data)
-                    if self._fault_hook is not None:
-                        self._fault_hook("pass1_chunk", {"seq": seq, "offset": offset})
-                    continue
-                if ftype == FrameType.PASS1_END:
-                    end_msg = decode_json_payload(payload)
-                    declared = int(end_msg.get("total_wire_bytes", -1))
-                    if declared != expected_offset or declared != facts.wire_bytes:
-                        raise BodyChangedError()
-                    record_count = session.end_pass1(declared)
-                    break
-                raise BodyChangedError()
-
-            state = owner.liveness(self._home)
-            if state != "live":
-                fail_and_reply(state)
-                return
-
-            send_json_frame(
+            declared1 = self._recv_pass(
                 conn,
-                FrameType.PASS1_READY,
-                {"total_wire_bytes": expected_offset, "record_count": record_count},
+                owner=owner,
+                record=record,
+                chunk_type=FrameType.PASS1_CHUNK,
+                end_type=FrameType.PASS1_END,
+                feed=session.feed_pass1,
+                expected_wire_bytes=facts.wire_bytes,
+                chunk_hook="pass1_chunk",
             )
+            record_count = session.end_pass1(declared1)
+            check_active()
+            send_json_frame(conn, FrameType.PASS1_READY, {"total_wire_bytes": declared1, "record_count": record_count})
 
             if self._fault_hook is not None:
                 self._fault_hook("before_pass2_begin", {"attempt_id": attempt_id})
 
-            # -- Pass 2 --
             ftype, payload = recv_frame(conn)
             if ftype == FrameType.CANCEL:
-                terminal_status = "cancelled"
-                return
-            if ftype != FrameType.PASS2_BEGIN:
-                raise BodyChangedError()
-            p2_meta = decode_json_payload(payload)
-            if p2_meta.get("generation") != p1_gen:
+                raise CaptureCancelledError("cancelled")
+            if ftype != FrameType.PASS2_BEGIN or decode_json_payload(payload).get("generation") != p1_gen:
                 raise BodyChangedError()
 
             session.begin_pass2()
-            expected_seq2 = 0
-            expected_offset2 = 0
-            while True:
-                if self._stopping.is_set() or record.cancel_flag.is_set():
-                    fail_and_reply("cancelled")
-                    return
-                state = owner.liveness(self._home)
-                if state != "live":
-                    fail_and_reply(state)
-                    return
-                ftype, payload = recv_frame(conn)
-                if ftype == FrameType.CANCEL:
-                    terminal_status = "cancelled"
-                    return
-                if ftype == FrameType.PASS2_CHUNK:
-                    seq, offset, data = unpack_chunk_payload(payload)
-                    if seq != expected_seq2 or offset != expected_offset2 or len(data) > MAX_CHUNK_BYTES:
-                        raise BodyChangedError()
-                    session.feed_pass2(data)
-                    expected_seq2 += 1
-                    expected_offset2 += len(data)
-                    continue
-                if ftype == FrameType.PASS2_END:
-                    end_msg = decode_json_payload(payload)
-                    declared2 = int(end_msg.get("total_wire_bytes", -1))
-                    if declared2 != expected_offset2 or declared2 != expected_offset:
-                        raise BodyChangedError()
-                    finalized = session.end_pass2(declared2)
-                    break
-                raise BodyChangedError()
-
-            state = owner.liveness(self._home)
-            if state != "live":
-                fail_and_reply(state)
-                return
+            declared2 = self._recv_pass(
+                conn,
+                owner=owner,
+                record=record,
+                chunk_type=FrameType.PASS2_CHUNK,
+                end_type=FrameType.PASS2_END,
+                feed=session.feed_pass2,
+                expected_wire_bytes=declared1,
+            )
+            pass2_complete = True
+            check_active()
+            finalized = session.end_pass2(declared2)
+            check_active()
 
             if self._fault_hook is not None:
                 self._fault_hook(
@@ -466,6 +450,7 @@ class CaptureServer:
                         "redacted_file": finalized.redacted_file,
                     },
                 )
+            check_active()
 
             obs = content.FinalizedObservation(
                 owner=owner,
@@ -480,9 +465,7 @@ class CaptureServer:
                 safe_facts_json=facts_json,
                 representation_version=REPRESENTATION_VERSION,
             )
-            self._writer.submit_finalized_sync(obs, fault_hook=self._fault_hook)
-
-            # Purge redacted and compressed spools right after durable commit.
+            self._writer.submit_finalized_sync(obs, fault_hook=self._fault_hook, check_active=check_active)
             cleanup_attempt()
 
             terminal_status = "available"
@@ -495,6 +478,11 @@ class CaptureServer:
                 self._fault_hook("after_commit_before_ack", {"attempt_id": attempt_id})
 
             self._send_complete(conn, obs.redacted_hash, obs.canonical_bytes)
+        except CaptureCancelledError as exc:
+            if exc.reason == "cancelled":
+                terminal_status = "cancelled"
+            else:
+                fail_and_reply(exc.reason)
         except ContentInvalidError:
             fail_and_reply("content_invalid")
         except BodyChangedError:
@@ -516,8 +504,6 @@ class CaptureServer:
                 if not record.done.is_set():
                     record.status = terminal_status
                     record.done.set()
-                # Keep committed attempts in this generation for idempotent post-commit duplicate replies;
-                # remove failed/cancelled attempts so a clean retry can run.
                 if record.status != "available":
                     self._attempts.pop(key, None)
 
