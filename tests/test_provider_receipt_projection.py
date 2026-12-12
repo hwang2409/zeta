@@ -10,12 +10,16 @@ from typing import Any
 import pytest
 
 from zeta.context_eviction import evict_messages, eviction_view
+from zeta.context_eviction.notification_lanes import (
+    RawNotificationSource,
+    notification_lane_candidate,
+)
 from zeta.context_eviction.receipt_constructors import (
     _collapsed_assistant_receipt,
-    _notification_receipt_from_fields,
     is_receipt_echo,
     receipt_tokens,
 )
+from zeta.core.checkpoints import ConversationEntry
 from zeta.core.context import CompactionPolicy, ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -343,19 +347,33 @@ def test_receipts_become_harness_notes_with_pairing_intact(provider: str, row: s
 
 @pytest.mark.parametrize("provider", ["anthropic", "codex", "ollama"])
 def test_head_notification_receipt_stays_out_of_system_prompt(provider: str) -> None:
-    receipt = _notification_receipt_from_fields(
-        role=MessageRole.SYSTEM,
+    raw = notification()
+    entry = ConversationEntry(
         seq=2,
-        payload={"notifications": [{"kind": "child_idle", "child_instance_id": "c1"}]},
-        content_digest="abc",
+        id="n1",
+        parent_id=None,
+        lane="main",
+        type="agent_notification",
+        data={"kind": "child_idle", "child_instance_id": "c1"},
     )
+    lanes = notification_lane_candidate(
+        [(2, raw)],
+        sources=[RawNotificationSource(source_seq=2, message=raw, notifications=(entry,))],
+        pending_question_ids=frozenset(),
+        latest=(),
+        allows=lambda _seq: True,
+        inbox_done=frozenset(),
+    )
+    ((_, receipt),) = lanes.records
     messages = [Message(MessageRole.SYSTEM, [TextContent("you are zeta")]), receipt, user("hi")]
 
     _, users, system = wire_view(provider, messages)
 
-    assert "notification receipt" not in system
+    assert "[notification lane c1]" not in system
     assert "you are zeta" in system
-    assert sum(text.startswith(NOTE_PREFIX) for text in users) == 1
+    notes = [text for text in users if text.startswith(NOTE_PREFIX)]
+    assert len(notes) == 1
+    assert "[notification lane c1]" in notes[0]
 
 
 def history() -> list[Message]:

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ...context_eviction.notification_lanes import BundleIdentities
 from ...protocol.types import Message
 from ..store import ConversationEntry
 
@@ -49,9 +50,9 @@ class _AssemblyPreparation:
     adaptive_tail: bool
     pinned_user: _ContextItem | None
     prefix_has_uncompacted_items: bool
-    # The one set that decides eviction-marker validity for this assembly: the
-    # store's live set, not a copy; readers only test membership.
-    active_source_seqs: set[int]
+    active_source_seqs: frozenset[int]
+    pinned_source_seqs: Mapping[str, int | None]
+    notification_bundles: tuple[BundleIdentities | None, ...]
 
 
 @dataclass(frozen=True, slots=True)

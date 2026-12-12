@@ -10,7 +10,6 @@ from zeta.context_eviction import (
 )
 from zeta.context_eviction import (
     _collapsed_assistant_receipt,
-    _notification_receipt_from_fields,
     _semantic_result_receipt,
     _structured_result_receipt,
     evict_messages,
@@ -47,15 +46,6 @@ def _assistant_receipt(seq: int, kind: str = "assistant text") -> Message:
     return build_assistant_receipt(seq, kind)
 
 
-def _notification_receipt(seq: int) -> Message:
-    return _notification_receipt_from_fields(
-        role=MessageRole.SYSTEM,
-        seq=seq,
-        payload={"notifications": [], "original_chars": 2, "sha256": "0" * 16},
-        content_digest="0" * 64,
-    )
-
-
 def _tool_receipt_pair(seq: int, name: str, call_id: str) -> list[tuple[int, Message]]:
     call = _tool_call_receipt(
         Message(
@@ -90,7 +80,6 @@ def _range_text(message: Message) -> str:
         (build_assistant_receipt(1, "assistant reasoning"), "assistant", None),
         (_collapsed_assistant_receipt(1, 9, older_read=True), "assistant", None),
         (_collapsed_assistant_receipt(1, 9, older_read=False), "assistant", None),
-        (_notification_receipt(1), "notification", None),
         (
             _tool_call_receipt(
                 Message(
@@ -156,13 +145,13 @@ def test_receipts_round_trip_through_constructors(
 
 def test_range_receipt_coalesces_runs_of_old_receipts() -> None:
     records = [
-        (10, _notification_receipt(10)),
-        (11, _notification_receipt(11)),
+        (10, _assistant_receipt(10)),
+        (11, _assistant_receipt(11)),
         (12, _assistant_receipt(12, "assistant reasoning")),
         *_tool_receipt_pair(13, "read", "read-1"),
-        (15, _notification_receipt(15)),
-        (16, _notification_receipt(16)),
-        (17, _notification_receipt(17)),
+        (15, _assistant_receipt(15)),
+        (16, _assistant_receipt(16)),
+        (17, _assistant_receipt(17)),
         *_tool_receipt_pair(18, "bash", "bash-1"),
     ]
 
@@ -175,8 +164,7 @@ def test_range_receipt_coalesces_runs_of_old_receipts() -> None:
     receipt = _range_text(ranges[0])
     assert "[evicted range] seq 10-17:" in receipt
     assert "1 tool result (read 1)" in receipt
-    assert "5 notifications" in receipt
-    assert "1 assistant note" in receipt
+    assert "6 assistant notes" in receipt
     assert receipt.endswith("recall_history seq_start=10, seq_end=17 for exact content")
     assert "bash" not in receipt  # Protected bash-call tail remains outside the range.
 

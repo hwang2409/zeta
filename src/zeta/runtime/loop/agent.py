@@ -264,7 +264,6 @@ class AgentLoop(
         self._turn_stop_reason: str | None = None
         self._turn_output_tokens: int | None = None
         self.memory_reconciler: AutoMemoryReconciler | None = None
-        # the /status automatic_memory text while no reconciler runs
         self.automatic_memory_off = "off"
         self._turn_provider_retry_records: list[dict[str, object]] = []
         self.tool_registry = select_tool_registry(
@@ -332,6 +331,7 @@ class AgentLoop(
             usage_sink=usage_sink,
         )
         self.context_assembler.telemetry = self.telemetry
+        self.context_assembler.notification_lifecycle = lambda full: self._background_owner.pending_for_view(self.store, full)
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
@@ -644,6 +644,7 @@ class AgentLoop(
         self._pending_task_recovery = ()
         await self._recover_nested_approvals()
         await recovery_lease.activate_agent_children(self)
+        self._background_owner.notification_recovery_ready(self.store)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:

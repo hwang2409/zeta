@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Collection, Awaitable, Callable, Mapping, Sequence
 from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
@@ -32,6 +32,7 @@ from .context_parts.code_audit import code_projection, nested_approval_anchors
 from .store import ConversationEntry, ConversationStore
 from .store._client_delivery import without_client_delivery_marker
 from .store._delivery_fold import staged_notification_ids
+from .store._rows import NotificationEvidence
 from ..context_eviction import (
     EVICTION_KIND,
     HYSTERESIS_RATIO,
@@ -42,6 +43,10 @@ from ..context_eviction import (
     valid_eviction_view,
 )
 from ..context_eviction import _fact_floor
+from ..context_eviction.notification_lanes import (
+    PendingQuestionSnapshot, RawNotificationSource, current_unresolved_tokens,
+    is_notification_receipt, notification_lane_candidate, parse_bundle, plan_bounded_reuse,
+)
 from ..compaction import (
     CompactionPolicy,
     SUMMARY_SOURCE_TOKEN_LIMIT,
@@ -157,6 +162,9 @@ class ContextAssembler(ContextMarkerMixin):
         if not 0 <= safety_margin < 1:
             raise ValueError("safety margin must be between zero and one")
         self.store = store
+        self.notification_lifecycle: Callable[[bool], PendingQuestionSnapshot] = (
+            lambda _: PendingQuestionSnapshot(0, 0, frozenset())
+        )
         self.token_budget = token_budget
         self.retained_tail = retained_tail
         self.safety_margin = safety_margin
@@ -234,7 +242,8 @@ class ContextAssembler(ContextMarkerMixin):
             return estimate
         branch = [self.store.entry(ref) for ref in refs]
         items = self._visible_items(
-            branch, active_source_seqs=self.store.context_source_seqs()
+            branch, active_source_seqs=self.store.context_source_seqs(),
+            pinned_source_seqs={row.id: self.store.pinned_source_seq(row) for row in branch if row.type == "compaction"},
         )
         system_prompt = self._system_prompt_message()
         return self._count(
@@ -504,8 +513,27 @@ class ContextAssembler(ContextMarkerMixin):
             system_append=system_append,
         )
         prepared_context = preparation.context
-        should_compact = preparation.should_compact
-        if not should_compact:
+        bundles = preparation.notification_bundles
+        represented = bundles[0] if len(bundles) == 1 else None
+        has_tokens = represented is not None and bool(represented.unresolved)
+        lifecycle = self.notification_lifecycle(has_tokens)
+        if bundles and not lifecycle.recovery_ready:
+            raise RuntimeError("notification recovery is not ready for context assembly")
+        tokens = (
+            current_unresolved_tokens(*self.store.unresolved_notification_evidence(lifecycle.pending_ids))
+            if has_tokens else frozenset()
+        )
+        stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
+        fresh = bool(bundles) and represented is None
+        if has_tokens:
+            fresh = not await asyncio.to_thread(plan_bounded_reuse, represented, tokens)
+        if not self._notification_stamp_matches(stamp):
+            return await self.assemble_context(
+                backend=backend, force=force, bypass_eviction_hysteresis=bypass_eviction_hysteresis,
+                emergency=emergency, reserved_estimator_tokens=reserved_estimator_tokens,
+                system_append=system_append,
+            )
+        if not preparation.should_compact and not fresh:
             self.last_context = prepared_context
             return prepared_context
         # the one compaction span for automatic, forced retry, and manual /compact
@@ -519,7 +547,7 @@ class ContextAssembler(ContextMarkerMixin):
                 assembly_budget,
                 backend=backend,
                 force=force,
-                bypass_eviction_hysteresis=bypass_eviction_hysteresis,
+                bypass_eviction_hysteresis=bypass_eviction_hysteresis or fresh,
                 emergency=emergency,
                 reserved_estimator_tokens=reserved_estimator_tokens,
                 system_append=system_append,
@@ -563,6 +591,7 @@ class ContextAssembler(ContextMarkerMixin):
         prefix_has_uncompacted_items = preparation.prefix_has_uncompacted_items
         if (
             adaptive_tail
+            and not bypass_eviction_hysteresis
             and not prefix_has_uncompacted_items
             and any(item.fixed for item in items[:boundary])
         ):
@@ -584,6 +613,7 @@ class ContextAssembler(ContextMarkerMixin):
             branch_id=branch_id,
             items=items,
             active_source_seqs=preparation.active_source_seqs,
+            pinned_source_seqs=preparation.pinned_source_seqs,
             latest_user=latest_user,
             system_messages=system_messages,
             bypass_hysteresis=bypass_eviction_hysteresis or emergency,
@@ -735,7 +765,8 @@ class ContextAssembler(ContextMarkerMixin):
         self,
         branch: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int],
+        active_source_seqs: frozenset[int],
+        pinned_source_seqs: Mapping[str, int | None],
         force: bool,
         assembly_budget: int,
         system_append: str = "",
@@ -744,7 +775,7 @@ class ContextAssembler(ContextMarkerMixin):
         """Build the immutable inputs for compaction without store access."""
 
         items = self._visible_items(
-            branch, active_source_seqs=active_source_seqs
+            branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs
         )
         self._track_token_counts(items)
         result_seqs = {
@@ -814,7 +845,13 @@ class ContextAssembler(ContextMarkerMixin):
             pinned_user,
             prefix_has_uncompacted_items,
             active_source_seqs,
+            pinned_source_seqs,
+            tuple(parse_bundle(item.message) for item in items if is_notification_receipt(item.message)),
         )
+
+    def _notification_stamp_matches(self, stamp) -> bool:
+        current = self.notification_lifecycle(False)
+        return stamp == (self.store.notification_generation(), current.recovery_generation, current.lifecycle_generation)
 
     async def _evict_context(
         self,
@@ -831,37 +868,31 @@ class ContextAssembler(ContextMarkerMixin):
             "items": tuple(kwargs["items"]),
             "system_messages": tuple(kwargs["system_messages"]),
         }
-        branch_changed = False
-        stale_plans = 0
-        while True:
-            plan = await asyncio.to_thread(
-                _cooperative_call,
-                self._plan_eviction,
-                **{key: value for key, value in snapshot.items() if key != "branch_id"},
-            )
-            # Cancellation is observed here before any durable or assembler mutation.
-            await asyncio.sleep(0)
-            stale = self.store.active_branch_head_id() != snapshot["branch_id"]
-            branch: list[ConversationEntry] | None = None
-            if not stale and plan.outcome == "marker":
-                if (
-                    self.on_before_eviction is not None
-                    and plan.source_start is not None
-                    and plan.source_end is not None
-                ):
-                    self.on_before_eviction(plan.source_start, plan.source_end)
+        lifecycle = self.notification_lifecycle(False)
+        stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
+        plan_args = {key: value for key, value in snapshot.items() if key != "branch_id"}
+        plan = await asyncio.to_thread(_cooperative_call, self._plan_eviction, **plan_args)
+        if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
+            history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
+            if self._notification_stamp_matches(stamp):
+                _, _, _, has_question_sources = history
+                lifecycle = self.notification_lifecycle(has_question_sources)
+                plan = await asyncio.to_thread(
+                    _cooperative_call, self._plan_eviction, **plan_args,
+                    notification_history=history, pending_question_ids=lifecycle.pending_ids,
+                )
+        await asyncio.sleep(0)
+        stale = not self._notification_stamp_matches(stamp)
+        if not stale and plan.outcome == "marker":
+            if self.on_before_eviction is not None:
+                self.on_before_eviction(plan.source_start, plan.source_end)
+            if self._notification_stamp_matches(stamp):
                 try:
                     self.store.commit_compaction_marker(
-                        "[deterministic semantic eviction view]",
-                        plan.source_start,
-                        plan.source_end,
-                        replaces=list(plan.replaces),
-                        pinned_message=plan.pinned_message,
-                        expected_parent_id=snapshot["branch_id"],
-                        kind=EVICTION_KIND,
-                        view=list(plan.view),
-                        telemetry=dict(plan.telemetry or {}),
-                        fact_floor=plan.fact_floor,
+                        "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
+                        replaces=list(plan.replaces), pinned_message=plan.pinned_message,
+                        expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
+                        view=list(plan.view), telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
                     )
                 except ValueError:
                     stale = True
@@ -869,57 +900,40 @@ class ContextAssembler(ContextMarkerMixin):
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
                     self._display_tokens = self.store.current_request_estimate()
-            if stale:
-                branch = await asyncio.to_thread(
-                    lambda: [
-                        self.store.entry(ref) for ref in self.store.context_refs()
-                    ]
-                )
-                branch_changed = True
-                stale_plans += 1
-                if stale_plans == 3:
-                    logger.debug(
-                        "eviction planning repeatedly invalidated by branch changes"
-                    )
-                active_source_seqs = self.store.context_source_seqs()
-                items = self._visible_items(
-                    branch, active_source_seqs=active_source_seqs
-                )
-                snapshot = {
-                    **snapshot,
-                    "branch": tuple(branch),
-                    "branch_id": self._branch_id(branch),
-                    "items": tuple(items),
-                    "active_source_seqs": active_source_seqs,
-                    "latest_user": self._latest_user_index(items),
-                }
-                continue
-            if plan.outcome in {"marker", "reuse"}:
-                self.last_context = plan.context
-                return plan.context
-            if branch_changed:
-                return await self.assemble_context(
-                    backend=backend,
-                    force=force,
-                    bypass_eviction_hysteresis=kwargs["bypass_hysteresis"],
-                    emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
-                    reserved_estimator_tokens=kwargs["reserved_estimator_tokens"],
-                    system_append=system_append,
-                )
-            return None
+            else:
+                stale = True
+        if stale:
+            return await self.assemble_context(
+                backend=backend, force=force,
+                bypass_eviction_hysteresis=kwargs["bypass_hysteresis"],
+                emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
+                reserved_estimator_tokens=kwargs["reserved_estimator_tokens"], system_append=system_append,
+            )
+        if plan.outcome in {"marker", "reuse"}:
+            self.last_context = plan.context
+            return plan.context
+        return None
 
     def _plan_eviction(
         self,
         *,
         branch: Sequence[ConversationEntry],
         items: Sequence[_ContextItem],
-        active_source_seqs: set[int],
+        active_source_seqs: frozenset[int],
+        pinned_source_seqs: Mapping[str, int | None],
         latest_user: int | None,
         system_messages: Sequence[Message],
         bypass_hysteresis: bool,
         target_ratio: float,
         assembly_budget: int,
         reserved_estimator_tokens: int,
+        notification_history: tuple[
+            tuple[RawNotificationSource, ...],
+            tuple[NotificationEvidence, ...],
+            frozenset[tuple[str, str]],
+            bool,
+        ] | None = None,
+        pending_question_ids: frozenset[tuple[str, str]] = frozenset(),
     ) -> _EvictionPlan:
         """Pure eviction planning. This method does not read or mutate the store."""
         active_markers = self._active_markers(branch)
@@ -943,7 +957,7 @@ class ContextAssembler(ContextMarkerMixin):
                 1, int(assembly_budget * HYSTERESIS_RATIO)
             ):
                 reuse = self._plan_reuse_eviction(
-                    branch, active_source_seqs, system_messages, assembly_budget
+                    branch, active_source_seqs, pinned_source_seqs, system_messages, assembly_budget
                 )
                 # an old view that no longer fits gets a new eviction plan, not a summary
                 if reuse.outcome == "reuse":
@@ -958,11 +972,13 @@ class ContextAssembler(ContextMarkerMixin):
         if not source_entries:
             return (
                 self._plan_reuse_eviction(
-                    branch, active_source_seqs, system_messages, assembly_budget
+                    branch, active_source_seqs, pinned_source_seqs, system_messages, assembly_budget
                 )
                 if eviction_markers
                 else _EvictionPlan("none-fallback")
             )
+        if notification_history is None:
+            return _EvictionPlan("fresh-notifications")
         source_ranges = [
             self._source_range(entry) for entry in source_entries.values()
         ]
@@ -1005,6 +1021,16 @@ class ContextAssembler(ContextMarkerMixin):
                 or i.message.metadata.get("zeta_event") == "agent_notifications"
             )
         }
+        sources, latest, inbox_done, _ = notification_history
+        lanes = notification_lane_candidate(
+            records, sources=sources, latest=latest, pending_question_ids=pending_question_ids, inbox_done=inbox_done,
+            allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
+        )
+        records = lanes.records
+        # A raw source loaded for another receipt must not replace the packed view.
+        for seq, message in records:
+            if is_notification_receipt(message):
+                source_messages.pop(seq, None)
         fixed = [
             *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),
@@ -1024,10 +1050,10 @@ class ContextAssembler(ContextMarkerMixin):
             unconsumed_source_seqs=unconsumed,
             source_messages=source_messages,
         )
-        if not result.items_evicted and not invalid_floor_markers:
+        if not result.items_evicted and not invalid_floor_markers and not lanes.packed:
             return (
                 self._plan_reuse_eviction(
-                    branch, active_source_seqs, system_messages, assembly_budget
+                    branch, active_source_seqs, pinned_source_seqs, system_messages, assembly_budget
                 )
                 if eviction_markers
                 else _EvictionPlan("none-fallback")
@@ -1087,11 +1113,12 @@ class ContextAssembler(ContextMarkerMixin):
     def _plan_reuse_eviction(
         self,
         branch: Sequence[ConversationEntry],
-        active_source_seqs: set[int],
+        active_source_seqs: frozenset[int],
+        pinned_source_seqs: Mapping[str, int | None],
         system_messages: Sequence[Message],
         assembly_budget: int,
     ) -> _EvictionPlan:
-        visible = self._visible_items(branch, active_source_seqs=active_source_seqs)
+        visible = self._visible_items(branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs)
         messages = [*system_messages, *(item.message for item in visible)]
         result_seqs = {
             id(m): int(m.metadata["source_seq"])
@@ -1317,7 +1344,8 @@ class ContextAssembler(ContextMarkerMixin):
         self,
         entries: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int],
+        active_source_seqs: Collection[int],
+        pinned_source_seqs: Mapping[str, int | None] | None = None,
     ) -> list[_ContextItem]:
         all_markers = [entry for entry in entries if entry.type == "compaction"]
         superseded_ids: set[str] = set()
@@ -1340,9 +1368,7 @@ class ContextAssembler(ContextMarkerMixin):
         items: list[_ContextItem] = []
         emitted_marker_ids: set[str] = set()
         failed_tool_call_ids: set[str] = set()
-        pinned_source_seq = getattr(
-            getattr(self, "store", None), "pinned_source_seq", None
-        )
+        pinned_source_seqs = pinned_source_seqs or {}
         for entry in entries:
             while (
                 pending_markers
@@ -1354,11 +1380,7 @@ class ContextAssembler(ContextMarkerMixin):
                         marker,
                         active_source_seqs,
                         entries,
-                        legacy_pinned_seq=(
-                            pinned_source_seq(marker)
-                            if callable(pinned_source_seq)
-                            else None
-                        ),
+                        legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
                 emitted_marker_ids.add(marker.id)
@@ -1410,11 +1432,7 @@ class ContextAssembler(ContextMarkerMixin):
                         marker,
                         active_source_seqs,
                         entries,
-                        legacy_pinned_seq=(
-                            pinned_source_seq(marker)
-                            if callable(pinned_source_seq)
-                            else None
-                        ),
+                        legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
         return _with_interrupted_results(items, entries)
