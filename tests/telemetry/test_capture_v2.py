@@ -1272,6 +1272,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             ).wait(timeout=hang_guard(20))
             assert outcome.status == expected_err
             assert lease.released
+            assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return

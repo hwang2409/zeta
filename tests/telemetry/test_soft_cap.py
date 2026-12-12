@@ -422,7 +422,11 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
                 owner, pinned_attempt_id, BytesBodyRef(big_payload),
                 _facts(len(big_payload), group_id="near-cap"), socket_path=sock_path,
             )
-            assert hold_pinned_entered.wait(timeout=hang_guard(30)), "near-cap attempt did not reach pinned SQLite copy"
+            # The two-pass transform can still be progressing after 30 s on loaded Linux.
+            # This bounds a hang, not transform latency; the timer starts only after the cut.
+            if not hold_pinned_entered.wait(timeout=hang_guard(90)):
+                status = h_big.wait(timeout=0).status if h_big.done else "pending"
+                pytest.fail(f"near-cap attempt did not reach pinned SQLite copy (capture status: {status})")
 
             # Restart the real timer only once the admitted SQLite copy is held in flight.
             # DB + WAL + pinned spool must now exceed 32 MiB and latch refusal.
