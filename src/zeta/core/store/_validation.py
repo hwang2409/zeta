@@ -119,9 +119,12 @@ def _validate_orphaned_from(data: Mapping[str, Any]) -> None:
 def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the bounded schema for a nonterminal child-idle notice."""
 
+    if "orphaned_from" in data:
+        # Optional routing metadata is validated outside the epoch-tracked shape.
+        _validate_orphaned_from(data)
+        data = {key: value for key, value in data.items() if key != "orphaned_from"}
     reject_unknown_keys(data, "child_idle_notification")
     _validate_notice_harness(data)
-    _validate_orphaned_from(data)
     question_id = data.get("ask_parent_question_id")
     if (
         data.get("origin") != "notification"

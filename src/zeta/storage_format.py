@@ -203,7 +203,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'response_action': frozenset({'action'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
-    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'orphaned_from', 'origin', 'status', 'text', "harness"}),
+    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
     'project_registry_record': frozenset({'canonical_integration_root', 'created_at', 'lanes', 'name', 'project_id', 'repo_agents', 'schema_version', 'scope', 'updated_at'}),
     'memory_state_root': frozenset({'compacted_through_version', 'entries', 'format', 'generation', 'project_id', 'schema'}),
     'memory_schema': frozenset({'kinds', 'profile', 'version'}),
