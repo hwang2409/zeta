@@ -598,6 +598,8 @@ class PrematureCompletionError(RuntimeError):
 class CompletionCleanupError(RuntimeError):
     """Closing a successful provider attempt failed."""
 
+    provider_error = True  # the provider stream failed to close; not a local harness failure
+
 
 class ProviderAccountSwitched(Exception):
     """The session switched accounts during a hold; redispatch through the new backend."""
