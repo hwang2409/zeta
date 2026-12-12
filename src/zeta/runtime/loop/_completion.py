@@ -70,7 +70,7 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
-def _classify_error(error: BaseException) -> str:
+def _classify_error(error: BaseException, *, provider_error: bool) -> str:
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -92,13 +92,13 @@ def _classify_error(error: BaseException) -> str:
             return "transport_error"
         if isinstance(current, OSError):
             return "os_error"
-    return "backend_error"
+    return "backend_error" if provider_error else "harness_error"
 
 
 def _error_info(error: BaseException, *, provider_error: bool = False) -> ErrorInfo:
-    """Normalize provider and transport failures for the transcript."""
+    """Normalize turn failures for the transcript."""
 
-    code = _classify_error(error)
+    code = _classify_error(error, provider_error=provider_error)
     try:
         message = str(error).strip()
     except Exception:  # noqa: BLE001 - malformed exception text is recoverable

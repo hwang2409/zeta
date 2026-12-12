@@ -587,6 +587,10 @@ async def _build_child_loop(
                 )
         loop._background_owner.conversation_channel.register_loop(child_instance_id)
         await child_loop._ensure_step_delivery()
+        if not recovering:
+            # Fresh stores have no descendants to recover. Native children do
+            # not run the frontend activation hook that marks the root ready.
+            loop._background_owner.notification_recovery_ready(child_store)
         if loop.plan_mode:
             child_loop.set_plan_mode(True)
         child_loop.set_background_event_sink(loop._publish_background_event)

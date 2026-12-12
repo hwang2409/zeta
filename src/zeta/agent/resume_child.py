@@ -219,6 +219,8 @@ async def _resume_child(
                 await _resume_child(child, descendant, nested, stores, retained)
         await owner.reconcile_questions()
         await owner.activate_recovered(episode)
+        # The resumed loop can assemble as soon as its activation gate opens.
+        tree.notification_recovery_ready(store)
         activation.set()
     finally:
         if not installed:

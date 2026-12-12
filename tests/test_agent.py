@@ -132,6 +132,7 @@ from zeta.tui.app import TUIApp
 from zeta.tui.render import (
     project_agent_notification,
     render_approval_card,
+    render_error_card,
     render_event,
 )
 from zeta.tui.session_prompt_history import SessionPromptHistory
@@ -1917,6 +1918,7 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
     def __init__(self, *, background_child: bool = False) -> None:
         self.background_child = background_child
         self.child_nested = False
+        self.notification_tool: ToolCall | None = None
         self.grandchild_started = asyncio.Event()
         self.release_grandchild = asyncio.Event()
         self.child_notification_started = asyncio.Event()
@@ -1959,12 +1961,14 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
             blocks = [ToolUseContent(grandchild)]
         elif last_user == "grandchild prompt":
             self.grandchild_started.set()
-            await self.release_grandchild.wait()
+            await await_or_fail(self.release_grandchild.wait(), what="release grandchild")
             blocks = [TextContent("grandchild complete")]
-        elif self.background_child and notification:
+        elif self.background_child and notification and (
+            self.notification_tool is None or not self.child_notification_started.is_set()
+        ):
             self.child_notification_started.set()
-            await self.release_child_notification.wait()
-            blocks = [TextContent("child complete")]
+            await await_or_fail(self.release_child_notification.wait(), what="release child notification")
+            blocks = [ToolUseContent(self.notification_tool)] if self.notification_tool else [TextContent("child complete")]
         else:
             blocks = [TextContent("child complete")]
         yield StreamEvent(StreamEventType.MESSAGE_START)
@@ -8819,6 +8823,83 @@ async def test_background_grandchild_keeps_its_own_notification(tmp_path: Path) 
                         child_store.close()
                 finally:
                     store.close()
+
+
+@pytest.mark.asyncio
+async def test_native_child_reuses_settled_notification_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = ForegroundNestedBackgroundBackend(background_child=True)
+    backend.notification_tool = ToolCall("inspect-nested", "agent_status", {})
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    prepare_context = ContextAssembler.prepare_context
+    receipts: list[Message] = []
+
+    async def evict_after_notification(assembler, **kwargs):
+        if (
+            assembler.store.session_dir == store.session_dir / "agents" / "1"
+            and backend.child_notification_started.is_set() and not receipts
+        ):
+            # Force real eviction instead of filling the token window. The regular
+            # assembly immediately after this preparation must reuse the marker.
+            context = await assembler.assemble_context(force=True)
+            receipts.extend(m for m in context.messages if m.metadata.get("zeta.notification_bundle"))
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", evict_after_notification)
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(backend.grandchild_started.wait(), what="grandchild begins")
+        backend.release_grandchild.set()
+        await await_or_fail(backend.child_notification_started.wait(), what="child receives completion")
+        backend.release_child_notification.set()
+        await wait_background_owner(loop)
+        (receipt,) = receipts
+        assert receipt.metadata["zeta.notification_unresolved_count"] == 0
+        with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+            final = branch_messages(child)[-1]
+            assert FAILED_TURN_ERROR not in final.metadata, final.metadata.get(FAILED_TURN_ERROR)
+            assert final.content == [TextContent("child complete")]
+    finally:
+        backend.release_child_notification.set()
+        backend.release_grandchild.set()
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_child_context_runtime_error_keeps_harness_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(tool_calls=[_agent_call()])])
+    prepare_context = ContextAssembler.prepare_context
+    detail = "local context assembly failed"
+
+    async def fail_child_context(assembler, **kwargs):
+        if assembler.store.session_id == "1":
+            raise RuntimeError(detail)
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_child_context)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+                failure = branch_messages(child)[-1].metadata[FAILED_TURN_ERROR]
+            assert failure == {"code": "harness_error", "message": detail}
+            result = next(m.tool_result for m in branch_messages(store) if m.tool_result)
+            assert result.is_error and detail in result.content
+            assert "stream error" not in result.content
+            assert len(backend.calls) == 1
+            card = _rendered_text(render_error_card(
+                StreamEvent(StreamEventType.ERROR, error=ErrorInfo.from_dict(failure)),
+            ))
+            assert "error · harness_error" in card and detail in card
+            assert "provider failure" not in card and "retry: ctrl+y" not in card
+        finally:
+            await loop.close()
 
 
 @pytest.mark.asyncio

@@ -939,6 +939,12 @@ class AgentLoop(
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
+            reading_provider = False
+
+            async def publish_steering() -> None:
+                nonlocal reading_provider
+                await step_delivery.publish_active_steering()
+                reading_provider = True
             # the one owner of this call's inference span: leaving the block ends it once
             with self._observe_inference() as inference:
                 try:
@@ -1101,9 +1107,10 @@ class AgentLoop(
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
                     provider_stream = observed_completion(
                         completion,
-                        step_delivery.publish_active_steering,
+                        publish_steering,
                     )
                     async for event in provider_stream:
+                        reading_provider = False
                         if event.type in {
                             StreamEventType.MESSAGE_START,
                             StreamEventType.MESSAGE_UPDATE,
@@ -1167,6 +1174,8 @@ class AgentLoop(
                         ):
                             completion_succeeded = True
                         yield event
+                        reading_provider = True
+                    reading_provider = False
                     if provider_error is None and not completion_succeeded:
                         provider_error = ErrorInfo(
                             "stream_error",
@@ -1195,7 +1204,7 @@ class AgentLoop(
                         self._persist_partial_for_control(partial_blocks, assistant_message)
                         raise asyncio.CancelledError() from exc
                     error = _error_info(
-                        exc, provider_error=getattr(exc, "provider_error", True)
+                        exc, provider_error=reading_provider and getattr(exc, "provider_error", True)
                     )
                     provider_error = error
                     provider_error_source = exc
@@ -1233,7 +1242,7 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
-                if not isinstance(source, PreDispatchTimeout):
+                if provider_error.code != "harness_error" and not isinstance(source, PreDispatchTimeout):
                     provider_error, limit_event = await subscription_limit_failure(
                         getattr(self, "account_context", None), provider_error, source
                     )
@@ -1244,7 +1253,7 @@ class AgentLoop(
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
                     await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
-                if self._can_recover_provider(owner, provider_retry_budget):
+                if provider_error.code != "harness_error" and self._can_recover_provider(owner, provider_retry_budget):
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in self._suspend_for_provider(
                         owner, provider_retry_budget, reset=bool(partial_blocks or assistant_message is not None),
@@ -1256,7 +1265,8 @@ class AgentLoop(
                     redispatch = "provider"
                     continue
                 if (
-                    provider_retry_budget is not None
+                    provider_error.code != "harness_error"
+                    and provider_retry_budget is not None
                     and provider_retry_budget.exhausted
                 ):
                     original = provider_retry_budget.original_error
