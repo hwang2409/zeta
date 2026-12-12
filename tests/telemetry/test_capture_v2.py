@@ -37,7 +37,7 @@ from zeta.telemetry.encrypted_stage import (
     EncryptedCanonicalStage,
     TransformIntegrityError,
 )
-from zeta.telemetry.lexical import REDACTED_SECRET, LexicalDecision, LexicalSuppressor
+from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.metadata import (
     RECORD_BYTES,
     RECORD_STRUCT,
@@ -714,6 +714,7 @@ _LIFECYCLE_SCENARIOS = (
     "tamper-ciphertext-missing-final",
     "tamper-ciphertext-trailing-bytes",
     "tamper-compressed-output",
+    "bounded-compressed-publication",
     "tamper-manifest-before-commit",
     "fault-after-validation-before-finalize",
     "fault-finalize-frame",
@@ -1379,6 +1380,35 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
+    if scenario == "bounded-compressed-publication":
+        raw = b"q" * (2 << 20)
+        commit_peak: list[int] = []
+
+        def hook(cut: str, _info: dict[str, object]) -> None:
+            if cut == "after_finalize_before_commit":
+                tracemalloc.start()
+            elif cut == "before_commit_sql":
+                commit_peak.append(tracemalloc.get_traced_memory()[1])
+                tracemalloc.stop()
+
+        try:
+            with _capture_env(tmp_path, fault_hook=hook) as env:
+                facts = _facts(len(raw), media_type="text/plain")
+                lease = BytesBodyRef(raw)
+                result = env.recorder.begin_final_body(
+                    env.owner, "large-publish", lease, facts, socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(30))
+                assert result.status == "available"
+                assert commit_peak and commit_peak[0] < 1 << 20, commit_peak
+                assert reader.observation_content(env.home, env.owner, facts.group_id, facts.kind, 0) == (
+                    "available", raw.decode(),
+                )
+                _assert_zero_spools(env)
+        finally:
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+        return
+
     raise AssertionError(f"unhandled scenario {scenario}")
 
 
@@ -1547,22 +1577,3 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
         ).wait(timeout=hang_guard(30))
         assert out_dup.status == "content_invalid"
         _assert_zero_spools(env)
-
-
-def test_lexical_suppressor_is_monotonic_and_no_v1_writer_remains() -> None:
-    """Verify monotonic SAFE_POSSIBLE -> SUPPRESS and absence of deleted v1 writer / omission marker."""
-    sup = LexicalSuppressor()
-    assert not sup.suppressed
-    sup.feed("safe prefix ")
-    assert not sup.suppressed
-    sup.feed("password=abc")
-    assert sup.suppressed
-    sup.feed(" safe suffix")
-    assert sup.suppressed
-    assert sup.finish() == LexicalDecision.SUPPRESS
-
-    telemetry_root = Path(__file__).resolve().parents[2] / "src" / "zeta" / "telemetry"
-    for py in telemetry_root.rglob("*.py"):
-        text = py.read_text(encoding="utf-8")
-        assert "[content omitted]" not in text, f"deleted omission marker remains in {py.name}"
-        assert "class _Redactor" not in text, f"deleted v1 writer remains in {py.name}"

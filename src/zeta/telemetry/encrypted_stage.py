@@ -399,59 +399,23 @@ class EncryptedCanonicalStage:
         target: ScalarTx | None = None,
     ) -> None:
         """Authenticate and boundedly replay ``tx`` into canonical staging (or outer ``target``)."""
-        aead = self._require_writable()
-        if not tx._active:
-            raise TransformIntegrityError()
-        if tx._slots or self._force_tx_spill:
-            # Flush any remainder as mandatory FINAL record, then authenticate-and-replay slots.
-            if len(tx._buf) == PAYLOAD_BYTES:
-                self._flush_tx_record(tx, final=False)
-            self._flush_tx_record(tx, final=True)
-            self._pop_tx(tx)
-            tx_file = self._tx_file
-            if tx_file is None:
-                raise TransformIntegrityError()
-            if json_escape:
-                self._emit_to_target(b'"', target)
-            total_slots = len(tx._slots)
-            for seq, slot_idx in enumerate(tx._slots):
-                counter = TX_COUNTER_BASE + slot_idx
-                ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, slot_idx * CIPHERTEXT_RECORD_BYTES)
-                aad = _tx_aad(self._staging_id, self._receiver_generation, tx._tx_id, seq, counter)
-                flag, pt = self._decrypt_record(aead, ct, counter, aad)
-                is_last = seq == total_slots - 1
-                if is_last and flag != FLAG_FINAL:
-                    raise TransformIntegrityError()
-                if not is_last and flag != FLAG_DATA:
-                    raise TransformIntegrityError()
-                if pt:
-                    out = _escape_utf8_for_json(pt) if json_escape else pt
-                    self._emit_to_target(out, target)
-            if json_escape:
-                self._emit_to_target(b'"', target)
-            del tx._slots[:]
-            return
-        # Fast bounded in-memory path when the scalar never exceeded 64 KiB and no spill was forced.
-        self._pop_tx(tx)
-        raw = bytes(tx._buf)
-        tx._buf[:] = b"\x00" * len(tx._buf)
-        tx._buf.clear()
         if json_escape:
-            self._emit_to_target(b'"' + _escape_utf8_for_json(raw) + b'"', target)
-        else:
-            self._emit_to_target(raw, target)
+            self._emit_to_target(b'"', target)
+        for chunk in self.iter_tx_chunks(tx):
+            self._emit_to_target(_escape_utf8_for_json(chunk) if json_escape else chunk, target)
+        if json_escape:
+            self._emit_to_target(b'"', target)
 
     def commit_marker(self, tx: ScalarTx, *, target: ScalarTx | None = None) -> None:
-        """Discard ``tx`` ciphertext/buffer and emit one encrypted canonical marker."""
+        """Discard provisional scalar bytes and emit one encrypted canonical marker."""
         self._require_writable()
-        self._pop_tx(tx)
-        tx._buf[:] = b"\x00" * len(tx._buf)
-        tx._buf.clear()
-        del tx._slots[:]
+        if not tx._active:
+            raise TransformIntegrityError()
+        self.discard_tx(tx)
         self._emit_to_target(_CANONICAL_MARKER_BYTES, target)
 
     def discard_tx(self, tx: ScalarTx) -> None:
-        """Discard ``tx`` ciphertext/buffer without emitting a marker (idempotent)."""
+        """Discard a provisional transaction without output (idempotent)."""
         if self._aborted or not tx._active:
             return
         self._pop_tx(tx)
@@ -460,38 +424,36 @@ class EncryptedCanonicalStage:
         del tx._slots[:]
 
     def iter_tx_chunks(self, tx: ScalarTx) -> Iterator[bytes]:
-        """Authenticate and stream bounded chunks from a private internal transaction, then discard it."""
+        """Consume a transaction, authenticating each spilled record before replay."""
         aead = self._require_writable()
         if not tx._active:
             raise TransformIntegrityError()
-        if tx._slots:
-            if len(tx._buf) == PAYLOAD_BYTES:
-                self._flush_tx_record(tx, final=False)
-            self._flush_tx_record(tx, final=True)
-            self._pop_tx(tx)
-            tx_file = self._tx_file
-            if tx_file is None:
-                raise TransformIntegrityError()
-            slots = array.array("I", tx._slots)
-            del tx._slots[:]
-            total_slots = len(slots)
-            for seq, slot_idx in enumerate(slots):
-                counter = TX_COUNTER_BASE + slot_idx
-                ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, slot_idx * CIPHERTEXT_RECORD_BYTES)
-                aad = _tx_aad(self._staging_id, self._receiver_generation, tx._tx_id, seq, counter)
-                flag, pt = self._decrypt_record(aead, ct, counter, aad)
-                is_last = seq == total_slots - 1
-                if (is_last and flag != FLAG_FINAL) or (not is_last and flag != FLAG_DATA):
-                    raise TransformIntegrityError()
-                if pt:
-                    yield pt
-            return
-        self._pop_tx(tx)
-        if tx._buf:
+        if not tx._slots and not self._force_tx_spill:
             chunk = bytes(tx._buf)
-            tx._buf[:] = b"\x00" * len(tx._buf)
-            tx._buf.clear()
-            yield chunk
+            self.discard_tx(tx)
+            if chunk:
+                yield chunk
+            return
+        self._flush_tx_record(tx, final=True)
+        self._pop_tx(tx)
+        tx_file = self._tx_file
+        if tx_file is None:
+            raise TransformIntegrityError()
+        total_slots = len(tx._slots)
+        try:
+            for seq, slot in enumerate(tx._slots):
+                if self._check_active is not None:
+                    self._check_active()
+                counter = TX_COUNTER_BASE + slot
+                ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, slot * CIPHERTEXT_RECORD_BYTES)
+                aad = _tx_aad(self._staging_id, self._receiver_generation, tx._tx_id, seq, counter)
+                flag, payload = self._decrypt_record(aead, ct, counter, aad)
+                if flag != (FLAG_FINAL if seq == total_slots - 1 else FLAG_DATA):
+                    raise TransformIntegrityError()
+                if payload:
+                    yield payload
+        finally:
+            del tx._slots[:]
 
     # -- Validation barrier, finalize, and abort ----------------------------------------
 

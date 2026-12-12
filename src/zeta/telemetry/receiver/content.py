@@ -263,17 +263,20 @@ def _decompress_and_verify(
         if out is not None:
             out.extend(piece)
 
+    # A single input chunk can expand by orders of magnitude. Limit the
+    # output window too, including when draining zlib's internal output.
+    def inflate(data: bytes) -> int:
+        limit = min(_DECOMPRESS_CHUNK, expected_uncompressed - total_uncompressed + 1)
+        piece = decompressor.decompress(data, limit)
+        accept(piece)
+        return len(piece)
+
     for part in chunks:
-        accept(decompressor.decompress(part, max(1, expected_uncompressed - total_uncompressed + 1)))
+        inflate(part)
         while decompressor.unconsumed_tail:
-            piece = decompressor.decompress(
-                decompressor.unconsumed_tail,
-                max(1, expected_uncompressed - total_uncompressed + 1),
-            )
-            if not piece:
-                break
-            accept(piece)
-    accept(decompressor.flush())
+            inflate(decompressor.unconsumed_tail)
+    while inflate(b""):
+        pass
     if not decompressor.eof or decompressor.unused_data:
         raise ValueError("incomplete or trailing zlib data")
     if total_uncompressed != expected_uncompressed:
