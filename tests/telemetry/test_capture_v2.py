@@ -1857,3 +1857,30 @@ def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_pa
         ).wait(timeout=hang_guard(10))
         assert result.status == 'available'
         assert result.receiver_generation != old_generation
+
+
+def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -> None:
+    def hook(cut: str, info: dict[str, object]) -> None:
+        if cut == "after_commit_before_ack" and info.get("attempt_id") == "lost-receipt":
+            raise OSError("disconnect after commit")
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        body = b'{"safe":true}'
+
+        def capture(attempt: str):
+            return env.recorder.begin_final_body(
+                env.owner, attempt, BytesBodyRef(body), _facts(len(body), group_id=attempt),
+                socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(10))
+
+        assert capture("lost-receipt").status == "connection_lost"
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == []
+            assert capture("flush-lost-receipt").status == "available"
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == [
+                ("available",),
+            ], "the sole writer must reconcile a missing receipt with committed content before recording a terminal"
+            assert capture("flush-success").status == "available"
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='flush-lost-receipt'").fetchall() == [
+                ("available",),
+            ]

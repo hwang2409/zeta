@@ -74,8 +74,16 @@ def _retire(db: sqlite3.Connection, now: int) -> None:
 def _apply(db: sqlite3.Connection, home: Path, batch: Batch, now: int) -> None:
     for entry in batch.entries:
         if SessionOwner(entry.session, entry.owner).liveness(home) == "live":
-            db.execute("INSERT OR IGNORE INTO capture_terminals VALUES(?,?,?,?,?)",
-                       (entry.session, entry.owner, entry.attempt, entry.status, now))
+            key = (entry.session, entry.owner, entry.attempt)
+            committed = db.execute(
+                "SELECT 1 FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
+                key,
+            ).fetchone()
+            if not committed and entry.status == "available":
+                raise ControlRefused("control_invalid")
+            # A disconnect after content commit does not undo that commit.
+            status = "available" if committed else entry.status
+            db.execute("INSERT OR IGNORE INTO capture_terminals VALUES(?,?,?,?,?)", (*key, status, now))
     db.executemany("""INSERT INTO capture_control_counts VALUES(?,?,?) ON CONFLICT(day,reason)
                    DO UPDATE SET count=count+min(excluded.count,?-count)""",
                    ((now // DAY_NS, reason, count, CONTROL_COUNTER_MAX) for reason, count in batch.counters))

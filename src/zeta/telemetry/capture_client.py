@@ -10,6 +10,7 @@ import socket
 import struct
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -427,6 +428,7 @@ class CaptureHandle:
         attempt_id: str,
         body_ref: FinalBodyLease,
         immediate: CaptureOutcome | None = None,
+        on_finish: Callable[[CaptureOutcome], None] | None = None,
     ) -> None:
         self._attempt_id = attempt_id
         self._body_ref = body_ref
@@ -434,11 +436,11 @@ class CaptureHandle:
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._wake_w: int = -1
-        self._outcome: CaptureOutcome | None = immediate
+        self._outcome: CaptureOutcome | None = None
+        self._on_finish = on_finish
         self._thread: threading.Thread | None = None
         if immediate is not None:
-            self._body_ref.release()
-            self._done.set()
+            self._finish(immediate)
 
     @property
     def done(self) -> bool:
@@ -461,8 +463,11 @@ class CaptureHandle:
 
     def _finish(self, outcome: CaptureOutcome) -> None:
         with self._lock:
-            if self._outcome is None:
-                self._outcome = outcome
+            if self._outcome is not None:
+                return
+            self._outcome = outcome
+        if self._on_finish is not None:
+            self._on_finish(outcome)
         self._body_ref.release()
         self._done.set()
 
@@ -570,19 +575,30 @@ def start_capture(
     io_timeout: float = 30.0,
 ) -> CaptureHandle:
     """Start a non-blocking two-pass capture over ``capture-v2.sock`` using ``body_ref``."""
-    state = owner.liveness(home)
-    if state != "live":
-        return CaptureHandle(
-            attempt_id=attempt_id,
-            body_ref=body_ref,
-            immediate=CaptureOutcome(status=state, attempt_id=attempt_id),
-        )
     if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
         body_ref.release()
         raise ValueError("invalid attempt_id")
-
-    handle = CaptureHandle(attempt_id=attempt_id, body_ref=body_ref)
     sender = sender_for(home)
+
+    def submit_terminal(outcome: CaptureOutcome) -> None:
+        if outcome.status not in TERMINALS:
+            return
+        if outcome.status == "receiver_unavailable":
+            sender.count(outcome.status)
+            return
+        try:
+            sender.record(Terminal.parse(Terminal(owner.source_session_id, owner.source_incarnation_id,
+                                                 attempt_id, outcome.status).wire()))
+        except ControlRefused:
+            sender.count("content_invalid")
+
+    state = owner.liveness(home)
+    handle = CaptureHandle(
+        attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal,
+        immediate=None if state == "live" else CaptureOutcome(status=state, attempt_id=attempt_id),
+    )
+    if handle.done:
+        return handle
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
@@ -718,14 +734,6 @@ def start_capture(
         finally:
             if slot:
                 sender.raw_slots.release()
-            if handle.done:
-                outcome = handle.wait()
-                if outcome.status in TERMINALS:
-                    try:
-                        sender.record(Terminal.parse(Terminal(owner.source_session_id, owner.source_incarnation_id,
-                                                             attempt_id, outcome.status).wire()))
-                    except ControlRefused:
-                        sender.count("content_invalid")
             detached_w = handle._detach_wake()
             if sock is not None:
                 try:

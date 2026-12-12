@@ -453,6 +453,12 @@ def insert_finalized(
         check_active()
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        terminal = connection.execute(
+            "SELECT status FROM capture_terminals WHERE session=? AND owner=? AND attempt=?",
+            (owner.source_session_id, owner.source_incarnation_id, item.attempt_id),
+        ).fetchone()
+        if terminal is not None and terminal[0] != "available":
+            raise ContentRefused(terminal[0])
         blob_key = _publish_v2_blob(
             connection, item.redacted_hash, item.canonical_bytes, item.compressed_bytes,
             _spool_chunks(item.compressed_fd, check_active),

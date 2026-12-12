@@ -16,12 +16,12 @@ DAY_NS = 86_400 * 10**9
 INIT_NS = 300 * 10**9
 
 TERMINALS = frozenset({
-    "admission_timeout", "body_changed", "cancelled", "capacity_refused", "connection_lost",
+    "admission_timeout", "available", "body_changed", "cancelled", "capacity_refused", "connection_lost",
     "content_invalid", "owner_deleted", "owner_replaced", "receiver_unavailable",
     "redacted_conflict", "source_absent", "source_replaced", "stopping", "transform_integrity_failed",
     "transform_mismatch", "unsupported_format",
 })
-COUNTERS = TERMINALS | {"queue_full", "control_history_lost", "control_outcome_unknown"}
+COUNTERS = (TERMINALS - {"available"}) | {"queue_full", "control_history_lost", "control_outcome_unknown"}
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _SAFE_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 
