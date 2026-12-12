@@ -164,7 +164,7 @@ def test_receiver_issues_control_lease_before_raw_admission(tmp_path):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("cut", ["before_commit", "after_commit", "after_control_ack", "after_retirement"])
+@pytest.mark.parametrize("cut", ["before_commit", "after_commit", "after_control_ack", "after_retirement", "clock_rollback"])
 def test_restarted_receiver_recovers_final_effect_at_expiry(tmp_path, cut):
     from zeta.telemetry.capture_client import decode_json_payload
 
@@ -217,13 +217,35 @@ def test_restarted_receiver_recovers_final_effect_at_expiry(tmp_path, cut):
                  "saturated_counters": {"queue_full": {"count": 2**63 - 1, "saturated": True}}}
         clock = expiry - 10**9
         final_cut = {"before_commit": "before_control_commit", "after_commit": "after_control_commit"}.get(cut)
-        send(client, "CONTROL_BATCH", final)
-        if final_cut:
-            assert client.recv(1) == b"", "a cut without a control reply must leave the sender unacknowledged"
+        if cut == "clock_rollback":
+            # Persist the original clock value, not an old-final commit.
+            send(client, "CONTROL_DRAIN", {"watermark": 0})
+            assert read(client, "CONTROL_DRAIN_ACK") == {"watermark": 0}
         else:
-            assert read(client, "CONTROL_ACK") == {"incarnation": lease["incarnation"], "seq": 1}
+            send(client, "CONTROL_BATCH", final)
+            if final_cut:
+                assert client.recv(1) == b"", "a cut without a control reply must leave the sender unacknowledged"
+            else:
+                assert read(client, "CONTROL_ACK") == {"incarnation": lease["incarnation"], "seq": 1}
     final_cut = None
     clock = expiry + (day if cut == "after_retirement" else 0)
+    if cut == "clock_rollback":
+        resume = {"incarnation": lease["incarnation"], "history_mode": "resume",
+                  "observed_generation": first_generation}
+        with connect() as (client, _):
+            send(client, "CLIENT_HELLO", resume)
+            assert read(client, "CLIENT_STATE")["history_state"] == "control_history_lost"
+        clock = expiry - 2 * 10**9
+        with connect() as (client, _):
+            send(client, "CLIENT_HELLO", resume)
+            assert read(client, "REFUSE")["reason"] == "clock_regressed", "rollback reopened expired controls"
+        clock = expiry
+        with connect() as (client, _):
+            send(client, "CLIENT_HELLO", resume)
+            assert read(client, "CLIENT_STATE")["history_state"] == "control_history_lost"
+            send(client, "CONTROL_BATCH", final)
+            assert read(client, "REFUSE")["reason"] == "control_history_lost"
+        return
     with connect() as (client, generation):
         assert generation != first_generation
         send(client, "CLIENT_HELLO", {"incarnation": lease["incarnation"], "history_mode": "resume",
@@ -439,3 +461,114 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
     finally:
         server.close()
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("expire_before_ordinary_ack", [False, True])
+def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_before_ordinary_ack):
+    import sqlite3
+
+    from zeta.telemetry.capture_client import decode_json_payload
+    from zeta.telemetry.capture_control import ControlRefused, Terminal
+    from zeta.telemetry.capture_sender import ControlSender
+
+    root = tmp_path / "sessions" / "session"
+    root.mkdir(parents=True)
+    create_incarnation(root)
+    owner = current_owner(tmp_path, "session")
+    assert owner is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "rebind")
+    now = 1_800_000_000 * 10**9
+    expiry = now + 89 * 86_400 * 10**9
+    sender = ControlSender(clock=lambda: now)
+    drop_reply = "CONTROL_ACK"
+    wire = []
+    batches = []
+    leases = []
+
+    def record(attempt):
+        sender.record(Terminal(owner.source_session_id, owner.source_incarnation_id, attempt, "body_changed"))
+
+    def fault(cut, info):
+        if cut == "before_control_reply" and info["frame"] == drop_reply:
+            raise OSError("lose a committed acknowledgement")
+
+    @contextmanager
+    def receiver():
+        writer = Writer(database_path(tmp_path), clock_ns=lambda: now)
+        writer.start()
+        server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
+        try:
+            server.start()
+            yield
+        finally:
+            server.close()
+            writer.close()
+
+    def recover():
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as sock:
+            sock.settimeout(2)
+            sock.connect(str(path))
+
+            def exchange(name, value, expected):
+                wire.append(name)
+                if name == "CONTROL_BATCH":
+                    batches.append(value)
+                    if value["final"]:
+                        record("pending-only")
+                send_json_frame(sock, FrameType[name], value)
+                kind, data = recv_frame(sock)
+                reply = decode_json_payload(data)
+                if kind is FrameType.REFUSE:
+                    raise ControlRefused(reply["reason"])
+                assert kind is FrameType[expected]
+                if kind is FrameType.INIT_LEASE:
+                    leases.append(reply["incarnation"])
+                return reply
+
+            return sender.recover(exchange)
+
+    record("old-sealed")
+    with receiver(), pytest.raises(EOFError):
+        recover()
+    record("old-live")
+    now = expiry - 2 * 10**9
+    with receiver(), pytest.raises(EOFError):
+        recover()
+    assert batches[0] == batches[1], "lost ACK and restart must replay exactly the old sealed bank"
+    assert len(leases) == 1, "ordinary batch without its exact ACK must not allocate a pending identity"
+
+    if expire_before_ordinary_ack:
+        now = expiry
+        with receiver(), pytest.raises(ControlRefused, match="^control_history_lost$"):
+            recover()
+        assert len(batches) == 2 and len(leases) == 1
+    else:
+        drop_reply = "CLIENT_CLOSE_ACK"
+        with receiver(), pytest.raises(EOFError):
+            recover()
+        assert batches[2] == batches[0]
+        assert len(leases) == 2
+        drop_reply = None
+        with receiver():
+            start = len(wire)
+            assert not recover(), "replaying old close cannot enable raw"
+            assert wire[start:] == ["CLIENT_HELLO", "CLIENT_CLOSE"]
+            start = len(wire)
+            assert recover(), "raw is enabled only after the unchanged pending bank drains"
+            assert wire[start:] == ["CLIENT_HELLO", "CONTROL_BATCH", "CONTROL_DRAIN"]
+        ordinary, final, pending = batches[2:]
+        assert [(b["incarnation"], b["seq"], b["final"], [e["attempt"] for e in b["entries"]])
+                for b in (ordinary, final, pending)] == [
+            (leases[0], 1, False, ["old-sealed"]),
+            (leases[0], 2, True, ["old-live"]),
+            (leases[1], 1, False, ["pending-only"]),
+        ]
+    with closing(sqlite3.connect(database_path(tmp_path))) as db:
+        attempts = db.execute("SELECT attempt FROM capture_terminals ORDER BY attempt").fetchall()
+        assert attempts == ([("old-sealed",)] if expire_before_ordinary_ack else
+                            [("old-live",), ("old-sealed",), ("pending-only",)])
+        expected_commits = 1 if expire_before_ordinary_ack else 3
+        assert db.execute("SELECT length(safe_payload_hash) FROM capture_commits").fetchall() == [(32,)] * expected_commits
