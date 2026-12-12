@@ -22,6 +22,7 @@ from ...protocol.types import (
 from ...storage_format import reject_unknown_keys
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
+_MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
 CHILD_IDLE_NOTIFICATION_KIND = "child_idle"
 CHILD_HOLD_NOTIFICATION_KIND = "child_hold"
@@ -108,9 +109,20 @@ def _validate_notice_harness(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child notification harness")
 
 
+def _validate_orphaned_from(data: Mapping[str, Any]) -> None:
+    if "orphaned_from" in data:
+        handle = data["orphaned_from"]
+        if type(handle) is not str or not 0 < len(handle) <= _MAX_ORPHANED_FROM_LENGTH:
+            raise ValueError("invalid orphaned_from handle")
+
+
 def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the bounded schema for a nonterminal child-idle notice."""
 
+    if "orphaned_from" in data:
+        # Optional routing metadata is validated outside the epoch-tracked shape.
+        _validate_orphaned_from(data)
+        data = {key: value for key, value in data.items() if key != "orphaned_from"}
     reject_unknown_keys(data, "child_idle_notification")
     _validate_notice_harness(data)
     question_id = data.get("ask_parent_question_id")
@@ -140,6 +152,7 @@ def validate_child_idle_notification_data(data: Mapping[str, Any]) -> None:
 def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
     """Check a child's long provider hold; the shape stays open like child_question."""
     _validate_notice_harness(data)
+    _validate_orphaned_from(data)
 
     if (
         data.get("origin") != "notification"
@@ -168,6 +181,7 @@ def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
 def validate_child_stall_notification_data(data: Mapping[str, Any]) -> None:
     """Check a running child's no-progress notice; the shape stays open like child_hold."""
     _validate_notice_harness(data)
+    _validate_orphaned_from(data)
 
     if (
         data.get("origin") != "notification"
@@ -210,6 +224,8 @@ def validate_project_inbox_notification_data(data: Mapping[str, Any]) -> None:
 
 def validate_child_question_notification_data(data: Mapping[str, Any]) -> None:
     _validate_notice_harness(data)
+    if data.get("kind") == CHILD_QUESTION_NOTIFICATION_KIND:
+        _validate_orphaned_from(data)
     if (
         data.get("origin") != "notification"
         or data.get("kind")
@@ -251,6 +267,7 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
     resolve_recorded_child_model(data)
+    _validate_orphaned_from(data)
 
     if (
         data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
