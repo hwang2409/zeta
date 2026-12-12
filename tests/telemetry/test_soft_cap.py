@@ -19,6 +19,7 @@ import pytest
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
+from zeta.telemetry import spool
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.health import CapacityState, CapacityWarning
 from zeta.telemetry.receiver import reader, store
@@ -244,6 +245,93 @@ def test_complete_measurement_inode_dedup_unlinked_fds_and_exclusions(tmp_path: 
 
 
 @pytest.mark.platform
+def test_capacity_refusal_purge_during_broker_write_preserves_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    owner = _make_owner(home)
+    recorder = ObservationRecorder.capture(home, "session")
+    assert recorder is not None
+    sock_path = short_socket_path(home, "write-purge")
+    tdir = home / "telemetry"
+    tdir.mkdir(mode=0o700)
+    servers: list[CaptureServer] = []
+
+    def make_capture(writer: store.Writer) -> CaptureServer:
+        server = CaptureServer(tdir, writer, home=home, socket_path=sock_path)
+        servers.append(server)
+        return server
+
+    app = create_app(tdir, HOME_ID, capture_factory=make_capture)
+    writer = app.state.writer
+    before_write = threading.Event()
+    release_write = threading.Event()
+    purge_reached_write = threading.Event()
+    original_write = spool.write_all
+
+    def pause_write(fd: int, data: bytes | bytearray | memoryview) -> None:
+        if not before_write.is_set():
+            before_write.set()
+            assert release_write.wait(timeout=hang_guard(10))
+        original_write(fd, data)
+
+    with TestClient(app):
+        writer.stop_capacity_timer()
+        # test-contract: seam drive the refusal purge at a controlled cut, not on the writer loop.
+        monkeypatch.setattr(writer, "_maintain_capacity", lambda: None)
+        ledger = servers[0].ledger
+        lock = ledger._lock
+
+        def purge() -> None:
+            ledger.purge_refused_spools()
+            purge_reached_write.set()
+
+        reclaimer = threading.Thread(target=purge)
+
+        class ObservePurge:
+            def __enter__(self) -> None:
+                if lock.acquire(blocking=False):
+                    return
+                if threading.current_thread() is reclaimer:
+                    purge_reached_write.set()
+                lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                lock.release()
+
+        # test-contract: seam distinguish actual lock contention from a purge that closed the fd.
+        monkeypatch.setattr(ledger, "_lock", ObservePurge())
+        monkeypatch.setattr(spool, "write_all", pause_write)
+        payload = b"active spool write"
+        try:
+            handle = recorder.begin_final_body(
+                owner, "write-purge", BytesBodyRef(payload),
+                _facts(len(payload), group_id="write-purge"), socket_path=sock_path,
+            )
+            assert before_write.wait(timeout=hang_guard(10))
+            # Publish refusal without taking the ledger inventory lock held by a safe write.
+            over = CAP_BYTES + 1
+            # test-contract: seam inject retained bytes to test the write/purge cut independently of stat.
+            monkeypatch.setattr(
+                writer.capacity, "_measurer", lambda _path, _ledger: RetainedMeasurement(over, 0, 0, 0, 0, over),
+            )
+            assert writer.capacity.sample("timer").capacity_state == CapacityState.REFUSING
+            reclaimer.start()
+            # Purge either contends for the in-progress write or closes its fd before write_all.
+            assert purge_reached_write.wait(timeout=hang_guard(10))
+        finally:
+            release_write.set()
+            if reclaimer.ident is not None:
+                reclaimer.join(timeout=hang_guard(10))
+        assert not reclaimer.is_alive()
+        result = handle.wait(timeout=hang_guard(10))
+        assert result.status == "capacity_refused", f"refusal purge during a broker write returned {result.status}"
+        assert result.redacted_hash is None
+        assert reader.observation_content(home, owner, "write-purge", "provider_attempt", 0).status == "unavailable"
+        assert ledger.active_fds() == []
+
+
+@pytest.mark.platform
 def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_and_low_water_resume(
     tmp_path: Path,
 ) -> None:
@@ -269,24 +357,15 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
     pinned_attempt_id = "att-near-cap-pinned"
 
     def fault_hook(cut: str, info: dict[str, object]) -> None:
-        if cut == "after_finalize_before_commit" and info.get("attempt_id") == pinned_attempt_id:
-            # Restart the real 250 ms timer right before the sole-writer cut (retained bytes are <= 32 MiB here).
-            writer_box[0].start_capacity_timer()
-        elif cut == "before_commit_sql" and info.get("attempt_id") == pinned_attempt_id:
+        if cut == "before_commit_sql" and info.get("attempt_id") == pinned_attempt_id:
             hold_pinned_entered.set()
             assert release_pinned.wait(timeout=hang_guard(20))
 
-    capture_box: list[CaptureServer] = []
-    writer_box: list[store.Writer] = []
-
     def make_capture(writer: store.Writer) -> CaptureServer:
-        srv = CaptureServer(tdir, writer, home=home, socket_path=sock_path, fault_hook=fault_hook)
-        capture_box.append(srv)
-        return srv
+        return CaptureServer(tdir, writer, home=home, socket_path=sock_path, fault_hook=fault_hook)
 
     app = create_app(tdir, HOME_ID, capture_factory=make_capture, max_bytes=cap)
     writer = app.state.writer
-    writer_box.append(writer)
     orig_on_snap = writer.capacity._on_snapshot
 
     def record_snapshot(snap: CapacitySnapshot) -> None:
@@ -334,10 +413,9 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
             assert writer.capacity.admits_raw()
             assert (writer.capacity.snapshot().used_bytes or 0) < 12 << 20
 
-            # Submit an up-to-cap finalized spool (~22 MiB incompressible): retained bytes after finalize are ~30.5 MiB <= 32 MiB,
-            # then copying it into SQLite while the finalized spool stays pinned pushes DB + WAL + pinned spool past 32 MiB cap!
-            # Pause the timer only during multi-file finalize so slow runners deterministically reach the pinned SQLite copy cut;
-            # the real 250 ms timer restarts at after_finalize_before_commit before the sole-writer cut.
+            # Pause sampling through multi-file finalize and the writer admission cut. The
+            # post-finalize hook is too early: both redacted and compressed spools still exist there.
+            # Copy the ~22 MiB payload into SQLite with only the compressed spool pinned.
             writer.stop_capacity_timer()
             big_payload = _incompressible_text(999, 22 << 20)
             h_big = recorder.begin_final_body(
@@ -346,7 +424,9 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
             )
             assert hold_pinned_entered.wait(timeout=hang_guard(30)), "near-cap attempt did not reach pinned SQLite copy"
 
-            # Wait for the real 250 ms timer to observe DB + WAL + pinned spool > 32 MiB and latch refusal!
+            # Restart the real timer only once the admitted SQLite copy is held in flight.
+            # DB + WAL + pinned spool must now exceed 32 MiB and latch refusal.
+            writer.start_capacity_timer()
             _wait_for_capacity(
                 writer.capacity,
                 lambda snap: snap.capacity_state != CapacityState.AVAILABLE,
@@ -875,10 +955,18 @@ def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None
             snap2 = writer.capacity.sample("timer")
             assert snap2.capacity_warning == CapacityWarning.SCHEMA_OR_PAGE_SIZE_CHANGE
             assert not writer.capacity.admits_raw()
+            _wait_for_capacity(
+                writer.capacity,
+                lambda snap: snap.capacity_state == CapacityState.RECLAIM_STALLED,
+                timeout=10,
+                message="reclaim did not stall with the external spool still present",
+            )
         finally:
             spool.unlink(missing_ok=True)
 
-        # Requires checkpoint + strictly below low water to resume.
+        # External unlink does not wake the writer. In the receiver the timer
+        # discovers it; a standalone Writer must explicitly start that timer.
+        writer.start_capacity_timer()
         _wait_for_capacity(
             writer.capacity,
             lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
@@ -886,6 +974,8 @@ def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None
             message="schema_or_page_size_change episode did not recover after checkpoint below low water",
         )
         recovered = writer.capacity.snapshot()
+        assert recovered.last_checkpoint_ns is not None
+        assert recovered.used_bytes is not None and recovered.used_bytes < low_water_bytes(cap)
         assert recovered.capacity_warning is None
         assert recovered.warning_since_ns is None
     finally:

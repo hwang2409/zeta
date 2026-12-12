@@ -415,9 +415,8 @@ class SpoolLedger:
         with self._lock:
             if spool_file.file_id not in self._files or spool_file.closed or spool_file.unlinked:
                 raise CapacityRefused("spool file closed")
-            fd = spool_file.fd
-        write_all(fd, data)
-        with self._lock:
+            # Purge must not close or recycle the fd during this bounded broker write.
+            write_all(spool_file.fd, data)
             spool_file.written += size
 
     def close_fd(self, spool_file: SpoolFile) -> None:
