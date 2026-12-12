@@ -34,6 +34,7 @@ class ReceiverState:
     error: str | None = None
     health: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
+    capture: dict[str, Any] | None = None
 
 
 class TelemetryError(RuntimeError):

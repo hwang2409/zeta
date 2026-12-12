@@ -359,7 +359,7 @@ def test_health_response_reaches_the_tui_status_card(receiver):
     initial = client.get("/health").json()["health"]["receiver"]
     body = _body(_span(1), _span(2, start=time.time_ns() - 15 * store_module.DAY_NS))
     assert client.post("/v1/traces", content=body, headers=PROTOBUF).status_code == 200
-    live, storage = receiver_health(client.get("/health").json())
+    live, storage, _ = receiver_health(client.get("/health").json())
     assert live is not None and storage is not None
     assert live["process_generation"] == initial["process_generation"]
     assert live["uptime_ns"] >= initial["uptime_ns"]
@@ -408,7 +408,7 @@ async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkey
     assert result["health"]["receiver"] == payload["health"]["receiver"]
     assert result["health"]["storage"]["raw_cutoff_ns"] == payload["storage"]["raw_cutoff_ns"]
     assert result["health"]["storage"]["logical_bytes"] > 0
-    assert set(result["health"]) == {"receiver", "exporter", "storage"}
+    assert set(result["health"]) == {"receiver", "exporter", "storage", "capture"}
 
 
 def test_duplicate_batch_and_span_count_once(receiver):
@@ -802,7 +802,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     assert storage["episode_started_ns"] is not None
     assert storage["last_measurement_ns"] is not None
 
-    live_health, allowlisted_storage = receiver_health(payload)
+    live_health, allowlisted_storage, _ = receiver_health(payload)
     assert live_health is not None and allowlisted_storage is not None
     for field in (
         "db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes",
@@ -886,8 +886,9 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             "last_prune_ns": None, "last_reclaim_ns": None, "orphan_count": 0, "cap_state": "within_cap",
         },
     }
-    _, old_storage = receiver_health(old_payload)
+    _, old_storage, old_capture = receiver_health(old_payload)
     assert old_storage is not None
+    assert old_capture is None
     assert old_storage["db_bytes"] == 4096
     assert old_storage["capacity_state"] is None
     assert old_storage["capacity_warning"] is None
@@ -905,3 +906,274 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     old_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(old_status, width=120))
     assert "capacity state: unavailable" in old_rendered
     assert "capacity warning: unavailable" in old_rendered
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, monkeypatch):
+    """Receiver /health -> allowlist -> JSON-RPC telemetry_status -> actual _status_card_lines table."""
+    from tests.telemetry.test_serve_read_contract import _serve
+    from zeta.core.slash import SlashStatus
+    from zeta.telemetry.health import (
+        CAPTURE_NUMBERS,
+        CaptureMode,
+        CaptureState,
+        receiver_health,
+    )
+    from zeta.telemetry.receiver import process
+    from zeta.telemetry.receiver.capture import CaptureServer
+    from zeta.tui.app import _status_card_lines
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    os.chmod(directory, 0o700)
+    (directory / "home-id").write_text(HOME_ID + "\n")
+
+    all_null_capture = {
+        "mode": None,
+        "state": None,
+        "receiver_generation": None,
+        **dict.fromkeys(CAPTURE_NUMBERS),
+        "outcomes_not_durable_while_receiver_down": None,
+        "selected_mode": None,
+        "qualification_evidence_version": None,
+    }
+    populated_numbers = {key: index + 1 for index, key in enumerate(CAPTURE_NUMBERS)}
+    populated_numbers.update({
+        "safe_spool_oldest_age_ns": 1_500_000_000,
+        "encrypted_staging_oldest_age_ns": 2_250_000_000,
+        "last_progress_age_ns": 250_000_000,
+        "last_terminal_ack_age_ns": 500_000_000,
+        "control_history_lost": (1 << 63) - 1,
+        "control_outcome_unknown": 7,
+    })
+    populated_capture = {
+        "mode": CaptureMode.RECEIVER_CHILD.value,
+        "state": CaptureState.READY.value,
+        "receiver_generation": "01234567",
+        **populated_numbers,
+        "outcomes_not_durable_while_receiver_down": True,
+        "selected_mode": CaptureMode.RECEIVER_CHILD.value,
+        "qualification_evidence_version": "r7-v1",
+    }
+
+    rows: list[tuple[str, dict[str, object] | None, dict[str, object] | None, list[str], list[str]]] = [
+        (
+            "process-disabled",
+            {"mode": "receiver_process", "state": "disabled"},
+            {**all_null_capture, "mode": "receiver_process", "state": "disabled"},
+            ["otel capture health:", "mode: receiver_process", "state: disabled", "active streams: unavailable"],
+            [],
+        ),
+        (
+            "child-starting",
+            {"mode": "receiver_child", "state": "starting"},
+            {**all_null_capture, "mode": "receiver_child", "state": "starting"},
+            ["otel capture health:", "mode: receiver_child", "state: starting"],
+            [],
+        ),
+        (
+            "populated-ready",
+            populated_capture,
+            populated_capture,
+            [
+                "otel capture health:",
+                "mode: receiver_child",
+                "state: ready",
+                "receiver generation: 01234567",
+                f"control history lost: {(1 << 63) - 1}",
+                "control outcome unknown: 7",
+                "outcomes not durable while receiver down: true",
+                "safe spool oldest age: 1.50 s",
+                "encrypted staging oldest age: 2.25 s",
+                "last progress age: 0.25 s",
+                "last terminal ack age: 0.50 s",
+                "selected mode: receiver_child",
+                "qualification evidence version: r7-v1",
+            ],
+            [],
+        ),
+        (
+            "process-degraded",
+            {"mode": "receiver_process", "state": "degraded", "outcomes_not_durable_while_receiver_down": False},
+            {
+                **all_null_capture,
+                "mode": "receiver_process",
+                "state": "degraded",
+                "outcomes_not_durable_while_receiver_down": False,
+            },
+            ["mode: receiver_process", "state: degraded", "outcomes not durable while receiver down: false"],
+            [],
+        ),
+        (
+            "child-stopping",
+            {"mode": "receiver_child", "state": "stopping"},
+            {**all_null_capture, "mode": "receiver_child", "state": "stopping"},
+            ["mode: receiver_child", "state: stopping"],
+            [],
+        ),
+        (
+            "process-failed",
+            {"mode": "receiver_process", "state": "failed"},
+            {**all_null_capture, "mode": "receiver_process", "state": "failed"},
+            ["mode: receiver_process", "state: failed"],
+            [],
+        ),
+        (
+            "all-null-optional",
+            all_null_capture,
+            all_null_capture,
+            [
+                "otel capture health:",
+                "mode: unavailable",
+                "state: unavailable",
+                "receiver generation: unavailable",
+                "outcomes not durable while receiver down: unavailable",
+                "selected mode: unavailable",
+                "qualification evidence version: unavailable",
+            ],
+            [],
+        ),
+        (
+            "invalid-boundary",
+            {
+                "mode": "unknown_mode",
+                "state": "bogus_state",
+                "selected_mode": "wrong_mode",
+                "receiver_generation": "0123456789abcdef0123456789abcdef",
+                "qualification_evidence_version": "bad version\n",
+                "active_streams": -1,
+                "raw_credits": 1 << 63,
+                "accepted_count": True,
+                "available_count": 1.5,
+                "crash_count": "7",
+                "outcomes_not_durable_while_receiver_down": "yes",
+                "deleted_count": 3,
+                "unexpected_secret": "must-not-escape",
+            },
+            {**all_null_capture, "deleted_count": 3},
+            [
+                "otel capture health:",
+                "mode: unavailable",
+                "state: unavailable",
+                "receiver generation: unavailable",
+                "active streams: unavailable",
+                "raw credits: unavailable",
+                "accepted count: unavailable",
+                "available count: unavailable",
+                "crash count: unavailable",
+                "deleted count: 3",
+                "outcomes not durable while receiver down: unavailable",
+                "selected mode: unavailable",
+                "qualification evidence version: unavailable",
+            ],
+            ["unknown_mode", "bogus_state", "wrong_mode", "0123456789abcdef0123456789abcdef", "must-not-escape"],
+        ),
+        (
+            "old-receiver-compat",
+            None,
+            None,
+            ["otel capture health: unavailable"],
+            [],
+        ),
+    ]
+
+    assert {row[2]["mode"] for row in rows if row[2] is not None} == {*(m.value for m in CaptureMode), None}
+    assert {row[2]["state"] for row in rows if row[2] is not None} == {*(s.value for s in CaptureState), None}
+
+    synthetic: dict[str, object] = {"snapshot": None}
+    current_payload: dict[str, object] = {"payload": None}
+    # test-contract: seam loopback /health transport only; payloads come from the actual ASGI health handler
+    monkeypatch.setattr(process, "running_health", lambda host, port: current_payload["payload"])
+
+    app = create_app(directory, HOME_ID, capture_health=lambda: synthetic["snapshot"])
+    with TestClient(app, base_url="http://127.0.0.1:4323") as client:
+        async with _serve(tmp_path) as serve:
+            for name, raw_capture, expected_capture, must_contain, must_exclude in rows:
+                synthetic["snapshot"] = raw_capture
+                payload = client.get("/health").json()
+                if name == "old-receiver-compat":
+                    payload.pop("capture", None)
+                current_payload["payload"] = payload
+
+                _, _, projected_capture = receiver_health(payload)
+                assert projected_capture == expected_capture, name
+
+                reply = await serve.request(f"cap-{name}", "telemetry_status")
+                result = reply["result"]
+                assert result["health"]["capture"] == expected_capture, name
+
+                status = SlashStatus(
+                    session_id="status", provider="codex", model="test", retained_tail=6,
+                    tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+                    pending_approvals=(), otel_live={
+                        "receiver": "ready", "last_export": None, "last_export_ns": None,
+                        "health": result["health"],
+                    },
+                )
+                rendered = "\n".join("".join(text for _, text in line) for line in _status_card_lines(status, width=120))
+                for expected_line in must_contain:
+                    assert expected_line in rendered, (name, expected_line)
+                for forbidden in must_exclude:
+                    assert forbidden not in rendered, (name, forbidden)
+
+                if name == "populated-ready":
+                    child_status = SlashStatus(
+                        session_id="status:1", provider="codex", model="test", retained_tail=6,
+                        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+                        pending_approvals=(), parent_status=True, otel_live={
+                            "receiver": "ready", "last_export": None, "last_export_ns": None,
+                            "health": result["health"],
+                        },
+                    )
+                    child_rendered = "\n".join(
+                        "".join(text for _, text in line) for line in _status_card_lines(child_status, width=120)
+                    )
+                    assert "parent otel capture health:" in child_rendered
+                    assert "\notel capture health:" not in child_rendered
+
+    # Real CaptureServer cached snapshot traverses the same path without leaking full generation or inventing zeros.
+    live_app = create_app(directory, HOME_ID, capture_factory=lambda writer: CaptureServer(directory, writer))
+    with TestClient(live_app, base_url="http://127.0.0.1:4323") as client:
+        capture = live_app.state.capture
+        assert capture is not None
+        live_payload = client.get("/health").json()
+        current_payload["payload"] = live_payload
+        _, _, live_capture = receiver_health(live_payload)
+        assert live_capture is not None
+        assert live_capture["mode"] == CaptureMode.RECEIVER_CHILD.value
+        assert live_capture["state"] == CaptureState.READY.value
+        assert live_capture["receiver_generation"] == capture.generation[:8]
+        assert capture.generation not in json.dumps(live_payload)
+        assert live_capture["active_streams"] == 0
+        assert live_capture["crash_count"] == 0
+        assert live_capture["shutdown_count"] == 0
+        assert live_capture["worker_restart_count"] == 0
+        assert live_capture["outcomes_not_durable_while_receiver_down"] is True
+        owned_numbers = {"active_streams", "crash_count", "shutdown_count", "worker_restart_count"}
+        for key in CAPTURE_NUMBERS:
+            if key not in owned_numbers:
+                assert live_capture[key] is None, key
+        assert live_capture["selected_mode"] is None
+        assert live_capture["qualification_evidence_version"] is None
+
+        async with _serve(tmp_path) as serve:
+            live_reply = await serve.request("cap-live", "telemetry_status")
+        assert live_reply["result"]["health"]["capture"] == live_capture
+        live_status = SlashStatus(
+            session_id="status", provider="codex", model="test", retained_tail=6,
+            tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+            pending_approvals=(), otel_live={
+                "receiver": "ready", "last_export": None, "last_export_ns": None,
+                "health": live_reply["result"]["health"],
+            },
+        )
+        live_rendered = "\n".join("".join(text for _, text in line) for line in _status_card_lines(live_status, width=120))
+        assert "otel capture health:" in live_rendered
+        assert "mode: receiver_child" in live_rendered
+        assert "state: ready" in live_rendered
+        assert f"receiver generation: {capture.generation[:8]}" in live_rendered
+        assert capture.generation not in live_rendered
+        assert "raw credits: unavailable" in live_rendered
+    assert capture.health_snapshot["state"] == CaptureState.STOPPING.value
+    assert capture.health_snapshot["shutdown_count"] == 1

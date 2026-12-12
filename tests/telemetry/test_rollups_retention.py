@@ -347,7 +347,7 @@ def test_offline_reclaim_compacts_legacy_database_and_preserves_rows(reclaimable
             )
             assert status["used_bytes"] == measured.used_bytes
             assert status["max_bytes"] == store.MAX_BYTES
-            _, projected = receiver_health(payload)
+            _, projected, _ = receiver_health(payload)
             assert projected["cap_state"] == status["cap_state"]
             assert projected["logical_bytes"] > 0
             return status["cap_state"]

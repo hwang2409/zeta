@@ -59,6 +59,7 @@ STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_ex
                   "episode_started_ns": None, "warning_since_ns": None, "last_measurement_ns": None, "last_checkpoint_ns": None,
                   "orphan_count": None, "cap_state": "within_cap", "capacity_state": None, "capacity_warning": None,
               },
+              "capture": None,
           }}
 POINT = {"start_ns": 0, "end_ns": 0, "sessions": 0, "traces": 0, "spans": 0, "errors": 0, "model_calls": 0, "tool_calls": 0,
          "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "duration_ns": 0}
