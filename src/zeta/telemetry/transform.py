@@ -11,7 +11,6 @@ from __future__ import annotations
 import codecs
 import json
 import math
-import secrets
 from collections.abc import Callable
 from typing import Literal
 
@@ -27,6 +26,7 @@ from ._json_stream import (
     is_supported_media_type,
     normalize_media_type,
 )
+from ._parser_scratch import ParserScratch
 from .encrypted_stage import (
     EncryptedCanonicalStage,
     FaultCallback,
@@ -52,10 +52,7 @@ class _StreamingScalarRunner:
     def __init__(
         self,
         *,
-        ledger: SpoolLedger,
-        owner_tag: tuple[str, str],
-        attempt_id: str,
-        attempt_key: bytes,
+        arena: ParserScratch,
         tape: MetadataTapeWriter | MetadataTapeVerifier,
         path_alloc: _PathAllocator,
         stage: EncryptedCanonicalStage | None,
@@ -74,10 +71,7 @@ class _StreamingScalarRunner:
         self._lex = LexicalSuppressor()
         self._tx = stage.begin_scalar() if stage is not None else None
         self._emb = _EmbeddedJsonSpeculator(
-            ledger=ledger,
-            owner_tag=owner_tag,
-            attempt_id=attempt_id,
-            attempt_key=attempt_key,
+            arena=arena,
             tape=tape,
             path_alloc=path_alloc,
             stage=stage,
@@ -126,20 +120,14 @@ class _StreamingTextParser:
     def __init__(
         self,
         *,
-        ledger: SpoolLedger,
-        owner_tag: tuple[str, str],
-        attempt_id: str,
-        attempt_key: bytes,
+        arena: ParserScratch,
         tape: MetadataTapeWriter | MetadataTapeVerifier,
         path_alloc: _PathAllocator,
         stage: EncryptedCanonicalStage | None,
     ) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._scalar = _StreamingScalarRunner(
-            ledger=ledger,
-            owner_tag=owner_tag,
-            attempt_id=attempt_id,
-            attempt_key=attempt_key,
+            arena=arena,
             tape=tape,
             path_alloc=path_alloc,
             stage=stage,
@@ -176,18 +164,12 @@ class _StreamingFormParser:
     def __init__(
         self,
         *,
-        ledger: SpoolLedger,
-        owner_tag: tuple[str, str],
-        attempt_id: str,
-        attempt_key: bytes,
+        arena: ParserScratch,
         tape: MetadataTapeWriter | MetadataTapeVerifier,
         path_alloc: _PathAllocator,
         stage: EncryptedCanonicalStage | None,
     ) -> None:
-        self._ledger = ledger
-        self._owner_tag = owner_tag
-        self._attempt_id = attempt_id
-        self._attempt_key = attempt_key
+        self._arena = arena
         self._tape = tape
         self._path_alloc = path_alloc
         self._stage = stage
@@ -209,10 +191,7 @@ class _StreamingFormParser:
 
     def _new_scalar(self, path_id: int, step: int) -> _StreamingScalarRunner:
         return _StreamingScalarRunner(
-            ledger=self._ledger,
-            owner_tag=self._owner_tag,
-            attempt_id=self._attempt_id,
-            attempt_key=self._attempt_key,
+            arena=self._arena,
             tape=self._tape,
             path_alloc=self._path_alloc,
             stage=self._stage,
@@ -373,7 +352,7 @@ class TwoPassTransformSession:
         self._fault_hook = fault_hook
         self._check_active = check_active
         self._force_tx_spill = force_tx_spill
-        self._attempt_key = secrets.token_bytes(32)
+        self._arena: ParserScratch | None = None
 
         self._phase: Literal["init", "pass1", "pass1_done", "pass2", "done", "aborted"] = "init"
         self._pass1_wire_bytes = 0
@@ -390,11 +369,12 @@ class TwoPassTransformSession:
         tape: MetadataTapeWriter | MetadataTapeVerifier,
         stage: EncryptedCanonicalStage | None,
     ) -> _StreamingJsonParser | _StreamingTextParser | _StreamingFormParser:
+        self._arena = ParserScratch(
+            self._ledger, self._owner_tag, self._attempt_id, self._receiver_generation,
+            1 if stage is None else 2, check_active=self._check_active, fault_hook=self._fault_hook,
+        )
         kwargs = {
-            "ledger": self._ledger,
-            "owner_tag": self._owner_tag,
-            "attempt_id": self._attempt_id,
-            "attempt_key": self._attempt_key,
+            "arena": self._arena,
             "tape": tape,
             "path_alloc": _PathAllocator(),
             "stage": stage,
@@ -424,9 +404,7 @@ class TwoPassTransformSession:
             raise BodyChangedError()
         if declared_wire_bytes != self._pass1_wire_bytes:
             raise BodyChangedError()
-        self._parser.finish_bytes()
-        self._parser.cleanup()
-        self._parser = None
+        self._finish_parser()
         self._pass1_records = self._tape_writer.finish()
         self._phase = "pass1_done"
         if self._fault_hook is not None:
@@ -478,12 +456,9 @@ class TwoPassTransformSession:
         if declared_wire_bytes != self._pass2_wire_bytes or declared_wire_bytes != self._pass1_wire_bytes:
             raise BodyChangedError()
         try:
-            self._parser.finish_bytes()
+            self._finish_parser()
         except ContentInvalidError:
             raise BodyChangedError() from None
-        finally:
-            self._parser.cleanup()
-            self._parser = None
 
         count = self._tape_verifier.finish()
         if count != self._pass1_records:
@@ -504,11 +479,21 @@ class TwoPassTransformSession:
         self._phase = "done"
         return finalized
 
+    def _finish_parser(self) -> None:
+        assert self._parser is not None and self._arena is not None
+        self._parser.finish_bytes()
+        self._parser.cleanup()
+        self._parser = None
+        self._arena.finish()
+        self._arena = None
+
     def abort(self) -> None:
         self._phase = "aborted"
-        if self._parser is not None:
-            self._parser.cleanup()
-            self._parser = None
+        # Dropping the whole pass needs no stack replay (which may be corrupt).
+        self._parser = None
+        if self._arena is not None:
+            self._arena.close()
+            self._arena = None
         if self._tape_verifier is not None:
             self._tape_verifier.cleanup()
             self._tape_verifier = None

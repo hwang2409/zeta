@@ -22,6 +22,8 @@ SPOOL_KINDS = frozenset({
     "compressed",
     "stack",
     "keys",
+    "parser",
+
 })
 CAPTURE_SOCKET_NAME = "capture-v2.sock"
 
@@ -318,7 +320,7 @@ class SpoolLedger:
             if initial_reserve and self._total_accounted_locked() + initial_reserve > self._max_bytes:
                 raise CapacityRefused("capacity_refused")
             file_id = secrets.token_hex(12)
-            ext = "enc" if kind in ("stage", "tx", "keys") else "bin"
+            ext = "enc" if kind in ("stage", "tx", "keys", "parser") else "bin"
             name = f"{SPOOL_PREFIX}{kind}-{file_id}.{ext}"
             flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | _open_flags_nofollow()
             fd = os.open(name, flags, 0o600, dir_fd=dir_fd)

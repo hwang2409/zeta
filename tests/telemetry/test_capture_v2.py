@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
-from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, FrameType
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -45,7 +45,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver import capture, content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -1604,21 +1604,203 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
         _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"DEEP-SECRET",))
         _assert_zero_spools(env)
 
-        # 3. Large object (>1,024 keys) exercising spilled encrypted duplicate-key merge (unique + duplicate)
-        raw_many_ok = ("{" + ",".join(f'"k{i}":{i}' for i in range(1100)) + "}").encode()
-        lease_many = BytesBodyRef(raw_many_ok)
-        out_many = env.recorder.begin_final_body(
-            env.owner, "many-ok-att", lease_many, _facts(len(raw_many_ok), group_id="many-ok", attempt_ordinal=2),
-            socket_path=env.socket_path,
-        ).wait(timeout=hang_guard(30))
-        assert out_many.status == "available" and lease_many.read_passes == 2
-        _assert_zero_spools(env)
 
-        raw_many_dup = ("{" + ",".join(f'"k{i}":{i}' for i in range(1100)) + ',"k0":999}').encode()
-        out_dup = env.recorder.begin_final_body(
-            env.owner, "many-dup-att", BytesBodyRef(raw_many_dup),
-            _facts(len(raw_many_dup), group_id="many-dup", attempt_ordinal=3),
-            socket_path=env.socket_path,
-        ).wait(timeout=hang_guard(30))
-        assert out_dup.status == "content_invalid"
-        _assert_zero_spools(env)
+
+def _scratch_files(directory: Path) -> list[Path]:
+    return list(directory.glob("capture-parser-*.enc"))
+
+
+@pytest.mark.parametrize("tamper_pass", [0, 1, 2])
+def test_parser_scratch_pass_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper_pass: int,
+) -> None:
+    key = b"private-parser-key-witness"
+    width = 513
+    depth = 192
+    obj = b"{" + b",".join(b'"' + key + str(i).encode() + b'":0' for i in range(width)) + b"}"
+    body = b'{"child":' * depth + obj + b"}" * depth
+    snapshots: list[tuple[int, str, bytes]] = []
+    boundaries: list[tuple[str, bool]] = []
+    context: dict[str, object] = {}
+    ready: list[tuple[dict[str, object], bool]] = []
+    tag_keys: set[bytes] = set()
+    aead_keys: set[bytes] = set()
+    scratch_module = sys.modules.get("zeta.telemetry._parser_scratch")
+    if scratch_module is not None:
+        def observe_aead(key: bytes) -> AESGCM:
+            aead_keys.add(key)
+            return AESGCM(key)
+
+        monkeypatch.setattr(scratch_module, "AESGCM", observe_aead)
+    send = capture.send_json_frame
+    blake2b = hashlib.blake2b
+
+    def observe_send(sock, frame_type, obj):
+        if frame_type == FrameType.PASS1_READY:
+            ready.append((obj, not _scratch_files(tmp_path / "home" / "telemetry")))
+        send(sock, frame_type, obj)
+
+    def observe_tag(*args, **kwargs):
+        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
+            tag_keys.add(bytes(kwargs["key"]))
+        return blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "send_json_frame", observe_send)
+    monkeypatch.setattr(hashlib, "blake2b", observe_tag)
+
+    def hook(point: str, data: dict[str, object]) -> None:
+        directory = tmp_path / "home" / "telemetry"
+        if point == "parser_scratch_sorted":
+            pass_no = int(str(data["pass"]))
+            paths = _scratch_files(directory)
+            if len(paths) != 1:
+                return
+            path = paths[0]
+            raw = path.read_bytes()
+            snapshots.append((pass_no, path.name, raw))
+            context["safe_hook_fields"] = set(data) == {"pass", "merged"}
+            context["merge_seen"] = data["merged"]
+            context["mode"] = stat.S_IMODE(path.stat().st_mode)
+            if pass_no == tamper_pass:
+                with path.open("r+b") as f:
+                    f.write(bytes([raw[0] ^ 1]))
+        elif point in ("after_pass1_end", "after_pass2_end", "after_finalize_before_commit"):
+            boundaries.append((point, not _scratch_files(directory)))
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        for attempt in range(2 if not tamper_pass else 1):
+            lease = BytesBodyRef(body)
+            outcome = env.recorder.begin_final_body(
+                env.owner, f"parser-{attempt}", lease,
+                _facts(len(body), group_id=f"parser-{attempt}"), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(30))
+            assert outcome.status == ("transform_integrity_failed" if tamper_pass else "available"), (
+                f"pass {tamper_pass} parser scratch tamper must refuse publication"
+            )
+            _assert_zero_spools(env)
+        assert snapshots, "both passes must sort encrypted parser scratch, not retain live object key maps"
+        assert [p for p, _, _ in snapshots] == ([1, 2, 1, 2] if not tamper_pass else list(range(1, tamper_pass + 1)))
+        assert context == {"safe_hook_fields": True, "merge_seen": True, "mode": 0o600}
+        assert len(tag_keys) == len(aead_keys) == len(snapshots)
+        assert tag_keys.isdisjoint(aead_keys), "each pass must separate AEAD and comparison keys"
+        assert len(ready) == (2 if not tamper_pass else int(tamper_pass == 2))
+        assert all(set(payload) == {"total_wire_bytes", "record_count"} and clean for payload, clean in ready)
+        if not tamper_pass:
+            assert ready[0] == ready[1], "READY carries only safe counts"
+        assert all(clean for _, clean in boundaries), "scratch must be removed before READY or finalize"
+        assert len({name for _, name, _ in snapshots}) == len(snapshots)
+        assert len({raw for _, _, raw in snapshots}) == len(snapshots), "no cross-pass or cross-attempt scratch token"
+        assert all(key not in raw for _, _, raw in snapshots), "source keys must not be persisted as plaintext"
+
+
+def test_parser_scratch_bounds_live_object_state(tmp_path: Path) -> None:
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    ledger = SpoolLedger(directory)
+    ledger.open_and_cleanup()
+    try:
+        session = TwoPassTransformSession(ledger, ("s", "i"), "ram", "application/json", b"a" * 16)
+        def chunks():
+            # Leave thousands of live ancestors, each with its own already-seen key.
+            for _ in range(8192):
+                yield b'{"child":'
+            yield b'{"k0":0'
+            # Keep the innermost object open while growing its width.
+            for i in range(1, 8192):
+                yield f',"k{i}":0'.encode()
+            yield b"}" * 8193
+
+        def feed_bounded(feed):
+            scale = 1 if sys.platform == "darwin" else 1024
+            rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            tracemalloc.start()
+            try:
+                count = 0
+                for chunk in chunks():
+                    feed(chunk)
+                    count += len(chunk)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            rss_growth = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - rss_before) * scale
+            assert peak < 1024 * 1024, f"live parser heap grows with input depth/width: {peak} bytes"
+            assert rss_growth < 16 * 1024 * 1024, f"incremental worker RSS: {rss_growth} bytes"
+            return count
+
+        try:
+            session.begin_pass1()
+            count = feed_bounded(session.feed_pass1)
+            session.end_pass1(count)
+            session.begin_pass2()
+            assert feed_bounded(session.feed_pass2) == count
+            finalized = session.end_pass2(count)
+            ledger.purge_file(finalized.compressed_file)
+            ledger.purge_file(finalized.redacted_file)
+        finally:
+            session.abort()
+        assert not _scratch_files(directory)
+    finally:
+        ledger.close()
+
+
+def test_parser_scratch_compares_exact_keys_on_tag_collision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blake2b = hashlib.blake2b
+
+    class ConstantTag:
+        def update(self, _data: bytes) -> None:
+            pass
+
+        def digest(self) -> bytes:
+            return b"\0" * 16
+
+    def collide(*args, **kwargs):
+        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
+            return ConstantTag()
+        return blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "blake2b", collide)
+    # Differ only in the first byte, behind identical encrypted key fragments.
+    tail = b"q" * 500
+    first = b'"a' + tail + b'":0'
+    others = b",".join(b'"' + str(i).encode() + b'":0' for i in range(130))
+    prefix = b"{" + first + b"," + others + b',"'
+    with _capture_env(tmp_path) as env:
+        for label, initial, expected in (
+            ("distinct", b"b", "available"),
+            ("duplicate", b"\\u0061", "content_invalid"),
+        ):
+            body = prefix + initial + tail + b'":0}'
+            lease = BytesBodyRef(body)
+            outcome = env.recorder.begin_final_body(
+                env.owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(30))
+            assert outcome.status == expected, "comparison tags are not decoded-key equality"
+            assert lease.read_passes == (2 if label == "distinct" else 1)
+            _assert_zero_spools(env)
+
+
+def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
+    from zeta.telemetry.spool import CapacityRefused
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    ledger = SpoolLedger(directory, max_bytes=4096)
+    ledger.open_and_cleanup()
+    try:
+        session = TwoPassTransformSession(ledger, ("s", "i"), "cap", "application/json", b"a" * 16)
+        session.begin_pass1()
+        try:
+            # The writer has not flushed the small safe tape. Only scratch
+            # can use this much disk: one long, still-open object key.
+            with pytest.raises(CapacityRefused):
+                session.feed_pass1(b'{"' + b"a" * 8192)
+            (path,) = _scratch_files(directory)
+            assert 0 < path.stat().st_size <= ledger.max_bytes
+        finally:
+            session.abort()
+        assert not _scratch_files(directory)
+    finally:
+        ledger.close()

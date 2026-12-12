@@ -9,7 +9,6 @@ authentication.
 
 from __future__ import annotations
 
-import array
 import hashlib
 import os
 import secrets
@@ -17,6 +16,7 @@ import struct
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import NewType
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -38,6 +38,7 @@ ROLE_CANONICAL = 1
 ROLE_SCALAR_TX = 2
 
 MAX_CANONICAL_COUNTER = (1 << 62) - 1
+TX_ROUTE_COUNTER_BASE = 1 << 62
 TX_COUNTER_BASE = 1 << 63
 MAX_TX_COUNTER = (1 << 64) - 2
 
@@ -84,15 +85,13 @@ class FinalizedContent:
     compressed_file: SpoolFile
 
 
-@dataclass(slots=True)
-class ScalarTx:
-    """Opaque token for one private encrypted scalar or deferred canonical transaction."""
-
-    _tx_id: int
-    _slots: array.array
-    _seq: int
-    _buf: bytearray
-    _active: bool = True
+# Stable opaque handle: high bits distinguish even empty transactions starting
+# at the same slot; low bits are where the transaction can first have records.
+ScalarTx = NewType("ScalarTx", int)
+_TX_ROUTE = struct.Struct("!Q")
+_TX_ROUTE_BYTES = _TX_ROUTE.size + TAG_BYTES
+_TX_RECORD_BYTES = _TX_ROUTE_BYTES + CIPHERTEXT_RECORD_BYTES
+_TX_SLOT_MASK = (1 << 32) - 1
 
 
 FaultCallback = Callable[[str, dict[str, object]], None]
@@ -144,18 +143,16 @@ def _tx_aad(
     staging_id: bytes,
     receiver_generation: bytes,
     tx_id: int,
-    tx_seq: int,
     counter: int,
 ) -> bytes:
     return struct.pack(
-        "!4sB16s16sBQQQ",
+        "!4sB16s16sBQQ",
         FORMAT_MAGIC,
         FORMAT_VERSION,
         staging_id,
         receiver_generation,
         ROLE_SCALAR_TX,
         tx_id,
-        tx_seq,
         counter,
     )
 
@@ -195,7 +192,9 @@ class EncryptedCanonicalStage:
         self._canon_counter = 0
         self._tx_next_id = 1
         self._tx_slot_count = 0
-        self._open_txs: list[ScalarTx] = []
+        self._tx_count = 0
+        self._tx_buffer_owner: ScalarTx | None = None
+        self._tx_buf = bytearray()
 
         self._sealed = False
         self._finalized = False
@@ -307,72 +306,61 @@ class EncryptedCanonicalStage:
 
     # -- Private scalar / deferred transactions -----------------------------------------
 
-    def _flush_tx_record(self, tx: ScalarTx, *, final: bool) -> None:
+    def _clear_tx_buffer(self) -> None:
+        self._tx_buf[:] = bytes(len(self._tx_buf))
+        self._tx_buf.clear()
+        self._tx_buffer_owner = None
+
+    def _flush_tx_buffer(self, *, final: bool = False) -> None:
+        owner = self._tx_buffer_owner
+        if owner is None:
+            return
         if self._check_active is not None:
             self._check_active()
         aead = self._require_writable()
-        if not tx._active:
-            raise TransformIntegrityError()
         counter = TX_COUNTER_BASE + self._tx_slot_count
         if counter > MAX_TX_COUNTER:
             raise TransformIntegrityError()
         tx_file = self._ensure_tx_file()
-        self._ledger.reserve(tx_file, CIPHERTEXT_RECORD_BYTES)
-        flag = FLAG_FINAL if final else FLAG_DATA
-        aad = _tx_aad(
-            self._staging_id,
-            self._receiver_generation,
-            tx._tx_id,
-            tx._seq,
-            counter,
-        )
-        ct = self._encrypt_record(aead, flag, tx._buf, counter, aad)
-        tx._buf[:] = b"\x00" * len(tx._buf)
-        tx._buf.clear()
-        self._ledger.write_reserved(tx_file, ct)
-        tx._slots.append(self._tx_slot_count)
-        tx._seq += 1
+        self._ledger.reserve(tx_file, _TX_RECORD_BYTES)
+        aad = _tx_aad(self._staging_id, self._receiver_generation, owner, counter)
+        ct = self._encrypt_record(aead, FLAG_FINAL if final else FLAG_DATA, self._tx_buf, counter, aad)
+        self._clear_tx_buffer()
+        route_tag = aead.encrypt(self._nonce(TX_ROUTE_COUNTER_BASE + self._tx_slot_count), b"", aad)
+        self._ledger.write_reserved(tx_file, _TX_ROUTE.pack(owner) + route_tag + ct)
         self._tx_slot_count += 1
         if self._fault_hook is not None:
-            self._fault_hook("pass2_scalar_staged", {"tx_id": tx._tx_id, "final": final})
+            self._fault_hook("pass2_scalar_staged", {"final": final})
         if self._check_active is not None:
             self._check_active()
 
     def begin_scalar(self) -> ScalarTx:
         """Start a private encrypted scalar or deferred canonical transaction."""
         self._require_writable()
-        # Keep at most one active in-memory 64 KiB tx buffer by flushing parent partial data.
-        if self._open_txs and self._open_txs[-1]._buf:
-            self._flush_tx_record(self._open_txs[-1], final=False)
-        tx = ScalarTx(
-            _tx_id=self._tx_next_id,
-            _slots=array.array("I"),
-            _seq=0,
-            _buf=bytearray(),
-        )
+        self._flush_tx_buffer()
+        if self._tx_next_id > _TX_SLOT_MASK or self._tx_slot_count > _TX_SLOT_MASK:
+            raise TransformIntegrityError()
+        tx = ScalarTx((self._tx_next_id << 32) | self._tx_slot_count)
         self._tx_next_id += 1
-        self._open_txs.append(tx)
+        self._tx_count += 1
         return tx
 
     def append_decoded(self, tx: ScalarTx, data: bytes | bytearray | memoryview) -> None:
         """Append provisional decoded scalar or canonical bytes into ``tx``."""
         self._require_writable()
-        if not tx._active:
-            raise TransformIntegrityError()
-        if not data:
-            return
         view = memoryview(data)
         offset = 0
-        total = len(view)
-        while offset < total:
-            space = PAYLOAD_BYTES - len(tx._buf)
-            take = min(space, total - offset)
-            tx._buf.extend(view[offset : offset + take])
+        while offset < len(view):
+            if self._tx_buffer_owner != tx:
+                self._flush_tx_buffer()
+                self._tx_buffer_owner = tx
+            take = min(PAYLOAD_BYTES - len(self._tx_buf), len(view) - offset)
+            self._tx_buf.extend(view[offset:offset + take])
             offset += take
-            if len(tx._buf) == PAYLOAD_BYTES:
-                self._flush_tx_record(tx, final=False)
-        if self._force_tx_spill and tx._seq == 0 and len(tx._buf) >= 32:
-            self._flush_tx_record(tx, final=False)
+            if len(self._tx_buf) == PAYLOAD_BYTES:
+                self._flush_tx_buffer()
+        if self._force_tx_spill and self._tx_buffer_owner == tx and len(self._tx_buf) >= 32:
+            self._flush_tx_buffer()
 
     def _emit_to_target(self, data: bytes, target: ScalarTx | None) -> None:
         if not data:
@@ -381,15 +369,6 @@ class EncryptedCanonicalStage:
             self.append(data)
         else:
             self.append_decoded(target, data)
-
-    def _pop_tx(self, tx: ScalarTx) -> None:
-        if not tx._active:
-            raise TransformIntegrityError()
-        tx._active = False
-        if self._open_txs and self._open_txs[-1] is tx:
-            self._open_txs.pop()
-        elif tx in self._open_txs:
-            self._open_txs.remove(tx)
 
     def commit_safe(
         self,
@@ -401,7 +380,7 @@ class EncryptedCanonicalStage:
         """Authenticate and boundedly replay ``tx`` into canonical staging (or outer ``target``)."""
         if json_escape:
             self._emit_to_target(b'"', target)
-        for chunk in self.iter_tx_chunks(tx):
+        for chunk in self._consume_tx(tx):
             self._emit_to_target(_escape_utf8_for_json(chunk) if json_escape else chunk, target)
         if json_escape:
             self._emit_to_target(b'"', target)
@@ -409,59 +388,78 @@ class EncryptedCanonicalStage:
     def commit_marker(self, tx: ScalarTx, *, target: ScalarTx | None = None) -> None:
         """Discard provisional scalar bytes and emit one encrypted canonical marker."""
         self._require_writable()
-        if not tx._active:
-            raise TransformIntegrityError()
         self.discard_tx(tx)
         self._emit_to_target(_CANONICAL_MARKER_BYTES, target)
 
     def discard_tx(self, tx: ScalarTx) -> None:
-        """Discard a provisional transaction without output (idempotent)."""
-        if self._aborted or not tx._active:
-            return
-        self._pop_tx(tx)
-        tx._buf[:] = b"\x00" * len(tx._buf)
-        tx._buf.clear()
-        del tx._slots[:]
+        """Retire the transaction and drop any buffered plaintext."""
+        self._tx_count -= 1
+        if self._tx_buffer_owner == tx:
+            self._clear_tx_buffer()
 
-    def iter_tx_chunks(self, tx: ScalarTx) -> Iterator[bytes]:
-        """Consume a transaction, authenticating each spilled record before replay."""
-        aead = self._require_writable()
-        if not tx._active:
+    def _read_tx_record(self, slot: int, tx: ScalarTx | None = None) -> tuple[int, bytes] | None:
+        tx_file = self._tx_file
+        if tx_file is None:
             raise TransformIntegrityError()
-        if not tx._slots and not self._force_tx_spill:
-            chunk = bytes(tx._buf)
+        off = slot * _TX_RECORD_BYTES
+        route = pread_exact(tx_file.fd, _TX_ROUTE_BYTES, off)
+        if len(route) != _TX_ROUTE_BYTES:
+            raise TransformIntegrityError()
+        owner = ScalarTx(_TX_ROUTE.unpack_from(route)[0])
+        counter = TX_COUNTER_BASE + slot
+        aad = _tx_aad(self._staging_id, self._receiver_generation, owner, counter)
+        aead = self._require_writable()
+        # Authenticate the route before it may cause a frame to be skipped.
+        try:
+            aead.decrypt(self._nonce(TX_ROUTE_COUNTER_BASE + slot), route[_TX_ROUTE.size:], aad)
+        except InvalidTag:
+            raise TransformIntegrityError() from None
+        if tx is not None and owner != tx:
+            return None
+        ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, off + _TX_ROUTE_BYTES)
+        return self._decrypt_record(aead, ct, counter, aad)
+
+    def _consume_tx(self, tx: ScalarTx) -> Iterator[bytes]:
+        self._require_writable()
+        first = tx & _TX_SLOT_MASK
+        if first == self._tx_slot_count and not self._force_tx_spill:
+            chunk = bytes(self._tx_buf) if self._tx_buffer_owner == tx else b""
             self.discard_tx(tx)
             if chunk:
                 yield chunk
             return
-        self._flush_tx_record(tx, final=True)
-        self._pop_tx(tx)
-        tx_file = self._tx_file
-        if tx_file is None:
-            raise TransformIntegrityError()
-        total_slots = len(tx._slots)
-        try:
-            for seq, slot in enumerate(tx._slots):
-                if self._check_active is not None:
-                    self._check_active()
-                counter = TX_COUNTER_BASE + slot
-                ct = pread_exact(tx_file.fd, CIPHERTEXT_RECORD_BYTES, slot * CIPHERTEXT_RECORD_BYTES)
-                aad = _tx_aad(self._staging_id, self._receiver_generation, tx._tx_id, seq, counter)
-                flag, payload = self._decrypt_record(aead, ct, counter, aad)
-                if flag != (FLAG_FINAL if seq == total_slots - 1 else FLAG_DATA):
-                    raise TransformIntegrityError()
-                if payload:
-                    yield payload
-        finally:
-            del tx._slots[:]
+        if self._tx_buffer_owner != tx:
+            self._flush_tx_buffer()
+            self._tx_buffer_owner = tx
+        self._flush_tx_buffer(final=True)
+        end = self._tx_slot_count
+        self._tx_count -= 1
+        for slot in range(first, end):
+            if self._check_active is not None:
+                self._check_active()
+            record = self._read_tx_record(slot, tx)
+            if record is None:
+                continue
+            flag, payload = record
+            if flag != (FLAG_FINAL if slot == end - 1 else FLAG_DATA):
+                raise TransformIntegrityError()
+            if payload:
+                yield payload
 
     # -- Validation barrier, finalize, and abort ----------------------------------------
 
     def seal_validated(self) -> None:
         """Seal staging after complete independent pass agreement and canonical end."""
         self._require_writable()
-        if self._open_txs:
+        if self._tx_count or self._tx_buffer_owner is not None:
             raise TransformIntegrityError()
+        if self._tx_file is not None:
+            if os.fstat(self._tx_file.fd).st_size != self._tx_slot_count * _TX_RECORD_BYTES:
+                raise TransformIntegrityError()
+            for slot in range(self._tx_slot_count):
+                if self._check_active is not None:
+                    self._check_active()
+                self._read_tx_record(slot)
         if len(self._canon_buf) == PAYLOAD_BYTES:
             self._write_canonical_record(FLAG_DATA, self._canon_buf)
             self._canon_buf.clear()
@@ -592,12 +590,7 @@ class EncryptedCanonicalStage:
         self._key_buf[:] = b"\x00" * len(self._key_buf)
         self._canon_buf[:] = b"\x00" * len(self._canon_buf)
         self._canon_buf.clear()
-        for tx in self._open_txs:
-            tx._buf[:] = b"\x00" * len(tx._buf)
-            tx._buf.clear()
-            del tx._slots[:]
-            tx._active = False
-        self._open_txs.clear()
+        self._clear_tx_buffer()
         self._aead = None
         if self._stage_file is not None:
             self._ledger.purge_file(self._stage_file)
