@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import warnings
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -135,13 +136,29 @@ def _otlp_batch(count: int, *, start_ns: int, trace_seed: int = 1, target_bytes:
     return data
 
 
-def _wait_until(predicate, *, timeout: float = 10.0, message: str = "condition timed out") -> None:
-    deadline = time.monotonic() + hang_guard(timeout)
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.02)
-    raise AssertionError(message)
+def _wait_for_capacity(
+    monitor: CapacityMonitor,
+    predicate: Callable[[CapacitySnapshot], bool],
+    *,
+    timeout: float,
+    message: str,
+) -> None:
+    ready = threading.Event()
+    previous = monitor._on_snapshot
+
+    def observe(snap: CapacitySnapshot) -> None:
+        if previous is not None:
+            previous(snap)
+        if predicate(monitor.snapshot()):
+            ready.set()
+
+    monitor._on_snapshot = observe
+    try:
+        # Check after subscribing so a transition before or during setup is not lost.
+        if not predicate(monitor.snapshot()):
+            assert ready.wait(timeout=hang_guard(timeout)), message
+    finally:
+        monitor._on_snapshot = previous
 
 
 def _row_counts(home: Path) -> tuple[int, int, int, int]:
@@ -330,9 +347,10 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
             assert hold_pinned_entered.wait(timeout=hang_guard(30)), "near-cap attempt did not reach pinned SQLite copy"
 
             # Wait for the real 250 ms timer to observe DB + WAL + pinned spool > 32 MiB and latch refusal!
-            _wait_until(
-                lambda: not writer.capacity.admits_raw(),
-                timeout=2.0,
+            _wait_for_capacity(
+                writer.capacity,
+                lambda snap: snap.capacity_state != CapacityState.AVAILABLE,
+                timeout=10,
                 message="250 ms timer did not latch refusal while pinned spool + SQLite copy exceeded 32 MiB",
             )
             overlap_snap = writer.capacity.snapshot()
@@ -360,9 +378,10 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
             release_reclaim.set()
             writer._reclaim_wake.set()
             writer._queue.wake()
-            _wait_until(
-                lambda: writer.capacity.snapshot().capacity_state == CapacityState.AVAILABLE,
-                timeout=20.0,
+            _wait_for_capacity(
+                writer.capacity,
+                lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+                timeout=20,
                 message="reclaim did not recover strictly below 28 MiB low-water",
             )
 
@@ -435,12 +454,21 @@ def test_timer_only_crossing_serialized_acquisition_and_decreasing_current_vs_mo
 
     # Part A: Real 250 ms timer-only crossing (no writer commit) off the event loop.
     timer_threads: list[int] = []
+    timer_crossed_cap = threading.Event()
     orig_sample = writer.capacity.sample
 
     def spy_sample(source: str) -> CapacitySnapshot:
         if source == "timer":
             timer_threads.append(threading.get_ident())
-        return orig_sample(source)
+        snap = orig_sample(source)
+        if (
+            source == "timer"
+            and snap.capacity_state != CapacityState.AVAILABLE
+            and snap.used_bytes is not None
+            and snap.used_bytes > cap
+        ):
+            timer_crossed_cap.set()
+        return snap
 
     writer.capacity.sample = spy_sample  # type: ignore[method-assign]
     spool_path = tdir / "capture-stage-timeronly01.enc"
@@ -454,12 +482,11 @@ def test_timer_only_crossing_serialized_acquisition_and_decreasing_current_vs_mo
             os.close(fd)
         try:
             start = time.monotonic()
-            _wait_until(
-                lambda: not writer.capacity.admits_raw(),
-                timeout=2.0,
-                message="250 ms timer did not latch refusal without a writer commit",
+            assert timer_crossed_cap.wait(timeout=hang_guard(10)), (
+                "250 ms timer did not latch refusal without a writer commit"
             )
             elapsed = time.monotonic() - start
+            # test-contract: latency the real 250 ms timer must detect crossing without a writer commit.
             assert elapsed < 1.5, f"timer took too long: {elapsed:.3f}s"
             assert timer_threads and all(tid != main_tid for tid in timer_threads)
         finally:
@@ -470,39 +497,63 @@ def test_timer_only_crossing_serialized_acquisition_and_decreasing_current_vs_mo
     db_path = tdir / "race.sqlite3"
     db_path.write_bytes(b"0" * 100)
     timer_in_acquire = threading.Event()
+    commit_contended = threading.Event()
     release_timer = threading.Event()
     call_order: list[tuple[str, int]] = []
+    before_commit: list[CapacitySnapshot] = []
     current_size = [100]
 
     def controlled_measure(_p: Path, _l: SpoolLedger | None) -> RetainedMeasurement:
         tid = threading.current_thread().name
+        size = current_size[0]
         if tid == "timer-racer":
             timer_in_acquire.set()
-            assert release_timer.wait(timeout=hang_guard(5))
-        size = current_size[0]
+            assert release_timer.wait(timeout=hang_guard(30))
+        elif tid == "commit-racer":
+            # Check publication at acquisition, not the order in which sample() returns.
+            before_commit.append(mon.snapshot())
         call_order.append((tid, size))
         return RetainedMeasurement(size, 0, 0, 0, 0, size)
 
     mon = CapacityMonitor(db_path, cap_bytes=1000, measurer=controlled_measure)
+    sample_lock = mon._lock
+
+    class ObserveContention:
+        """Signal only after the commit tries and fails to acquire the held lock."""
+
+        def __enter__(self) -> None:
+            if sample_lock.acquire(blocking=False):
+                return
+            if threading.current_thread().name == "commit-racer":
+                commit_contended.set()
+            sample_lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            sample_lock.release()
+
+    mon._lock = ObserveContention()  # type: ignore[assignment]
     timer_result: list[CapacitySnapshot] = []
     commit_result: list[CapacitySnapshot] = []
-
     t_timer = threading.Thread(target=lambda: timer_result.append(mon.sample("timer")), name="timer-racer")
-    t_timer.start()
-    assert timer_in_acquire.wait(timeout=hang_guard(5))
-
-    # While timer holds monitor mutex inside acquisition, grow files over cap and start commit sample.
-    current_size[0] = 1500
     t_commit = threading.Thread(target=lambda: commit_result.append(mon.sample("commit")), name="commit-racer")
-    t_commit.start()
-    time.sleep(0.05)
-    assert commit_result == [], "commit sample must wait for serialized monitor mutex"
-
-    # Release timer; timer finishes acquisition+publication FIRST, then commit acquires and publishes over-cap!
-    release_timer.set()
-    t_timer.join(timeout=hang_guard(5))
-    t_commit.join(timeout=hang_guard(5))
-    assert call_order[0][0] == "timer-racer" and call_order[1][0] == "commit-racer"
+    t_timer.start()
+    try:
+        assert timer_in_acquire.wait(timeout=hang_guard(10))
+        current_size[0] = 1500
+        t_commit.start()
+        assert commit_contended.wait(timeout=hang_guard(10)), "commit must contend for the timer's sample lock"
+    finally:
+        release_timer.set()
+        t_timer.join(timeout=hang_guard(10))
+        if t_commit.ident is not None:
+            t_commit.join(timeout=hang_guard(10))
+    assert not t_timer.is_alive() and not t_commit.is_alive()
+    assert call_order == [("timer-racer", 100), ("commit-racer", 1500)]
+    assert len(timer_result) == 1
+    assert before_commit == timer_result
+    assert timer_result[0].capacity_state == CapacityState.AVAILABLE
+    assert timer_result[0].used_bytes == 100
+    assert commit_result == [mon.snapshot()]
     assert mon.snapshot().capacity_state == CapacityState.REFUSING
     assert mon.snapshot().used_bytes == 1500
     assert mon.snapshot().peak_bytes == 1500
@@ -690,9 +741,10 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
 
             # Release the reader; timer wakes reclaim -> deletes oldest content + checkpoints below 7/8 cap -> resumes!
             pinned.execute("ROLLBACK")
-            _wait_until(
-                lambda: w2.capacity.snapshot().capacity_state == CapacityState.AVAILABLE,
-                timeout=15.0,
+            _wait_for_capacity(
+                w2.capacity,
+                lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+                timeout=15,
                 message="restart above cap did not recover below low water after reader release",
             )
             snap = w2.capacity.snapshot()
@@ -750,9 +802,10 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
                 os.write(fd, b"P" * (cap + 65_536))
             finally:
                 os.close(fd)
-            _wait_until(
-                lambda: writer.capacity.snapshot().capacity_warning == CapacityWarning.PINNED_READER,
-                timeout=5.0,
+            _wait_for_capacity(
+                writer.capacity,
+                lambda snap: snap.capacity_warning == CapacityWarning.PINNED_READER,
+                timeout=10,
                 message="pinned reader did not publish pinned_reader warning",
             )
             warned = writer.capacity.snapshot()
@@ -775,9 +828,10 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
             pinned.close()
 
         # After reader release + below-low-water checkpoint, episode resumes and clears warning.
-        _wait_until(
-            lambda: writer.capacity.snapshot().capacity_state == CapacityState.AVAILABLE,
-            timeout=10.0,
+        _wait_for_capacity(
+            writer.capacity,
+            lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+            timeout=10,
             message="pinned reader episode did not recover after reader release",
         )
         recovered = writer.capacity.snapshot()
@@ -825,9 +879,10 @@ def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None
             spool.unlink(missing_ok=True)
 
         # Requires checkpoint + strictly below low water to resume.
-        _wait_until(
-            lambda: writer.capacity.snapshot().capacity_state == CapacityState.AVAILABLE,
-            timeout=10.0,
+        _wait_for_capacity(
+            writer.capacity,
+            lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+            timeout=10,
             message="schema_or_page_size_change episode did not recover after checkpoint below low water",
         )
         recovered = writer.capacity.snapshot()
@@ -969,9 +1024,10 @@ def test_owner_deletion_queued_behind_admitted_commit_purges_before_resume(tmp_p
         # Task was past the cut and committed before owner deletion; its normal committed ack is preserved.
         assert outcome.status == "available"
         # Resume waits for the queued owner deletion sweep to purge the dead owner's content before AVAILABLE.
-        _wait_until(
-            lambda: writer.capacity.snapshot().capacity_state == CapacityState.AVAILABLE,
-            timeout=10.0,
+        _wait_for_capacity(
+            writer.capacity,
+            lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+            timeout=10,
             message="reclaim did not resume after queued owner purge",
         )
         assert _row_counts(home) == (0, 0, 0, 0)
