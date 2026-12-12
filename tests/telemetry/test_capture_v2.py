@@ -730,6 +730,7 @@ _LIFECYCLE_SCENARIOS = (
     "owner-deleted-pass1",
     "owner-replaced-pass2",
     "owner-replaced-before-commit",
+    "purge-resumes-large-blob",
     "crash-subprocess-and-restart-cleanup",
     "duplicate-before-commit",
     "duplicate-after-commit-before-ack",
@@ -1218,6 +1219,33 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario == "purge-resumes-large-blob":
+        raw = random.Random(9).randbytes(256 << 10).hex().encode("ascii")
+        with _capture_env(tmp_path) as env:
+            lease = BytesBodyRef(raw)
+            result = env.recorder.begin_final_body(
+                env.owner, "purge-large", lease, _facts(len(raw), media_type="text/plain"),
+                socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert result.status == "available"
+        _delete_owner(env.home, "session", replace=False)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(content, "PURGE_BYTES_BUDGET", 128 << 10)
+            with closing(store._connect(database_path(env.home))) as db:
+                size = db.execute("SELECT compressed_bytes FROM content_blobs").fetchone()[0]
+                assert size > content.PURGE_BYTES_BUDGET
+                sweep = content.Sweep(env.home)
+                assert not sweep.step(db)
+                assert _row_counts(env.home)[:2] == (0, 0)
+                assert not sweep.step(db)
+                assert _row_counts(env.home)[2] == 1  # one quantum cannot reclaim the whole blob
+                sweep = content.Sweep(env.home)
+                for _ in range(10):
+                    if sweep.step(db):
+                        break
+                assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
     if scenario.startswith("owner-"):

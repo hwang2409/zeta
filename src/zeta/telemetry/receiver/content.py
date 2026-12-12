@@ -57,9 +57,11 @@ SCHEMA = (
 MIGRATION_7 = (
     "ALTER TABLE content_blobs ADD COLUMN representation_version INTEGER NOT NULL DEFAULT 1 CHECK(representation_version IN (1, 2))",
     """CREATE TABLE content_v2_payloads (
-        hash TEXT NOT NULL UNIQUE REFERENCES content_blobs(hash) ON DELETE CASCADE,
-        content BLOB NOT NULL
-    )""",
+        hash TEXT NOT NULL REFERENCES content_blobs(hash),
+        ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+        content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 65536),
+        PRIMARY KEY(hash, ordinal)
+    ) WITHOUT ROWID""",
     f"""CREATE TABLE content_attempts (
         source_session_id TEXT NOT NULL,
         source_incarnation_id TEXT NOT NULL,
@@ -314,33 +316,30 @@ def _publish_v2_blob(
         "VALUES(?,'zlib',?,?,X'',?)",
         (blob_key, canonical_bytes, compressed_bytes, REPRESENTATION_VERSION),
     ).rowcount
-    if inserted:
-        rowid = connection.execute(
-            "INSERT INTO content_v2_payloads (hash, content) VALUES (?, zeroblob(?))",
-            (blob_key, compressed_bytes),
-        ).lastrowid
-        assert rowid is not None
-        with connection.blobopen("content_v2_payloads", "content", rowid) as blob:
-            _verify_and_copy(chunks, canonical_bytes, compressed_bytes, digest, blob)
-    else:
-        _verify_and_copy(chunks, canonical_bytes, compressed_bytes, digest, None)
-    return blob_key
-
-
-def _verify_and_copy(
-    chunks: Iterator[bytes], canonical_bytes: int, compressed_bytes: int,
-    digest: str, blob: sqlite3.Blob | None,
-) -> None:
+    if not inserted:
+        (previous_size,) = connection.execute(
+            "SELECT compressed_bytes FROM content_blobs WHERE hash=?", (blob_key,),
+        ).fetchone()
+        (last_part,) = connection.execute(
+            "SELECT max(ordinal) FROM content_v2_payloads WHERE hash=?", (blob_key,),
+        ).fetchone()
+        # Purge removes the tail first. A replay may rehydrate an interrupted
+        # orphan purge, but it must replace every part before publishing refs.
+        inserted = last_part != (previous_size - 1) // _DECOMPRESS_CHUNK
+        if inserted:
+            connection.execute("UPDATE content_blobs SET compressed_bytes=? WHERE hash=?", (compressed_bytes, blob_key))
     seen = 0
 
     def counted_chunks() -> Iterator[bytes]:
         nonlocal seen
-        for chunk in chunks:
-            seen += len(chunk)
-            if seen > compressed_bytes:
+        for ordinal, chunk in enumerate(chunks):
+            if len(chunk) != min(_DECOMPRESS_CHUNK, compressed_bytes - seen):
                 raise TransformIntegrityError()
-            if blob is not None:
-                blob.write(chunk)
+            seen += len(chunk)
+            if inserted:
+                connection.execute(
+                    "INSERT OR REPLACE INTO content_v2_payloads VALUES(?,?,?)", (blob_key, ordinal, chunk),
+                )
             yield chunk
 
     try:
@@ -349,6 +348,12 @@ def _verify_and_copy(
         raise TransformIntegrityError() from None
     if seen != compressed_bytes:
         raise TransformIntegrityError()
+    if inserted:
+        connection.execute(
+            "DELETE FROM content_v2_payloads WHERE hash=? AND ordinal>?",
+            (blob_key, (compressed_bytes - 1) // _DECOMPRESS_CHUNK),
+        )
+    return blob_key
 
 
 def _spool_chunks(fd: int, check_active: Callable[[], None] | None) -> Iterator[bytes]:
@@ -368,14 +373,20 @@ def _read_v2_blob(
     digest = blob_key.removeprefix(_V2_BLOB_PREFIX)
     if not blob_key.startswith(_V2_BLOB_PREFIX) or not _SHA256_RE.fullmatch(digest):
         raise ValueError("invalid v2 blob identity")
-    row = connection.execute("SELECT rowid FROM content_v2_payloads WHERE hash=?", (blob_key,)).fetchone()
-    if row is None:
-        raise ValueError("missing v2 payload")
-    with connection.blobopen("content_v2_payloads", "content", row[0], readonly=True) as blob:
-        if len(blob) != compressed_bytes:
+    def chunks() -> Iterator[bytes]:
+        seen = 0
+        rows = connection.execute(
+            "SELECT ordinal,content FROM content_v2_payloads WHERE hash=? ORDER BY ordinal", (blob_key,),
+        )
+        for ordinal, (stored_ordinal, payload) in enumerate(rows):
+            if stored_ordinal != ordinal or len(payload) != min(_DECOMPRESS_CHUNK, compressed_bytes - seen):
+                raise ValueError("invalid compressed chunk framing")
+            seen += len(payload)
+            yield payload
+        if seen != compressed_bytes:
             raise ValueError("compressed byte count mismatch")
-        chunks = iter(lambda: blob.read(_DECOMPRESS_CHUNK), b"")
-        return _decompress_and_verify(chunks, digest, canonical_bytes, collect_plain=True)
+
+    return _decompress_and_verify(chunks(), digest, canonical_bytes, collect_plain=True)
 
 
 def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns: int) -> None:
@@ -625,7 +636,8 @@ class Sweep:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                f"SELECT {_KEY},blob_hash,coalesce(compressed_bytes,0) FROM content_observations {_JOIN} "
+                f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+                f"FROM content_observations {_JOIN} "
                 f"LEFT JOIN content_blobs ON hash=blob_hash WHERE ({_OWNER})=(?,?) ORDER BY {_KEY} LIMIT ?",
                 (*owner, self.owner_limit),
             )
@@ -660,10 +672,17 @@ class Sweep:
             bytes_deleted = 0
             for digest, size, orphan in rows:
                 if orphan:
-                    if bytes_deleted + size > PURGE_BYTES_BUDGET:
+                    budget = PURGE_BYTES_BUDGET - bytes_deleted
+                    if digest.startswith(_V2_BLOB_PREFIX):
+                        removed, complete = _purge_v2_parts(connection, digest, budget)
+                        bytes_deleted += removed
+                        if not complete:
+                            break
+                    elif size > budget:
                         break
+                    else:
+                        bytes_deleted += size
                     connection.execute("DELETE FROM content_blobs WHERE hash=?", (digest,))
-                    bytes_deleted += size
                 next_key = digest
                 count += 1
         if pending:
@@ -673,6 +692,20 @@ class Sweep:
         if self.clock() - start > _TARGET_SECONDS:
             self.blob_limit = max(1, limit // 2)
         return count == len(rows) < limit
+
+
+def _purge_v2_parts(connection: sqlite3.Connection, digest: str, budget: int) -> tuple[int, bool]:
+    # Deleting a contiguous suffix makes an interrupted purge distinguishable
+    # from a complete payload and makes its cursor durable without another table.
+    limit = budget // _DECOMPRESS_CHUNK
+    rows = connection.execute(
+        "SELECT ordinal, length(content) FROM content_v2_payloads WHERE hash=? ORDER BY ordinal DESC LIMIT ?",
+        (digest, limit + 1),
+    ).fetchall()
+    batch = rows[:limit]
+    if batch:
+        connection.execute("DELETE FROM content_v2_payloads WHERE hash=? AND ordinal>=?", (digest, batch[-1][0]))
+    return sum(size for _, size in batch), len(rows) <= limit
 
 
 def _budget(rows: sqlite3.Cursor):
