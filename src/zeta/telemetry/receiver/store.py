@@ -21,11 +21,11 @@ from typing import Any
 from ..encrypted_stage import FaultCallback
 from ..health import CapState, Counts, Kind, Outcome, Reason
 from ..spool import CapacityRefused
-from . import content
+from . import content, control
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SCALAR_PROJECTION_VERSION = 5
 PRUNE_CHUNK = 1_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
@@ -505,6 +505,9 @@ def open_database(path: Path) -> None:
             if version < 7:
                 for statement in content.MIGRATION_7:
                     connection.execute(statement)
+            if version < 8:
+                for statement in control.SCHEMA:
+                    connection.execute(statement)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -563,7 +566,7 @@ _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
 type _FinalizedTask = tuple[content.FinalizedObservation, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -575,7 +578,10 @@ class _IngestQueue(queue.Queue[_Work | None]):
         self._bytes = self._high_water = 0
 
     def _put(self, item: _Work | None) -> None:
-        super()._put(item)
+        if item is not None and isinstance(item[0], control.Request):
+            self.queue.appendleft(item)
+        else:
+            super()._put(item)
         if item is not None:
             self._bytes += item[2]
             self._high_water = max(self._high_water, self._bytes)
@@ -670,6 +676,36 @@ class Writer:
         if isinstance(outcome, BaseException):
             raise outcome
 
+    def capture_control(self, request: control.Request) -> dict:
+        """Execute a safe control operation through the same SQLite writer mailbox."""
+        if self._stopping.is_set() or not self._thread.is_alive():
+            raise control.ControlRefused("stopping")
+        done = threading.Event()
+        result: list[object] = []
+
+        def reply(value: object) -> None:
+            result.append(value)
+            done.set()
+
+        try:
+            self._queue.put_nowait((request, reply, 0))
+        except queue.Full:
+            raise control.ControlRefused("queue_full") from None
+        if not done.wait(1):
+            raise TimeoutError("capture control acknowledgement timeout")
+        if isinstance(result[0], BaseException):
+            raise result[0]
+        return result[0]
+
+    def _control(self, request: control.Request) -> dict:
+        def reserve() -> None:
+            # Allow for index splits, effects, and WAL growth, without persisting a payload.
+            entries = len(request.batch.entries) if request.batch else 0
+            if database_size(self._path).total + (entries + 32) * 8192 > self._max_bytes:
+                raise control.ControlRefused("capacity_refused")
+
+        return control.transact(self._connection, self._home, request, self._clock_ns, reserve)
+
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
         loop = asyncio.get_running_loop(); future = loop.create_future()
         def settle(outcome: object) -> None:
@@ -684,6 +720,11 @@ class Writer:
             self._thread.join(GRACEFUL_COMMIT_TIMEOUT_SECONDS)
 
     def _catch_up(self) -> None:
+        try:
+            self._control(control.Request("sweep"))
+        except control.ControlRefused:
+            # OTLP remains available; capture rechecks trusted time on every operation.
+            pass
         self.committed_sequence = self._connection.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
         # Finish before serving so reads never see partial projections and ingest never replays a backfilled span.
         while not self._stopping.is_set() and not self._backfill_step(self._clock_ns()):
@@ -730,7 +771,9 @@ class Writer:
     def _dispatch(self, rows: _Payload,
                   reply: Callable[[object], None]) -> None:
         try:
-            if isinstance(rows, content.Observation):
+            if isinstance(rows, control.Request):
+                outcome = self._control(rows)
+            elif isinstance(rows, content.Observation):
                 if database_size(self._path).total >= self._max_bytes - (128 << 20):
                     raise content.ContentRefused("content_stalled")
                 outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
@@ -753,6 +796,10 @@ class Writer:
         if self._content_sweep is None:
             if now < self._next_sweep:
                 return
+            try:
+                self._control(control.Request("sweep"))
+            except control.ControlRefused:
+                pass
             self._content_sweep = content.Sweep(self._home, clock=self._sweep_clock)
             self._next_sweep = now + content.SWEEP_INTERVAL_SECONDS
         deadline = now + content.WRITER_QUANTUM_SECONDS

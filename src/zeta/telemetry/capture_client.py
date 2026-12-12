@@ -17,6 +17,9 @@ from typing import Protocol
 
 from ..session_incarnation import SessionOwner
 from .receiver.content import KINDS
+from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
+from .capture_path import capture_address
+from .capture_sender import sender_for
 from .spool import CAPTURE_SOCKET_NAME
 
 MAX_CHUNK_BYTES = 65_536
@@ -43,6 +46,16 @@ class FrameType(IntEnum):
     COMPLETE = 11
     ERROR = 12
     CANCEL = 13
+    INIT_LEASE_REQUEST = 14
+    INIT_LEASE = 15
+    CLIENT_HELLO = 16
+    CLIENT_STATE = 17
+    CONTROL_BATCH = 18
+    CONTROL_ACK = 19
+    CONTROL_DRAIN = 20
+    CONTROL_DRAIN_ACK = 21
+    CLIENT_CLOSE = 22
+    CLIENT_CLOSE_ACK = 23
 
 
 class ProtocolFrameError(RuntimeError):
@@ -218,8 +231,12 @@ class CaptureOutcome:
     representation_version: int = 2
 
 
+def _frame_limit(frame_type: FrameType) -> int:
+    return CONTROL_FRAME_BYTES if frame_type == FrameType.CONTROL_BATCH else _MAX_FRAME_PAYLOAD
+
+
 def encode_frame(frame_type: FrameType, payload: bytes) -> bytes:
-    if len(payload) > _MAX_FRAME_PAYLOAD:
+    if len(payload) > _frame_limit(frame_type):
         raise ProtocolFrameError("frame payload too large")
     return _FRAME_HEADER.pack(len(payload), int(frame_type)) + payload
 
@@ -249,12 +266,12 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 def recv_frame(sock: socket.socket) -> tuple[FrameType, bytes]:
     raw_hdr = _recv_exact(sock, _FRAME_HEADER.size)
     length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
-    if length > _MAX_FRAME_PAYLOAD:
-        raise ProtocolFrameError("incoming frame exceeds bound")
     try:
         frame_type = FrameType(raw_type)
     except ValueError as exc:
         raise ProtocolFrameError(f"unknown frame type {raw_type}") from exc
+    if length > _frame_limit(frame_type):
+        raise ProtocolFrameError("incoming frame exceeds bound")
     return frame_type, _recv_exact(sock, length)
 
 
@@ -534,6 +551,7 @@ def start_capture(
         raise ValueError("invalid attempt_id")
 
     handle = CaptureHandle(attempt_id=attempt_id, body_ref=body_ref)
+    sender = sender_for(home)
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
@@ -543,18 +561,38 @@ def start_capture(
         os.set_blocking(wake_w, False)
         handle._attach_wake(wake_w)
         receiver_gen: str | None = None
+        slot = sender.raw_slots.acquire(blocking=False)
         try:
             if handle._cancelled.is_set():
                 raise _ClientCancelled()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(connect_timeout)
-            try:
-                sock.connect(str(target))
-            except OSError:
-                handle._finish(CaptureOutcome(status="receiver_unavailable", attempt_id=attempt_id))
+            if not slot:
+                handle._finish(CaptureOutcome(status="capacity_refused", attempt_id=attempt_id))
                 return
+            while True:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(min(connect_timeout, 1))
+                try:
+                    with capture_address(target) as address:
+                        sock.connect(address)
+                except OSError:
+                    handle._finish(CaptureOutcome(status="receiver_unavailable", attempt_id=attempt_id))
+                    return
+                stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
 
-            stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
+                def exchange(name: str, payload: dict, reply: str) -> dict:
+                    stream.send_raw(encode_json_frame(FrameType[name], payload), timeout=1)
+                    kind, data = stream.recv_frame(timeout=1)
+                    msg = decode_json_payload(data)
+                    if kind in (FrameType.ERROR, FrameType.REFUSE):
+                        raise ControlRefused(str(msg.get("reason", "control_invalid")))
+                    if kind != FrameType[reply]:
+                        raise ControlRefused("control_ack_mismatch")
+                    return msg
+
+                if sender.recover(exchange):
+                    break
+                sock.close()
+                sock = None
             stream.send_json(
                 FrameType.HELLO,
                 {
@@ -564,7 +602,11 @@ def start_capture(
                     "facts": facts.to_safe_dict(),
                 },
             )
-            ftype, payload = stream.recv_frame()
+            try:
+                ftype, payload = stream.recv_frame(timeout=1)
+            except TimeoutError:
+                handle._finish(CaptureOutcome(status="admission_timeout", attempt_id=attempt_id))
+                return
             msg = decode_json_payload(payload)
             if ftype == FrameType.COMPLETE:
                 handle._finish(_complete_outcome(attempt_id, msg, receiver_gen))
@@ -626,6 +668,8 @@ def start_capture(
                 except OSError:
                     pass
             handle._finish(CaptureOutcome(status="cancelled", attempt_id=attempt_id, receiver_generation=receiver_gen))
+        except ControlRefused as refused:
+            handle._finish(CaptureOutcome(status=str(refused), attempt_id=attempt_id))
         except (EOFError, OSError, ProtocolFrameError, RuntimeError, TimeoutError):
             reason = "cancelled" if handle._cancelled.is_set() else "connection_lost"
             if reason != "cancelled" and sock is not None:
@@ -643,6 +687,16 @@ def start_capture(
                     pass
             handle._finish(CaptureOutcome(status=reason, attempt_id=attempt_id, receiver_generation=receiver_gen))
         finally:
+            if slot:
+                sender.raw_slots.release()
+            if handle.done:
+                outcome = handle.wait()
+                if outcome.status in TERMINALS:
+                    try:
+                        sender.record(Terminal.parse(Terminal(owner.source_session_id, owner.source_incarnation_id,
+                                                             attempt_id, outcome.status).wire()))
+                    except ControlRefused:
+                        sender.count("content_invalid")
             detached_w = handle._detach_wake()
             if sock is not None:
                 try:

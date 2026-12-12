@@ -975,9 +975,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 conn.close()
 
         with _capture_env(tmp_path, seed_db=seed_v6_db) as env:
-            # Insert a pre-existing v1 row (representation_version=1) under the migrated schema-7 DB.
+            # Insert a pre-existing v1 row (representation_version=1) under the migrated DB.
             with closing(sqlite3.connect(database_path(env.home))) as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+                assert db.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
                 db.execute(
                     "INSERT INTO content_blobs (hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
                     "VALUES (?, 'zlib', ?, ?, ?, 1)",

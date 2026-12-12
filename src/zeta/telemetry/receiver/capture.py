@@ -14,6 +14,7 @@ import selectors
 import socket
 import stat
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from ..capture_client import (
     send_json_frame,
     unpack_chunk_payload,
 )
+from ..capture_control import ControlRefused
+from ..capture_path import capture_address
 from ..encrypted_stage import (
     CaptureCancelledError,
     FaultCallback,
@@ -52,6 +55,7 @@ from ..transform import (
     normalize_media_type,
 )
 from . import content
+from .control_stream import recover
 from .paths import MAX_BYTES
 from .store import Writer
 
@@ -61,6 +65,9 @@ _MAX_CAPTURE_CONNECTIONS = 32
 @dataclass(slots=True)
 class _AttemptRecord:
     facts_json: str
+    owner: SessionOwner
+    connection: socket.socket
+    cancelling: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     status: str = "in_flight"
     redacted_hash: str | None = None
@@ -80,6 +87,7 @@ class CaptureServer:
         max_bytes: int = MAX_BYTES,
         fault_hook: FaultCallback | None = None,
         force_tx_spill: bool = False,
+        owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
     ) -> None:
         self._directory = directory
         self._home = home or directory.parent
@@ -88,6 +96,7 @@ class CaptureServer:
         self._ledger = SpoolLedger(directory, db_path=directory / "telemetry.sqlite3", max_bytes=max_bytes)
         self._fault_hook = fault_hook
         self._force_tx_spill = force_tx_spill
+        self._owner_sweep_interval = owner_sweep_interval
 
         self._generation_bytes = secrets.token_bytes(16)
         self._generation_hex = self._generation_bytes.hex()
@@ -146,7 +155,8 @@ class CaptureServer:
             os.unlink(sock_path)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            listener.bind(str(sock_path))
+            with capture_address(sock_path) as address:
+                listener.bind(address)
             os.chmod(sock_path, 0o600)
             after = os.lstat(sock_path)
             if (
@@ -172,9 +182,14 @@ class CaptureServer:
         selector.register(self._listener, selectors.EVENT_READ, data="accept")
         selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
         self._ready.set()
+        next_sweep = time.monotonic() + self._owner_sweep_interval
         try:
             while not self._stopping.is_set():
-                for key, _ in selector.select():
+                now = time.monotonic()
+                if now >= next_sweep:
+                    self._sweep_active_owners()
+                    next_sweep = now + self._owner_sweep_interval
+                for key, _ in selector.select(max(0, next_sweep - now)):
                     if key.data == "wake":
                         return
                     try:
@@ -184,6 +199,17 @@ class CaptureServer:
                     self._admit_connection(conn)
         finally:
             selector.close()
+
+    def _sweep_active_owners(self) -> None:
+        with self._lock:
+            entries = tuple(self._attempts.values())
+        for record in entries:
+            if not record.done.is_set() and record.owner.liveness(self._home) != "live":
+                record.cancelling.set()
+                try:
+                    record.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _admit_connection(self, conn: socket.socket) -> None:
         with self._lock:
@@ -211,6 +237,8 @@ class CaptureServer:
     def _handle_connection(self, conn: socket.socket) -> None:
         try:
             self._serve_one(conn)
+        except ControlRefused as exc:
+            self._send_error(conn, str(exc), frame_type=FrameType.REFUSE)
         except (EOFError, OSError, ProtocolFrameError):
             pass
         finally:
@@ -250,11 +278,8 @@ class CaptureServer:
         if self._stopping.is_set():
             self._send_error(conn, "stopping", frame_type=FrameType.REFUSE)
             return None
-        ftype, payload = recv_frame(conn)
-        if ftype != FrameType.HELLO:
-            self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
-            return None
-        hello = decode_json_payload(payload)
+        hello = decode_json_payload(recover(conn, self.generation, self._writer.capture_control, self._fault_hook))
+        conn.settimeout(30)
         try:
             owner = SessionOwner(str(hello["source_session_id"]), str(hello["source_incarnation_id"]))
             attempt_id = str(hello["attempt_id"])
@@ -299,6 +324,9 @@ class CaptureServer:
                 seq, offset, data = unpack_chunk_payload(payload)
                 if seq != expected_seq or offset != expected_offset or len(data) > MAX_CHUNK_BYTES:
                     raise BodyChangedError()
+                state = owner.liveness(self._home)
+                if state != "live":
+                    raise CaptureCancelledError(state)
                 feed(data)
                 expected_seq += 1
                 expected_offset += len(data)
@@ -322,7 +350,7 @@ class CaptureServer:
         with self._lock:
             existing = self._attempts.get(key)
             if existing is None:
-                record = self._attempts[key] = _AttemptRecord(facts_json=facts_json)
+                record = self._attempts[key] = _AttemptRecord(facts_json, owner, conn)
 
         if existing is not None:
             self._reply_to_duplicate(conn, owner, existing, facts_json)
@@ -377,7 +405,7 @@ class CaptureServer:
         pass2_complete = False
 
         def check_active() -> None:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or record.cancelling.is_set():
                 raise CaptureCancelledError("cancelled")
             if pass2_complete:
                 try:
@@ -562,10 +590,12 @@ class CaptureServer:
         for handler in handlers:
             handler.join(timeout=5.0)
         if self._listener is not None:
+            self._listener.close()
+            self._listener = None
             try:
-                self._listener.close()
-            finally:
-                self._listener = None
+                os.unlink(self._socket_path)
+            except FileNotFoundError:
+                pass
         for fd in (self._wake_r, self._wake_w):
             if fd >= 0:
                 try:
@@ -573,8 +603,4 @@ class CaptureServer:
                 except OSError:
                     pass
         self._wake_r = self._wake_w = -1
-        try:
-            os.unlink(self._socket_path)
-        except FileNotFoundError:
-            pass
         self._ledger.close()

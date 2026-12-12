@@ -1,0 +1,291 @@
+"""Raw capture admission requires a control drain on the same connection."""
+
+from __future__ import annotations
+
+import http.client
+import os
+import socket
+import stat
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from tests.support.processes import wait_readable
+from tests.support.sockets import short_socket_path
+from zeta.session_incarnation import create_incarnation, current_owner
+from zeta.telemetry.capture_client import CaptureFacts, FrameType, recv_frame, send_json_frame
+from zeta.telemetry.receiver.capture import CaptureServer
+from zeta.telemetry.receiver.paths import database_path
+from zeta.telemetry.receiver.store import Writer
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("cut", ["first_connection", "same_generation_reconnect", "receiver_restart"])
+def test_raw_hello_cannot_bypass_control_drain(tmp_path, cut):
+    session = tmp_path / "sessions" / "session"
+    session.mkdir(parents=True)
+    create_incarnation(session)
+    owner = current_owner(tmp_path, "session")
+    assert owner is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "cap")
+
+    @contextmanager
+    def receiver():
+        writer = Writer(database_path(tmp_path))
+        writer.start()
+        server = CaptureServer(directory, writer, socket_path=path)
+        try:
+            server.start()
+            yield server
+        finally:
+            server.close()
+            writer.close()
+
+    def connect():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(3)
+            sock.connect(str(path))
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    previous_generation = None
+    if cut == "receiver_restart":
+        with receiver() as previous:
+            previous_generation = previous.generation
+            with closing(connect()):
+                pass
+        assert not path.exists(), "receiver shutdown must unlink its listener"
+
+    with receiver() as server:
+        if previous_generation is not None:
+            assert server.generation != previous_generation
+        if cut == "same_generation_reconnect":
+            with closing(connect()):
+                pass
+        facts = CaptureFacts(
+            method="POST", endpoint_class="messages", media_type="application/json",
+            serializer_version="v2", wire_bytes=2, logical_owner_class="session",
+            attempt_ordinal=0, group_id="test-call", kind="provider_attempt",
+        )
+        with closing(connect()) as client:
+            send_json_frame(client, FrameType.HELLO, {
+                "source_session_id": owner.source_session_id,
+                "source_incarnation_id": owner.source_incarnation_id,
+                "attempt_id": "test-attempt",
+                "facts": facts.to_safe_dict(),
+            })
+            frame, _ = recv_frame(client)
+            assert frame == FrameType.REFUSE, f"{cut}: raw HELLO admitted without a control drain"
+
+
+@pytest.mark.platform
+def test_locked_receiver_owns_and_unlinks_capture_socket():
+    # Keep the production lock and lifespan; only let the OS pick the HTTP port.
+    script = """\
+import socket
+import sys
+from pathlib import Path
+from zeta.telemetry.receiver import process
+
+bind = socket.create_server
+def bind_ephemeral(address):
+    listener = bind((address[0], 0))
+    print(listener.getsockname()[1], flush=True)
+    return listener
+
+process.socket.create_server = bind_ephemeral
+raise SystemExit(process.run_receiver(Path(sys.argv[1])))
+"""
+    # A short real home works with both Linux and macOS sockaddr_un limits.
+    with TemporaryDirectory(prefix="zcap-", dir="/tmp") as home_name:
+        home = Path(home_name)
+        path = home / "telemetry" / "capture-v2.sock"
+        (home / "settings.toml").write_text('[otel]\nendpoint = "http://127.0.0.1:4323/v1/traces"\n')
+        command = [sys.executable, "-c", script, str(home)]
+        with subprocess.Popen(
+            command, env={**os.environ, "ZETA_HOME": str(home)}, stdout=subprocess.PIPE,
+        ) as receiver:
+            try:
+                wait_readable(receiver.stdout, what="receiver HTTP port")
+                port = int(receiver.stdout.readline())
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+                    connection.request("GET", "/health", headers={"Host": "127.0.0.1:4323"})
+                    response = connection.getresponse()
+                    assert response.status == 200
+                    response.read()
+                assert path.is_socket(), "running receiver did not start its home capture worker"
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            finally:
+                receiver.terminate()
+                try:
+                    receiver.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    receiver.kill()
+                    receiver.wait(timeout=5)
+        assert not path.exists(), "orderly receiver shutdown left its capture listener behind"
+
+
+@pytest.mark.platform
+def test_receiver_issues_control_lease_before_raw_admission(tmp_path):
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "lease")
+    writer = Writer(database_path(tmp_path))
+    writer.start()
+    server = CaptureServer(directory, writer, socket_path=path)
+    try:
+        server.start()
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
+            client.settimeout(3)
+            client.connect(str(path))
+            # Literal wire kind keeps the test runnable on a base without lease frames.
+            client.sendall(b"\x00\x00\x00\x02\x0e{}")
+            assert client.recv(1, socket.MSG_PEEK), "receiver closed instead of issuing a control lease"
+            frame, _ = recv_frame(client)
+            assert int(frame) == 15, "receiver did not reply with an initialization lease"
+    finally:
+        server.close()
+        writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("cut", ["before_commit", "after_commit", "after_control_ack", "after_retirement"])
+def test_restarted_receiver_recovers_final_effect_at_expiry(tmp_path, cut):
+    from zeta.telemetry.capture_client import decode_json_payload
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "recover")
+    clock = 10**18
+    day = 86_400 * 10**9
+    final_cut = None
+    first_generation = None
+
+    def fault(name, info):
+        if final_cut == name and info.get("action") == "batch":
+            raise OSError("injected disconnect")
+
+    @contextmanager
+    def connect():
+        writer = Writer(database_path(tmp_path), clock_ns=lambda: clock)
+        writer.start()
+        server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
+        try:
+            server.start()
+            with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
+                client.settimeout(3)
+                client.connect(str(path))
+                yield client, server.generation
+        finally:
+            server.close()
+            writer.close()
+
+    def send(client, name, body):
+        send_json_frame(client, FrameType[name], body)
+
+    def read(client, expected):
+        frame, raw = recv_frame(client)
+        assert frame.name == expected
+        return decode_json_payload(raw)
+
+    with connect() as (client, first_generation):
+        send(client, "INIT_LEASE_REQUEST", {})
+        lease = read(client, "INIT_LEASE")
+        init = {"incarnation": lease["incarnation"], "observed_generation": None, "history_mode": "new",
+                "token": lease["token"]}
+        send(client, "CLIENT_HELLO", init)
+        hello = read(client, "CLIENT_STATE")
+        expiry = hello["retire_at"]
+        assert expiry == clock + 89 * day
+        send(client, "CONTROL_DRAIN", {"watermark": 0})
+        assert read(client, "CONTROL_DRAIN_ACK") == {"watermark": 0}
+        final = {"incarnation": lease["incarnation"], "seq": 1, "final": True, "entries": [],
+                 "saturated_counters": {"queue_full": {"count": 2**63 - 1, "saturated": True}}}
+        clock = expiry - 10**9
+        final_cut = {"before_commit": "before_control_commit", "after_commit": "after_control_commit"}.get(cut)
+        send(client, "CONTROL_BATCH", final)
+        if final_cut:
+            assert client.recv(1) == b"", "a cut without a control reply must leave the sender unacknowledged"
+        else:
+            assert read(client, "CONTROL_ACK") == {"incarnation": lease["incarnation"], "seq": 1}
+    final_cut = None
+    clock = expiry + (day if cut == "after_retirement" else 0)
+    with connect() as (client, generation):
+        assert generation != first_generation
+        send(client, "CLIENT_HELLO", {"incarnation": lease["incarnation"], "history_mode": "resume",
+                                      "observed_generation": first_generation})
+        state = read(client, "CLIENT_STATE")
+        expected = {"before_commit": "control_history_lost", "after_retirement": "control_outcome_unknown"}.get(
+            cut, "current",
+        )
+        assert state["history_state"] == expected
+        if expected == "current":
+            assert state["watermark"] == 1
+            send(client, "CONTROL_BATCH", final)
+            assert read(client, "CONTROL_ACK")["seq"] == 1
+            send(client, "CLIENT_CLOSE", {"last_seq": 1})
+            assert read(client, "CLIENT_CLOSE_ACK") == {"last_seq": 1}
+            send(client, "CONTROL_DRAIN", {"watermark": 1})
+            read(client, "REFUSE")
+        else:
+            send(client, "CONTROL_BATCH", final)
+            assert read(client, "REFUSE")["reason"] == expected
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("phase", ["pass1_chunk", "before_pass2_begin", "after_finalize_before_commit"])
+def test_active_owner_sweep_prevents_publication_after_deletion(tmp_path, phase):
+    import threading
+
+    from zeta.telemetry.capture_client import BytesBodyRef, start_capture
+
+    root = tmp_path / "sessions" / "session"
+    root.mkdir(parents=True)
+    create_incarnation(root)
+    owner = current_owner(tmp_path, "session")
+    assert owner is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "active-delete")
+    paused, release = threading.Event(), threading.Event()
+
+    def fault(cut, _):
+        if cut == phase:
+            paused.set()
+            assert release.wait(5), "test did not release the transform"
+
+    writer = Writer(database_path(tmp_path))
+    writer.start()
+    server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault, owner_sweep_interval=0.01)
+    try:
+        server.start()
+        body = BytesBodyRef(b"{}")
+        facts = CaptureFacts(
+            method="POST", endpoint_class="messages", media_type="application/json",
+            serializer_version="v2", wire_bytes=2, logical_owner_class="session",
+            attempt_ordinal=0, group_id="test-call", kind="provider_attempt",
+        )
+        attempt = start_capture(home=tmp_path, owner=owner, attempt_id="test-attempt", body_ref=body,
+                                facts=facts, socket_path=path)
+        assert paused.wait(3), f"capture never reached {phase}"
+        root.rename(tmp_path / "deleted-session")
+        result = attempt.wait(timeout=2)
+        assert result.status != "available"
+        assert body.released
+        release.set()
+        assert server.wait_idle(timeout=2)
+        assert server.ledger.snapshot()["file_count"] == 0
+        assert server.ledger.snapshot()["reserved_bytes"] == 0
+    finally:
+        release.set()
+        server.close()
+        writer.close()

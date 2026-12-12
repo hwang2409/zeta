@@ -100,7 +100,7 @@ class _Guard:
             await self.app(scope, receive, send_with_headers)
 
 
-def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> Starlette:
+def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None, *, capture_factory=None) -> Starlette:
     """Build the app; during its lifespan the writer thread migrates ``directory/telemetry.sqlite3`` and catches up.
 
     Each ingest and ``/health`` request touches ``idle``.
@@ -185,12 +185,19 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         nonlocal accepting
+        capture = capture_factory(writer) if capture_factory is not None else None
         try:
             await asyncio.to_thread(writer.start)
+            if capture is not None:
+                await asyncio.to_thread(capture.start)
             yield
         finally:
             accepting = False
-            await asyncio.to_thread(writer.close)
+            try:
+                if capture is not None:
+                    await asyncio.to_thread(capture.close)
+            finally:
+                await asyncio.to_thread(writer.close)
 
     routes = [
         Route("/v1/traces", ingest, methods=["POST"]),
