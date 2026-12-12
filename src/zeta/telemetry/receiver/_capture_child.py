@@ -206,7 +206,7 @@ def main():
             request, data, stream_fd = receive(channel, allow_fd=True)
             if request[0] != 'run' or len(request) != 7 or data or stream_fd is None:
                 raise BadIPC()
-            with socket.socket(fileno=stream_fd) as stream:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=stream_fd) as stream:
                 stream.settimeout(2)
                 result = _transform(channel, stream, generation, request[1:])
             send(channel, result)
