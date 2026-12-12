@@ -805,8 +805,9 @@ def lookup_committed_attempt(
     ).fetchone()
     if row is None:
         return "absent", None, None
-    if owner.liveness(home) != "live":
-        return owner.liveness(home), None, None
+    state = owner.liveness(home)
+    if state != "live":
+        return state, None, None
     blob_hash, canonical_bytes, stored_facts = row
     if stored_facts != facts_json:
         return "redacted_conflict", None, None

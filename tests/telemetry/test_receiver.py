@@ -849,7 +849,32 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     assert "journal bytes: 0" in rendered
     assert "episode started:" in rendered
     assert "last measurement:" in rendered
+    assert "last checkpoint:" in rendered
+    assert "last reclaim:" in rendered
+    assert "warning since:" in rendered
     assert "otlp_request rejected/capacity_refused: 1" in rendered
+
+    # Real TUI renderer also surfaces non-null capacity_warning and warning_since_ns faithfully.
+    warned_storage = {
+        **result["health"]["storage"],
+        "capacity_warning": "pinned_reader",
+        "warning_since_ns": storage["episode_started_ns"],
+        "last_checkpoint_ns": storage["last_measurement_ns"],
+        "last_reclaim_ns": storage["last_measurement_ns"],
+    }
+    warned_status = SlashStatus(
+        session_id="status", provider="codex", model="test", retained_tail=6,
+        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+        pending_approvals=(), otel_live={
+            "receiver": "ready", "last_export": None, "last_export_ns": None,
+            "health": health_view(receiver=live_health, storage=warned_storage),
+        },
+    )
+    warned_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(warned_status, width=120))
+    assert "capacity warning: pinned_reader" in warned_rendered
+    assert "warning since: 20" in warned_rendered
+    assert "last checkpoint: 20" in warned_rendered
+    assert "last reclaim: 20" in warned_rendered
 
     # Old receiver payload (missing new slice-2b fields) stays readable via nullable allowlisted fields.
     old_payload = {

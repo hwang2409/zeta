@@ -717,6 +717,7 @@ class Writer:
         self._step_lock = threading.Lock()
         self._reclaim_wake = threading.Event()
         self._reclaim_pending_blobs: list[str] = []
+        self._owner_req_lock = threading.Lock()
         self._owner_sweep_requested = False
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
         self._incremental = False
@@ -798,11 +799,25 @@ class Writer:
 
     def request_owner_purge(self) -> None:
         """Schedule an exact-owner deletion sweep (deferred behind any admitted in-flight commit)."""
-        self._owner_sweep_requested = True
-        self._capacity.set_owner_purge_pending(True)
+        with self._owner_req_lock:
+            self._owner_sweep_requested = True
+            self._capacity.set_owner_purge_pending(True)
         self._reclaim_wake.set()
         if self._thread.is_alive() and not self._stopping.is_set():
             self._queue.wake()
+
+    def _consume_owner_sweep_request(self) -> bool:
+        with self._owner_req_lock:
+            requested = self._owner_sweep_requested
+            self._owner_sweep_requested = False
+            return requested
+
+    def _clear_owner_purge_if_idle(self) -> bool:
+        with self._owner_req_lock:
+            if self._owner_sweep_requested:
+                return False
+            self._capacity.set_owner_purge_pending(False)
+            return True
 
     def queue_health(self) -> tuple[int, int]:
         return self._queue.snapshot()
@@ -1100,9 +1115,8 @@ class Writer:
     def _maintain_content(self) -> None:
         now = self._sweep_clock()
         if self._content_sweep is None:
-            if not self._owner_sweep_requested and now < self._next_sweep:
+            if not self._consume_owner_sweep_request() and now < self._next_sweep:
                 return
-            self._owner_sweep_requested = False
             try:
                 self._control(control.Request("sweep"))
             except control.ControlRefused:
@@ -1122,7 +1136,7 @@ class Writer:
                         self._capacity.sample("reclaim")
                         if done:
                             self._content_sweep = None
-                            self._capacity.set_owner_purge_pending(False)
+                            self._clear_owner_purge_if_idle()
                             return
                     except sqlite3.OperationalError:
                         # Busy disk or a concurrent read snapshot: try again on a later turn.
@@ -1158,8 +1172,7 @@ class Writer:
         self._capacity.begin_reclaim()
 
         # 1. Exact-owner deletion has priority over size reclamation and must finish before resume.
-        if self._owner_sweep_requested and self._content_sweep is None:
-            self._owner_sweep_requested = False
+        if self._content_sweep is None and self._consume_owner_sweep_request():
             self._content_sweep = content.Sweep(self._home, clock=self._sweep_clock)
         if self._content_sweep is not None:
             self._capacity.set_owner_purge_pending(True)
@@ -1169,11 +1182,12 @@ class Writer:
             self._capacity.sample("reclaim")
             if done:
                 self._content_sweep = None
-                self._capacity.set_owner_purge_pending(False)
+                if not self._clear_owner_purge_if_idle():
+                    return
             else:
                 return
-        else:
-            self._capacity.set_owner_purge_pending(False)
+        elif not self._clear_owner_purge_if_idle():
+            return
 
         # 2. Purge refused/incomplete spools without touching any admitted in-flight task.
         admitted = self._capacity.admitted_in_flight
@@ -1215,9 +1229,9 @@ class Writer:
         if age_rows or orphans:
             self._forget_sweeps()
             self._last_prune_ns = self._clock_ns()
-            self._reclaim_pages(before_bytes=after_cp.used_bytes)
-            self._update_sql_meta(now_ns, stalled=False)
-            self._capacity.sample("checkpoint")
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=not cp_ok)
+            self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             return
 
         # 5. Bounded orphan blob cleanup (from previous content deletions or interrupted sweeps).
@@ -1226,9 +1240,9 @@ class Writer:
         )
         if removed_blobs:
             self._last_prune_ns = self._clock_ns()
-            self._reclaim_pages(before_bytes=after_cp.used_bytes)
-            self._update_sql_meta(now_ns, stalled=False)
-            self._capacity.sample("checkpoint")
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=not cp_ok)
+            self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             return
 
         if not self._incremental:
@@ -1245,9 +1259,9 @@ class Writer:
                 _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
                     self._connection, self._reclaim_pending_blobs,
                 )
-            self._reclaim_pages(before_bytes=after_cp.used_bytes)
-            self._update_sql_meta(now_ns, stalled=False)
-            self._capacity.sample("checkpoint")
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=not cp_ok)
+            self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             return
 
         # 7. Delete oldest retained raw spans in bounded chunks (preserve 90-day scalar rollups).

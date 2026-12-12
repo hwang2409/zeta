@@ -8,7 +8,7 @@ import struct
 import time
 
 _HEADER = struct.Struct('!II')
-MAX_DATA = 128 * 1024
+MAX_DATA = 96 * 1024
 _MAX_HEADER = 2048
 _FD_SIZE = array.array('i').itemsize
 

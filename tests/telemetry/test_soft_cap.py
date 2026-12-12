@@ -906,6 +906,12 @@ def test_normal_path_overshoot_warning_without_crash(tmp_path: Path) -> None:
     assert over.peak_bytes == ceiling + 4096
     assert not mon.admits_raw()
 
+    # If a pinned reader is subsequently detected in the same episode, the episode is no longer
+    # normal-path eligible and the warning upgrades truthfully to pinned_reader.
+    pinned = mon.record_checkpoint(succeeded=False, busy=True)
+    assert pinned.capacity_warning == CapacityWarning.PINNED_READER
+    assert pinned.capacity_state == CapacityState.RECLAIM_STALLED
+
     # Reclaims cleanly and clears warning on below-low-water resume after checkpoint.
     size[0] = low_water_bytes(cap) - 1
     mon.record_checkpoint(succeeded=True, busy=False, bytes_reduced=True)

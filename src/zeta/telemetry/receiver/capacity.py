@@ -279,9 +279,16 @@ class CapacityMonitor:
             self._on_snapshot(snap)
 
     def _set_warning_locked(self, warning: CapacityWarning, now_ns: int) -> None:
-        if self._warning is None or (
-            warning == CapacityWarning.MEASUREMENT_FAILED
-            and self._warning != CapacityWarning.MEASUREMENT_FAILED
+        if (
+            self._warning is None
+            or (
+                warning == CapacityWarning.MEASUREMENT_FAILED
+                and self._warning != CapacityWarning.MEASUREMENT_FAILED
+            )
+            or (
+                self._warning == CapacityWarning.NORMAL_PATH_OVERSHOOT
+                and warning != CapacityWarning.NORMAL_PATH_OVERSHOOT
+            )
         ):
             self._warning = warning
             self._warning_since_ns = now_ns
