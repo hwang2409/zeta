@@ -104,6 +104,7 @@ class CaptureServer:
         self._connections: dict[threading.Thread, socket.socket] = {}
         self._worker_lock = threading.Lock()
         self._worker = CaptureWorker(self._generation_bytes)
+        self._worker_death_counted = False
         self._restart_at = 0.0
         self._raw_connections = 0
         self._stopping = threading.Event()
@@ -427,13 +428,27 @@ class CaptureServer:
                     record.done.set()
                 self._attempts.pop(key, None)
 
+    def _record_worker_death_locked(self, *, restart_delay: float | None = None) -> None:
+        """Close a dead/broken worker and count its crash once; caller holds _worker_lock."""
+        if self._worker_death_counted:
+            return
+        self._worker_death_counted = True
+        self._worker.close()
+        if restart_delay is not None:
+            self._restart_at = time.monotonic() + restart_delay
+        with self._lock:
+            self._crash_count += 1
+            if not self._stopping.is_set():
+                self._state = CaptureState.DEGRADED
+            self._publish_health_locked()
+
     def _restore_worker(self) -> None:
         if not self._worker_lock.acquire(blocking=False):
             return
         try:
             if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
                 return
-            self._worker.close()
+            self._record_worker_death_locked()
             replacement = CaptureWorker(secrets.token_bytes(16))
             try:
                 replacement.start()
@@ -445,6 +460,7 @@ class CaptureServer:
                     self._publish_health_locked()
             else:
                 self._worker = replacement
+                self._worker_death_counted = False
                 self._generation_hex = replacement.generation.hex()
                 with self._lock:
                     self._worker_restart_count += 1
@@ -499,7 +515,11 @@ class CaptureServer:
 
         try:
             check_active()
-            if generation != self.generation or not self._worker.alive():
+            if not self._worker.alive():
+                self._record_worker_death_locked()
+                self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
+                return
+            if generation != self.generation:
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
             if select.select([conn], [], [], 0)[0]:
@@ -515,13 +535,7 @@ class CaptureServer:
                 )
             except (OSError, BadIPC, EOFError):
                 # A broken child cannot keep a named file alive past cleanup.
-                self._worker.close()
-                self._restart_at = time.monotonic() + 0.1
-                with self._lock:
-                    self._crash_count += 1
-                    if not self._stopping.is_set():
-                        self._state = CaptureState.DEGRADED
-                    self._publish_health_locked()
+                self._record_worker_death_locked(restart_delay=0.1)
                 return
             if isinstance(finalized, str):
                 terminal_status = finalized

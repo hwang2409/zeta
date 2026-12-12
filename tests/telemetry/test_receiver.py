@@ -1177,3 +1177,145 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert "raw credits: unavailable" in live_rendered
     assert capture.health_snapshot["state"] == CaptureState.STOPPING.value
     assert capture.health_snapshot["shutdown_count"] == 1
+
+
+@pytest.mark.platform
+def test_capture_child_idle_and_active_deaths_count_crash_and_restart_once(tmp_path: Path) -> None:
+    import threading
+
+    from tests.support.owned import hang_guard
+    from tests.support.sockets import short_socket_path
+    from zeta.session_incarnation import create_incarnation, current_owner
+    from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
+    from zeta.telemetry.health import CaptureState, receiver_health
+    from zeta.telemetry.receiver.capture import CaptureServer
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    home = tmp_path / "home"
+    directory = home / "telemetry"
+    directory.mkdir(parents=True, mode=0o700)
+    os.chmod(directory, 0o700)
+    session_root = home / "sessions" / "session"
+    session_root.mkdir(parents=True)
+    create_incarnation(session_root)
+    owner = current_owner(home, "session")
+    assert owner is not None
+    recorder = ObservationRecorder.capture(home, "session")
+    assert recorder is not None
+    sock_path = short_socket_path(home, "cap-health")
+
+    replaced = threading.Event()
+    kill_active = threading.Event()
+    active_killed = threading.Event()
+
+    def hook(point: str, info: dict[str, object]) -> None:
+        if point == "worker_replaced":
+            replaced.set()
+        elif point == "pass1_chunk" and kill_active.is_set() and not active_killed.is_set():
+            pid = info["worker_pid"]
+            assert isinstance(pid, int) and pid != os.getpid()
+            active_killed.set()
+            os.kill(pid, signal.SIGKILL)
+
+    app = create_app(
+        directory,
+        HOME_ID,
+        capture_factory=lambda writer: CaptureServer(
+            directory, writer, home=home, socket_path=sock_path, fault_hook=hook,
+        ),
+    )
+    with TestClient(app, base_url="http://127.0.0.1:4323") as client:
+        capture = app.state.capture
+        assert capture is not None
+        initial_generation = capture.generation
+        initial_proc = capture._worker.process
+        assert initial_proc is not None
+        initial_pid = initial_proc.pid
+
+        initial_snap = capture.health_snapshot
+        assert initial_snap["state"] == CaptureState.READY.value
+        assert initial_snap["receiver_generation"] == initial_generation[:8]
+        assert initial_snap["crash_count"] == 0
+        assert initial_snap["worker_restart_count"] == 0
+
+        # Idle child death: real accept-loop restore must count both one crash and one restart.
+        replaced.clear()
+        os.kill(initial_pid, signal.SIGKILL)
+        assert replaced.wait(timeout=hang_guard(10))
+
+        after_idle_generation = capture.generation
+        assert after_idle_generation != initial_generation
+        assert capture._worker.process is not None
+        assert capture._worker.process.pid != initial_pid
+
+        idle_snap = capture.health_snapshot
+        assert idle_snap["state"] == CaptureState.READY.value
+        assert idle_snap["receiver_generation"] == after_idle_generation[:8]
+        assert idle_snap["receiver_generation"] != initial_generation[:8]
+        assert idle_snap["worker_restart_count"] == 1
+        assert idle_snap["crash_count"] == 1
+
+        _, _, idle_projected = receiver_health(client.get("/health").json())
+        assert idle_projected is not None
+        assert idle_projected["state"] == CaptureState.READY.value
+        assert idle_projected["receiver_generation"] == after_idle_generation[:8]
+        assert idle_projected["worker_restart_count"] == 1
+        assert idle_projected["crash_count"] == 1
+
+        # Repeated restore ticks and /health reads must not double-count.
+        capture._restore_worker()
+        capture._restore_worker()
+        assert client.get("/health").json()["capture"]["crash_count"] == 1
+        assert capture.health_snapshot["crash_count"] == 1
+        assert capture.health_snapshot["worker_restart_count"] == 1
+
+        # Active-work child death: must count exactly one additional crash and one additional restart.
+        replaced.clear()
+        kill_active.set()
+        body = b'{"safe":"active-death-health-proof"}'
+        facts = CaptureFacts(
+            method="POST",
+            endpoint_class="messages",
+            media_type="application/json",
+            serializer_version="v2",
+            wire_bytes=len(body),
+            logical_owner_class="session",
+            attempt_ordinal=0,
+            group_id="active-death",
+            kind="provider_attempt",
+        )
+        handle = recorder.begin_final_body(
+            owner, "active-death-1", BytesBodyRef(body), facts, socket_path=sock_path,
+        )
+        assert active_killed.wait(timeout=hang_guard(10))
+        result = handle.wait(timeout=hang_guard(10))
+        assert result.status != "available"
+        assert replaced.wait(timeout=hang_guard(10))
+
+        after_active_generation = capture.generation
+        assert after_active_generation != after_idle_generation
+        active_snap = capture.health_snapshot
+        assert active_snap["state"] == CaptureState.READY.value
+        assert active_snap["receiver_generation"] == after_active_generation[:8]
+        assert active_snap["receiver_generation"] != after_idle_generation[:8]
+        assert active_snap["crash_count"] == 2
+        assert active_snap["worker_restart_count"] == 2
+
+        _, _, active_projected = receiver_health(client.get("/health").json())
+        assert active_projected is not None
+        assert active_projected["state"] == CaptureState.READY.value
+        assert active_projected["receiver_generation"] == after_active_generation[:8]
+        assert active_projected["crash_count"] == 2
+        assert active_projected["worker_restart_count"] == 2
+
+        # Repeated restore ticks and /health reads after active death must not double-count.
+        capture._restore_worker()
+        capture._restore_worker()
+        assert client.get("/health").json()["capture"]["crash_count"] == 2
+        assert capture.health_snapshot["crash_count"] == 2
+        assert capture.health_snapshot["worker_restart_count"] == 2
+
+    assert capture.health_snapshot["state"] == CaptureState.STOPPING.value
+    assert capture.health_snapshot["shutdown_count"] == 1
+    assert capture.health_snapshot["crash_count"] == 2
+    assert capture.health_snapshot["worker_restart_count"] == 2
