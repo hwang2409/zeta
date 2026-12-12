@@ -76,7 +76,7 @@ class ParserScratch:
         nonce = record.to_bytes(12, "big")
         prefix = _RUN.pack(run)
         plain = _HEADER.pack(link, len(data)) + data + bytes(_PAYLOAD - len(data))
-        self._ledger.write_reserved(self._file, prefix + self._aead.encrypt(nonce, plain, self._aad + prefix + nonce))
+        self._ledger.write(self._file, prefix + self._aead.encrypt(nonce, plain, self._aad + prefix + nonce))
         self._next += 1
         return record
 

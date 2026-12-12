@@ -199,7 +199,6 @@ class EncryptedCanonicalStage:
         self._sealed = False
         self._finalized = False
         self._aborted = False
-        self._finalize_token = f"finalize:{self._staging_id.hex()}"
 
     def _require_writable(self) -> AESGCM:
         if self._aborted or self._sealed or self._finalized or self._aead is None:
@@ -276,11 +275,10 @@ class EncryptedCanonicalStage:
         if self._canon_counter >= MAX_CANONICAL_COUNTER:
             raise TransformIntegrityError()
         stage_file = self._ensure_stage_file()
-        self._ledger.reserve(stage_file, CIPHERTEXT_RECORD_BYTES)
         counter = self._canon_counter
         aad = _canonical_aad(self._staging_id, self._receiver_generation, counter)
         ct = self._encrypt_record(aead, flag, payload, counter, aad)
-        self._ledger.write_reserved(stage_file, ct)
+        self._ledger.write(stage_file, ct)
         self._canon_counter += 1
         if self._fault_hook is not None:
             self._fault_hook("pass2_stage_append", {"frame_index": counter, "flag": flag})
@@ -322,12 +320,11 @@ class EncryptedCanonicalStage:
         if counter > MAX_TX_COUNTER:
             raise TransformIntegrityError()
         tx_file = self._ensure_tx_file()
-        self._ledger.reserve(tx_file, _TX_RECORD_BYTES)
         aad = _tx_aad(self._staging_id, self._receiver_generation, owner, counter)
         ct = self._encrypt_record(aead, FLAG_FINAL if final else FLAG_DATA, self._tx_buf, counter, aad)
         self._clear_tx_buffer()
         route_tag = aead.encrypt(self._nonce(TX_ROUTE_COUNTER_BASE + self._tx_slot_count), b"", aad)
-        self._ledger.write_reserved(tx_file, _TX_ROUTE.pack(owner) + route_tag + ct)
+        self._ledger.write(tx_file, _TX_ROUTE.pack(owner) + route_tag + ct)
         self._tx_slot_count += 1
         if self._fault_hook is not None:
             self._fault_hook("pass2_scalar_staged", {"final": final})
@@ -483,18 +480,8 @@ class EncryptedCanonicalStage:
             expected_stage_bytes = self._canon_counter * CIPHERTEXT_RECORD_BYTES
             if os.fstat(self._stage_file.fd).st_size != expected_stage_bytes:
                 raise TransformIntegrityError()
-            # Reserve simultaneous redacted + worst-case zlib compressed growth BEFORE creating outputs.
-            worst_plain = self._canon_counter * PAYLOAD_BYTES
-            # zlib stored blocks worst-case overhead is ~5 bytes per 16 KiB + 16 header/trailer.
-            worst_compressed = worst_plain + (worst_plain // 16384 + 2) * 16 + 64
-            self._ledger.reserve_extra(self._finalize_token, worst_plain + worst_compressed)
-
             redacted_file = self._ledger.create_file("redacted", self._owner_tag, self._attempt_id)
             compressed_file = self._ledger.create_file("compressed", self._owner_tag, self._attempt_id)
-            # Transfer finalize headroom directly onto the two output files so write_reserved stays exact.
-            self._ledger.release_extra(self._finalize_token)
-            self._ledger.reserve(redacted_file, worst_plain)
-            self._ledger.reserve(compressed_file, worst_compressed)
 
             os.lseek(self._stage_file.fd, 0, os.SEEK_SET)
             hasher = hashlib.sha256()
@@ -526,12 +513,12 @@ class EncryptedCanonicalStage:
                 else:
                     raise TransformIntegrityError()
                 if pt:
-                    self._ledger.write_reserved(redacted_file, pt)
+                    self._ledger.write(redacted_file, pt)
                     hasher.update(pt)
                     canonical_bytes += len(pt)
                     zchunk = compressor.compress(pt)
                     if zchunk:
-                        self._ledger.write_reserved(compressed_file, zchunk)
+                        self._ledger.write(compressed_file, zchunk)
                         compressed_bytes += len(zchunk)
                 expected_counter += 1
 
@@ -539,11 +526,8 @@ class EncryptedCanonicalStage:
                 raise TransformIntegrityError()
             tail = compressor.flush()
             if tail:
-                self._ledger.write_reserved(compressed_file, tail)
+                self._ledger.write(compressed_file, tail)
                 compressed_bytes += len(tail)
-            # Shrink excess worst-case reservations on the output files to exact written sizes.
-            redacted_file.reserved = redacted_file.written
-            compressed_file.reserved = compressed_file.written
 
             # Destroy key and unlink ciphertext immediately BEFORE returning for sole-writer commit.
             self._finalized = True
@@ -573,14 +557,12 @@ class EncryptedCanonicalStage:
         redacted_file: SpoolFile | None,
         compressed_file: SpoolFile | None,
     ) -> None:
-        self._ledger.release_extra(self._finalize_token)
         if redacted_file is not None:
             self._ledger.purge_file(redacted_file)
         if compressed_file is not None:
             self._ledger.purge_file(compressed_file)
 
     def _destroy_crypto_and_ciphertext(self) -> None:
-        self._ledger.release_extra(self._finalize_token)
         # Disable finalize first, close descriptors, overwrite key buffer, drop AEAD, then unlink.
         self._sealed = False
         if self._stage_file is not None:

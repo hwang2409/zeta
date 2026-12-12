@@ -68,6 +68,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     # The byte keys are inbound HTTP headers; they are never persisted.
     ("zeta.subscription_proxy.request", "_responses_length", "rpc params"),
     ("zeta.telemetry.capture_client", "from_safe_dict", "rpc params"),
+    ("zeta.telemetry.receiver._capture_child", "_pass", "rpc params"),
     ("zeta.telemetry.receiver.reader", "_only", "rpc params"),
     ("zeta.tools.code._guest", "_nested_call", "in-memory value"),
     ("zeta.tools.code._guest", "frame", "in-memory value"),

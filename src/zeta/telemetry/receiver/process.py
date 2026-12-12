@@ -96,9 +96,10 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
+    from .capture import CaptureServer
 
     idle = IdleTimer(idle_seconds)
-    app = create_app(directory, home_id, idle)
+    app = create_app(directory, home_id, idle, capture_factory=lambda writer: CaptureServer(directory, writer))
     print(f"zeta otel receiver: {OTLP_URL}", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
     server.run(sockets=[listener])

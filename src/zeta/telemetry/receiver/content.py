@@ -453,6 +453,12 @@ def insert_finalized(
         check_active()
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        terminal = connection.execute(
+            "SELECT status FROM capture_terminals WHERE session=? AND owner=? AND attempt=?",
+            (owner.source_session_id, owner.source_incarnation_id, item.attempt_id),
+        ).fetchone()
+        if terminal is not None and terminal[0] != "available":
+            raise ContentRefused(terminal[0])
         blob_key = _publish_v2_blob(
             connection, item.redacted_hash, item.canonical_bytes, item.compressed_bytes,
             _spool_chunks(item.compressed_fd, check_active),
@@ -706,6 +712,106 @@ def _purge_v2_parts(connection: sqlite3.Connection, digest: str, budget: int) ->
     if batch:
         connection.execute("DELETE FROM content_v2_payloads WHERE hash=? AND ordinal>=?", (digest, batch[-1][0]))
     return sum(size for _, size in batch), len(rows) <= limit
+
+
+def delete_oldest_chunk(connection: sqlite3.Connection, *, limit: int = 128) -> tuple[int, list[str]]:
+    """Delete up to ``limit`` oldest retained content observations in one transaction for soft-cap reclaim."""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+            f"FROM content_observations {_JOIN} "
+            f"LEFT JOIN content_blobs ON hash=blob_hash "
+            f"ORDER BY created_ns, {_KEY} LIMIT ?",
+            (limit,),
+        )
+        batch = list(_budget(rows))
+        if not batch:
+            return 0, []
+        connection.executemany(f"DELETE FROM content_observations WHERE {_MATCH}", (key for key, _ in batch))
+    blobs = list(dict.fromkeys(digest for _, digest in batch if digest is not None))
+    return len(batch), blobs
+
+
+def purge_orphan_blobs(
+    connection: sqlite3.Connection,
+    pending: list[str] | None = None,
+    *,
+    limit: int = _MAX_BLOBS,
+) -> tuple[int, list[str]]:
+    """Delete one bounded chunk of unreferenced content blobs/v2 payload parts."""
+    unreferenced = (
+        "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash) "
+        "AND NOT EXISTS(SELECT 1 FROM content_attempts WHERE blob_hash=content_blobs.hash)"
+    )
+    removed_units = 0
+    remaining = list(pending) if pending else []
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if remaining:
+            keys = remaining[:limit]
+            rows = [
+                connection.execute(
+                    f"SELECT hash,compressed_bytes,{unreferenced} FROM content_blobs WHERE hash=?",
+                    (key,),
+                ).fetchone() or (key, 0, False)
+                for key in keys
+            ]
+        else:
+            rows = connection.execute(
+                f"SELECT hash,compressed_bytes,{unreferenced} FROM content_blobs "
+                f"WHERE {unreferenced} ORDER BY hash LIMIT ?",
+                (limit,),
+            ).fetchall()
+        bytes_deleted = 0
+        consumed = 0
+        for digest, size, orphan in rows:
+            if orphan:
+                budget = PURGE_BYTES_BUDGET - bytes_deleted
+                if digest.startswith(_V2_BLOB_PREFIX):
+                    removed, complete = _purge_v2_parts(connection, digest, budget)
+                    bytes_deleted += removed
+                    if removed > 0:
+                        removed_units += 1
+                    if not complete:
+                        break
+                elif size > budget and removed_units > 0:
+                    break
+                else:
+                    bytes_deleted += size
+                connection.execute("DELETE FROM content_blobs WHERE hash=?", (digest,))
+                removed_units += 1
+            consumed += 1
+    if remaining:
+        del remaining[:consumed]
+    return removed_units, remaining
+
+
+def lookup_committed_attempt(
+    connection: sqlite3.Connection,
+    home: Path,
+    owner: SessionOwner,
+    attempt_id: str,
+    facts_json: str,
+) -> tuple[str, str | None, int | None]:
+    """Read-only lookup for exact lost-ack replay of an already-committed v2 attempt."""
+    state = owner.liveness(home)
+    if state != "live":
+        return state, None, None
+    row = connection.execute(
+        "SELECT blob_hash, canonical_bytes, safe_facts "
+        "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
+        (owner.source_session_id, owner.source_incarnation_id, attempt_id),
+    ).fetchone()
+    if row is None:
+        return "absent", None, None
+    state = owner.liveness(home)
+    if state != "live":
+        return state, None, None
+    blob_hash, canonical_bytes, stored_facts = row
+    if stored_facts != facts_json:
+        return "redacted_conflict", None, None
+    return "available", blob_hash.removeprefix(_V2_BLOB_PREFIX), canonical_bytes
 
 
 def _budget(rows: sqlite3.Cursor):

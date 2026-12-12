@@ -116,7 +116,7 @@ class MetadataTapeWriter:
     def _flush(self) -> None:
         if not self._buf or self._file is None:
             return
-        self._ledger.write_reserved(self._file, self._buf)
+        self._ledger.write(self._file, self._buf)
         self._buf.clear()
 
     def checkpoint(self) -> TapeCheckpoint:
@@ -129,10 +129,8 @@ class MetadataTapeWriter:
         self._buf.clear()
         if self._file is None:
             raise RuntimeError("metadata tape is closed")
-        os.ftruncate(self._file.fd, cp.file_offset)
+        self._ledger.truncate(self._file, cp.file_offset)
         os.lseek(self._file.fd, cp.file_offset, os.SEEK_SET)
-        self._file.written = cp.file_offset
-        self._file.reserved = cp.file_offset
         self._count = cp.record_count
 
     def finish(self) -> int:
@@ -193,7 +191,7 @@ class MetadataTapeVerifier:
 
     def _flush_spec_buf(self) -> None:
         if self._spec_buf and self._spec_stack:
-            self._ledger.write_reserved(self._spec_stack[-1], self._spec_buf)
+            self._ledger.write(self._spec_stack[-1], self._spec_buf)
             self._spec_buf.clear()
 
     def begin_speculative(self) -> None:

@@ -1,4 +1,4 @@
-"""Receiver-owned safe 0600 spool files, unsafe-entry refusal, and capacity ledger."""
+"""Receiver-owned safe 0600 spool files, unsafe-entry refusal, and descriptor inventory."""
 
 from __future__ import annotations
 
@@ -8,10 +8,9 @@ import resource
 import secrets
 import stat
 import threading
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-
-from .receiver.paths import MAX_BYTES, database_size
 
 SPOOL_PREFIX = "capture-"
 SPOOL_KINDS = frozenset({
@@ -33,7 +32,7 @@ class UnsafeSpoolError(RuntimeError):
 
 
 class CapacityRefused(RuntimeError):
-    """Physical 1 GiB telemetry capacity or reservation accounting refused the write."""
+    """Sampled telemetry soft-cap controller refused raw or content capture."""
 
 
 def disable_core_dumps() -> None:
@@ -162,6 +161,20 @@ def _verify_spool_entry(dir_fd: int, name: str) -> os.stat_result:
     return info
 
 
+def _verify_spool_fd(fd: int) -> os.stat_result:
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        raise UnsafeSpoolError(f"cannot fstat spool descriptor {fd}: {exc}") from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+    ):
+        raise UnsafeSpoolError(f"unsafe spool descriptor {fd}")
+    return info
+
+
 @dataclass(slots=True)
 class SpoolFile:
     """One receiver-owned random 0600 file tracked by ``SpoolLedger``."""
@@ -172,37 +185,26 @@ class SpoolFile:
     owner_tag: tuple[str, str]
     attempt_id: str
     fd: int
-    reserved: int = 0
     written: int = 0
     closed: bool = False
     unlinked: bool = False
+    writer_pinned: bool = False
+    writer_fd: int = -1
+    dup_fds: set[int] = field(default_factory=set)
 
 
 class SpoolLedger:
-    """Authoritative reservation and enumeration ledger for one telemetry directory."""
+    """Receiver-owned safe spool inventory and descriptor lifetime owner for one telemetry directory."""
 
-    def __init__(
-        self,
-        directory: Path,
-        *,
-        db_path: Path | None = None,
-        max_bytes: int = MAX_BYTES,
-    ) -> None:
+    def __init__(self, directory: Path) -> None:
         self._directory = directory
-        self._db_path = db_path or (directory / "telemetry.sqlite3")
-        self._max_bytes = max_bytes
         self._lock = threading.Lock()
         self._dir_fd: int | None = None
         self._files: dict[str, SpoolFile] = {}
-        self._extra_reservations: dict[str, int] = {}
 
     @property
     def directory(self) -> Path:
         return self._directory
-
-    @property
-    def max_bytes(self) -> int:
-        return self._max_bytes
 
     def open_and_cleanup(self) -> int:
         """Verify directory, refuse unsafe spool entries, and unlink leftovers without decrypting."""
@@ -239,8 +241,10 @@ class SpoolLedger:
         with self._lock:
             for item in list(self._files.values()):
                 self._purge_locked(item)
-            self._files.clear()
-            self._extra_reservations.clear()
+            self._files = {
+                key: item for key, item in self._files.items()
+                if item.writer_pinned or item.dup_fds
+            }
             if self._dir_fd is not None:
                 try:
                     os.close(self._dir_fd)
@@ -252,73 +256,81 @@ class SpoolLedger:
             self._dir_fd = open_safe_telemetry_dir(self._directory)
         return self._dir_fd
 
-    def _actual_spool_bytes_locked(self) -> tuple[int, dict[str, int]]:
-        dir_fd = self._ensure_dir_fd_locked()
-        sizes: dict[str, int] = {}
-        total = 0
-        for name in os.listdir(self._directory):
-            if not _is_spool_name(name):
-                continue
-            info = _verify_spool_entry(dir_fd, name)
-            sizes[name] = info.st_size
-            total += info.st_size
-        return total, sizes
+    def _tracked_fds_locked(self, item: SpoolFile) -> list[int]:
+        fds: list[int] = []
+        if not item.closed and item.fd >= 0:
+            fds.append(item.fd)
+        if item.writer_pinned and item.writer_fd >= 0:
+            fds.append(item.writer_fd)
+        if item.dup_fds:
+            fds.extend(item.dup_fds)
+        return fds
 
-    def _total_accounted_locked(self) -> int:
-        db_total = database_size(self._db_path).total
-        actual_spool, seen_sizes = self._actual_spool_bytes_locked()
-        tracked_names = {f.name for f in self._files.values() if not f.unlinked}
-        # Any untracked spool file on disk indicates reservation-ledger inconsistency.
-        if any(name not in tracked_names for name in seen_sizes):
-            raise CapacityRefused("spool reservation ledger inconsistent")
-        unconsumed = 0
-        for item in self._files.values():
-            if item.unlinked:
-                continue
-            actual = seen_sizes.get(item.name, item.written)
-            if actual > item.reserved:
-                raise CapacityRefused("spool file exceeded reservation")
-            unconsumed += max(0, item.reserved - actual)
-        extra = sum(self._extra_reservations.values())
-        return db_total + actual_spool + unconsumed + extra
+    def stat_inventory(self) -> dict[tuple[int, int], int]:
+        """Return inode-deduplicated ``(st_dev, st_ino) -> max st_size`` across named and tracked spools.
+
+        Lock order: callers must hold ``CapacityMonitor``'s mutex before calling this method,
+        and no method on ``SpoolLedger`` ever invokes sampling while holding ``self._lock``.
+        """
+        with self._lock:
+            inodes: dict[tuple[int, int], int] = {}
+            dir_fd = self._ensure_dir_fd_locked()
+            for name in os.listdir(self._directory):
+                if not _is_spool_name(name):
+                    continue
+                info = _verify_spool_entry(dir_fd, name)
+                key = (info.st_dev, info.st_ino)
+                inodes[key] = max(inodes.get(key, 0), info.st_size)
+            for item in self._files.values():
+                for fd in self._tracked_fds_locked(item):
+                    info = _verify_spool_fd(fd)
+                    key = (info.st_dev, info.st_ino)
+                    inodes[key] = max(inodes.get(key, 0), info.st_size)
+            return inodes
 
     def snapshot(self) -> dict[str, int]:
-        """Return current physical accounting metrics for tests and verification."""
+        """Return current spool inventory metrics for tests and verification."""
         with self._lock:
-            db_total = database_size(self._db_path).total
-            actual_spool, _ = self._actual_spool_bytes_locked() if self._dir_fd is not None else (0, {})
-            reserved = sum(f.reserved for f in self._files.values() if not f.unlinked) + sum(
-                self._extra_reservations.values()
-            )
+            inodes: dict[tuple[int, int], int] = {}
+            if self._dir_fd is not None:
+                for name in os.listdir(self._directory):
+                    if not _is_spool_name(name):
+                        continue
+                    info = _verify_spool_entry(self._dir_fd, name)
+                    key = (info.st_dev, info.st_ino)
+                    inodes[key] = max(inodes.get(key, 0), info.st_size)
+            tracked_fds = 0
+            for item in self._files.values():
+                for fd in self._tracked_fds_locked(item):
+                    tracked_fds += 1
+                    info = _verify_spool_fd(fd)
+                    key = (info.st_dev, info.st_ino)
+                    inodes[key] = max(inodes.get(key, 0), info.st_size)
             return {
-                "db_bytes": db_total,
-                "spool_bytes": actual_spool,
-                "reserved_bytes": reserved,
+                "spool_bytes": sum(inodes.values()),
                 "file_count": sum(1 for f in self._files.values() if not f.unlinked),
+                "tracked_fd_count": tracked_fds,
             }
 
     def active_fds(self) -> list[int]:
-        """Return currently open spool file descriptors (for inspection tests)."""
+        """Return currently open tracked spool descriptors (for inspection tests)."""
         with self._lock:
-            return [f.fd for f in self._files.values() if not f.closed and f.fd >= 0]
+            fds: list[int] = []
+            for item in self._files.values():
+                fds.extend(self._tracked_fds_locked(item))
+            return fds
 
     def create_file(
         self,
         kind: str,
         owner_tag: tuple[str, str],
         attempt_id: str,
-        *,
-        initial_reserve: int = 0,
     ) -> SpoolFile:
         """Create one random 0600 regular file under the 0700 telemetry directory."""
         if kind not in SPOOL_KINDS:
             raise ValueError(f"unsupported spool kind: {kind}")
-        if initial_reserve < 0:
-            raise ValueError("negative reservation")
         with self._lock:
             dir_fd = self._ensure_dir_fd_locked()
-            if initial_reserve and self._total_accounted_locked() + initial_reserve > self._max_bytes:
-                raise CapacityRefused("capacity_refused")
             file_id = secrets.token_hex(12)
             ext = "enc" if kind in ("stage", "tx", "keys", "parser") else "bin"
             name = f"{SPOOL_PREFIX}{kind}-{file_id}.{ext}"
@@ -347,50 +359,64 @@ class SpoolLedger:
                 owner_tag=owner_tag,
                 attempt_id=attempt_id,
                 fd=fd,
-                reserved=initial_reserve,
             )
             self._files[file_id] = entry
             return entry
 
-    def reserve(self, spool_file: SpoolFile, additional_bytes: int) -> None:
-        """Reserve ``additional_bytes`` before writing to ``spool_file``."""
-        if additional_bytes <= 0:
-            return
+    def read_only_fd(self, spool_file: SpoolFile) -> int:
+        """Grant a read capability to the same validated inode, not its pathname."""
         with self._lock:
-            if spool_file.file_id not in self._files or spool_file.unlinked:
-                raise CapacityRefused("spool file no longer active")
-            if self._total_accounted_locked() + additional_bytes > self._max_bytes:
-                raise CapacityRefused("capacity_refused")
-            spool_file.reserved += additional_bytes
+            dir_fd = self._ensure_dir_fd_locked()
+            fd = os.open(spool_file.name, os.O_RDONLY | _open_flags_nofollow(), dir_fd=dir_fd)
+            try:
+                source, target = os.fstat(spool_file.fd), os.fstat(fd)
+                if (source.st_dev, source.st_ino) != (target.st_dev, target.st_ino):
+                    raise UnsafeSpoolError("capture spool inode changed")
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
 
-    def reserve_extra(self, token: str, amount: int) -> None:
-        """Reserve non-file headroom (e.g. simultaneous finalize/compression worst-case bytes)."""
-        if amount <= 0:
-            return
+    def duplicate_fd(self, spool_file: SpoolFile) -> tuple[int, Callable[[], None]]:
+        """Create a tracked duplicate descriptor counted even if the pathname is unlinked."""
         with self._lock:
-            if self._total_accounted_locked() + amount > self._max_bytes:
-                raise CapacityRefused("capacity_refused")
-            self._extra_reservations[token] = self._extra_reservations.get(token, 0) + amount
+            if self._files.get(spool_file.file_id) is not spool_file or spool_file.closed or spool_file.fd < 0:
+                raise CapacityRefused("spool file unavailable for duplicate")
+            fd = os.dup(spool_file.fd)
+            spool_file.dup_fds.add(fd)
+        released = False
 
-    def release_extra(self, token: str) -> None:
+        def release() -> None:
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+                spool_file.dup_fds.discard(fd)
+                try:
+                    os.close(fd)
+                finally:
+                    if spool_file.unlinked and not spool_file.writer_pinned and not spool_file.dup_fds:
+                        self._files.pop(spool_file.file_id, None)
+
+        return fd, release
+
+    def truncate(self, spool_file: SpoolFile, length: int) -> None:
         with self._lock:
-            self._extra_reservations.pop(token, None)
+            os.ftruncate(spool_file.fd, length)
+            os.lseek(spool_file.fd, length, os.SEEK_SET)
+            spool_file.written = length
 
-    def write_reserved(self, spool_file: SpoolFile, data: bytes | bytearray | memoryview) -> None:
-        """Reserve if needed, write all bytes, and advance tracked written size."""
+    def write(self, spool_file: SpoolFile, data: bytes | bytearray | memoryview) -> None:
+        """Write all bytes to an active spool file and advance tracked written size."""
         size = len(data)
         if size == 0:
             return
         with self._lock:
             if spool_file.file_id not in self._files or spool_file.closed or spool_file.unlinked:
                 raise CapacityRefused("spool file closed")
-            needed = (spool_file.written + size) - spool_file.reserved
-            if needed > 0:
-                if self._total_accounted_locked() + needed > self._max_bytes:
-                    raise CapacityRefused("capacity_refused")
-                spool_file.reserved += needed
-        write_all(spool_file.fd, data)
-        with self._lock:
+            # Purge must not close or recycle the fd during this bounded broker write.
+            write_all(spool_file.fd, data)
             spool_file.written += size
 
     def close_fd(self, spool_file: SpoolFile) -> None:
@@ -401,10 +427,57 @@ class SpoolLedger:
                 spool_file.closed = True
                 os.close(fd)
 
+    def pin_for_writer(self, spool_file: SpoolFile) -> tuple[int, Callable[[], None]]:
+        """Keep the compressed inode tracked until the writer drops its duplicate."""
+        with self._lock:
+            if (self._files.get(spool_file.file_id) is not spool_file or spool_file.closed
+                    or spool_file.unlinked or spool_file.writer_pinned or spool_file.kind != "compressed"):
+                raise CapacityRefused("spool file unavailable for commit")
+            fd = os.dup(spool_file.fd)
+            spool_file.writer_pinned = True
+            spool_file.writer_fd = fd
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+                pinned_fd = spool_file.writer_fd
+                spool_file.writer_fd = -1
+                spool_file.writer_pinned = False
+                try:
+                    if pinned_fd >= 0:
+                        os.close(pinned_fd)
+                finally:
+                    if spool_file.unlinked and not spool_file.dup_fds:
+                        self._files.pop(spool_file.file_id, None)
+
+        return fd, release
+
+    def validate_pinned_descriptor(self, spool_file: SpoolFile, writer_fd: int) -> bool:
+        """Verify that ``writer_fd`` is still the valid writer-pinned descriptor for ``spool_file``."""
+        with self._lock:
+            if (
+                self._files.get(spool_file.file_id) is not spool_file
+                or not spool_file.writer_pinned
+                or spool_file.writer_fd != writer_fd
+                or writer_fd < 0
+                or spool_file.kind != "compressed"
+            ):
+                return False
+            try:
+                _verify_spool_fd(writer_fd)
+            except UnsafeSpoolError:
+                return False
+            return True
+
     def purge_file(self, spool_file: SpoolFile) -> None:
         with self._lock:
             self._purge_locked(spool_file)
-            self._files.pop(spool_file.file_id, None)
+            if not spool_file.writer_pinned and not spool_file.dup_fds:
+                self._files.pop(spool_file.file_id, None)
 
     def _purge_locked(self, spool_file: SpoolFile) -> None:
         if not spool_file.closed and spool_file.fd >= 0:
@@ -421,17 +494,39 @@ class SpoolLedger:
                 os.unlink(spool_file.name, dir_fd=self._dir_fd)
             except FileNotFoundError:
                 pass
-        spool_file.reserved = 0
-        spool_file.written = 0
+        if not spool_file.writer_pinned and not spool_file.dup_fds:
+            spool_file.written = 0
 
     def purge_attempt(self, owner_tag: tuple[str, str], attempt_id: str) -> int:
         """Close and unlink every spool file belonging to ``(owner_tag, attempt_id)``."""
         with self._lock:
             targets = [
                 f for f in self._files.values()
-                if f.owner_tag == owner_tag and f.attempt_id == attempt_id
+                if f.owner_tag == owner_tag and f.attempt_id == attempt_id and (not f.unlinked or not f.closed)
             ]
             for item in targets:
                 self._purge_locked(item)
-                self._files.pop(item.file_id, None)
+                if not item.writer_pinned and not item.dup_fds:
+                    self._files.pop(item.file_id, None)
             return len(targets)
+
+    def purge_refused_spools(
+        self,
+        *,
+        excluded_file_id: str | None = None,
+        excluded_attempt: tuple[tuple[str, str], str] | None = None,
+    ) -> int:
+        """Purge non-excluded spool files during refusal/reclaim without disturbing the admitted task."""
+        with self._lock:
+            removed = 0
+            for item in list(self._files.values()):
+                if item.file_id == excluded_file_id:
+                    continue
+                if excluded_attempt is not None and (item.owner_tag, item.attempt_id) == excluded_attempt:
+                    continue
+                if not item.unlinked or not item.closed:
+                    self._purge_locked(item)
+                    removed += 1
+                if not item.writer_pinned and not item.dup_fds:
+                    self._files.pop(item.file_id, None)
+            return removed

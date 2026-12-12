@@ -20,6 +20,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..health import Kind, Outcome, ProcessHealth, Reason
+from ..spool import CapacityRefused
+from .capacity import SAMPLE_INTERVAL_SECONDS
 from .process import AUTHORITY, OTLP_URL, URL
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
@@ -100,14 +102,27 @@ class _Guard:
             await self.app(scope, receive, send_with_headers)
 
 
-def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> Starlette:
+def create_app(
+    directory: Path,
+    home_id: str,
+    idle: IdleTimer | None = None,
+    *,
+    capture_factory=None,
+    max_bytes: int | None = None,
+    sample_interval: float = SAMPLE_INTERVAL_SECONDS,
+) -> Starlette:
     """Build the app; during its lifespan the writer thread migrates ``directory/telemetry.sqlite3`` and catches up.
 
     Each ingest and ``/health`` request touches ``idle``.
     """
     idle = idle or IdleTimer(math.inf)
     process_health = ProcessHealth()
-    writer = Writer(directory / "telemetry.sqlite3", counts=process_health.counts)
+    writer = Writer(
+        directory / "telemetry.sqlite3",
+        counts=process_health.counts,
+        max_bytes=max_bytes,
+        sample_interval=sample_interval,
+    )
     accepting = True
     dropped_foreign_home = 0  # spans from another zeta home's exporter; only the count is kept
 
@@ -131,6 +146,8 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             return reject(Reason.OVERSIZE, 413, "body too large")
         if not accepting:
             return reject(Reason.STOPPING, 503, "receiver stopping")
+        if not writer.capacity.admits_raw():
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
         body = bytearray()
         try:
             async for chunk in request.stream():
@@ -152,6 +169,8 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             return reject(Reason.QUEUE_FULL, 503, "receiver busy")
         try:
             await committed
+        except CapacityRefused:
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
         except Exception:  # noqa: BLE001 - writer failure is a retryable refusal
             process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
@@ -185,12 +204,21 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         nonlocal accepting
+        capture = capture_factory(writer) if capture_factory is not None else None
         try:
             await asyncio.to_thread(writer.start)
+            if capture is not None:
+                await asyncio.to_thread(capture.start)
+            await asyncio.to_thread(writer.start_capacity_timer)
             yield
         finally:
             accepting = False
-            await asyncio.to_thread(writer.close)
+            await asyncio.to_thread(writer.stop_capacity_timer)
+            try:
+                if capture is not None:
+                    await asyncio.to_thread(capture.close)
+            finally:
+                await asyncio.to_thread(writer.close)
 
     routes = [
         Route("/v1/traces", ingest, methods=["POST"]),

@@ -50,6 +50,7 @@ class Reason(StrEnum):
     EXPORT_FAILED = "export_failed"
     STORE_FAILED = "store_failed"
     DISCONNECTED = "disconnected"
+    CAPACITY_REFUSED = "capacity_refused"
 
 
 class CapState(StrEnum):
@@ -57,6 +58,20 @@ class CapState(StrEnum):
     PRUNING = "pruning"
     RECLAIM_REQUIRED = "over_cap_reclaim_required"
     OVER_CAP = "over_cap"
+
+
+class CapacityState(StrEnum):
+    AVAILABLE = "available"
+    REFUSING = "refusing"
+    RECLAIMING = "reclaiming"
+    RECLAIM_STALLED = "reclaim_stalled"
+
+
+class CapacityWarning(StrEnum):
+    PINNED_READER = "pinned_reader"
+    SCHEMA_OR_PAGE_SIZE_CHANGE = "schema_or_page_size_change"
+    NORMAL_PATH_OVERSHOOT = "normal_path_overshoot"
+    MEASUREMENT_FAILED = "measurement_failed"
 
 
 class Counts:
@@ -121,8 +136,12 @@ class ProcessHealth:
 
 
 STORAGE_NUMBERS = (
-    "db_bytes", "wal_bytes", "shm_bytes", "logical_bytes", "raw_cutoff_ns", "raw_retained_ns",
-    "last_commit_ns", "last_prune_ns", "last_reclaim_ns", "orphan_count",
+    "db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes",
+    "used_bytes", "peak_bytes", "max_bytes", "low_water_bytes", "normal_overshoot_bytes",
+    "logical_bytes", "raw_cutoff_ns", "raw_retained_ns",
+    "last_commit_ns", "last_prune_ns", "last_reclaim_ns",
+    "episode_started_ns", "warning_since_ns", "last_measurement_ns", "last_checkpoint_ns",
+    "orphan_count",
 )
 def _number(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < (1 << 63) else None
@@ -132,9 +151,13 @@ def _storage_health(storage: object) -> dict[str, Any] | None:
     if not isinstance(storage, dict):
         return None
     cap = storage.get("cap_state")
+    capacity_state = storage.get("capacity_state")
+    capacity_warning = storage.get("capacity_warning")
     return {
         **{key: _number(storage.get(key)) for key in STORAGE_NUMBERS},
         "cap_state": cap if isinstance(cap, str) and cap in set(CapState) else None,
+        "capacity_state": capacity_state if isinstance(capacity_state, str) and capacity_state in set(CapacityState) else None,
+        "capacity_warning": capacity_warning if isinstance(capacity_warning, str) and capacity_warning in set(CapacityWarning) else None,
     }
 
 

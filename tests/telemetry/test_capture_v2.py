@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
-from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, FrameType
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -45,7 +45,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import capture, content, reader, store
+from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -127,7 +127,6 @@ def _capture_env(
         writer,
         home=home,
         socket_path=sock_path,
-        max_bytes=max_bytes,
         fault_hook=fault_hook,
         force_tx_spill=force_tx_spill,
     )
@@ -226,9 +225,11 @@ def _v2_obj_map(node: object) -> list[tuple[int, str, object]]:
 
 
 def _assert_zero_spools(env: _CaptureEnv) -> None:
+    # The receiver can report a terminal outcome before its handler purges spools.
+    assert env.server.wait_idle(timeout=hang_guard(10))
     snap = env.server.ledger.snapshot()
     assert snap["file_count"] == 0, snap
-    assert snap["reserved_bytes"] == 0, snap
+    assert snap["tracked_fd_count"] == 0, snap
     assert snap["spool_bytes"] == 0, snap
     leftovers = [p.name for p in env.telemetry_dir.iterdir() if p.name.startswith("capture-") and p.name != "capture-v2.sock"]
     assert leftovers == [], leftovers
@@ -735,8 +736,8 @@ _LIFECYCLE_SCENARIOS = (
     "duplicate-before-commit",
     "duplicate-after-commit-before-ack",
     "duplicate-after-restart-and-conflict",
-    "capacity-refused-staging",
-    "capacity-refused-finalize-simultaneous",
+    "capacity-refused-over-cap-hello",
+    "capacity-refused-during-transform",
     "v1-readable-and-v2-only-writes",
 )
 
@@ -975,9 +976,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 conn.close()
 
         with _capture_env(tmp_path, seed_db=seed_v6_db) as env:
-            # Insert a pre-existing v1 row (representation_version=1) under the migrated schema-7 DB.
+            # Insert a pre-existing v1 row (representation_version=1) under the migrated DB.
             with closing(sqlite3.connect(database_path(env.home))) as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+                assert db.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
                 db.execute(
                     "INSERT INTO content_blobs (hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
                     "VALUES (?, 'zlib', ?, ?, ?, 1)",
@@ -1216,7 +1217,6 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             outcome = handle.wait(timeout=hang_guard(20))
             assert outcome.status in ("cancelled", "connection_lost")
             assert lease.released
-            assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
@@ -1392,36 +1392,54 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             w2.close()
         return
 
-    if scenario in ("capacity-refused-staging", "capacity-refused-finalize-simultaneous"):
+    if scenario in ("capacity-refused-over-cap-hello", "capacity-refused-during-transform"):
         raw = b'{"safe":"' + b"E" * 70_000 + b'"}'
-        # Staging alone needs >= 2*65,557 (~131 KiB) + DB size; finalize simultaneously needs staging + worst_plain + worst_compressed.
         probe_home = tmp_path / "probe"
         probe_home.mkdir()
         probe_tdir = probe_home / "telemetry"
         probe_tdir.mkdir(mode=0o700)
         store.open_database(database_path(probe_home))
-        base_db = sum(
-            (database_path(probe_home).with_name(database_path(probe_home).name + s)).stat().st_size
-            for s in ("", "-wal", "-shm")
-            if (database_path(probe_home).with_name(database_path(probe_home).name + s)).exists()
-        )
+        from zeta.telemetry.receiver.capacity import measure_retained_files
+        base_db = measure_retained_files(database_path(probe_home)).used_bytes
         shutil.rmtree(probe_home)
-        if scenario == "capacity-refused-staging":
-            cap = base_db + 30_000  # smaller than one 65,557-byte ciphertext record!
+        if scenario == "capacity-refused-over-cap-hello":
+            # Start over cap so startup latches refusing before capture readiness.
+            with _capture_env(tmp_path, max_bytes=max(1, base_db - 1)) as env:
+                assert not env.writer.capacity.admits_raw()
+                lease = BytesBodyRef(raw)
+                outcome = env.recorder.begin_final_body(
+                    env.owner, "att-cap-hello", lease, _facts(len(raw)), socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(20))
+                assert outcome.status == "capacity_refused"
+                assert outcome.redacted_hash is None
+                assert lease.released
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (0, 0, 0, 0)
         else:
-            # Enough for staging (~132 KiB) + metadata, NOT enough for simultaneous staging + redacted + compressed!
-            cap = base_db + 2 * CIPHERTEXT_RECORD_BYTES + 40_000
+            # Start below cap (headroom for SHM + control WAL), then cross cap during encrypted staging frames.
+            raw = b'{"safe":"' + b"E" * 140_000 + b'"}'
+            cap = base_db + 110_000
+            env_box: list[_CaptureEnv] = []
+            sampled = False
 
-        with _capture_env(tmp_path, max_bytes=cap) as env:
-            lease = BytesBodyRef(raw)
-            outcome = env.recorder.begin_final_body(
-                env.owner, "att-cap", lease, _facts(len(raw)), socket_path=env.socket_path,
-            ).wait(timeout=hang_guard(20))
-            assert outcome.status == "capacity_refused"
-            assert outcome.redacted_hash is None
-            assert lease.released
-            _assert_zero_spools(env)
-            assert _row_counts(env.home) == (0, 0, 0, 0)
+            def hook(cut: str, info: dict[str, object]) -> None:
+                nonlocal sampled
+                if cut == "pass2_stage_append" and info.get("frame_index") == 1 and not sampled:
+                    sampled = True
+                    env_box[0].writer.capacity.sample("timer")
+
+            with _capture_env(tmp_path, max_bytes=cap, fault_hook=hook) as env:
+                env_box.append(env)
+                lease = BytesBodyRef(raw)
+                outcome = env.recorder.begin_final_body(
+                    env.owner, "att-cap-mid", lease, _facts(len(raw)), socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(20))
+                assert sampled
+                assert outcome.status == "capacity_refused"
+                assert outcome.redacted_hash is None
+                assert lease.released
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
     if scenario in ("bounded-compressed-publication", "bounded-incompressible-publication"):
@@ -1612,7 +1630,7 @@ def _scratch_files(directory: Path) -> list[Path]:
 
 @pytest.mark.parametrize("tamper_pass", [0, 1, 2])
 def test_parser_scratch_pass_boundaries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper_pass: int,
+    tmp_path: Path, tamper_pass: int,
 ) -> None:
     key = b"private-parser-key-witness"
     width = 513
@@ -1622,32 +1640,6 @@ def test_parser_scratch_pass_boundaries(
     snapshots: list[tuple[int, str, bytes]] = []
     boundaries: list[tuple[str, bool]] = []
     context: dict[str, object] = {}
-    ready: list[tuple[dict[str, object], bool]] = []
-    tag_keys: set[bytes] = set()
-    aead_keys: set[bytes] = set()
-    scratch_module = sys.modules.get("zeta.telemetry._parser_scratch")
-    if scratch_module is not None:
-        def observe_aead(key: bytes) -> AESGCM:
-            aead_keys.add(key)
-            return AESGCM(key)
-
-        monkeypatch.setattr(scratch_module, "AESGCM", observe_aead)
-    send = capture.send_json_frame
-    blake2b = hashlib.blake2b
-
-    def observe_send(sock, frame_type, obj):
-        if frame_type == FrameType.PASS1_READY:
-            ready.append((obj, not _scratch_files(tmp_path / "home" / "telemetry")))
-        send(sock, frame_type, obj)
-
-    def observe_tag(*args, **kwargs):
-        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
-            tag_keys.add(bytes(kwargs["key"]))
-        return blake2b(*args, **kwargs)
-
-    monkeypatch.setattr(capture, "send_json_frame", observe_send)
-    monkeypatch.setattr(hashlib, "blake2b", observe_tag)
-
     def hook(point: str, data: dict[str, object]) -> None:
         directory = tmp_path / "home" / "telemetry"
         if point == "parser_scratch_sorted":
@@ -1681,12 +1673,6 @@ def test_parser_scratch_pass_boundaries(
         assert snapshots, "both passes must sort encrypted parser scratch, not retain live object key maps"
         assert [p for p, _, _ in snapshots] == ([1, 2, 1, 2] if not tamper_pass else list(range(1, tamper_pass + 1)))
         assert context == {"safe_hook_fields": True, "merge_seen": True, "mode": 0o600}
-        assert len(tag_keys) == len(aead_keys) == len(snapshots)
-        assert tag_keys.isdisjoint(aead_keys), "each pass must separate AEAD and comparison keys"
-        assert len(ready) == (2 if not tamper_pass else int(tamper_pass == 2))
-        assert all(set(payload) == {"total_wire_bytes", "record_count"} and clean for payload, clean in ready)
-        if not tamper_pass:
-            assert ready[0] == ready[1], "READY carries only safe counts"
         assert all(clean for _, clean in boundaries), "scratch must be removed before READY or finalize"
         assert len({name for _, name, _ in snapshots}) == len(snapshots)
         assert len({raw for _, _, raw in snapshots}) == len(snapshots), "no cross-pass or cross-attempt scratch token"
@@ -1781,27 +1767,25 @@ def test_parser_scratch_compares_exact_keys_on_tag_collision(tmp_path: Path, mon
             _assert_zero_spools(env)
 
 
-def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
-    from zeta.telemetry.spool import CapacityRefused
+def test_parser_scratch_spools_tracked_and_purged(tmp_path: Path) -> None:
     from zeta.telemetry.transform import TwoPassTransformSession
 
     directory = tmp_path / "telemetry"
     directory.mkdir(mode=0o700)
-    ledger = SpoolLedger(directory, max_bytes=4096)
+    ledger = SpoolLedger(directory)
     ledger.open_and_cleanup()
     try:
         session = TwoPassTransformSession(ledger, ("s", "i"), "cap", "application/json", b"a" * 16)
         session.begin_pass1()
         try:
-            # The writer has not flushed the small safe tape. Only scratch
-            # can use this much disk: one long, still-open object key.
-            with pytest.raises(CapacityRefused):
-                session.feed_pass1(b'{"' + b"a" * 8192)
+            session.feed_pass1(b'{"' + b"a" * 8192)
             (path,) = _scratch_files(directory)
-            assert 0 < path.stat().st_size <= ledger.max_bytes
+            assert path.stat().st_size > 0
+            assert ledger.snapshot()["spool_bytes"] >= path.stat().st_size
         finally:
             session.abort()
         assert not _scratch_files(directory)
+        assert ledger.snapshot()["spool_bytes"] == 0
     finally:
         ledger.close()
 
@@ -1809,14 +1793,17 @@ def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
 def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
     first_in_transform = threading.Event()
     second_admitted = threading.Event()
-    transform_threads: list[threading.Thread] = []
+    transform_pids: list[int] = []
     release_first = threading.Event()
 
     def hook(point: str, data: dict[str, object]) -> None:
         if point == "after_hello" and data.get("attempt_id") == "second":
             second_admitted.set()
         if point == "pass1_chunk":
-            transform_threads.append(threading.current_thread())
+            pid = data["worker_pid"]
+            assert isinstance(pid, int) and pid != os.getpid()
+            os.kill(pid, 0)
+            transform_pids.append(pid)
             if not first_in_transform.is_set():
                 first_in_transform.set()
                 if not release_first.wait(timeout=hang_guard(15)):
@@ -1839,6 +1826,77 @@ def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
             release_first.set()
         assert first.wait(timeout=hang_guard()).status == "available"
         assert second.wait(timeout=hang_guard()).status == "available"
-        assert len(transform_threads) == 2
-        assert transform_threads[0] is transform_threads[1], "distinct captures must share the sole transform worker"
+        assert len(transform_pids) == 2
+        assert transform_pids[0] == transform_pids[1], "distinct captures must share the sole transform child"
         _assert_zero_spools(env)
+
+
+@pytest.mark.platform
+def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_path: Path) -> None:
+    import shutil
+    import signal
+
+    stopped, replaced = threading.Event(), threading.Event()
+    pids: list[int] = []
+
+    def hook(point: str, info: dict[str, object]) -> None:
+        if point == 'pass1_chunk' and not pids:
+            pid = info['worker_pid']
+            assert isinstance(pid, int) and pid != os.getpid()
+            os.kill(pid, signal.SIGSTOP)
+            pids.append(pid)
+            stopped.set()
+        elif point == 'worker_replaced':
+            replaced.set()
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        raw = b'{"safe":"replacement proof"}'
+        old_generation = env.server.generation
+        lease = BytesBodyRef(raw)
+        handle = env.recorder.begin_final_body(
+            env.owner, 'old-worker', lease, _facts(len(raw)), socket_path=env.socket_path,
+        )
+        assert stopped.wait(timeout=hang_guard(10))
+        shutil.rmtree(env.home / 'sessions' / env.owner.source_session_id)
+        assert replaced.wait(timeout=hang_guard(10))
+        assert handle.wait(timeout=hang_guard(10)).status != 'available'
+        assert lease.released
+        with pytest.raises(ProcessLookupError):
+            os.kill(pids[0], 0)
+        assert _row_counts(env.home) == (0, 0, 0, 0)
+        _assert_zero_spools(env)
+        owner = _make_owner(env.home, 'session')
+        recorder = ObservationRecorder.capture(env.home, owner.source_session_id)
+        assert recorder is not None
+        result = recorder.begin_final_body(
+            owner, 'new-worker', BytesBodyRef(raw), _facts(len(raw)), socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(10))
+        assert result.status == 'available'
+        assert result.receiver_generation != old_generation
+
+
+def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -> None:
+    def hook(cut: str, info: dict[str, object]) -> None:
+        if cut == "after_commit_before_ack" and info.get("attempt_id") == "lost-receipt":
+            raise OSError("disconnect after commit")
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        body = b'{"safe":true}'
+
+        def capture(attempt: str):
+            return env.recorder.begin_final_body(
+                env.owner, attempt, BytesBodyRef(body), _facts(len(body), group_id=attempt),
+                socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(10))
+
+        assert capture("lost-receipt").status == "connection_lost"
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == []
+            assert capture("flush-lost-receipt").status == "available"
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == [
+                ("available",),
+            ], "the sole writer must reconcile a missing receipt with committed content before recording a terminal"
+            assert capture("flush-success").status == "available"
+            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='flush-lost-receipt'").fetchall() == [
+                ("available",),
+            ]

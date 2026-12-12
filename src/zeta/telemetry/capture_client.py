@@ -10,12 +10,16 @@ import socket
 import struct
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 from typing import Protocol
 
 from ..session_incarnation import SessionOwner
+from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
+from .capture_path import capture_address
+from .capture_sender import sender_for
 from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
 
@@ -43,6 +47,17 @@ class FrameType(IntEnum):
     COMPLETE = 11
     ERROR = 12
     CANCEL = 13
+    INIT_LEASE_REQUEST = 14
+    INIT_LEASE = 15
+    CLIENT_HELLO = 16
+    CLIENT_STATE = 17
+    CONTROL_BATCH = 18
+    CONTROL_ACK = 19
+    CONTROL_DRAIN = 20
+    CONTROL_DRAIN_ACK = 21
+    CLIENT_CLOSE = 22
+    CLIENT_CLOSE_ACK = 23
+    PROGRESS = 24
 
 
 class ProtocolFrameError(RuntimeError):
@@ -218,8 +233,12 @@ class CaptureOutcome:
     representation_version: int = 2
 
 
+def _frame_limit(frame_type: FrameType) -> int:
+    return CONTROL_FRAME_BYTES if frame_type == FrameType.CONTROL_BATCH else _MAX_FRAME_PAYLOAD
+
+
 def encode_frame(frame_type: FrameType, payload: bytes) -> bytes:
-    if len(payload) > _MAX_FRAME_PAYLOAD:
+    if len(payload) > _frame_limit(frame_type):
         raise ProtocolFrameError("frame payload too large")
     return _FRAME_HEADER.pack(len(payload), int(frame_type)) + payload
 
@@ -232,12 +251,17 @@ def send_json_frame(sock: socket.socket, frame_type: FrameType, obj: dict[str, o
     sock.sendall(encode_json_frame(frame_type, obj))
 
 
-def _recv_exact(sock: socket.socket, size: int) -> bytes:
+def _recv_exact(sock: socket.socket, size: int, deadline: float | None) -> bytes:
     if size == 0:
         return b""
     chunks: list[bytes] = []
     remaining = size
     while remaining > 0:
+        if deadline is not None:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                raise TimeoutError("partial capture frame")
+            sock.settimeout(remaining_time)
         part = sock.recv(remaining)
         if not part:
             raise EOFError("stream closed")
@@ -247,21 +271,35 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 
 
 def recv_frame(sock: socket.socket) -> tuple[FrameType, bytes]:
-    raw_hdr = _recv_exact(sock, _FRAME_HEADER.size)
-    length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
-    if length > _MAX_FRAME_PAYLOAD:
-        raise ProtocolFrameError("incoming frame exceeds bound")
+    timeout = sock.gettimeout()
+    deadline = time.monotonic() + timeout if timeout is not None and timeout > 0 else None
     try:
-        frame_type = FrameType(raw_type)
-    except ValueError as exc:
-        raise ProtocolFrameError(f"unknown frame type {raw_type}") from exc
-    return frame_type, _recv_exact(sock, length)
+        raw_hdr = _recv_exact(sock, _FRAME_HEADER.size, deadline)
+        length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
+        try:
+            frame_type = FrameType(raw_type)
+        except ValueError as exc:
+            raise ProtocolFrameError("unknown frame type") from exc
+        if length > _frame_limit(frame_type):
+            raise ProtocolFrameError("incoming frame exceeds bound")
+        return frame_type, _recv_exact(sock, length, deadline)
+    finally:
+        sock.settimeout(timeout)
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProtocolFrameError("duplicate JSON field")
+        result[key] = value
+    return result
 
 
 def decode_json_payload(payload: bytes) -> dict[str, object]:
     try:
-        parsed = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         raise ProtocolFrameError("invalid JSON control frame") from exc
     if not isinstance(parsed, dict):
         raise ProtocolFrameError("control frame must be an object")
@@ -311,7 +349,7 @@ class _CancellableStream:
         view = memoryview(data)
         sent = 0
         total = len(view)
-        limit = self._timeout if timeout is None else timeout
+        limit = 2 if timeout is None else timeout
         deadline = time.monotonic() + limit
         while sent < total:
             if self._cancelled.is_set():
@@ -327,6 +365,7 @@ class _CancellableStream:
             if n <= 0:
                 raise EOFError("stream closed during write")
             sent += n
+            deadline = time.monotonic() + limit
 
     def send_frame(self, frame_type: FrameType, payload: bytes) -> None:
         self.send_raw(encode_frame(frame_type, payload))
@@ -334,16 +373,16 @@ class _CancellableStream:
     def send_json(self, frame_type: FrameType, obj: dict[str, object]) -> None:
         self.send_raw(encode_json_frame(frame_type, obj))
 
-    def _recv_exact(self, size: int, *, timeout: float | None = None) -> bytes:
+    def _recv_exact(self, size: int, deadline: float) -> bytes:
         if size == 0:
             return b""
         chunks: list[bytes] = []
         remaining = size
-        limit = self._timeout if timeout is None else timeout
-        deadline = time.monotonic() + limit
         while remaining > 0:
             if self._cancelled.is_set():
                 raise _ClientCancelled()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("partial capture frame")
             try:
                 part = self._sock.recv(remaining)
             except BlockingIOError:
@@ -359,15 +398,25 @@ class _CancellableStream:
         return b"".join(chunks)
 
     def recv_frame(self, *, timeout: float | None = None) -> tuple[FrameType, bytes]:
-        raw_hdr = self._recv_exact(_FRAME_HEADER.size, timeout=timeout)
+        deadline = time.monotonic() + (self._timeout if timeout is None else timeout)
+        raw_hdr = self._recv_exact(_FRAME_HEADER.size, deadline)
         length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
-        if length > _MAX_FRAME_PAYLOAD:
-            raise ProtocolFrameError("incoming frame exceeds bound")
         try:
             frame_type = FrameType(raw_type)
         except ValueError as exc:
             raise ProtocolFrameError(f"unknown frame type {raw_type}") from exc
-        return frame_type, self._recv_exact(length, timeout=timeout)
+        if length > _frame_limit(frame_type):
+            raise ProtocolFrameError("incoming frame exceeds bound")
+        return frame_type, self._recv_exact(length, deadline)
+
+    def recv_result(self, phase: str) -> tuple[FrameType, dict[str, object]]:
+        while True:
+            kind, data = self.recv_frame(timeout=min(self._timeout, 30))
+            body = decode_json_payload(data)
+            if kind != FrameType.PROGRESS:
+                return kind, body
+            if body != {"phase": phase}:
+                raise ProtocolFrameError("invalid progress phase")
 
 
 class CaptureHandle:
@@ -379,6 +428,7 @@ class CaptureHandle:
         attempt_id: str,
         body_ref: FinalBodyLease,
         immediate: CaptureOutcome | None = None,
+        on_finish: Callable[[CaptureOutcome], None] | None = None,
     ) -> None:
         self._attempt_id = attempt_id
         self._body_ref = body_ref
@@ -386,11 +436,11 @@ class CaptureHandle:
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._wake_w: int = -1
-        self._outcome: CaptureOutcome | None = immediate
+        self._outcome: CaptureOutcome | None = None
+        self._on_finish = on_finish
         self._thread: threading.Thread | None = None
         if immediate is not None:
-            self._body_ref.release()
-            self._done.set()
+            self._finish(immediate)
 
     @property
     def done(self) -> bool:
@@ -413,8 +463,11 @@ class CaptureHandle:
 
     def _finish(self, outcome: CaptureOutcome) -> None:
         with self._lock:
-            if self._outcome is None:
-                self._outcome = outcome
+            if self._outcome is not None:
+                return
+            self._outcome = outcome
+        if self._on_finish is not None:
+            self._on_finish(outcome)
         self._body_ref.release()
         self._done.set()
 
@@ -522,18 +575,30 @@ def start_capture(
     io_timeout: float = 30.0,
 ) -> CaptureHandle:
     """Start a non-blocking two-pass capture over ``capture-v2.sock`` using ``body_ref``."""
-    state = owner.liveness(home)
-    if state != "live":
-        return CaptureHandle(
-            attempt_id=attempt_id,
-            body_ref=body_ref,
-            immediate=CaptureOutcome(status=state, attempt_id=attempt_id),
-        )
     if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
         body_ref.release()
         raise ValueError("invalid attempt_id")
+    sender = sender_for(home)
 
-    handle = CaptureHandle(attempt_id=attempt_id, body_ref=body_ref)
+    def submit_terminal(outcome: CaptureOutcome) -> None:
+        if outcome.status not in TERMINALS:
+            return
+        if outcome.status == "receiver_unavailable":
+            sender.count(outcome.status)
+            return
+        try:
+            sender.record(Terminal.parse(Terminal(owner.source_session_id, owner.source_incarnation_id,
+                                                 attempt_id, outcome.status).wire()))
+        except ControlRefused:
+            sender.count("content_invalid")
+
+    state = owner.liveness(home)
+    handle = CaptureHandle(
+        attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal,
+        immediate=None if state == "live" else CaptureOutcome(status=state, attempt_id=attempt_id),
+    )
+    if handle.done:
+        return handle
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
@@ -543,18 +608,38 @@ def start_capture(
         os.set_blocking(wake_w, False)
         handle._attach_wake(wake_w)
         receiver_gen: str | None = None
+        slot = sender.raw_slots.acquire(blocking=False)
         try:
             if handle._cancelled.is_set():
                 raise _ClientCancelled()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(connect_timeout)
-            try:
-                sock.connect(str(target))
-            except OSError:
-                handle._finish(CaptureOutcome(status="receiver_unavailable", attempt_id=attempt_id))
+            if not slot:
+                handle._finish(CaptureOutcome(status="capacity_refused", attempt_id=attempt_id))
                 return
+            while True:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(min(connect_timeout, 1))
+                try:
+                    with capture_address(target) as address:
+                        sock.connect(address)
+                except OSError:
+                    handle._finish(CaptureOutcome(status="receiver_unavailable", attempt_id=attempt_id))
+                    return
+                stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
 
-            stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
+                def exchange(name: str, payload: dict, reply: str, stream=stream) -> dict:
+                    stream.send_raw(encode_json_frame(FrameType[name], payload), timeout=1)
+                    kind, data = stream.recv_frame(timeout=1)
+                    msg = decode_json_payload(data)
+                    if kind in (FrameType.ERROR, FrameType.REFUSE):
+                        raise ControlRefused(str(msg.get("reason", "control_invalid")))
+                    if kind != FrameType[reply]:
+                        raise ControlRefused("control_ack_mismatch")
+                    return msg
+
+                if sender.recover(exchange):
+                    break
+                sock.close()
+                sock = None
             stream.send_json(
                 FrameType.HELLO,
                 {
@@ -564,7 +649,11 @@ def start_capture(
                     "facts": facts.to_safe_dict(),
                 },
             )
-            ftype, payload = stream.recv_frame()
+            try:
+                ftype, payload = stream.recv_frame(timeout=1)
+            except TimeoutError:
+                handle._finish(CaptureOutcome(status="admission_timeout", attempt_id=attempt_id))
+                return
             msg = decode_json_payload(payload)
             if ftype == FrameType.COMPLETE:
                 handle._finish(_complete_outcome(attempt_id, msg, receiver_gen))
@@ -590,8 +679,7 @@ def start_capture(
                 strict_len=True,
             )
 
-            ftype, payload = stream.recv_frame()
-            msg = decode_json_payload(payload)
+            ftype, msg = stream.recv_result("pass1")
             if ftype in (FrameType.ERROR, FrameType.REFUSE):
                 handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
                 return
@@ -610,8 +698,7 @@ def start_capture(
                 strict_len=False,
             )
 
-            ftype, payload = stream.recv_frame()
-            msg = decode_json_payload(payload)
+            ftype, msg = stream.recv_result("pass2")
             if ftype == FrameType.COMPLETE:
                 handle._finish(_complete_outcome(attempt_id, msg, receiver_gen))
                 return
@@ -626,7 +713,9 @@ def start_capture(
                 except OSError:
                     pass
             handle._finish(CaptureOutcome(status="cancelled", attempt_id=attempt_id, receiver_generation=receiver_gen))
-        except (EOFError, OSError, ProtocolFrameError, RuntimeError, TimeoutError):
+        except ControlRefused as refused:
+            handle._finish(CaptureOutcome(status=str(refused), attempt_id=attempt_id))
+        except (EOFError, OSError, RuntimeError, KeyError, TypeError, ValueError):
             reason = "cancelled" if handle._cancelled.is_set() else "connection_lost"
             if reason != "cancelled" and sock is not None:
                 # If the server sent a terminal ERROR/REFUSE before closing while we were writing, read it.
@@ -643,6 +732,8 @@ def start_capture(
                     pass
             handle._finish(CaptureOutcome(status=reason, attempt_id=attempt_id, receiver_generation=receiver_gen))
         finally:
+            if slot:
+                sender.raw_slots.release()
             detached_w = handle._detach_wake()
             if sock is not None:
                 try:
