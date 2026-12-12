@@ -225,6 +225,8 @@ def _v2_obj_map(node: object) -> list[tuple[int, str, object]]:
 
 
 def _assert_zero_spools(env: _CaptureEnv) -> None:
+    # The receiver can report a terminal outcome before its handler purges spools.
+    assert env.server.wait_idle(timeout=hang_guard(10))
     snap = env.server.ledger.snapshot()
     assert snap["file_count"] == 0, snap
     assert snap["tracked_fd_count"] == 0, snap
@@ -1215,7 +1217,6 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             outcome = handle.wait(timeout=hang_guard(20))
             assert outcome.status in ("cancelled", "connection_lost")
             assert lease.released
-            assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
@@ -1272,7 +1273,6 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             ).wait(timeout=hang_guard(20))
             assert outcome.status == expected_err
             assert lease.released
-            assert env.server.wait_idle(timeout=hang_guard(10))
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
