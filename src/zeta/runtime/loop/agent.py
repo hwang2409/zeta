@@ -102,12 +102,12 @@ from ...tools.registry import (
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
+    ObservedCompletion,
     _error_info,
     account_generation,
     account_safe_message,
     can_retry_context,
     ensure_context_reduced,
-    observed_completion,
     provider_prompt_tokens,
     subscription_limit_failure,
     task_is_cancelling,
@@ -939,12 +939,7 @@ class AgentLoop(
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
-            reading_provider = False
-
-            async def publish_steering() -> None:
-                nonlocal reading_provider
-                await step_delivery.publish_active_steering()
-                reading_provider = True
+            observed = ObservedCompletion()
             # the one owner of this call's inference span: leaving the block ends it once
             with self._observe_inference() as inference:
                 try:
@@ -1105,12 +1100,11 @@ class AgentLoop(
                     )
                     self._set_pre_dispatch_step("thinking")
                     has_active_delivery = prepared_delivery.has_active_delivery and not delivery_published
-                    provider_stream = observed_completion(
+                    provider_stream = observed.events(
                         completion,
-                        publish_steering,
+                        step_delivery.publish_active_steering,
                     )
                     async for event in provider_stream:
-                        reading_provider = False
                         if event.type in {
                             StreamEventType.MESSAGE_START,
                             StreamEventType.MESSAGE_UPDATE,
@@ -1174,8 +1168,6 @@ class AgentLoop(
                         ):
                             completion_succeeded = True
                         yield event
-                        reading_provider = True
-                    reading_provider = False
                     if provider_error is None and not completion_succeeded:
                         provider_error = ErrorInfo(
                             "stream_error",
@@ -1203,10 +1195,7 @@ class AgentLoop(
                     if task_is_cancelling():
                         self._persist_partial_for_control(partial_blocks, assistant_message)
                         raise asyncio.CancelledError() from exc
-                    error = _error_info(
-                        exc, provider_error=reading_provider and getattr(exc, "provider_error", True)
-                    )
-                    provider_error = error
+                    provider_error = observed.error_info(exc)
                     provider_error_source = exc
                     completion = None
                 finally:

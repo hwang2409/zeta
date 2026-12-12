@@ -44,15 +44,27 @@ if TYPE_CHECKING:
 MAX_ERROR_MESSAGE = 400
 
 
-async def observed_completion(
-    completion: AsyncIterator[StreamEvent],
-    on_started: Callable[[], Awaitable[None]],
-) -> AsyncIterator[StreamEvent]:
-    """Run ``on_started`` when provider consumption starts."""
+class ObservedCompletion:
+    """Publish steering, then observe failures from the provider iterator only."""
 
-    await on_started()
-    async for event in completion:
-        yield event
+    def __init__(self) -> None:
+        self.failure: Exception | None = None
+
+    async def events(
+        self,
+        completion: AsyncIterator[StreamEvent],
+        on_started: Callable[[], Awaitable[None]],
+    ) -> AsyncIterator[StreamEvent]:
+        await on_started()
+        try:
+            async for event in completion:
+                yield event
+        except Exception as exc:
+            self.failure = exc
+            raise
+
+    def error_info(self, exc: Exception) -> ErrorInfo:
+        return _error_info(exc, provider_error=getattr(exc, "provider_error", exc is self.failure))
 
 
 def _is_permission_error(error: BaseException) -> bool:

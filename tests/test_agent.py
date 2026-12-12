@@ -109,7 +109,7 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.providers.transport import cleanup_transport
 from zeta.runtime.loop import AgentLoop
-from zeta.runtime.loop._completion import observed_completion
+from zeta.runtime.loop._completion import ObservedCompletion
 from zeta.runtime.loop.empty_turn import empty_turn_tool_error
 from zeta.runtime.loop.tool_schema import canonical_tool_schemas
 from zeta.runtime.prompt import RuntimePrompt
@@ -176,7 +176,7 @@ async def test_observed_completion_does_not_leave_a_producer_task(
             completion_closed.set()
 
     before = set(asyncio.all_tasks())
-    stream = observed_completion(completion(), lambda: store.deliver_client_steering(steering))
+    stream = ObservedCompletion().events(completion(), lambda: store.deliver_client_steering(steering))
     event = await await_or_fail(anext(stream), what="first observed completion event")
     if close:
         await await_or_fail(stream.aclose(), what="observed completion close")
