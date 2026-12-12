@@ -24,6 +24,7 @@ from ._client_delivery import (
     CLIENT_DELIVERY_PAYLOAD_DIGEST_METADATA,
     without_client_delivery_marker,
 )
+from ._delivery_fold import staged_notification_ids
 
 _SENT_STATUS_EVENT = "project_inbox_sent_status"
 _MESSAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -47,6 +48,9 @@ class MessageFacts:
     message_preview: str | None
     projection_digest: str
     identity_digest: str
+    agent_notification_ids: tuple[str, ...] = ()
+    inbox_done_calls: tuple[str, ...] = ()
+    inbox_done_result: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +256,21 @@ def _message_facts(
         or metadata.get("zeta.pending_prompt_id")
         or metadata.get("zeta.step_delivery")
     )
+    inbox_done_calls = tuple(
+        call["id"] for block in message["content"]
+        if block["type"] == "tool_use"
+        and (call := block["tool_call"])["name"] == "inbox"
+        and call["arguments"].get("action") == "done"
+    )
+    result = message.get("tool_result") or {}
+    structured = result.get("structured_content")
+    done = structured.get("message") if isinstance(structured, Mapping) else None
+    inbox_done_result = (
+        (result["tool_call_id"], done["to_project"], done["id"])
+        if isinstance(done, Mapping) and not result.get("is_error")
+        and all(isinstance(done.get(key), str) and done[key] for key in ("to_project", "id", "done_at"))
+        else None
+    )
     return MessageFacts(
         context_calibration_record(entry),
         sent_message_receipts(entry),
@@ -262,6 +281,11 @@ def _message_facts(
         " ".join(text.split())[:80] if text else None,
         projection_digest,
         identity_digest,
+        staged_notification_ids(metadata)
+        if isinstance(metadata, Mapping) and metadata.get("zeta_event") == "agent_notifications"
+        else (),
+        inbox_done_calls,
+        inbox_done_result,
     )
 
 
@@ -329,8 +353,28 @@ def decode_row_facts(raw: str | bytes) -> object:
             message_preview=value.get("message_preview"),
             projection_digest=projection_digest,
             identity_digest=identity_digest,
+            agent_notification_ids=tuple(value.get("agent_notification_ids", ())),
+            inbox_done_calls=tuple(value.get("inbox_done_calls", ())),
+            inbox_done_result=tuple(done) if (done := value.get("inbox_done_result")) is not None else None,
         )
     raise ConversationIntegrityError(f"unsupported warm row facts: {kind}")
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationEvidence:
+    notification_id: str
+    seq: int
+    kind: str
+    child_instance_id: str
+
+    @classmethod
+    def from_ref(cls, ref: RowRef) -> NotificationEvidence | None:
+        if ref.type != "notification" or not isinstance(ref.facts, tuple):
+            return None
+        kind, _, handle, _ = ref.facts
+        if isinstance(handle, str) and handle:
+            return cls(ref.id, ref.seq, kind or "agent_completion", handle)
+        return None
 
 
 class ResidentRows:
@@ -343,6 +387,7 @@ class ResidentRows:
         self.rows: list[RowRef] = []
         self._rows_by_id: dict[str, RowRef] = {}
         self._branch_refs: list[RowRef] = []
+        self._unresolved_notices: dict[str, NotificationEvidence] = {}
         self._context_refs: list[RowRef] = []
         self._context_required: set[int] = set()
         self._context_source_seqs: set[int] = set()
@@ -409,6 +454,7 @@ class ResidentRows:
         )
         if linear:
             self._branch_refs.append(row)
+            self._index_notification(row)
         else:
             self._rebuild_branch()
         if row.type in {"message", "compaction"}:
@@ -519,6 +565,7 @@ class ResidentRows:
         rows.rows = list(self.rows)
         rows._rows_by_id = dict(self._rows_by_id)
         rows._branch_refs = list(self._branch_refs)
+        rows._unresolved_notices = dict(self._unresolved_notices)
         rows._context_refs = list(self._context_refs)
         rows._context_source_seqs = set(self._context_source_seqs)
         rows._coverage_end = self._coverage_end
@@ -558,17 +605,36 @@ class ResidentRows:
             branch.append(current)
             current = self._rows_by_id.get(current.parent_id) if current.parent_id else None
         self._branch_refs = list(reversed(branch))
+        self._unresolved_notices.clear()
+        for ref in self._branch_refs:
+            self._index_notification(ref)
         self._context_source_seqs = {
             ref.seq
             for ref in self._branch_refs
             if ref.type in {"message", "compaction"}
         }
 
+    def _index_notification(self, ref: RowRef) -> None:
+        if (evidence := NotificationEvidence.from_ref(ref)) is not None:
+            if evidence.kind in {"child_hold", "child_stall"}:
+                self._unresolved_notices[evidence.child_instance_id] = evidence
+            else:
+                self._unresolved_notices.pop(evidence.child_instance_id, None)
+
+    def unresolved_notices(self) -> tuple[NotificationEvidence, ...]:
+        return tuple(self._unresolved_notices.values())
+
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
     def branch_length(self) -> int:
         return len(self._branch_refs)
+
+    def notification_branch_snapshot(self, path: Path) -> TranscriptRows:
+        identity = self._source_identity
+        if identity is None and self._branch_refs:
+            raise ConversationIntegrityError("notification snapshot lacks transcript identity")
+        return TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0))
 
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)

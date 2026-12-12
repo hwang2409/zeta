@@ -103,6 +103,7 @@ from ._pending_prompts import (
 from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
+    NotificationEvidence,
     ResidentRows,
     RowRef,
     StartupFactsMixin,
@@ -1242,6 +1243,24 @@ class ConversationStore(
 
     def branch_refs(self):
         return self._resident_rows.branch_refs()
+
+    def unresolved_notification_evidence(
+        self, pending: frozenset[tuple[str, str]],
+    ) -> tuple[tuple[NotificationEvidence, ...], tuple[tuple[str, str, str], ...]]:
+        self._assert_owner_thread()
+        cards = self._delivery_fold.question_cards
+        return self._resident_rows.unresolved_notices(), tuple(
+            (card.id, handle, question_id) for handle, question_id in pending
+            if (card := cards.get((handle, question_id))) is not None
+        )
+
+    def notification_branch_snapshot(self) -> TranscriptRows:
+        self._assert_owner_thread()
+        return self._resident_rows.notification_branch_snapshot(self.path)
+
+    def notification_generation(self) -> tuple[str | None, int, int]:
+        self._assert_owner_thread()
+        return (self.active_branch_head_id(), self.active_branch_head_sequence(), self.conversation_generation)
 
     def active_branch_length(self) -> int:
         """Return the active branch length without materializing the branch."""

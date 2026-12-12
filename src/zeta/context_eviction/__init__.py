@@ -27,7 +27,6 @@ from .receipt_constructors import (
     _collapsed_assistant_receipt,
     _generic_result_receipt,
     _is_plain_assistant_text,
-    _notification_receipt_from_fields,
     _one_line,
     _semantic_result_receipt,
     _structured_result_receipt,
@@ -46,7 +45,6 @@ TARGET_RATIO = 0.55
 HYSTERESIS_RATIO = 0.15
 WORKFLOW_MESSAGE_LIMIT = 4
 BASH_CALL_TAIL = 20
-NOTIFICATION_TAIL = 3
 RECALL_DEFAULT_MAX_CHARS = 8_000
 RECALL_HARD_MAX_CHARS = 20_000
 RECALL_NO_RANGE_MATCH = "No messages in that range on the active branch."
@@ -308,14 +306,6 @@ def _evict_deterministic(
     reached = digest_results(failed=True)
     if reached is not None:
         return reached
-
-    for index, (seq, _) in enumerate(records):
-        message = messages[index]
-        if not eligibility.allows(seq) or not _is_notification_message(message):
-            continue
-        replace(index, _notification_receipt(message, seq))
-        if target_reached():
-            return finish(True)
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
@@ -729,11 +719,8 @@ def _eviction_eligibility(
         for _, message in records
         if (result := message.tool_result) is not None
     }
-    notification_seqs: list[int] = []
     bash_call_seqs: list[int] = []
     for seq, message in records:
-        if _is_notification_message(message):
-            notification_seqs.append(seq)
         for block in _tool_uses(message):
             call = block.tool_call
             if call.id in unconsumed_result_ids:
@@ -742,7 +729,6 @@ def _eviction_eligibility(
                 protected.add(seq)
             if call.name == "bash":
                 bash_call_seqs.append(seq)
-    protected.update(notification_seqs[-NOTIFICATION_TAIL:])
     protected.update(bash_call_seqs[-BASH_CALL_TAIL:])
     return _EvictionEligibility(
         frozenset(seq for seq, _ in records if seq not in protected)
@@ -1047,59 +1033,6 @@ def _background_receipt_payload(
     if task_id:
         payload["task_id"] = task_id
     return payload
-
-
-def _is_notification_message(message: Message) -> bool:
-    return message.metadata.get("zeta_event") == "agent_notifications" and isinstance(
-        message.metadata.get("notifications"), list
-    )
-
-
-def _notification_receipt(message: Message, seq: int) -> Message:
-    notifications = message.metadata["notifications"]
-    summaries: list[dict[str, object]] = []
-    for raw in notifications:
-        if not isinstance(raw, Mapping):
-            continue
-        summary: dict[str, object] = {
-            "kind": _one_line(raw.get("kind", "agent_completion"))
-        }
-        for key in (
-            "child_instance_id",
-            "task_id",
-            "status",
-            "report_status",
-            "head_sha",
-            "verdict",
-        ):
-            if compact := _one_line(raw.get(key)):
-                summary[key] = compact
-        finish_summary = raw.get("summary")
-        if isinstance(finish_summary, str):
-            compact_summary = " ".join(finish_summary.split())
-            if len(compact_summary) <= 160:
-                summary["summary"] = compact_summary
-            else:
-                summary["summary_sha256"] = _content_digest(finish_summary)[:16]
-        exit_code = raw.get("exit_code")
-        if type(exit_code) is int:
-            summary["exit_code"] = exit_code
-        description = raw.get("description", raw.get("headline", raw.get("command")))
-        if compact_description := _one_line(description):
-            summary["description"] = compact_description
-        summaries.append(summary)
-    encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
-    payload = {
-        "notifications": summaries,
-        "original_chars": len(encoded),
-        "sha256": _content_digest(encoded)[:16],
-    }
-    return _notification_receipt_from_fields(
-        role=message.role,
-        seq=seq,
-        payload=payload,
-        content_digest=_content_digest(encoded),
-    )
 
 
 def _read_digest(call: ToolCall, content: str, read_count: int) -> str:

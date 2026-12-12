@@ -180,6 +180,8 @@ class ChildRunTransitionOwner:
     async def write_questions(self, *rows: dict) -> None:
         if rows:
             await self._store._commit_storage_command(_ChildQuestionsCommand(rows=rows))
+            if self._tree is not None:
+                self._tree.notification_lifecycle_changed()
 
     async def reconcile_questions(self) -> None:
         if self.durable_questions:
@@ -209,6 +211,8 @@ class ChildRunTransitionOwner:
             if self._phase_action("send") == "ignore":
                 raise LookupError(self.run_id)
             await enqueue()
+            if self._tree is not None:
+                self._tree.notification_lifecycle_changed()
             await self.reconcile_questions()
             action = self._phase_action("send")
             if action == "activate_after_write":

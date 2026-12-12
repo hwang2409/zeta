@@ -221,9 +221,8 @@ def _receipt_unit(
             return None, index + 1
         return _ReceiptUnit(tuple(grouped), "tool", tuple(names)), cursor
 
-    for kind in ("assistant", "notification"):
-        if _is_receipt_kind(message, seq, kind):
-            return _ReceiptUnit((records[index],), kind), index + 1
+    if _is_receipt_kind(message, seq, "assistant"):
+        return _ReceiptUnit((records[index],), "assistant"), index + 1
     return None, index + 1
 
 
@@ -262,8 +261,6 @@ def _is_receipt_kind(
         return False
     if kind == "assistant":
         rendered = _round_trip_assistant(message, seq)
-    elif kind == "notification":
-        rendered = _round_trip_notification(message, seq)
     elif kind == "tool_call":
         rendered = _round_trip_tool_call(message, seq)
     else:
@@ -290,19 +287,6 @@ def _round_trip_assistant(message: Message, seq: int) -> Message | None:
     if type(collapsed_into) is not int or type(older_read) is not bool:
         return None
     return _collapsed_assistant_receipt(seq, collapsed_into, older_read=older_read)
-
-
-def _round_trip_notification(message: Message, seq: int) -> Message | None:
-    from .receipt_constructors import _notification_receipt_from_fields
-
-    fields = message.metadata.get(RECEIPT_FIELDS_METADATA)
-    payload = fields.get("payload") if isinstance(fields, Mapping) else None
-    digest = message.metadata.get("eviction_content_digest")
-    if not isinstance(payload, Mapping) or not isinstance(digest, str):
-        return None
-    return _notification_receipt_from_fields(
-        role=message.role, seq=seq, payload=payload, content_digest=digest
-    )
 
 
 def _round_trip_tool_call(message: Message, seq: int) -> Message | None:
@@ -397,9 +381,6 @@ def _range_receipt(
         parts.append(
             f"{count} tool {'result' if count == 1 else 'results'} ({breakdown})"
         )
-    if kinds["notification"]:
-        count = kinds["notification"]
-        parts.append(f"{count} {'notification' if count == 1 else 'notifications'}")
     if kinds["assistant"]:
         count = kinds["assistant"]
         parts.append(f"{count} assistant {'note' if count == 1 else 'notes'}")

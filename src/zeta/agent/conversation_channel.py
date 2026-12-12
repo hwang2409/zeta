@@ -431,6 +431,7 @@ class ConversationChannel:
         self._wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._delivery_targets: dict[str | None, _DeliveryTarget] = {}
         self._released_deliveries: dict[ConversationStore, set[asyncio.Future[Any]]] = {}
+        self._legacy_question_targets: dict[tuple[str, str], ConversationStore] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
         self._root_wake: Callable[[], None] | None = None
 
@@ -543,6 +544,9 @@ class ConversationChannel:
         if target is not None:
             loop, event = target
             loop.call_soon_threadsafe(event.set)
+
+    def pending_legacy_for_view(self, store: ConversationStore) -> frozenset[tuple[str, str]]:
+        return frozenset(key for key, target in self._legacy_question_targets.items() if target is store)
 
     def has_pending_question(self, child_instance_id: str) -> bool:
         owner = self._owner.run_transition(child_instance_id)
@@ -870,6 +874,8 @@ class ConversationChannel:
         else:
             _result, parent_store = await self.produce_to_live_parent(child_instance_id, build)
             self._legacy_pending_questions.setdefault(child_instance_id, set()).add(question_id)
+            self._legacy_question_targets[child_instance_id, question_id] = parent_store
+            self._owner.notification_lifecycle_changed()
         return parent_store
 
     async def drain_terminal(self, dead_parent: ConversationStore) -> int:
@@ -1029,13 +1035,17 @@ class ConversationChannel:
         if questions is None:
             return
         questions.discard(question_id)
+        self._legacy_question_targets.pop((child_instance_id, question_id), None)
+        self._owner.notification_lifecycle_changed()
         if not questions:
             self._legacy_pending_questions.pop(child_instance_id, None)
 
     async def close_questions(self, child_instance_id: str, *, reason: str) -> int:
         from .pending_delivery import NotificationInput
 
-        self._legacy_pending_questions.pop(child_instance_id, None)
+        for question_id in self._legacy_pending_questions.pop(child_instance_id, ()):
+            self._legacy_question_targets.pop((child_instance_id, question_id), None)
+        self._owner.notification_lifecycle_changed()
         item = NotificationInput(
             "child_question_close",
             {"child_instance_id": child_instance_id, "reason": reason},
