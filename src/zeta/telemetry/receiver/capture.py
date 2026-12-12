@@ -134,6 +134,7 @@ class CaptureServer:
             self._worker.close()
             self._ledger.close()
             raise
+        self._writer.attach_capture_ledger(self._ledger)
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
@@ -278,15 +279,22 @@ class CaptureServer:
             },
         )
 
-    def _recv_hello(self, conn: socket.socket) -> tuple[SessionOwner, str, CaptureFacts] | None:
+    def _recv_hello(self, conn: socket.socket) -> tuple[SessionOwner, str, CaptureFacts, str] | None:
         if self._stopping.is_set():
             self._send_error(conn, "stopping", frame_type=FrameType.REFUSE)
             return None
-        hello = decode_json_payload(recover(conn, self.generation, self._writer.capture_control, self._fault_hook))
-        conn.settimeout(30)
+        generation = self.generation
+        hello = decode_json_payload(recover(conn, generation, self._writer.capture_control, self._fault_hook))
+        if generation != self.generation:
+            self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
+            return None
         try:
-            owner = SessionOwner(str(hello["source_session_id"]), str(hello["source_incarnation_id"]))
-            attempt_id = str(hello["attempt_id"])
+            if hello.keys() != {"source_session_id", "source_incarnation_id", "attempt_id", "facts"}:
+                raise ValueError("invalid capture hello")
+            session, incarnation, attempt_id = (hello[k] for k in ("source_session_id", "source_incarnation_id", "attempt_id"))
+            if not all(isinstance(value, str) for value in (session, incarnation, attempt_id)):
+                raise ValueError("invalid capture identity")
+            owner = SessionOwner(session, incarnation)
             if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
                 raise ValueError("invalid attempt_id")
             facts = CaptureFacts.from_safe_dict(hello["facts"])
@@ -300,15 +308,15 @@ class CaptureServer:
         if not is_supported_media_type(normalize_media_type(facts.media_type)):
             self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
             return None
-        return owner, attempt_id, facts
+        return owner, attempt_id, facts, generation
 
     def _serve_one(self, conn: socket.socket) -> None:
         admitted = self._recv_hello(conn)
         if admitted is None:
             return
-        owner, attempt_id, facts = admitted
+        owner, attempt_id, facts, generation = admitted
         facts_json = facts.to_safe_json()
-        key = (owner.source_session_id, owner.source_incarnation_id, attempt_id, self._generation_hex)
+        key = (owner.source_session_id, owner.source_incarnation_id, attempt_id, generation)
         with self._lock:
             existing = self._attempts.get(key)
             if existing is None:
@@ -439,7 +447,9 @@ class CaptureServer:
                 compressed_fd=finalized.compressed_file.fd, safe_facts_json=record.facts_json,
                 representation_version=REPRESENTATION_VERSION,
             )
-            self._writer.submit_finalized_sync(obs, fault_hook=self._fault_hook, check_active=check_commit)
+            self._writer.submit_finalized_sync(
+                obs, spool=finalized.compressed_file, fault_hook=self._fault_hook, check_active=check_commit,
+            )
             self._ledger.purge_attempt(owner_tag, attempt_id)
             record.status = "available"
             record.redacted_hash = obs.redacted_hash
@@ -506,4 +516,5 @@ class CaptureServer:
                 except OSError:
                     pass
         self._wake_r = self._wake_w = -1
+        self._writer.attach_capture_ledger(None)
         self._ledger.close()

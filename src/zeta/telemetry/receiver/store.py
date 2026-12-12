@@ -16,12 +16,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ..encrypted_stage import FaultCallback
 from ..health import CapState, Counts, Kind, Outcome, Reason
-from ..spool import CapacityRefused
+from ..spool import CapacityRefused, SpoolFile, SpoolLedger
 from . import content, control
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
@@ -649,6 +651,7 @@ class Writer:
         self._stopping = threading.Event()
         self._connection: sqlite3.Connection
         self._queue = _IngestQueue()
+        self._capture_ledger: SpoolLedger | None = None
         self._counts = counts or Counts()
         self._last_commit_ns: int | None = None
         self._last_prune_ns: int | None = None
@@ -668,6 +671,24 @@ class Writer:
         self._thread.start(); self._ready.wait()
         if self._startup_error is not None: raise self._startup_error
 
+    def attach_capture_ledger(self, ledger: SpoolLedger | None) -> None:
+        """Use the receiver-owned physical accounting while capture is active."""
+        self._capture_ledger = ledger
+
+    @contextmanager
+    def _capture_growth(self, amount: int):
+        ledger = self._capture_ledger
+        if ledger is None:
+            if database_size(self._path).total + amount > self._max_bytes:
+                raise CapacityRefused("capacity_refused")
+            yield
+            return
+        ledger.reserve_extra("sqlite-writer", amount)
+        try:
+            yield
+        finally:
+            ledger.release_extra("sqlite-writer")
+
     def queue_health(self) -> tuple[int, int]:
         return self._queue.snapshot()
 
@@ -682,6 +703,7 @@ class Writer:
         self,
         observation: content.FinalizedObservation,
         *,
+        spool: SpoolFile,
         fault_hook: FaultCallback | None = None,
         check_active: Callable[[], None] | None = None,
         timeout: float = 30.0,
@@ -690,14 +712,34 @@ class Writer:
         if self._stopping.is_set() or not self._thread.is_alive():
             raise content.ContentRefused("stopping")
         done = threading.Event()
+        cancelled = threading.Event()
         box: list[object] = []
+        # The writer mailbox owns its duplicate until it completes, even if the
+        # submitting socket times out and purges its side of the attempt.
+        ledger = self._capture_ledger
+        if ledger is None:
+            raise content.ContentRefused("stopping")
+        writer_fd, release = ledger.pin_for_writer(spool)
+        observation = replace(observation, compressed_fd=writer_fd)
+
+        def guard() -> None:
+            if cancelled.is_set():
+                raise content.ContentRefused("cancelled")
+            if check_active is not None:
+                check_active()
 
         def reply(outcome: object) -> None:
+            release()
             box.append(outcome)
             done.set()
 
-        self._queue.put(((observation, fault_hook, check_active), reply, observation.compressed_bytes), timeout=timeout)
+        try:
+            self._queue.put(((observation, fault_hook, guard), reply, observation.compressed_bytes), timeout=timeout)
+        except BaseException:
+            release()
+            raise
         if not done.wait(timeout=timeout):
+            cancelled.set()
             raise TimeoutError("sole writer commit timed out")
         outcome = box[0]
         if isinstance(outcome, BaseException):
@@ -725,13 +767,31 @@ class Writer:
         return result[0]
 
     def _control(self, request: control.Request) -> dict:
-        def reserve() -> None:
-            # Allow for index splits, effects, and WAL growth, without persisting a payload.
-            entries = len(request.batch.entries) if request.batch else 0
-            if database_size(self._path).total + (entries + 32) * 8192 > self._max_bytes:
-                raise control.ControlRefused("capacity_refused")
+        ledger = self._capture_ledger
+        reserved = False
 
-        return control.transact(self._connection, self._home, request, self._clock_ns, reserve)
+        def reserve() -> None:
+            nonlocal reserved
+            if reserved:
+                return
+            # Control effects and fixed hash/index rows require fresh pages;
+            # duplicates and refusals must not require a payload reservation.
+            entries = len(request.batch.entries) if request.batch else 0
+            amount = (entries + 32) * 8192
+            try:
+                if ledger is not None:
+                    ledger.reserve_extra("sqlite-writer", amount)
+                    reserved = True
+                elif database_size(self._path).total + amount > self._max_bytes:
+                    raise CapacityRefused()
+            except CapacityRefused:
+                raise control.ControlRefused("capacity_refused") from None
+
+        try:
+            return control.transact(self._connection, self._home, request, self._clock_ns, reserve)
+        finally:
+            if reserved:
+                ledger.release_extra("sqlite-writer")
 
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
         loop = asyncio.get_running_loop(); future = loop.create_future()
@@ -806,12 +866,11 @@ class Writer:
                 outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
             elif isinstance(rows, tuple) and len(rows) == 3 and isinstance(rows[0], content.FinalizedObservation):
                 finalized, fault_hook, check_active = rows
-                if database_size(self._path).total + finalized.compressed_bytes > self._max_bytes:
-                    raise CapacityRefused("capacity_refused")
-                outcome = content.insert_finalized(
-                    self._connection, self._home, finalized, self._clock_ns(),
-                    fault_hook=fault_hook, check_active=check_active,
-                )
+                with self._capture_growth(2 * finalized.compressed_bytes + 64 * 1024):
+                    outcome = content.insert_finalized(
+                        self._connection, self._home, finalized, self._clock_ns(),
+                        fault_hook=fault_hook, check_active=check_active,
+                    )
             else:
                 outcome = self._commit(rows)
         except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller

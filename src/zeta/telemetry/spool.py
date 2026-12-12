@@ -8,6 +8,7 @@ import resource
 import secrets
 import stat
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -176,6 +177,7 @@ class SpoolFile:
     written: int = 0
     closed: bool = False
     unlinked: bool = False
+    writer_pinned: bool = False
 
 
 class SpoolLedger:
@@ -239,7 +241,7 @@ class SpoolLedger:
         with self._lock:
             for item in list(self._files.values()):
                 self._purge_locked(item)
-            self._files.clear()
+            self._files = {key: item for key, item in self._files.items() if item.writer_pinned}
             self._extra_reservations.clear()
             if self._dir_fd is not None:
                 try:
@@ -274,6 +276,8 @@ class SpoolLedger:
         unconsumed = 0
         for item in self._files.values():
             if item.unlinked:
+                if item.writer_pinned:
+                    unconsumed += item.reserved
                 continue
             actual = seen_sizes.get(item.name, item.written)
             if actual > item.reserved:
@@ -287,7 +291,7 @@ class SpoolLedger:
         with self._lock:
             db_total = database_size(self._db_path).total
             actual_spool, _ = self._actual_spool_bytes_locked() if self._dir_fd is not None else (0, {})
-            reserved = sum(f.reserved for f in self._files.values() if not f.unlinked) + sum(
+            reserved = sum(f.reserved for f in self._files.values() if not f.unlinked or f.writer_pinned) + sum(
                 self._extra_reservations.values()
             )
             return {
@@ -429,10 +433,29 @@ class SpoolLedger:
                 spool_file.closed = True
                 os.close(fd)
 
+    def pin_for_writer(self, spool_file: SpoolFile) -> tuple[int, Callable[[], None]]:
+        """Keep the compressed inode accounted for until the writer drops its duplicate."""
+        with self._lock:
+            if (self._files.get(spool_file.file_id) is not spool_file or spool_file.closed
+                    or spool_file.unlinked or spool_file.writer_pinned or spool_file.kind != "compressed"):
+                raise CapacityRefused("spool file unavailable for commit")
+            fd = os.dup(spool_file.fd)
+            spool_file.writer_pinned = True
+
+        def release() -> None:
+            with self._lock:
+                os.close(fd)
+                spool_file.writer_pinned = False
+                if spool_file.unlinked:
+                    self._files.pop(spool_file.file_id, None)
+
+        return fd, release
+
     def purge_file(self, spool_file: SpoolFile) -> None:
         with self._lock:
             self._purge_locked(spool_file)
-            self._files.pop(spool_file.file_id, None)
+            if not spool_file.writer_pinned:
+                self._files.pop(spool_file.file_id, None)
 
     def _purge_locked(self, spool_file: SpoolFile) -> None:
         if not spool_file.closed and spool_file.fd >= 0:
@@ -449,17 +472,19 @@ class SpoolLedger:
                 os.unlink(spool_file.name, dir_fd=self._dir_fd)
             except FileNotFoundError:
                 pass
-        spool_file.reserved = 0
-        spool_file.written = 0
+        if not spool_file.writer_pinned:
+            spool_file.reserved = 0
+            spool_file.written = 0
 
     def purge_attempt(self, owner_tag: tuple[str, str], attempt_id: str) -> int:
         """Close and unlink every spool file belonging to ``(owner_tag, attempt_id)``."""
         with self._lock:
             targets = [
                 f for f in self._files.values()
-                if f.owner_tag == owner_tag and f.attempt_id == attempt_id
+                if f.owner_tag == owner_tag and f.attempt_id == attempt_id and not f.unlinked
             ]
             for item in targets:
                 self._purge_locked(item)
-                self._files.pop(item.file_id, None)
+                if not item.writer_pinned:
+                    self._files.pop(item.file_id, None)
             return len(targets)

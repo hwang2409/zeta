@@ -367,3 +367,75 @@ def test_public_initialization_reply_loss_preserves_only_received_identity(tmp_p
     finally:
         server.close()
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("cut", ["partial_pass1", "partial_pass2", "changed_generation", "duplicate_field"])
+def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
+    from zeta.telemetry.capture_client import (
+        decode_json_payload,
+        encode_frame,
+        pack_chunk_payload,
+    )
+
+    session = tmp_path / "sessions" / "session"
+    session.mkdir(parents=True)
+    create_incarnation(session)
+    owner = current_owner(tmp_path, "session")
+    assert owner is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "frames")
+    writer = Writer(database_path(tmp_path))
+    writer.start()
+    server = CaptureServer(directory, writer, socket_path=path)
+    try:
+        server.start()
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
+            client.settimeout(4)
+            client.connect(str(path))
+            send_json_frame(client, FrameType.INIT_LEASE_REQUEST, {})
+            kind, payload = recv_frame(client)
+            assert kind is FrameType.INIT_LEASE
+            lease = decode_json_payload(payload)
+            send_json_frame(client, FrameType.CLIENT_HELLO, {
+                "incarnation": lease["incarnation"], "token": lease["token"],
+                "history_mode": "new", "observed_generation": None,
+            })
+            assert recv_frame(client)[0] is FrameType.CLIENT_STATE
+            send_json_frame(client, FrameType.CONTROL_DRAIN, {"watermark": 0})
+            assert recv_frame(client)[0] is FrameType.CONTROL_DRAIN_ACK
+            facts = CaptureFacts("POST", "messages", "application/json", "v2", 2, "session", 0, "test-call")
+            send_json_frame(client, FrameType.HELLO, {
+                "source_session_id": owner.source_session_id, "source_incarnation_id": owner.source_incarnation_id,
+                "attempt_id": "test-attempt", "facts": facts.to_safe_dict(),
+            })
+            assert recv_frame(client)[0] is FrameType.ADMIT
+            if cut == "duplicate_field":
+                client.sendall(encode_frame(FrameType.PASS1_BEGIN, b'{"generation":2,"generation":1}'))
+                kind, payload = recv_frame(client)
+                assert kind is FrameType.ERROR and decode_json_payload(payload)["reason"] == "body_changed"
+            else:
+                send_json_frame(client, FrameType.PASS1_BEGIN, {"generation": 1})
+                chunk = pack_chunk_payload(0, 0, b"{}")
+                if cut == "partial_pass1":
+                    client.sendall(encode_frame(FrameType.PASS1_CHUNK, chunk)[:-1])
+                else:
+                    client.sendall(encode_frame(FrameType.PASS1_CHUNK, chunk))
+                    send_json_frame(client, FrameType.PASS1_END, {"total_wire_bytes": 2})
+                    assert recv_frame(client)[0] is FrameType.PASS1_READY
+                    send_json_frame(client, FrameType.PASS2_BEGIN, {"generation": 2 if cut == "changed_generation" else 1})
+                    if cut == "changed_generation":
+                        kind, payload = recv_frame(client)
+                        assert kind is FrameType.ERROR and decode_json_payload(payload)["reason"] == "body_changed"
+                    else:
+                        client.sendall(encode_frame(FrameType.PASS2_CHUNK, chunk)[:-1])
+                if cut.startswith("partial"):
+                    assert client.recv(1) == b"", "a partial chunk must time out without a commit"
+        assert server.wait_idle(), "invalid input left an attempt active"
+        assert server.ledger.snapshot()["reserved_bytes"] == 0
+        assert not list(directory.glob("capture-*.bin"))
+        assert not list(directory.glob("capture-*.enc"))
+    finally:
+        server.close()
+        writer.close()

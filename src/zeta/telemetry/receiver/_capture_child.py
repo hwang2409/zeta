@@ -1,6 +1,7 @@
 """Descriptor-only implementation of the capture transform, not a SQLite client."""
 
 import os
+import select
 import socket
 import sys
 import time
@@ -25,8 +26,11 @@ from ._capture_sandbox import restrict
 
 
 class DescriptorSpools:
-    def __init__(self, channel, hook):
+    def __init__(self, channel, stream, hook):
         self.channel = channel
+        self.stream = stream
+        self.phase = None
+        self.next_progress = 0.0
         self.files = {}
         self.hook = self.fault if hook else None
         self.last_check = 0.0
@@ -84,8 +88,20 @@ class DescriptorSpools:
     def fault(self, point, fields):
         self._call('fault', point, fields)
 
+    def finish_pass(self, phase):
+        self.phase = phase
+        self.next_progress = time.monotonic() + 2
+
     def check(self, *, force=False):
         now = time.monotonic()
+        if self.phase is not None:
+            # Between passes the client awaits a reply and cannot send a new
+            # pass. Readability here means cancel, EOF, or out-of-order input.
+            if select.select([self.stream], [], [], 0)[0]:
+                raise CaptureCancelledError("cancelled")
+            if now >= self.next_progress:
+                send_json_frame(self.stream, FrameType.PROGRESS, {"phase": self.phase})
+                self.next_progress = now + 2
         if force or now - self.last_check >= 0.05:
             self._call('check')
             self.last_check = now
@@ -133,7 +149,7 @@ def _pass(stream, spools, begin, chunk, end, expected_size, start, feed, *, gene
 
 def _transform(channel, stream, generation, args):
     owner, attempt, media_type, wire_bytes, hook, spill = args
-    spools = DescriptorSpools(channel, hook)
+    spools = DescriptorSpools(channel, stream, hook)
     session = None
     try:
         session = TwoPassTransformSession(ledger=spools, owner_tag=tuple(owner), attempt_id=attempt,
@@ -141,13 +157,16 @@ def _transform(channel, stream, generation, args):
                                           fault_hook=spools.hook, check_active=spools.check, force_tx_spill=spill)
         gen = _pass(stream, spools, FrameType.PASS1_BEGIN, FrameType.PASS1_CHUNK, FrameType.PASS1_END,
                     wire_bytes, session.begin_pass1, session.feed_pass1)
+        spools.finish_pass("pass1")
         records = session.end_pass1(wire_bytes)
         spools.check(force=True)
+        spools.phase = None
         send_json_frame(stream, FrameType.PASS1_READY, {'total_wire_bytes': wire_bytes, 'record_count': records})
         if spools.hook:
             spools.hook('before_pass2_begin', {'attempt_id': attempt})
         _pass(stream, spools, FrameType.PASS2_BEGIN, FrameType.PASS2_CHUNK, FrameType.PASS2_END,
               wire_bytes, session.begin_pass2, session.feed_pass2, generation=gen)
+        spools.finish_pass("pass2")
         finalized = session.end_pass2(wire_bytes)
         return ['complete', finalized.redacted_hash, finalized.canonical_bytes, finalized.compressed_bytes,
                 finalized.redacted_file.file_id, finalized.compressed_file.file_id]
