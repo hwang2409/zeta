@@ -15,7 +15,9 @@ from .capture_control import (
     Batch,
     ControlRefused,
     Terminal,
+    fields,
     identity,
+    integer,
 )
 
 _ROTATION_MARGIN_NS = 300 * 10**9
@@ -36,6 +38,7 @@ class _Identity:
     token: str | None
     init_expires: int
     retire_at: int = 0
+    resume_only: bool = False
 
 
 class ControlSender:
@@ -72,18 +75,24 @@ class ControlSender:
     @staticmethod
     def _lease_request(exchange) -> _Identity:
         state = exchange("INIT_LEASE_REQUEST", {}, "INIT_LEASE")
-        return _Identity(identity(state["incarnation"]), identity(state["token"]), state["init_expires_at"])
+        fields(state, "incarnation", "token", "init_expires_at")
+        return _Identity(identity(state["incarnation"]), identity(state["token"]),
+                         integer(state["init_expires_at"], CONTROL_COUNTER_MAX, 1))
 
     def _hello(self, exchange) -> dict:
         lease = self._lease
         body = {"incarnation": lease.id, "observed_generation": self._generation, "history_mode": "resume"}
-        if lease.token is not None and self._clock() < lease.init_expires:
+        if lease.token is not None and not lease.resume_only and self._clock() < lease.init_expires:
             body.update(history_mode="new", token=lease.token)
         state = exchange("CLIENT_HELLO", body, "CLIENT_STATE")
+        fields(state, "generation", "history_state", "watermark", "retire_at")
         self._generation = identity(state["generation"])
+        integer(state["watermark"], CONTROL_SEQUENCE_MAX)
         if state["history_state"] == "current":
             lease.token = None
-            lease.retire_at = state["retire_at"]
+            lease.retire_at = integer(state["retire_at"], CONTROL_COUNTER_MAX, 1)
+        elif state["history_state"] not in ("control_history_lost", "control_outcome_unknown") or state["retire_at"] is not None:
+            raise ControlRefused("control_invalid")
         return state
 
     def _seal(self, *, final: bool = False) -> None:
@@ -139,7 +148,15 @@ class ControlSender:
             if self._lease is None:
                 self._lease = self._lease_request(exchange)
             lease = self._lease
-            state = self._hello(exchange)
+            try:
+                state = self._hello(exchange)
+            except ControlRefused as exc:
+                if str(exc) != "control_invalid_lease" or lease.token is None or lease.resume_only:
+                    raise
+                # Receiver time may have retired the token before the client
+                # noticed. Resume once to distinguish established from absent.
+                lease.resume_only = True
+                return False
             reason = state["history_state"]
             if self._final_seq is not None:
                 self._finish_old(exchange, reason)
@@ -153,6 +170,9 @@ class ControlSender:
                 raise ControlRefused(reason)
             if state["watermark"] < self._acked:
                 self._failed = "control_history_lost"
+                raise ControlRefused(self._failed)
+            if state["watermark"] > (self._sealed.seq if self._sealed else self._acked):
+                self._failed = "control_conflict"
                 raise ControlRefused(self._failed)
             self._send_sealed(exchange)
             if self._clock() + _ROTATION_MARGIN_NS >= lease.retire_at or self._acked >= CONTROL_SEQUENCE_MAX - 1:

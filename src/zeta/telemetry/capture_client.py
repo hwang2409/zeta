@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Protocol
 
 from ..session_incarnation import SessionOwner
-from .receiver.content import KINDS
 from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
 from .capture_path import capture_address
 from .capture_sender import sender_for
+from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
 
 MAX_CHUNK_BYTES = 65_536
@@ -249,12 +249,17 @@ def send_json_frame(sock: socket.socket, frame_type: FrameType, obj: dict[str, o
     sock.sendall(encode_json_frame(frame_type, obj))
 
 
-def _recv_exact(sock: socket.socket, size: int) -> bytes:
+def _recv_exact(sock: socket.socket, size: int, deadline: float | None) -> bytes:
     if size == 0:
         return b""
     chunks: list[bytes] = []
     remaining = size
     while remaining > 0:
+        if deadline is not None:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                raise TimeoutError("partial capture frame")
+            sock.settimeout(remaining_time)
         part = sock.recv(remaining)
         if not part:
             raise EOFError("stream closed")
@@ -264,21 +269,26 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 
 
 def recv_frame(sock: socket.socket) -> tuple[FrameType, bytes]:
-    raw_hdr = _recv_exact(sock, _FRAME_HEADER.size)
-    length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
+    timeout = sock.gettimeout()
+    deadline = time.monotonic() + timeout if timeout is not None and timeout > 0 else None
     try:
-        frame_type = FrameType(raw_type)
-    except ValueError as exc:
-        raise ProtocolFrameError(f"unknown frame type {raw_type}") from exc
-    if length > _frame_limit(frame_type):
-        raise ProtocolFrameError("incoming frame exceeds bound")
-    return frame_type, _recv_exact(sock, length)
+        raw_hdr = _recv_exact(sock, _FRAME_HEADER.size, deadline)
+        length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
+        try:
+            frame_type = FrameType(raw_type)
+        except ValueError as exc:
+            raise ProtocolFrameError("unknown frame type") from exc
+        if length > _frame_limit(frame_type):
+            raise ProtocolFrameError("incoming frame exceeds bound")
+        return frame_type, _recv_exact(sock, length, deadline)
+    finally:
+        sock.settimeout(timeout)
 
 
 def decode_json_payload(payload: bytes) -> dict[str, object]:
     try:
         parsed = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ProtocolFrameError("invalid JSON control frame") from exc
     if not isinstance(parsed, dict):
         raise ProtocolFrameError("control frame must be an object")
@@ -328,7 +338,7 @@ class _CancellableStream:
         view = memoryview(data)
         sent = 0
         total = len(view)
-        limit = self._timeout if timeout is None else timeout
+        limit = 2 if timeout is None else timeout
         deadline = time.monotonic() + limit
         while sent < total:
             if self._cancelled.is_set():
@@ -344,6 +354,7 @@ class _CancellableStream:
             if n <= 0:
                 raise EOFError("stream closed during write")
             sent += n
+            deadline = time.monotonic() + limit
 
     def send_frame(self, frame_type: FrameType, payload: bytes) -> None:
         self.send_raw(encode_frame(frame_type, payload))
@@ -378,12 +389,12 @@ class _CancellableStream:
     def recv_frame(self, *, timeout: float | None = None) -> tuple[FrameType, bytes]:
         raw_hdr = self._recv_exact(_FRAME_HEADER.size, timeout=timeout)
         length, raw_type = _FRAME_HEADER.unpack(raw_hdr)
-        if length > _MAX_FRAME_PAYLOAD:
-            raise ProtocolFrameError("incoming frame exceeds bound")
         try:
             frame_type = FrameType(raw_type)
         except ValueError as exc:
             raise ProtocolFrameError(f"unknown frame type {raw_type}") from exc
+        if length > _frame_limit(frame_type):
+            raise ProtocolFrameError("incoming frame exceeds bound")
         return frame_type, self._recv_exact(length, timeout=timeout)
 
 
@@ -579,7 +590,7 @@ def start_capture(
                     return
                 stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
 
-                def exchange(name: str, payload: dict, reply: str) -> dict:
+                def exchange(name: str, payload: dict, reply: str, stream=stream) -> dict:
                     stream.send_raw(encode_json_frame(FrameType[name], payload), timeout=1)
                     kind, data = stream.recv_frame(timeout=1)
                     msg = decode_json_payload(data)

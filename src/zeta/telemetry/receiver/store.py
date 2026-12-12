@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -576,17 +577,43 @@ class _IngestQueue(queue.Queue[_Work | None]):
     def __init__(self) -> None:
         super().__init__(INGEST_QUEUE_CAPACITY)
         self._bytes = self._high_water = 0
+        self._control_entries = 0
+        self._controls = deque()
 
-    def _put(self, item: _Work | None) -> None:
-        if item is not None and isinstance(item[0], control.Request):
-            self.queue.appendleft(item)
-        else:
+    def put_control(self, item: _Work) -> None:
+        request = item[0]
+        assert isinstance(request, control.Request)
+        cost = max(1, len(request.batch.entries)) if request.batch else 1
+        with self.not_empty:
+            if self._control_entries + cost > 16_384:
+                raise queue.Full
+            self._control_entries += cost
+            self._controls.append((item, cost))
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+    def put(self, item: _Work | None, block: bool = True, timeout: float | None = None) -> None:
+        # Queue.get uses the combined size; ordinary producers use only their lane.
+        with self.not_full:
+            if len(self.queue) >= self.maxsize and (not block or not self.not_full.wait_for(
+                lambda: len(self.queue) < self.maxsize, timeout=timeout,
+            )):
+                raise queue.Full
             super()._put(item)
-        if item is not None:
-            self._bytes += item[2]
-            self._high_water = max(self._high_water, self._bytes)
+            if item is not None:
+                self._bytes += item[2]
+                self._high_water = max(self._high_water, self._bytes)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+    def _qsize(self) -> int:
+        return len(self.queue) + len(self._controls)
 
     def _get(self) -> _Work | None:
+        if self._controls:
+            item, cost = self._controls.popleft()
+            self._control_entries -= cost
+            return item
         item = super()._get()
         if item is not None:
             self._bytes -= item[2]
@@ -594,7 +621,7 @@ class _IngestQueue(queue.Queue[_Work | None]):
 
     def snapshot(self) -> tuple[int, int]:
         with self.mutex:
-            return self._qsize(), self._high_water
+            return len(self.queue), self._high_water
 
 
 def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now_ns: int) -> dict[str, Any]:
@@ -688,7 +715,7 @@ class Writer:
             done.set()
 
         try:
-            self._queue.put_nowait((request, reply, 0))
+            self._queue.put_control((request, reply, 0))
         except queue.Full:
             raise control.ControlRefused("queue_full") from None
         if not done.wait(1):

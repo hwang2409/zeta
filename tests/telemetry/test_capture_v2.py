@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
-from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, FrameType
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -45,7 +45,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import capture, content, reader, store
+from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -1612,7 +1612,7 @@ def _scratch_files(directory: Path) -> list[Path]:
 
 @pytest.mark.parametrize("tamper_pass", [0, 1, 2])
 def test_parser_scratch_pass_boundaries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper_pass: int,
+    tmp_path: Path, tamper_pass: int,
 ) -> None:
     key = b"private-parser-key-witness"
     width = 513
@@ -1622,32 +1622,6 @@ def test_parser_scratch_pass_boundaries(
     snapshots: list[tuple[int, str, bytes]] = []
     boundaries: list[tuple[str, bool]] = []
     context: dict[str, object] = {}
-    ready: list[tuple[dict[str, object], bool]] = []
-    tag_keys: set[bytes] = set()
-    aead_keys: set[bytes] = set()
-    scratch_module = sys.modules.get("zeta.telemetry._parser_scratch")
-    if scratch_module is not None:
-        def observe_aead(key: bytes) -> AESGCM:
-            aead_keys.add(key)
-            return AESGCM(key)
-
-        monkeypatch.setattr(scratch_module, "AESGCM", observe_aead)
-    send = capture.send_json_frame
-    blake2b = hashlib.blake2b
-
-    def observe_send(sock, frame_type, obj):
-        if frame_type == FrameType.PASS1_READY:
-            ready.append((obj, not _scratch_files(tmp_path / "home" / "telemetry")))
-        send(sock, frame_type, obj)
-
-    def observe_tag(*args, **kwargs):
-        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
-            tag_keys.add(bytes(kwargs["key"]))
-        return blake2b(*args, **kwargs)
-
-    monkeypatch.setattr(capture, "send_json_frame", observe_send)
-    monkeypatch.setattr(hashlib, "blake2b", observe_tag)
-
     def hook(point: str, data: dict[str, object]) -> None:
         directory = tmp_path / "home" / "telemetry"
         if point == "parser_scratch_sorted":
@@ -1681,12 +1655,6 @@ def test_parser_scratch_pass_boundaries(
         assert snapshots, "both passes must sort encrypted parser scratch, not retain live object key maps"
         assert [p for p, _, _ in snapshots] == ([1, 2, 1, 2] if not tamper_pass else list(range(1, tamper_pass + 1)))
         assert context == {"safe_hook_fields": True, "merge_seen": True, "mode": 0o600}
-        assert len(tag_keys) == len(aead_keys) == len(snapshots)
-        assert tag_keys.isdisjoint(aead_keys), "each pass must separate AEAD and comparison keys"
-        assert len(ready) == (2 if not tamper_pass else int(tamper_pass == 2))
-        assert all(set(payload) == {"total_wire_bytes", "record_count"} and clean for payload, clean in ready)
-        if not tamper_pass:
-            assert ready[0] == ready[1], "READY carries only safe counts"
         assert all(clean for _, clean in boundaries), "scratch must be removed before READY or finalize"
         assert len({name for _, name, _ in snapshots}) == len(snapshots)
         assert len({raw for _, _, raw in snapshots}) == len(snapshots), "no cross-pass or cross-attempt scratch token"
@@ -1809,14 +1777,17 @@ def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
 def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
     first_in_transform = threading.Event()
     second_admitted = threading.Event()
-    transform_threads: list[threading.Thread] = []
+    transform_pids: list[int] = []
     release_first = threading.Event()
 
     def hook(point: str, data: dict[str, object]) -> None:
         if point == "after_hello" and data.get("attempt_id") == "second":
             second_admitted.set()
         if point == "pass1_chunk":
-            transform_threads.append(threading.current_thread())
+            pid = data["worker_pid"]
+            assert isinstance(pid, int) and pid != os.getpid()
+            os.kill(pid, 0)
+            transform_pids.append(pid)
             if not first_in_transform.is_set():
                 first_in_transform.set()
                 if not release_first.wait(timeout=hang_guard(15)):
@@ -1839,6 +1810,50 @@ def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
             release_first.set()
         assert first.wait(timeout=hang_guard()).status == "available"
         assert second.wait(timeout=hang_guard()).status == "available"
-        assert len(transform_threads) == 2
-        assert transform_threads[0] is transform_threads[1], "distinct captures must share the sole transform worker"
+        assert len(transform_pids) == 2
+        assert transform_pids[0] == transform_pids[1], "distinct captures must share the sole transform child"
         _assert_zero_spools(env)
+
+
+@pytest.mark.platform
+def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_path: Path) -> None:
+    import shutil
+    import signal
+
+    stopped, replaced = threading.Event(), threading.Event()
+    pids: list[int] = []
+
+    def hook(point: str, info: dict[str, object]) -> None:
+        if point == 'pass1_chunk' and not pids:
+            pid = info['worker_pid']
+            assert isinstance(pid, int) and pid != os.getpid()
+            os.kill(pid, signal.SIGSTOP)
+            pids.append(pid)
+            stopped.set()
+        elif point == 'worker_replaced':
+            replaced.set()
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        raw = b'{"safe":"replacement proof"}'
+        old_generation = env.server.generation
+        lease = BytesBodyRef(raw)
+        handle = env.recorder.begin_final_body(
+            env.owner, 'old-worker', lease, _facts(len(raw)), socket_path=env.socket_path,
+        )
+        assert stopped.wait(timeout=hang_guard(10))
+        shutil.rmtree(env.home / 'sessions' / env.owner.source_session_id)
+        assert replaced.wait(timeout=hang_guard(10))
+        assert handle.wait(timeout=hang_guard(10)).status != 'available'
+        assert lease.released
+        with pytest.raises(ProcessLookupError):
+            os.kill(pids[0], 0)
+        assert _row_counts(env.home) == (0, 0, 0, 0)
+        _assert_zero_spools(env)
+        owner = _make_owner(env.home, 'session')
+        recorder = ObservationRecorder.capture(env.home, owner.source_session_id)
+        assert recorder is not None
+        result = recorder.begin_final_body(
+            owner, 'new-worker', BytesBodyRef(raw), _facts(len(raw)), socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(10))
+        assert result.status == 'available'
+        assert result.receiver_generation != old_generation

@@ -14,10 +14,16 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests.support.owned import hang_guard
 from tests.support.processes import wait_readable
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import create_incarnation, current_owner
-from zeta.telemetry.capture_client import CaptureFacts, FrameType, recv_frame, send_json_frame
+from zeta.telemetry.capture_client import (
+    CaptureFacts,
+    FrameType,
+    recv_frame,
+    send_json_frame,
+)
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import database_path
 from zeta.telemetry.receiver.store import Writer
@@ -127,10 +133,10 @@ raise SystemExit(process.run_receiver(Path(sys.argv[1])))
             finally:
                 receiver.terminate()
                 try:
-                    receiver.wait(timeout=5)
+                    receiver.wait(timeout=hang_guard())
                 except subprocess.TimeoutExpired:
                     receiver.kill()
-                    receiver.wait(timeout=5)
+                    receiver.wait(timeout=hang_guard())
         assert not path.exists(), "orderly receiver shutdown left its capture listener behind"
 
 
@@ -168,7 +174,6 @@ def test_restarted_receiver_recovers_final_effect_at_expiry(tmp_path, cut):
     clock = 10**18
     day = 86_400 * 10**9
     final_cut = None
-    first_generation = None
 
     def fault(name, info):
         if final_cut == name and info.get("action") == "batch":
@@ -261,7 +266,7 @@ def test_active_owner_sweep_prevents_publication_after_deletion(tmp_path, phase)
     def fault(cut, _):
         if cut == phase:
             paused.set()
-            assert release.wait(5), "test did not release the transform"
+            assert release.wait(hang_guard()), "test did not release the transform"
 
     writer = Writer(database_path(tmp_path))
     writer.start()
@@ -276,9 +281,9 @@ def test_active_owner_sweep_prevents_publication_after_deletion(tmp_path, phase)
         )
         attempt = start_capture(home=tmp_path, owner=owner, attempt_id="test-attempt", body_ref=body,
                                 facts=facts, socket_path=path)
-        assert paused.wait(3), f"capture never reached {phase}"
+        assert paused.wait(hang_guard()), f"capture never reached {phase}"
         root.rename(tmp_path / "deleted-session")
-        result = attempt.wait(timeout=2)
+        result = attempt.wait(timeout=hang_guard())
         assert result.status != "available"
         assert body.released
         release.set()
@@ -287,5 +292,78 @@ def test_active_owner_sweep_prevents_publication_after_deletion(tmp_path, phase)
         assert server.ledger.snapshot()["reserved_bytes"] == 0
     finally:
         release.set()
+        server.close()
+        writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('loss', ['lease', 'state'])
+def test_public_initialization_reply_loss_preserves_only_received_identity(tmp_path, loss):
+    import sqlite3
+
+    from zeta.telemetry.capture_client import decode_json_payload
+
+    directory = tmp_path / 'telemetry'
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, 'lease-loss')
+    now = 1_800_000_000 * 10**9
+    reply_to_lose = 'INIT_LEASE' if loss == 'lease' else 'CLIENT_STATE'
+    armed = True
+
+    def fault(cut, payload):
+        nonlocal armed
+        if armed and cut == 'before_control_reply' and payload['frame'] == reply_to_lose:
+            armed = False
+            raise OSError('lost reply')
+
+    @contextmanager
+    def connection():
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as sock:
+            sock.settimeout(2)
+            sock.connect(str(path))
+            yield sock
+
+    def read(sock, frame):
+        kind, data = recv_frame(sock)
+        assert kind == frame
+        return decode_json_payload(data)
+
+    def lease(sock):
+        send_json_frame(sock, FrameType.INIT_LEASE_REQUEST, {})
+        return read(sock, FrameType.INIT_LEASE)
+
+    def hello(sock, identity):
+        send_json_frame(sock, FrameType.CLIENT_HELLO, {'incarnation': identity['incarnation'],
+                        'token': identity['token'], 'history_mode': 'new', 'observed_generation': None})
+        return read(sock, FrameType.CLIENT_STATE)
+
+    writer = Writer(database_path(tmp_path), clock_ns=lambda: now)
+    writer.start()
+    server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
+    try:
+        server.start()
+        with connection() as first:
+            if loss == 'lease':
+                send_json_frame(first, FrameType.INIT_LEASE_REQUEST, {})
+            else:
+                identity = lease(first)
+                send_json_frame(first, FrameType.CLIENT_HELLO, {'incarnation': identity['incarnation'],
+                                'token': identity['token'], 'history_mode': 'new', 'observed_generation': None})
+            assert first.recv(1) == b''
+        with closing(sqlite3.connect(database_path(tmp_path))) as db, connection() as second:
+            old_row = db.execute('SELECT id, established, length(token_hash) FROM capture_incarnations').fetchone()
+            assert old_row[1:] == (int(loss == 'state'), 32)
+            if loss == 'lease':
+                identity = lease(second)
+                assert identity['incarnation'] != old_row[0]
+            assert hello(second, identity)['watermark'] == 0
+            assert db.execute('SELECT count(*) FROM capture_commits').fetchone() == (0,)
+            now += 301 * 10**9
+            with connection() as third:
+                send_json_frame(third, FrameType.CLIENT_HELLO, {'incarnation': identity['incarnation'],
+                                'history_mode': 'resume', 'observed_generation': server.generation})
+                assert read(third, FrameType.CLIENT_STATE)['history_state'] == 'current'
+            assert db.execute('SELECT id, token_hash FROM capture_incarnations').fetchall() == [(identity['incarnation'], None)]
+    finally:
         server.close()
         writer.close()

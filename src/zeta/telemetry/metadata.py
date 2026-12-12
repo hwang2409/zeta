@@ -129,10 +129,8 @@ class MetadataTapeWriter:
         self._buf.clear()
         if self._file is None:
             raise RuntimeError("metadata tape is closed")
-        os.ftruncate(self._file.fd, cp.file_offset)
+        self._ledger.truncate(self._file, cp.file_offset)
         os.lseek(self._file.fd, cp.file_offset, os.SEEK_SET)
-        self._file.written = cp.file_offset
-        self._file.reserved = cp.file_offset
         self._count = cp.record_count
 
     def finish(self) -> int:

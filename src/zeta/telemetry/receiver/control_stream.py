@@ -6,7 +6,14 @@ import socket
 from collections.abc import Callable
 
 from ..capture_client import FrameType, decode_json_payload, recv_frame, send_json_frame
-from ..capture_control import CONTROL_SEQUENCE_MAX, Batch, ControlRefused, fields, identity, integer
+from ..capture_control import (
+    CONTROL_SEQUENCE_MAX,
+    Batch,
+    ControlRefused,
+    fields,
+    identity,
+    integer,
+)
 from .control import Request
 
 

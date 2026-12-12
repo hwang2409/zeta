@@ -199,7 +199,6 @@ class EncryptedCanonicalStage:
         self._sealed = False
         self._finalized = False
         self._aborted = False
-        self._finalize_token = f"finalize:{self._staging_id.hex()}"
 
     def _require_writable(self) -> AESGCM:
         if self._aborted or self._sealed or self._finalized or self._aead is None:
@@ -487,14 +486,10 @@ class EncryptedCanonicalStage:
             worst_plain = self._canon_counter * PAYLOAD_BYTES
             # zlib stored blocks worst-case overhead is ~5 bytes per 16 KiB + 16 header/trailer.
             worst_compressed = worst_plain + (worst_plain // 16384 + 2) * 16 + 64
-            self._ledger.reserve_extra(self._finalize_token, worst_plain + worst_compressed)
 
             redacted_file = self._ledger.create_file("redacted", self._owner_tag, self._attempt_id)
             compressed_file = self._ledger.create_file("compressed", self._owner_tag, self._attempt_id)
-            # Transfer finalize headroom directly onto the two output files so write_reserved stays exact.
-            self._ledger.release_extra(self._finalize_token)
-            self._ledger.reserve(redacted_file, worst_plain)
-            self._ledger.reserve(compressed_file, worst_compressed)
+            self._ledger.reserve_outputs(redacted_file, worst_plain, compressed_file, worst_compressed)
 
             os.lseek(self._stage_file.fd, 0, os.SEEK_SET)
             hasher = hashlib.sha256()
@@ -573,14 +568,12 @@ class EncryptedCanonicalStage:
         redacted_file: SpoolFile | None,
         compressed_file: SpoolFile | None,
     ) -> None:
-        self._ledger.release_extra(self._finalize_token)
         if redacted_file is not None:
             self._ledger.purge_file(redacted_file)
         if compressed_file is not None:
             self._ledger.purge_file(compressed_file)
 
     def _destroy_crypto_and_ciphertext(self) -> None:
-        self._ledger.release_extra(self._finalize_token)
         # Disable finalize first, close descriptors, overwrite key buffer, drop AEAD, then unlink.
         self._sealed = False
         if self._stage_file is not None:

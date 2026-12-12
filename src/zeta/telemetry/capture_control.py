@@ -102,8 +102,8 @@ class Batch:
                 or not isinstance(counters, dict) or not counters.keys() <= COUNTERS):
             raise ControlRefused("control_invalid")
         normalized = []
-        for key, value in sorted(counters.items()):
-            row = fields(value, "count", "saturated")
+        for key, counter in sorted(counters.items()):
+            row = fields(counter, "count", "saturated")
             count = integer(row["count"], CONTROL_COUNTER_MAX, 1)
             if row["saturated"] is not (count == CONTROL_COUNTER_MAX):
                 raise ControlRefused("control_invalid")

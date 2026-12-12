@@ -376,6 +376,34 @@ class SpoolLedger:
         with self._lock:
             self._extra_reservations.pop(token, None)
 
+    def read_only_fd(self, spool_file: SpoolFile) -> int:
+        """Grant a read capability to the same validated inode, not its pathname."""
+        with self._lock:
+            dir_fd = self._ensure_dir_fd_locked()
+            fd = os.open(spool_file.name, os.O_RDONLY | _open_flags_nofollow(), dir_fd=dir_fd)
+            try:
+                source, target = os.fstat(spool_file.fd), os.fstat(fd)
+                if (source.st_dev, source.st_ino) != (target.st_dev, target.st_ino):
+                    raise UnsafeSpoolError("capture spool inode changed")
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+
+    def reserve_outputs(self, redacted: SpoolFile, plain: int, compressed: SpoolFile, packed: int) -> None:
+        """Reserve both simultaneously live final outputs atomically."""
+        with self._lock:
+            if self._total_accounted_locked() + plain + packed > self._max_bytes:
+                raise CapacityRefused("capacity_refused")
+            redacted.reserved += plain
+            compressed.reserved += packed
+
+    def truncate(self, spool_file: SpoolFile, length: int) -> None:
+        with self._lock:
+            os.ftruncate(spool_file.fd, length)
+            os.lseek(spool_file.fd, length, os.SEEK_SET)
+            spool_file.written = spool_file.reserved = length
+
     def write_reserved(self, spool_file: SpoolFile, data: bytes | bytearray | memoryview) -> None:
         """Reserve if needed, write all bytes, and advance tracked written size."""
         size = len(data)

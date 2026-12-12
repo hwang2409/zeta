@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...session_incarnation import SessionOwner
-from ..capture_control import CONTROL_COUNTER_MAX, DAY_NS, INIT_NS, Batch, ControlRefused
+from ..capture_control import (
+    CONTROL_COUNTER_MAX,
+    DAY_NS,
+    INIT_NS,
+    Batch,
+    ControlRefused,
+)
 
 SCHEMA = (
     "CREATE TABLE capture_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), high_water INTEGER NOT NULL)",
