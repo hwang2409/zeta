@@ -138,6 +138,12 @@ _RAW_DELETION = {
     ("tui/stderr_capture.py", "_open_capture", "unlink"),
     ("tui/stderr_capture.py", "_retain_logs", "unlink"),
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
+    # Ephemeral capture-v2 socket and receiver-owned 0600 spool files only.
+    ("telemetry/receiver/capture.py", "_bind_socket", "unlink"),
+    ("telemetry/receiver/capture.py", "close", "unlink"),
+    ("telemetry/spool.py", "open_and_cleanup", "unlink"),
+    ("telemetry/spool.py", "create_file", "unlink"),
+    ("telemetry/spool.py", "_purge_locked", "unlink"),
     ("core/transcript_recovery/__init__.py", "_unlink_if_present", "unlink"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "unlink"),
     ("mcp/management.py", "_atomic_json", "unlink"),
