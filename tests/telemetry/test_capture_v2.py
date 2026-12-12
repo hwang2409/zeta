@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import resource
 import selectors
 import shutil
@@ -715,6 +716,7 @@ _LIFECYCLE_SCENARIOS = (
     "tamper-ciphertext-trailing-bytes",
     "tamper-compressed-output",
     "bounded-compressed-publication",
+    "bounded-incompressible-publication",
     "tamper-manifest-before-commit",
     "fault-after-validation-before-finalize",
     "fault-finalize-frame",
@@ -943,7 +945,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
         return
 
     if scenario == "v1-readable-and-v2-only-writes":
-        v1_payload = b'{"legacy":"v1-value","token":"[secret omitted]"}'
+        v1_payload = b'"same redacted bytes"'
         v1_hash = hashlib.sha256(v1_payload).hexdigest()
         v1_compressed = zlib.compress(v1_payload, level=1)
 
@@ -991,19 +993,25 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 db.commit()
             # v1 blob remains readable through the supported reader!
             v1_read = reader.observation_content(env.home, env.owner, "v1-call", "acp", 0)
-            assert v1_read == ("available", {"legacy": "v1-value", "token": "[secret omitted]"})
-            # All new writes through begin_final_body write v2 unconditionally!
-            new_raw = b'{"safe":"v2-value","api_key":"SECRET-V2"}'
+            assert v1_read == ("available", "same redacted bytes")
+            # A safe scalar has identical canonical bytes in both formats.
+            # Its v2 manifest must not refer to the legacy v1 row.
+            new_raw = v1_payload
             lease = BytesBodyRef(new_raw)
             out = env.recorder.begin_final_body(
                 env.owner, "v2-att", lease, _facts(len(new_raw), group_id="v2-call"), socket_path=env.socket_path,
             ).wait(timeout=hang_guard(20))
             assert out.status == "available" and out.representation_version == 2
             v2_read = reader.observation_content(env.home, env.owner, "v2-call", "provider_attempt", 0)
-            assert v2_read == ("available", ["o", [[0, "safe", "v2-value"], [1, REDACTED_SECRET, REDACTED_SECRET]]])
+            assert v2_read == ("available", "same redacted bytes")
+            assert out.redacted_hash == v1_hash
             with closing(sqlite3.connect(database_path(env.home))) as db:
-                ver = db.execute("SELECT representation_version FROM content_blobs WHERE hash=?", (out.redacted_hash,)).fetchone()[0]
+                ver = db.execute(
+                    "SELECT representation_version FROM content_refs JOIN content_blobs ON blob_hash=hash "
+                    "WHERE group_id='v2-call'",
+                ).fetchone()[0]
                 assert ver == 2
+                assert db.execute("SELECT representation_version FROM content_blobs WHERE hash=?", (v1_hash,)).fetchone()[0] == 1
             _assert_zero_spools(env)
         return
 
@@ -1388,8 +1396,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
-    if scenario == "bounded-compressed-publication":
-        raw = b"q" * (2 << 20)
+    if scenario in ("bounded-compressed-publication", "bounded-incompressible-publication"):
+        raw = (b"q" * (2 << 20) if scenario == "bounded-compressed-publication"
+               else random.Random(5).randbytes(2 << 20).hex().encode("ascii"))
         commit_peak: list[int] = []
 
         def hook(cut: str, _info: dict[str, object]) -> None:

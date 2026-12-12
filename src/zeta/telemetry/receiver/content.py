@@ -56,6 +56,10 @@ SCHEMA = (
 # Schema-7 migration: canonical v2 version column (existing v1 rows default to 1) + attempt manifests.
 MIGRATION_7 = (
     "ALTER TABLE content_blobs ADD COLUMN representation_version INTEGER NOT NULL DEFAULT 1 CHECK(representation_version IN (1, 2))",
+    """CREATE TABLE content_v2_payloads (
+        hash TEXT NOT NULL UNIQUE REFERENCES content_blobs(hash) ON DELETE CASCADE,
+        content BLOB NOT NULL
+    )""",
     f"""CREATE TABLE content_attempts (
         source_session_id TEXT NOT NULL,
         source_incarnation_id TEXT NOT NULL,
@@ -85,6 +89,7 @@ _JOIN = f"LEFT JOIN content_refs USING ({_KEY})"
 PURGE_BYTES_BUDGET = 8 * 1024 * 1024
 _DECOMPRESS_CHUNK = 65_536
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_V2_BLOB_PREFIX = "v2:"
 
 
 class Result(NamedTuple):
@@ -292,33 +297,85 @@ def _stream_decompress_and_verify(payload: bytes, expected_hash: str, expected_u
     return _decompress_and_verify(chunks, expected_hash, expected_uncompressed, collect_plain=True)
 
 
-def _verify_compressed_spool_stream(
-    fd: int,
-    expected_compressed: int,
-    expected_uncompressed: int,
-    expected_hash: str,
-) -> bytes:
-    """Read compressed spool in bounded chunks and verify hash + uncompressed size before commit."""
-    os.lseek(fd, 0, os.SEEK_SET)
-    compressed_buf = bytearray()
+def _publish_v2_blob(
+    connection: sqlite3.Connection,
+    digest: str,
+    canonical_bytes: int,
+    compressed_bytes: int,
+    chunks: Iterator[bytes],
+) -> str:
+    """Verify and copy the same compressed chunks in the writer's transaction."""
+    # v1 and v2 can have identical canonical bytes (e.g. a JSON string).
+    # Keep storage identities versioned without changing the public digest.
+    blob_key = _V2_BLOB_PREFIX + digest
+    inserted = connection.execute(
+        "INSERT OR IGNORE INTO content_blobs "
+        "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
+        "VALUES(?,'zlib',?,?,X'',?)",
+        (blob_key, canonical_bytes, compressed_bytes, REPRESENTATION_VERSION),
+    ).rowcount
+    if inserted:
+        rowid = connection.execute(
+            "INSERT INTO content_v2_payloads (hash, content) VALUES (?, zeroblob(?))",
+            (blob_key, compressed_bytes),
+        ).lastrowid
+        assert rowid is not None
+        with connection.blobopen("content_v2_payloads", "content", rowid) as blob:
+            _verify_and_copy(chunks, canonical_bytes, compressed_bytes, digest, blob)
+    else:
+        _verify_and_copy(chunks, canonical_bytes, compressed_bytes, digest, None)
+    return blob_key
 
-    def iter_fd() -> Iterator[bytes]:
-        while True:
-            raw_in = read_exact(fd, _DECOMPRESS_CHUNK)
-            if not raw_in:
-                break
-            compressed_buf.extend(raw_in)
-            if len(compressed_buf) > expected_compressed:
+
+def _verify_and_copy(
+    chunks: Iterator[bytes], canonical_bytes: int, compressed_bytes: int,
+    digest: str, blob: sqlite3.Blob | None,
+) -> None:
+    seen = 0
+
+    def counted_chunks() -> Iterator[bytes]:
+        nonlocal seen
+        for chunk in chunks:
+            seen += len(chunk)
+            if seen > compressed_bytes:
                 raise TransformIntegrityError()
-            yield raw_in
+            if blob is not None:
+                blob.write(chunk)
+            yield chunk
 
     try:
-        _decompress_and_verify(iter_fd(), expected_hash, expected_uncompressed, collect_plain=False)
+        _decompress_and_verify(counted_chunks(), digest, canonical_bytes, collect_plain=False)
     except (OSError, ValueError, zlib.error):
         raise TransformIntegrityError() from None
-    if len(compressed_buf) != expected_compressed:
+    if seen != compressed_bytes:
         raise TransformIntegrityError()
-    return bytes(compressed_buf)
+
+
+def _spool_chunks(fd: int, check_active: Callable[[], None] | None) -> Iterator[bytes]:
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        if check_active is not None:
+            check_active()
+        chunk = read_exact(fd, _DECOMPRESS_CHUNK)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _read_v2_blob(
+    connection: sqlite3.Connection, blob_key: str, canonical_bytes: int, compressed_bytes: int,
+) -> bytes:
+    digest = blob_key.removeprefix(_V2_BLOB_PREFIX)
+    if not blob_key.startswith(_V2_BLOB_PREFIX) or not _SHA256_RE.fullmatch(digest):
+        raise ValueError("invalid v2 blob identity")
+    row = connection.execute("SELECT rowid FROM content_v2_payloads WHERE hash=?", (blob_key,)).fetchone()
+    if row is None:
+        raise ValueError("missing v2 payload")
+    with connection.blobopen("content_v2_payloads", "content", row[0], readonly=True) as blob:
+        if len(blob) != compressed_bytes:
+            raise ValueError("compressed byte count mismatch")
+        chunks = iter(lambda: blob.read(_DECOMPRESS_CHUNK), b"")
+        return _decompress_and_verify(chunks, digest, canonical_bytes, collect_plain=True)
 
 
 def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns: int) -> None:
@@ -340,13 +397,9 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*item.key, now_ns))
         if item.source is None:
-            connection.execute(
-                "INSERT OR IGNORE INTO content_blobs "
-                "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
-                "VALUES(?,'zlib',?,?,?,?)",
-                (canonical.hash, len(canonical.data), len(payload), payload, REPRESENTATION_VERSION),
-            )
-            connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*item.key, canonical.hash))
+            chunks = (payload[i:i + _DECOMPRESS_CHUNK] for i in range(0, len(payload), _DECOMPRESS_CHUNK))
+            blob_key = _publish_v2_blob(connection, canonical.hash, len(canonical.data), len(payload), chunks)
+            connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*item.key, blob_key))
         else:
             ref = item.source
             location = [ref.root_session_id, ref.entry_seq, ref.entry_id, ref.expected_redacted_hash,
@@ -385,15 +438,14 @@ def insert_finalized(
     if state != "live":
         raise ContentRefused(state)
 
-    payload = _verify_compressed_spool_stream(
-        item.compressed_fd,
-        item.compressed_bytes,
-        item.canonical_bytes,
-        item.redacted_hash,
-    )
-
+    if check_active is not None:
+        check_active()
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        blob_key = _publish_v2_blob(
+            connection, item.redacted_hash, item.canonical_bytes, item.compressed_bytes,
+            _spool_chunks(item.compressed_fd, check_active),
+        )
         existing = connection.execute(
             "SELECT group_id, kind, ordinal, blob_hash, canonical_bytes, safe_facts, representation_version "
             "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
@@ -405,7 +457,7 @@ def insert_finalized(
                 item.group_id,
                 item.kind,
                 item.ordinal,
-                item.redacted_hash,
+                blob_key,
                 item.canonical_bytes,
                 item.safe_facts_json,
                 REPRESENTATION_VERSION,
@@ -421,22 +473,16 @@ def insert_finalized(
             f"SELECT blob_hash FROM content_refs WHERE {_MATCH}",
             item.key,
         ).fetchone()
-        if existing_ref is not None and existing_ref[0] != item.redacted_hash:
+        if existing_ref is not None and existing_ref[0] != blob_key:
             raise RedactedConflictError()
 
-        connection.execute(
-            "INSERT OR IGNORE INTO content_blobs "
-            "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
-            "VALUES(?,'zlib',?,?,?,?)",
-            (item.redacted_hash, item.canonical_bytes, item.compressed_bytes, payload, REPRESENTATION_VERSION),
-        )
         connection.execute(
             "INSERT OR IGNORE INTO content_observations VALUES(?,?,?,?,?,?)",
             (*item.key, now_ns),
         )
         connection.execute(
             "INSERT OR IGNORE INTO content_refs VALUES(?,?,?,?,?,?,NULL)",
-            (*item.key, item.redacted_hash),
+            (*item.key, blob_key),
         )
         connection.execute(
             "INSERT INTO content_attempts VALUES(?,?,?,?,?,?,?,?,?,?, 'available', ?)",
@@ -447,7 +493,7 @@ def insert_finalized(
                 item.group_id,
                 item.kind,
                 item.ordinal,
-                item.redacted_hash,
+                blob_key,
                 REPRESENTATION_VERSION,
                 item.canonical_bytes,
                 item.safe_facts_json,
@@ -469,13 +515,13 @@ def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_
     if owner.liveness(home) != "live":
         return Result("deleted")
     row = connection.execute(
-        f"SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version "
+        f"SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version, compressed_bytes "
         f"FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
         (owner.source_session_id, owner.source_incarnation_id, group_id, kind, ordinal),
     ).fetchone()
     if row is None:
         return Result("unavailable")
-    digest, source, payload, uncompressed_bytes, rep_version = row
+    blob_key, source, payload, uncompressed_bytes, rep_version, compressed_bytes = row
     try:
         if source is not None:
             if load is None:
@@ -483,16 +529,16 @@ def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_
             return TranscriptRef(owner, *json.loads(source)).resolve(home, load)
         if payload is None or uncompressed_bytes is None or rep_version not in (1, 2):
             return Result("unavailable")
-        raw = _stream_decompress_and_verify(payload, digest, uncompressed_bytes)
         if rep_version == 1:
             # Read-only v1 compatibility branch: verify hash + JSON without running any v1 writer.
+            raw = _stream_decompress_and_verify(payload, blob_key, uncompressed_bytes)
             parsed = json.loads(raw.decode("utf-8"))
         else:
-            parsed = validate_canonical_v2_bytes(raw)
+            parsed = validate_canonical_v2_bytes(_read_v2_blob(connection, blob_key, uncompressed_bytes, compressed_bytes))
         if owner.liveness(home) != "live":
             return Result("deleted")
         return Result("available", parsed)
-    except (TypeError, ValueError, UnicodeDecodeError, RecursionError, zlib.error):
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError, sqlite3.Error, zlib.error):
         return Result("unavailable")
 
 
@@ -520,7 +566,7 @@ def read_attempt_manifest(
         group_id=row[1],
         kind=row[2],
         ordinal=row[3],
-        blob_hash=row[4],
+        blob_hash=row[4].removeprefix(_V2_BLOB_PREFIX),
         representation_version=row[5],
         canonical_bytes=row[6],
         safe_facts=json.loads(row[7]),
