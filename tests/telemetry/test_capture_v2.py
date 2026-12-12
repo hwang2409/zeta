@@ -1,0 +1,1844 @@
+"""Slice 2a canonical v2 capture, lexical suppression, encrypted staging, and safe storage tests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import resource
+import selectors
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+import zlib
+from collections.abc import Callable
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from tests.support.owned import hang_guard
+from tests.support.sockets import short_socket_path
+from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, FrameType
+from zeta.telemetry.encrypted_stage import (
+    CIPHERTEXT_RECORD_BYTES,
+    MAX_CANONICAL_COUNTER,
+    PLAINTEXT_RECORD_BYTES,
+    EncryptedCanonicalStage,
+    TransformIntegrityError,
+)
+from zeta.telemetry.lexical import REDACTED_SECRET
+from zeta.telemetry.metadata import (
+    RECORD_BYTES,
+    RECORD_STRUCT,
+    RecordKind,
+    ScalarDecisionCode,
+)
+from zeta.telemetry.receiver import capture, content, reader, store
+from zeta.telemetry.receiver.capture import CaptureServer
+from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
+from zeta.telemetry.recorder import ObservationRecorder
+from zeta.telemetry.spool import (
+    SpoolLedger,
+    UnsafeSpoolError,
+    disable_core_dumps,
+    pread_exact,
+)
+
+pytestmark = pytest.mark.platform
+
+
+def _make_owner(home: Path, name: str = "session") -> SessionOwner:
+    root = home / "sessions" / name
+    root.mkdir(parents=True, exist_ok=True)
+    create_incarnation(root)
+    owner = current_owner(home, name)
+    assert owner is not None
+    return owner
+
+
+def _delete_owner(home: Path, name: str = "session", *, replace: bool = False) -> SessionOwner | None:
+    root = home / "sessions" / name
+    trash = home / "trash"
+    trash.mkdir(exist_ok=True)
+    root.rename(trash / f"{name}-{time.time_ns()}")
+    if replace:
+        return _make_owner(home, name)
+    return None
+
+
+@dataclass
+class _CaptureEnv:
+    home: Path
+    telemetry_dir: Path
+    socket_path: Path
+    writer: store.Writer
+    server: CaptureServer
+    owner: SessionOwner
+    recorder: ObservationRecorder
+
+
+@contextmanager
+def _capture_env(
+    root: Path,
+    *,
+    max_bytes: int = MAX_BYTES,
+    fault_hook: Callable[[str, dict[str, object]], None] | None = None,
+    force_tx_spill: bool = False,
+    use_default_socket: bool = False,
+    seed_db: Callable[[Path], None] | None = None,
+):
+    if use_default_socket:
+        # Short /tmp home ensures default home/telemetry/capture-v2.sock fits macOS 104-byte sun_path.
+        short_ctx = tempfile.TemporaryDirectory(prefix="zcap-")
+        home = Path(short_ctx.name)
+    else:
+        short_ctx = None
+        home = root / "home"
+        home.mkdir(parents=True, exist_ok=True)
+
+    telemetry_dir = home / "telemetry"
+    telemetry_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(telemetry_dir, 0o700)
+    db_path = database_path(home)
+    if seed_db is not None:
+        seed_db(db_path)
+
+    owner = _make_owner(home, "session")
+    recorder = ObservationRecorder.capture(home, "session")
+    assert recorder is not None
+    sock_path = (telemetry_dir / "capture-v2.sock") if use_default_socket else short_socket_path(home, "cap")
+
+    writer = store.Writer(db_path, max_bytes=max_bytes)
+    writer.start()
+    server = CaptureServer(
+        telemetry_dir,
+        writer,
+        home=home,
+        socket_path=sock_path,
+        max_bytes=max_bytes,
+        fault_hook=fault_hook,
+        force_tx_spill=force_tx_spill,
+    )
+    server.start()
+    try:
+        yield _CaptureEnv(
+            home=home,
+            telemetry_dir=telemetry_dir,
+            socket_path=sock_path,
+            writer=writer,
+            server=server,
+            owner=owner,
+            recorder=recorder,
+        )
+    finally:
+        server.close()
+        writer.close()
+        if short_ctx is not None:
+            short_ctx.cleanup()
+
+
+def _facts(
+    wire_bytes: int,
+    *,
+    media_type: str = "application/json",
+    group_id: str = "call-1",
+    attempt_ordinal: int = 0,
+    kind: str = "provider_attempt",
+) -> CaptureFacts:
+    return CaptureFacts(
+        method="POST",
+        endpoint_class="messages",
+        media_type=media_type,
+        serializer_version="v2",
+        wire_bytes=wire_bytes,
+        logical_owner_class="session",
+        attempt_ordinal=attempt_ordinal,
+        group_id=group_id,
+        kind=kind,
+    )
+
+
+def _row_counts(home: Path) -> tuple[int, int, int, int]:
+    with closing(sqlite3.connect(database_path(home))) as db:
+        return tuple(
+            db.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
+            for tbl in ("content_observations", "content_refs", "content_blobs", "content_attempts")
+        )
+
+
+def _blob_versions(home: Path) -> set[int]:
+    with closing(sqlite3.connect(database_path(home))) as db:
+        return {row[0] for row in db.execute("SELECT representation_version FROM content_blobs")}
+
+
+def _inspect_no_secret_leak(
+    telemetry_dir: Path,
+    ledger: SpoolLedger | None,
+    forbidden_secrets: tuple[bytes, ...],
+    *,
+    forbid_redacted_file: bool = False,
+) -> None:
+    """Inspect every file in ``telemetry_dir`` and every open spool FD for forbidden plaintext/metadata."""
+    for entry in telemetry_dir.iterdir():
+        info = entry.lstat()
+        if stat.S_ISSOCK(info.st_mode):
+            continue
+        assert stat.S_ISREG(info.st_mode), f"unexpected non-regular file {entry.name}"
+        if entry.name.startswith("capture-"):
+            assert stat.S_IMODE(info.st_mode) == 0o600, f"spool file {entry.name} mode != 0600"
+        if forbid_redacted_file:
+            assert not entry.name.startswith("capture-redacted-"), f"redacted spool existed prematurely: {entry.name}"
+            assert not entry.name.startswith("capture-compressed-"), f"compressed spool existed prematurely: {entry.name}"
+        data = entry.read_bytes()
+        for secret in forbidden_secrets:
+            assert secret not in data, f"secret {secret!r} leaked into file {entry.name}"
+        if entry.name.startswith("capture-meta-"):
+            assert len(data) % RECORD_BYTES == 0
+            for off in range(0, len(data), RECORD_BYTES):
+                kind, arg, _, _, _ = RECORD_STRUCT.unpack_from(data, off)
+                assert kind in {int(k) for k in RecordKind}
+                assert 0 <= arg <= 6
+
+    if ledger is not None:
+        for fd in ledger.active_fds():
+            size = os.fstat(fd).st_size
+            if size > 0:
+                data = pread_exact(fd, size, 0)
+                for secret in forbidden_secrets:
+                    assert secret not in data, f"secret {secret!r} leaked into open fd {fd}"
+
+
+def _v2_obj_map(node: object) -> list[tuple[int, str, object]]:
+    assert isinstance(node, list) and len(node) == 2 and node[0] == "o"
+    return [(int(m[0]), str(m[1]), m[2]) for m in node[1]]
+
+
+def _assert_zero_spools(env: _CaptureEnv) -> None:
+    snap = env.server.ledger.snapshot()
+    assert snap["file_count"] == 0, snap
+    assert snap["reserved_bytes"] == 0, snap
+    assert snap["spool_bytes"] == 0, snap
+    leftovers = [p.name for p in env.telemetry_dir.iterdir() if p.name.startswith("capture-") and p.name != "capture-v2.sock"]
+    assert leftovers == [], leftovers
+
+
+class _MutatingPass2BodyRef:
+    """Test-only body lease that changes bytes or generation on pass 2."""
+
+    def __init__(self, pass1_body: bytes, pass2_body: bytes, *, bump_generation: bool = False) -> None:
+        self._p1 = pass1_body
+        self._p2 = pass2_body
+        self._bump_gen = bump_generation
+        self._gen = 1
+        self.read_passes = 0
+        self.released = False
+
+    @property
+    def total_bytes(self) -> int:
+        return len(self._p1) if self.read_passes <= 1 else len(self._p2)
+
+    @property
+    def generation(self) -> int:
+        if self._bump_gen and self.read_passes >= 1:
+            return 2
+        return self._gen
+
+    def read_at(self, offset: int, max_bytes: int) -> bytes:
+        if self.released:
+            raise RuntimeError("released")
+        if offset == 0:
+            self.read_passes += 1
+        buf = self._p1 if self.read_passes == 1 else self._p2
+        return buf[offset : offset + max_bytes]
+
+    def release(self) -> None:
+        self.released = True
+
+
+# -- Public table-driven test rows -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _BodyCase:
+    name: str
+    raw: bytes
+    media_type: str = "application/json"
+    expected_status: str = "available"
+    expected_content: object = None
+    forbidden_secrets: tuple[bytes, ...] = ()
+    chunk_variants: tuple[tuple[int, ...] | int, ...] = (65_536, 1)
+
+
+_SLACK_JWT_CROSSING = (
+    "safe-before "
+    + "xoxb-" + "A" * 16 + "-eyJ" + "B" * 10 + "." + "C" * 8 + "." + "D" * 16
+    + " safe-after"
+)
+_JWT_FIRST = "eyJ" + "A" * 128 + "."
+_JWT_SECOND = "eyJ" + "B" * 10 + "."
+_JWT_TAIL = "." + "D" * 16
+_JWT_EARLY = _JWT_FIRST + _JWT_SECOND + "C" * 16 + _JWT_TAIL
+_JWT_FALLBACK = _JWT_FIRST + _JWT_SECOND + "C" * 8 + _JWT_TAIL
+
+_BODY_CASES: tuple[_BodyCase, ...] = (
+    # 1. Safe corpus (JSON, UTF-8, escapes/surrogates, safe URLs, prose exception, uppercase GHS, marker text)
+    _BodyCase(
+        name="safe-json-rich",
+        raw=(
+            '{"utf8":"caf\\u00e9 \\uD83D\\uDE80 日本語",'
+            '"url":"https://docs.example.com:443/v2/guide?page=1&sort=asc",'
+            '"ipv6":"https://[::1]:8080/health",'
+            '"hdr":"Content-Type: application/json\\r\\n  charset=utf-8",'
+            '"prose":"sk-learn-alpha-beta-gamma",'
+            '"const":"GHS_BUILD_FLAG_12345678901234",'
+            '"marker":"[secret omitted]",'
+            '"nums":[-0,0,42,-7,1.5],'
+            '"flags":[true,false,null]}'
+        ).encode(),
+        expected_content=[
+            "o",
+            [
+                [0, "utf8", "café 🚀 日本語"],
+                [1, "url", "https://docs.example.com:443/v2/guide?page=1&sort=asc"],
+                [2, "ipv6", "https://[::1]:8080/health"],
+                [3, "hdr", "Content-Type: application/json\r\n  charset=utf-8"],
+                [4, "prose", "sk-learn-alpha-beta-gamma"],
+                [5, "const", "GHS_BUILD_FLAG_12345678901234"],
+                [6, "marker", "[secret omitted]"],
+                [7, "nums", ["a", [0, 0, 42, -7, 1.5]]],
+                [8, "flags", ["a", [True, False, None]]],
+            ],
+        ],
+        chunk_variants=(65_536, (10, 3, 2, 5, 1, 7), 1),
+    ),
+    _BodyCase(
+        name="invalid-number-under-sensitive-key",
+        raw=b'{"password":1e9999,"safe":42}',
+        expected_status="content_invalid",
+    ),
+    _BodyCase(
+        name="safe-text-plain",
+        raw="hello café 🚀 safe text".encode(),
+        media_type="text/plain",
+        expected_content="hello café 🚀 safe text",
+        chunk_variants=(65_536, (7, 1, 1, 2, 3), 1),
+    ),
+    _BodyCase(
+        name="safe-form-urlencoded",
+        raw=b"page=1&note=hello+world%21",
+        media_type="application/x-www-form-urlencoded",
+        expected_content=["a", [["a", ["page", "1"]], ["a", ["note", "hello world!"]]]],
+        chunk_variants=(65_536, (5, 2, 1, 3), 1),
+    ),
+    _BodyCase(
+        name="safe-problem-json",
+        raw=b'{"title":"Not Found","status":404}',
+        media_type="application/problem+json",
+        expected_content=["o", [[0, "title", "Not Found"], [1, "status", 404]]],
+    ),
+    # 2. Private keys: complete, EOF-terminated, malformed/unclosed open prefix
+    _BodyCase(
+        name="lex-private-keys",
+        raw=json.dumps({
+            "keep": "safe-sibling",
+            "complete": "-----BEGIN RSA PRIVATE KEY-----\nSECRET-PEM-ONE\n-----END RSA PRIVATE KEY-----",
+            "eof": "-----BEGIN PRIVATE KEY-----\nSECRET-PEM-TWO",
+            "malformed": "-----BEGIN EC PRIVATE KEY",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "safe-sibling"],
+                [1, "complete", REDACTED_SECRET],
+                [2, "eof", REDACTED_SECRET],
+                [3, "malformed", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-PEM-ONE", b"SECRET-PEM-TWO"),
+        chunk_variants=(65_536, (17, 4, 2, 5, 3), 1),
+    ),
+    # 3. Headers: diff-prefixed, folded continuation, malformed continuation
+    _BodyCase(
+        name="lex-headers-folded",
+        raw=json.dumps({
+            "keep": "safe-sibling",
+            "diff": "diff\n+Authorization: Basic SECRET-HDR-1\n after",
+            "folded": "X-Api-Key: part1\r\n  SECRET-HDR-2",
+            "malformed": "Cookie: sid=SECRET-HDR-3\n\rbroken",
+            "safe_hdr": "Content-Type: text/plain\r\n  charset=utf-8",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "safe-sibling"],
+                [1, "diff", REDACTED_SECRET],
+                [2, "folded", REDACTED_SECRET],
+                [3, "malformed", REDACTED_SECRET],
+                [4, "safe_hdr", "Content-Type: text/plain\r\n  charset=utf-8"],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-HDR-1", b"SECRET-HDR-2", b"SECRET-HDR-3"),
+    ),
+    # 4. URLs: ordinary & percent userinfo, ordinary & percent fragments, secret query/path, malformed URLs
+    _BodyCase(
+        name="lex-url-userinfo-ordinary-and-percent",
+        raw=json.dumps({
+            "keep": "https://safe.example.com/path?ok=1",
+            "plain_pair": "https://alice:SECRET-U1@example.com/ok",
+            "plain_user": "https://alice@example.com/ok",
+            "pct_user": "https://%61%6c%69%63%65:%70%61%73%73@example.com/ok",
+            "pct_at": "https://user%40example.com/ok",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "https://safe.example.com/path?ok=1"],
+                [1, "plain_pair", REDACTED_SECRET],
+                [2, "plain_user", REDACTED_SECRET],
+                [3, "pct_user", REDACTED_SECRET],
+                [4, "pct_at", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-U1", b"%61%6c%69%63%65"),
+        chunk_variants=(65_536, (12, 2, 1, 2, 1, 3), 1),
+    ),
+    _BodyCase(
+        name="lex-url-fragments-ordinary-and-percent",
+        raw=json.dumps({
+            "keep": "https://safe.example.com/docs#",
+            "ordinary_frag": "https://example.com/ok#ordinary-section",
+            "percent_frag": "https://example.com/ok#%73%65%63%74%69%6f%6e",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "https://safe.example.com/docs#"],
+                [1, "ordinary_frag", REDACTED_SECRET],
+                [2, "percent_frag", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(b"ordinary-section", b"%73%65%63%74%69%6f%6e"),
+        chunk_variants=(65_536, (20, 2, 1, 2, 1), 1),
+    ),
+    _BodyCase(
+        name="lex-url-secret-query-path-and-malformed",
+        raw=json.dumps({
+            "keep": "safe-sibling",
+            "q_sens": "https://example.com/ok?client_secret=SECRET-UQ1&ok=1",
+            "q_pct_key": "https://example.com/ok?%74%6f%6b%65%6e=SECRET-UQ2",
+            "path_pct": "https://example.com/%70%61%73%73%77%6f%72%64%3DSECRET-UP3",
+            "q_tok": "https://example.com/ok?q=AKIAIOSFODNN7EXAMPLE",
+            "bad_pct": "https://example.com/ok?a=1%ZZ",
+            "bad_host": "https://[broken/ok",
+            "bad_query": "https://example.com/ok?a=1&noval",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "safe-sibling"],
+                [1, "q_sens", REDACTED_SECRET],
+                [2, "q_pct_key", REDACTED_SECRET],
+                [3, "path_pct", REDACTED_SECRET],
+                [4, "q_tok", REDACTED_SECRET],
+                [5, "bad_pct", REDACTED_SECRET],
+                [6, "bad_host", REDACTED_SECRET],
+                [7, "bad_query", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-UQ1", b"SECRET-UQ2", b"SECRET-UP3", b"AKIAIOSFODNN7EXAMPLE"),
+        chunk_variants=(65_536, (18, 2, 1, 2, 1, 3), 1),
+    ),
+    # 5. Auth, assignments, shared-end _KEY_START witness
+    _BodyCase(
+        name="lex-auth-assignments-and-shared-end",
+        raw=json.dumps({
+            "keep": "safe-sibling",
+            "basic": "Basic dXNlcjpTRUNSRVQ=",
+            "b_val": "Bearer SECRET_BEARER_TOKEN_1234567890",
+            "quoted": 'password="SECRET-A1"',
+            "single": "api_key='SECRET-A2'",
+            "space_key": "api key: SECRET-A3",
+            "space_tok": "access token=SECRET-A4",
+            "digit_pref": "123_password=SECRET-A5",
+            "nested_assign": "normal_key=password=SECRET-A6",
+            "shared_end": "password=api_key=secret=SECRET-SENTINEL",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "safe-sibling"],
+                [1, "basic", REDACTED_SECRET],
+                [2, "b_val", REDACTED_SECRET],
+                [3, "quoted", REDACTED_SECRET],
+                [4, "single", REDACTED_SECRET],
+                [5, "space_key", REDACTED_SECRET],
+                [6, "space_tok", REDACTED_SECRET],
+                [7, "digit_pref", REDACTED_SECRET],
+                [8, "nested_assign", REDACTED_SECRET],
+                [9, "shared_end", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(
+            b"dXNlcjpTRUNSRVQ=",
+            b"SECRET_BEARER_TOKEN_1234567890",
+            b"SECRET-A1",
+            b"SECRET-A2",
+            b"SECRET-A3",
+            b"SECRET-A4",
+            b"SECRET-A5",
+            b"SECRET-A6",
+            b"SECRET-SENTINEL",
+        ),
+    ),
+    # 6. All shared tokens + crossing Slack/JWT + later-start JWT fallback + touching/nested boundaries
+    _BodyCase(
+        name="lex-tokens-crossing-and-later-jwt-fallback",
+        raw=json.dumps({
+            "keep": "safe-sibling",
+            "aws1": "id AKIAIOSFODNN7EXAMPLE end",
+            "aws2": "id ASIAIOSFODNN7EXAMPLE end",
+            "oai": "sk-1234567890abcdef",
+            "ghp": "ghp_1234567890abcdef",
+            "gho": "gho_1234567890abcdef",
+            "ghpat": "github_pat_1234567890abcdef",
+            "slack": "xoxe.xoxb-1234567890123456",
+            "jwt": "eyJ0123456789.abcdefgh.0123456789abcdef",
+            "crossing": _SLACK_JWT_CROSSING,
+            "jwt_early": _JWT_EARLY,
+            "jwt_fallback": _JWT_FALLBACK,
+            "touching": "AKIAIOSFODNN7EXAMPLE-sk-1234567890abcdef",
+            "equal_bound": "password=AKIAIOSFODNN7EXAMPLE",
+            "nested": 'password="https://user:SECRET-NEST@host#frag"',
+        }).encode(),
+        expected_content=[
+            "o",
+            [
+                [0, "keep", "safe-sibling"],
+                [1, "aws1", REDACTED_SECRET],
+                [2, "aws2", REDACTED_SECRET],
+                [3, "oai", REDACTED_SECRET],
+                [4, "ghp", REDACTED_SECRET],
+                [5, "gho", REDACTED_SECRET],
+                [6, "ghpat", REDACTED_SECRET],
+                [7, "slack", REDACTED_SECRET],
+                [8, "jwt", REDACTED_SECRET],
+                [9, "crossing", REDACTED_SECRET],
+                [10, "jwt_early", REDACTED_SECRET],
+                [11, "jwt_fallback", REDACTED_SECRET],
+                [12, "touching", REDACTED_SECRET],
+                [13, "equal_bound", REDACTED_SECRET],
+                [14, "nested", REDACTED_SECRET],
+            ],
+        ],
+        forbidden_secrets=(
+            b"AKIAIOSFODNN7EXAMPLE",
+            b"ASIAIOSFODNN7EXAMPLE",
+            b"sk-1234567890abcdef",
+            b"ghp_1234567890abcdef",
+            b"xoxe.xoxb-1234567890123456",
+            b"eyJ0123456789",
+            b"SECRET-NEST",
+        ),
+        chunk_variants=(65_536, (30, 5, 3, 2, 1), 1),
+    ),
+    # 7. Structural families: colliding sensitive keys, {value, ..., name} both orders, pairs, CLI, embedded JSON
+    _BodyCase(
+        name="struct-colliding-keys-and-named-value-both-orders",
+        raw=json.dumps({
+            "api_key": "SECRET-K1",
+            "password": {"deep": "SECRET-K2"},
+            "safe": "retained",
+            "forward": {"name": "client_secret", "value": {"inner": "SECRET-NV1"}, "keep": 1},
+            "reverse": {"value": {"inner": "SECRET-NV2"}, "keep": 2, "name": "api_key"},
+            "reverse_key": {"value": "SECRET-NV3", "keep": 3, "key": "access_token"},
+            "safe_named": {"value": "visible", "name": "username"},
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, REDACTED_SECRET, REDACTED_SECRET],
+                [1, REDACTED_SECRET, REDACTED_SECRET],
+                [2, "safe", "retained"],
+                [3, "forward", ["o", [[0, "name", "client_secret"], [1, "value", REDACTED_SECRET], [2, "keep", 1]]]],
+                [4, "reverse", ["o", [[0, "value", REDACTED_SECRET], [1, "keep", 2], [2, "name", "api_key"]]]],
+                [5, "reverse_key", ["o", [[0, "value", REDACTED_SECRET], [1, "keep", 3], [2, "key", "access_token"]]]],
+                [6, "safe_named", ["o", [[0, "value", "visible"], [1, "name", "username"]]]],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-K1", b"SECRET-K2", b"SECRET-NV1", b"SECRET-NV2", b"SECRET-NV3"),
+    ),
+    _BodyCase(
+        name="struct-pairs-and-cli",
+        raw=json.dumps({
+            "pair": ["Authorization", "SECRET-P1"],
+            "safe_pair": ["accept", "application/json"],
+            "cli_next": ["curl", "--api-token", "SECRET-C1", "safe-arg"],
+            "cli_inline": ["curl", "--api-token=SECRET-C2", "safe-arg"],
+            "cli_single": ["--headers="],
+            "cli_two_pair": ["--headers=", "SECRET-P2"],
+            "cli_first_next": ["--token", "SECRET-C3", "after"],
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [0, "pair", ["a", ["Authorization", REDACTED_SECRET]]],
+                [1, "safe_pair", ["a", ["accept", "application/json"]]],
+                [2, "cli_next", ["a", ["curl", "--api-token", REDACTED_SECRET, "safe-arg"]]],
+                [3, "cli_inline", ["a", ["curl", REDACTED_SECRET, "safe-arg"]]],
+                [4, "cli_single", ["a", [REDACTED_SECRET]]],
+                [5, "cli_two_pair", ["a", ["--headers=", REDACTED_SECRET]]],
+                [6, "cli_first_next", ["a", ["--token", REDACTED_SECRET, "after"]]],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-P1", b"SECRET-C1", b"SECRET-C2", b"SECRET-P2", b"SECRET-C3"),
+    ),
+    _BodyCase(
+        name="struct-embedded-json-valid-and-invalid-fallback",
+        raw=json.dumps({
+            "valid": '  {"value":"SECRET-EMB1","safe":1,"name":"api_key","nested":"{\\"token\\":\\"SECRET-EMB2\\",\\"ok\\":true}"}',
+            "invalid_bad": "{not valid json password=SECRET-EMB3",
+            "invalid_safe": "{not valid json but safe text",
+        }).encode("utf-8"),
+        expected_content=[
+            "o",
+            [
+                [
+                    0,
+                    "valid",
+                    json.dumps(
+                        [
+                            "o",
+                            [
+                                [0, "value", REDACTED_SECRET],
+                                [1, "safe", 1],
+                                [2, "name", "api_key"],
+                                [
+                                    3,
+                                    "nested",
+                                    json.dumps(
+                                        ["o", [[0, REDACTED_SECRET, REDACTED_SECRET], [1, "ok", True]]],
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    ),
+                                ],
+                            ],
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                ],
+                [1, "invalid_bad", REDACTED_SECRET],
+                [2, "invalid_safe", "{not valid json but safe text"],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-EMB1", b"SECRET-EMB2", b"SECRET-EMB3"),
+    ),
+    _BodyCase(
+        name="struct-form-sensitive",
+        raw=b"token=SECRET-F1&safe=ok&note=password%3DSECRET-F2",
+        media_type="application/x-www-form-urlencoded",
+        expected_content=[
+            "a",
+            [
+                ["a", ["token", REDACTED_SECRET]],
+                ["a", ["safe", "ok"]],
+                ["a", ["note", REDACTED_SECRET]],
+            ],
+        ],
+        forbidden_secrets=(b"SECRET-F1", b"SECRET-F2"),
+    ),
+    # 8. Invalid inputs -> content_invalid (NEVER "[content omitted]")
+    _BodyCase(
+        name="invalid-json-truncated",
+        raw=b'{"token":"SECRET-INV1"',
+        expected_status="content_invalid",
+        forbidden_secrets=(b"SECRET-INV1",),
+        chunk_variants=(65_536,),
+    ),
+    _BodyCase(
+        name="invalid-duplicate-keys",
+        raw=b'{"a":1,"a":2}',
+        expected_status="content_invalid",
+        chunk_variants=(65_536,),
+    ),
+    _BodyCase(
+        name="invalid-nonfinite-float",
+        raw=b'{"n":1e999999}',
+        expected_status="content_invalid",
+        chunk_variants=(65_536,),
+    ),
+    _BodyCase(
+        name="invalid-utf8",
+        raw=b'{"s":"\xff"}',
+        expected_status="content_invalid",
+        chunk_variants=(65_536,),
+    ),
+    _BodyCase(
+        name="invalid-form-missing-eq",
+        raw=b"a=1&badfield",
+        media_type="application/x-www-form-urlencoded",
+        expected_status="content_invalid",
+        chunk_variants=(65_536,),
+    ),
+    _BodyCase(
+        name="invalid-unsupported-media",
+        raw=b"\x00\x01SECRET-BIN",
+        media_type="application/octet-stream",
+        expected_status="content_invalid",
+        forbidden_secrets=(b"SECRET-BIN",),
+        chunk_variants=(65_536,),
+    ),
+)
+
+_LIFECYCLE_SCENARIOS = (
+    "tamper-pass1-metadata-assignment",
+    "tamper-pass1-metadata-url",
+    "tamper-pass1-metadata-embedded-json",
+    "tamper-pass2-changed-bytes",
+    "tamper-pass2-changed-generation",
+    "tamper-ciphertext-bitflip",
+    "tamper-ciphertext-reorder",
+    "tamper-ciphertext-duplicate",
+    "tamper-ciphertext-truncate",
+    "tamper-ciphertext-missing-final",
+    "tamper-ciphertext-trailing-bytes",
+    "tamper-compressed-output",
+    "bounded-compressed-publication",
+    "bounded-incompressible-publication",
+    "tamper-manifest-before-commit",
+    "fault-after-validation-before-finalize",
+    "fault-finalize-frame",
+    "fault-before-commit-sql",
+    "cancel-after-hello",
+    "cancel-pass1-chunk",
+    "cancel-before-pass2-begin",
+    "cancel-pass2-scalar-staged",
+    "cancel-pass2-stage-append",
+    "cancel-finalize-frame",
+    "owner-deleted-pass1",
+    "owner-replaced-pass2",
+    "owner-replaced-before-commit",
+    "purge-resumes-large-blob",
+    "crash-subprocess-and-restart-cleanup",
+    "duplicate-before-commit",
+    "duplicate-after-commit-before-ack",
+    "duplicate-after-restart-and-conflict",
+    "capacity-refused-staging",
+    "capacity-refused-finalize-simultaneous",
+    "v1-readable-and-v2-only-writes",
+)
+
+_PUBLIC_TABLE: tuple[tuple[str, object], ...] = (
+    *((f"body:{c.name}", c) for c in _BODY_CASES),
+    *((f"lifecycle:{name}", name) for name in _LIFECYCLE_SCENARIOS),
+)
+
+
+def _run_body_case(tmp_path: Path, case: _BodyCase) -> None:
+    with _capture_env(tmp_path, use_default_socket=(case.name == "safe-json-rich")) as env:
+        observed_hashes: list[str | None] = []
+        observed_contents: list[object] = []
+        for idx, variant in enumerate(case.chunk_variants):
+            lease = BytesBodyRef(case.raw)
+            attempt_id = f"att-{idx}"
+            facts = _facts(len(case.raw), media_type=case.media_type, group_id=f"g-{idx}", attempt_ordinal=idx)
+            if isinstance(variant, int):
+                handle = env.recorder.begin_final_body(
+                    env.owner, attempt_id, lease, facts, socket_path=env.socket_path, chunk_size=variant,
+                )
+            else:
+                handle = env.recorder.begin_final_body(
+                    env.owner, attempt_id, lease, facts, socket_path=env.socket_path, chunk_sizes=variant,
+                )
+            outcome = handle.wait(timeout=hang_guard(30))
+            assert outcome.status == case.expected_status, (case.name, variant, outcome)
+            assert lease.released, "body lease must be released on every terminal path"
+            if case.expected_status == "available":
+                assert lease.read_passes == 2, f"expected exactly 2 reads of body lease, got {lease.read_passes}"
+                assert outcome.representation_version == 2
+                assert outcome.redacted_hash is not None
+                read_res = reader.observation_content(env.home, env.owner, f"g-{idx}", "provider_attempt", idx)
+                assert read_res.status == "available"
+                assert read_res.content == case.expected_content
+                m_status, manifest = reader.attempt_manifest(env.home, env.owner, attempt_id)
+                assert m_status == "available" and manifest is not None
+                assert manifest.representation_version == 2
+                assert manifest.blob_hash == outcome.redacted_hash
+                assert manifest.canonical_bytes == outcome.canonical_bytes
+                observed_hashes.append(outcome.redacted_hash)
+                observed_contents.append(read_res.content)
+            else:
+                read_res = reader.observation_content(env.home, env.owner, f"g-{idx}", "provider_attempt", idx)
+                assert read_res.status == "unavailable"
+                assert read_res.content != "[content omitted]"
+            _assert_zero_spools(env)
+            _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, case.forbidden_secrets)
+
+        if case.expected_status == "available":
+            # Every chunking variant must produce identical canonical v2 hash and content.
+            assert len(set(observed_hashes)) == 1
+            for item in observed_contents[1:]:
+                assert item == observed_contents[0]
+            assert _blob_versions(env.home) == {2}
+            assert _row_counts(env.home)[3] == len(case.chunk_variants)
+        else:
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+
+
+def _flip_first_scalar_suppress_to_emit(telemetry_dir: Path) -> None:
+    meta_files = [p for p in telemetry_dir.iterdir() if p.name.startswith("capture-meta-")]
+    assert len(meta_files) == 1
+    raw = bytearray(meta_files[0].read_bytes())
+    flipped = False
+    for off in range(0, len(raw), RECORD_BYTES):
+        kind, arg, pid, ppid, step = RECORD_STRUCT.unpack_from(raw, off)
+        if kind == RecordKind.SCALAR and arg == ScalarDecisionCode.SUPPRESS:
+            RECORD_STRUCT.pack_into(raw, off, kind, int(ScalarDecisionCode.EMIT), pid, ppid, step)
+            flipped = True
+            break
+    assert flipped, "expected a SCALAR SUPPRESS record in pass-1 metadata"
+    meta_files[0].write_bytes(bytes(raw))
+
+
+def _stage_file_path(telemetry_dir: Path) -> Path:
+    files = [p for p in telemetry_dir.iterdir() if p.name.startswith("capture-stage-")]
+    assert len(files) == 1, f"expected 1 stage file, found {files}"
+    return files[0]
+
+
+def _read_signal_line(proc: subprocess.Popen[str], timeout: float) -> str:
+    assert proc.stdout is not None
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        ready = sel.select(timeout=timeout)
+    finally:
+        sel.close()
+    assert ready, f"subprocess did not emit readiness signal within {timeout}s (rc={proc.poll()})"
+    line = proc.stdout.readline()
+    assert line, f"subprocess closed stdout unexpectedly (rc={proc.poll()})"
+    return line.strip()
+
+
+def _run_crash_subprocess_scenario(tmp_path: Path) -> None:
+    """Spawn a real receiver subprocess, pause mid-stage, SIGKILL it, inspect disk, restart & verify cleanup."""
+    short_ctx = tempfile.TemporaryDirectory(prefix="zcrash-")
+    try:
+        home = Path(short_ctx.name)
+        telemetry_dir = home / "telemetry"
+        telemetry_dir.mkdir(mode=0o700)
+        os.chmod(telemetry_dir, 0o700)
+        owner = _make_owner(home, "session")
+        sock_path = telemetry_dir / "capture-v2.sock"
+
+        # Real child process running CaptureServer + Writer; pauses mid-stage after writing ciphertext.
+        child_code = f"""
+import threading
+from pathlib import Path
+from zeta.telemetry.receiver.store import Writer
+from zeta.telemetry.receiver.capture import CaptureServer
+
+home = Path({str(home)!r})
+tdir = home / "telemetry"
+
+def hook(cut, info):
+    if cut == "pass2_stage_append":
+        print("PAUSED", flush=True)
+        threading.Event().wait()
+
+writer = Writer(tdir / "telemetry.sqlite3")
+writer.start()
+server = CaptureServer(tdir, writer, home=home, socket_path=tdir / "capture-v2.sock", fault_hook=hook, force_tx_spill=True)
+server.start()
+print("READY:" + server.generation, flush=True)
+threading.Event().wait()
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = _read_signal_line(proc, hang_guard(20))
+            assert ready_line.startswith("READY:"), ready_line
+            first_gen = ready_line.split(":", 1)[1]
+
+            secret = b"CRASH-SECRET-PLAINTEXT-999"
+            # >65 KiB payload guarantees at least one canonical encrypted stage frame flushes before pause.
+            body = (
+                b'{"keep":"safe","big":"'
+                + b"A" * 70_000
+                + b'","leak":"password='
+                + secret
+                + b'"}'
+            )
+            lease = BytesBodyRef(body)
+            recorder = ObservationRecorder.capture(home, "session")
+            assert recorder is not None
+            handle = recorder.begin_final_body(
+                owner, "crash-att-1", lease, _facts(len(body)), socket_path=sock_path,
+            )
+
+            paused_line = _read_signal_line(proc, hang_guard(20))
+            assert paused_line == "PAUSED", paused_line
+
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=hang_guard(10))
+            outcome = handle.wait(timeout=hang_guard(20))
+            assert outcome.status in ("connection_lost", "cancelled")
+            assert lease.released
+
+            # Inspect retained files BEFORE restart cleanup: ciphertext exists, ZERO plaintext, ZERO redacted spool!
+            retained_spools = [
+                p for p in telemetry_dir.iterdir()
+                if p.name.startswith("capture-") and p.name != "capture-v2.sock"
+            ]
+            assert any(p.name.startswith("capture-stage-") for p in retained_spools), retained_spools
+            _inspect_no_secret_leak(telemetry_dir, None, (secret,), forbid_redacted_file=True)
+            assert _row_counts(home) == (0, 0, 0, 0)
+
+            # Restart fresh receiver: startup cleanup must unlink every leftover spool BEFORE readiness.
+            writer2 = store.Writer(telemetry_dir / "telemetry.sqlite3")
+            writer2.start()
+            server2 = CaptureServer(telemetry_dir, writer2, home=home, socket_path=sock_path)
+            try:
+                removed = server2.start()
+                assert removed >= len(retained_spools)
+                assert server2.generation != first_gen
+                leftovers = [
+                    p.name for p in telemetry_dir.iterdir()
+                    if p.name.startswith("capture-") and p.name != "capture-v2.sock"
+                ]
+                assert leftovers == []
+                # Subsequent capture works cleanly on restarted receiver.
+                lease2 = BytesBodyRef(body)
+                out2 = recorder.begin_final_body(
+                    owner, "crash-att-2", lease2, _facts(len(body)), socket_path=sock_path,
+                ).wait(timeout=hang_guard(20))
+                assert out2.status == "available"
+                assert reader.observation_content(home, owner, "call-1", "provider_attempt", 0).status == "available"
+            finally:
+                server2.close()
+                writer2.close()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=hang_guard(10))
+    finally:
+        short_ctx.cleanup()
+
+
+def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
+    if scenario == "crash-subprocess-and-restart-cleanup":
+        _run_crash_subprocess_scenario(tmp_path)
+        return
+
+    if scenario == "v1-readable-and-v2-only-writes":
+        v1_payload = b'"same redacted bytes"'
+        v1_hash = hashlib.sha256(v1_payload).hexdigest()
+        v1_compressed = zlib.compress(v1_payload, level=1)
+
+        def seed_v6_db(db_path: Path) -> None:
+            # Build a real schema-6 database (pre-slice-2a) containing a v1 blob, then let Writer migrate it to v7.
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                for stmt in store.SCHEMA.split(";"):
+                    if stmt.strip():
+                        conn.execute(stmt)
+                conn.execute("INSERT INTO viewer_meta (singleton, schema_version) VALUES (1, 5)")
+                for stmt in store.MIGRATIONS_2:
+                    conn.execute(stmt)
+                for stmt in store.V3_SCHEMA:
+                    if stmt.strip():
+                        conn.execute(stmt)
+                conn.execute("CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ns)")
+                for stmt in store._V5_SCHEMA:
+                    conn.execute(stmt)
+                for stmt in content.SCHEMA:
+                    conn.execute(stmt)
+                conn.execute("PRAGMA user_version = 6")
+                conn.commit()
+            finally:
+                conn.close()
+
+        with _capture_env(tmp_path, seed_db=seed_v6_db) as env:
+            # Insert a pre-existing v1 row (representation_version=1) under the migrated schema-7 DB.
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+                db.execute(
+                    "INSERT INTO content_blobs (hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
+                    "VALUES (?, 'zlib', ?, ?, ?, 1)",
+                    (v1_hash, len(v1_payload), len(v1_compressed), v1_compressed),
+                )
+                db.execute(
+                    "INSERT INTO content_observations VALUES (?, ?, 'v1-call', 'acp', 0, 1)",
+                    (env.owner.source_session_id, env.owner.source_incarnation_id),
+                )
+                db.execute(
+                    "INSERT INTO content_refs VALUES (?, ?, 'v1-call', 'acp', 0, ?, NULL)",
+                    (env.owner.source_session_id, env.owner.source_incarnation_id, v1_hash),
+                )
+                db.commit()
+            # v1 blob remains readable through the supported reader!
+            v1_read = reader.observation_content(env.home, env.owner, "v1-call", "acp", 0)
+            assert v1_read == ("available", "same redacted bytes")
+            # A safe scalar has identical canonical bytes in both formats.
+            # Its v2 manifest must not refer to the legacy v1 row.
+            new_raw = v1_payload
+            lease = BytesBodyRef(new_raw)
+            out = env.recorder.begin_final_body(
+                env.owner, "v2-att", lease, _facts(len(new_raw), group_id="v2-call"), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert out.status == "available" and out.representation_version == 2
+            v2_read = reader.observation_content(env.home, env.owner, "v2-call", "provider_attempt", 0)
+            assert v2_read == ("available", "same redacted bytes")
+            assert out.redacted_hash == v1_hash
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                ver = db.execute(
+                    "SELECT representation_version FROM content_refs JOIN content_blobs ON blob_hash=hash "
+                    "WHERE group_id='v2-call'",
+                ).fetchone()[0]
+                assert ver == 2
+                assert db.execute("SELECT representation_version FROM content_blobs WHERE hash=?", (v1_hash,)).fetchone()[0] == 1
+            _assert_zero_spools(env)
+        return
+
+    if scenario.startswith("tamper-pass1-metadata-"):
+        if scenario.endswith("assignment"):
+            secret = b"SECRET-LATE-ASSIGN-999"
+            raw = b'{"safe":"ok","s":"' + b"x" * 1024 + b" password=" + secret + b'"}'
+        elif scenario.endswith("url"):
+            secret = b"SECRET-LATE-URL-999"
+            raw = b'{"safe":"ok","u":"https://example.com/' + b"a" * 1024 + b"?token=" + secret + b'"}'
+        else:
+            secret = b"SECRET-LATE-EMB-999"
+            inner = '{"a":"' + "a" * 512 + " password=" + secret.decode() + '"}'
+            raw = json.dumps({"safe": "ok", "emb": inner}).encode()
+
+        paused = threading.Event()
+        resume = threading.Event()
+        inspected: list[bool] = []
+        env_box: list[_CaptureEnv] = []
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == "after_pass1_end":
+                _flip_first_scalar_suppress_to_emit(env_box[0].telemetry_dir)
+            elif cut == "pass2_scalar_staged" and not paused.is_set():
+                # Pause mid-stage AFTER secret bytes entered encrypted staging, BEFORE validation!
+                paused.set()
+                assert resume.wait(timeout=hang_guard(20))
+
+        with _capture_env(tmp_path, fault_hook=hook, force_tx_spill=True) as env:
+            env_box.append(env)
+            lease = BytesBodyRef(raw)
+            handle = env.recorder.begin_final_body(
+                env.owner, "att-tamper-meta", lease, _facts(len(raw)), socket_path=env.socket_path,
+            )
+            assert paused.wait(timeout=hang_guard(20))
+            _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (secret,), forbid_redacted_file=True)
+            inspected.append(True)
+            resume.set()
+            outcome = handle.wait(timeout=hang_guard(20))
+            assert inspected == [True]
+            assert outcome.status == "body_changed"
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario in ("tamper-pass2-changed-bytes", "tamper-pass2-changed-generation"):
+        secret = b"SECRET-PASS2-CHANGED-999"
+        p1 = b'{"safe":"hello world"}'
+        p2 = b'{"safe":"password=' + secret + b'"}' if scenario.endswith("bytes") else p1
+        paused = threading.Event()
+        resume = threading.Event()
+        check_pause = scenario.endswith("bytes")
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if check_pause and cut == "pass2_scalar_staged" and not paused.is_set():
+                paused.set()
+                assert resume.wait(timeout=hang_guard(20))
+
+        with _capture_env(tmp_path, fault_hook=hook, force_tx_spill=True) as env:
+            lease = _MutatingPass2BodyRef(p1, p2, bump_generation=scenario.endswith("generation"))
+            handle = env.recorder.begin_final_body(
+                env.owner, "att-mut", lease, _facts(len(p1)), socket_path=env.socket_path,
+            )
+            if check_pause:
+                assert paused.wait(timeout=hang_guard(20))
+                _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (secret,), forbid_redacted_file=True)
+                resume.set()
+            outcome = handle.wait(timeout=hang_guard(20))
+            assert outcome.status == "body_changed"
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario.startswith("tamper-ciphertext-"):
+        # Use >130 KiB payload so canonical staging has >= 3 records (needed for reorder/duplicate).
+        raw = (b'{"safe":"' + b"A" * 140_000 + b'"}')
+        env_box: list[_CaptureEnv] = []
+        mutated = False
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            nonlocal mutated
+            if cut == "after_validation_before_finalize" and not mutated:
+                mutated = True
+                sf = _stage_file_path(env_box[0].telemetry_dir)
+                data = bytearray(sf.read_bytes())
+                assert len(data) >= 2 * CIPHERTEXT_RECORD_BYTES
+                if scenario == "tamper-ciphertext-bitflip":
+                    data[100] ^= 0xFF
+                elif scenario == "tamper-ciphertext-reorder":
+                    r0 = data[:CIPHERTEXT_RECORD_BYTES]
+                    r1 = data[CIPHERTEXT_RECORD_BYTES : 2 * CIPHERTEXT_RECORD_BYTES]
+                    data[:CIPHERTEXT_RECORD_BYTES] = r1
+                    data[CIPHERTEXT_RECORD_BYTES : 2 * CIPHERTEXT_RECORD_BYTES] = r0
+                elif scenario == "tamper-ciphertext-duplicate":
+                    data[CIPHERTEXT_RECORD_BYTES : 2 * CIPHERTEXT_RECORD_BYTES] = data[:CIPHERTEXT_RECORD_BYTES]
+                elif scenario == "tamper-ciphertext-truncate":
+                    del data[-10:]
+                elif scenario == "tamper-ciphertext-missing-final":
+                    del data[-CIPHERTEXT_RECORD_BYTES:]
+                elif scenario == "tamper-ciphertext-trailing-bytes":
+                    data.extend(data[:CIPHERTEXT_RECORD_BYTES])
+                sf.write_bytes(bytes(data))
+
+        with _capture_env(tmp_path, fault_hook=hook) as env:
+            env_box.append(env)
+            lease = BytesBodyRef(raw)
+            outcome = env.recorder.begin_final_body(
+                env.owner, "att-ct-tamper", lease, _facts(len(raw)), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(30))
+            assert mutated
+            assert outcome.status == "transform_integrity_failed"
+            assert outcome.redacted_hash is None
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario in ("tamper-compressed-output", "tamper-manifest-before-commit"):
+        raw = b'{"safe":"value","token":"SECRET-COMP"}'
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == "after_finalize_before_commit":
+                cfile = info["compressed_file"]
+                assert hasattr(cfile, "fd")
+                if scenario == "tamper-compressed-output":
+                    os.lseek(cfile.fd, 0, os.SEEK_SET)
+                    os.write(cfile.fd, b"\xff\xff\xff\xff")
+                else:
+                    # Truncate compressed file so manifest canonical_bytes/compressed_bytes mismatch.
+                    os.ftruncate(cfile.fd, max(0, cfile.written - 2))
+
+        with _capture_env(tmp_path, fault_hook=hook) as env:
+            lease = BytesBodyRef(raw)
+            outcome = env.recorder.begin_final_body(
+                env.owner, "att-pub-tamper", lease, _facts(len(raw)), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert outcome.status == "transform_integrity_failed"
+            assert outcome.redacted_hash is None
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario.startswith("fault-"):
+        target_cut = {
+            "fault-after-validation-before-finalize": "after_validation_before_finalize",
+            "fault-finalize-frame": "finalize_frame",
+            "fault-before-commit-sql": "before_commit_sql",
+        }[scenario]
+        raw = b'{"safe":"ok","big":"' + b"B" * 70_000 + b'"}'
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == target_cut:
+                if target_cut == "before_commit_sql":
+                    raise content.ContentRefused("store_failed")
+                raise OSError("injected publish failure")
+
+        with _capture_env(tmp_path, fault_hook=hook) as env:
+            lease = BytesBodyRef(raw)
+            outcome = env.recorder.begin_final_body(
+                env.owner, "att-fault", lease, _facts(len(raw)), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert outcome.status in ("transform_integrity_failed", "store_failed")
+            assert outcome.redacted_hash is None
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario.startswith("cancel-"):
+        target_cut = {
+            "cancel-after-hello": "after_hello",
+            "cancel-pass1-chunk": "pass1_chunk",
+            "cancel-before-pass2-begin": "before_pass2_begin",
+            "cancel-pass2-scalar-staged": "pass2_scalar_staged",
+            "cancel-pass2-stage-append": "pass2_stage_append",
+            "cancel-finalize-frame": "finalize_frame",
+        }[scenario]
+        secret = b"SECRET-CANCEL-999"
+        raw = b'{"safe":"ok","big":"' + b"C" * 70_000 + b'","tok":"password=' + secret + b'"}'
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == target_cut and not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=hang_guard(20))
+
+        with _capture_env(tmp_path, fault_hook=hook, force_tx_spill=True) as env:
+            lease = BytesBodyRef(raw)
+            handle = env.recorder.begin_final_body(
+                env.owner, "att-cancel", lease, _facts(len(raw)), socket_path=env.socket_path, chunk_size=16_384,
+            )
+            assert entered.wait(timeout=hang_guard(20))
+            if target_cut in ("pass2_scalar_staged", "pass2_stage_append"):
+                _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (secret,), forbid_redacted_file=True)
+            handle.cancel()
+            release.set()
+            outcome = handle.wait(timeout=hang_guard(20))
+            assert outcome.status in ("cancelled", "connection_lost")
+            assert lease.released
+            assert env.server.wait_idle(timeout=hang_guard(10))
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario == "purge-resumes-large-blob":
+        raw = random.Random(9).randbytes(256 << 10).hex().encode("ascii")
+        with _capture_env(tmp_path) as env:
+            lease = BytesBodyRef(raw)
+            result = env.recorder.begin_final_body(
+                env.owner, "purge-large", lease, _facts(len(raw), media_type="text/plain"),
+                socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert result.status == "available"
+        _delete_owner(env.home, "session", replace=False)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(content, "PURGE_BYTES_BUDGET", 128 << 10)
+            with closing(store._connect(database_path(env.home))) as db:
+                size = db.execute("SELECT compressed_bytes FROM content_blobs").fetchone()[0]
+                assert size > content.PURGE_BYTES_BUDGET
+                sweep = content.Sweep(env.home)
+                assert not sweep.step(db)
+                assert _row_counts(env.home)[:2] == (0, 0)
+                assert not sweep.step(db)
+                assert _row_counts(env.home)[2] == 1  # one quantum cannot reclaim the whole blob
+                sweep = content.Sweep(env.home)
+                for _ in range(10):
+                    if sweep.step(db):
+                        break
+                assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario.startswith("owner-"):
+        cut_map = {
+            "owner-deleted-pass1": ("pass1_chunk", False, "source_absent"),
+            "owner-replaced-pass2": ("pass2_scalar_staged", True, "source_replaced"),
+            "owner-replaced-before-commit": ("before_commit_sql", True, "source_replaced"),
+        }
+        target_cut, do_replace, expected_err = cut_map[scenario]
+        raw = b'{"safe":"ok","big":"' + b"D" * 40_000 + b'"}'
+        env_box: list[_CaptureEnv] = []
+        done_once = False
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            nonlocal done_once
+            if cut == target_cut and not done_once:
+                done_once = True
+                _delete_owner(env_box[0].home, "session", replace=do_replace)
+
+        with _capture_env(tmp_path, fault_hook=hook, force_tx_spill=True) as env:
+            env_box.append(env)
+            lease = BytesBodyRef(raw)
+            outcome = env.recorder.begin_final_body(
+                env.owner, "att-owner-loss", lease, _facts(len(raw)), socket_path=env.socket_path, chunk_size=16_384,
+            ).wait(timeout=hang_guard(20))
+            assert outcome.status == expected_err
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario == "duplicate-before-commit":
+        raw = b'{"safe":"dup-before-commit","api_key":"SECRET-DUP1"}'
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == "pass1_chunk" and not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=hang_guard(20))
+
+        with _capture_env(tmp_path, fault_hook=hook) as env:
+            lease1 = BytesBodyRef(raw)
+            lease2 = BytesBodyRef(raw)
+            h1 = env.recorder.begin_final_body(env.owner, "dup-att", lease1, _facts(len(raw)), socket_path=env.socket_path)
+            assert entered.wait(timeout=hang_guard(20))
+            h2 = env.recorder.begin_final_body(env.owner, "dup-att", lease2, _facts(len(raw)), socket_path=env.socket_path)
+            release.set()
+            o1 = h1.wait(timeout=hang_guard(20))
+            o2 = h2.wait(timeout=hang_guard(20))
+            assert o1.status == "available" and o2.status == "available"
+            assert o1.redacted_hash == o2.redacted_hash
+            assert lease1.read_passes == 2
+            assert lease2.read_passes == 0, "coalesced duplicate must not re-read raw body"
+            assert lease1.released and lease2.released
+            assert _row_counts(env.home) == (1, 1, 1, 1)
+            _assert_zero_spools(env)
+        return
+
+    if scenario == "duplicate-after-commit-before-ack":
+        raw = b'{"safe":"dup-after-commit","api_key":"SECRET-DUP2"}'
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hook(cut: str, info: dict[str, object]) -> None:
+            if cut == "after_commit_before_ack" and not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=hang_guard(20))
+
+        with _capture_env(tmp_path, fault_hook=hook) as env:
+            lease1 = BytesBodyRef(raw)
+            h1 = env.recorder.begin_final_body(env.owner, "dup-ack-att", lease1, _facts(len(raw)), socket_path=env.socket_path)
+            assert entered.wait(timeout=hang_guard(20))
+            # Already committed in SQLite, before h1 received its COMPLETE ack!
+            lease2 = BytesBodyRef(raw)
+            o2 = env.recorder.begin_final_body(env.owner, "dup-ack-att", lease2, _facts(len(raw)), socket_path=env.socket_path).wait(timeout=hang_guard(20))
+            release.set()
+            o1 = h1.wait(timeout=hang_guard(20))
+            assert o1.status == "available" and o2.status == "available"
+            assert o1.redacted_hash == o2.redacted_hash
+            assert lease2.read_passes == 0
+            assert _row_counts(env.home) == (1, 1, 1, 1)
+            _assert_zero_spools(env)
+        return
+
+    if scenario == "duplicate-after-restart-and-conflict":
+        raw = b'{"safe":"dup-restart","api_key":"SECRET-DUP3"}'
+        other = b'{"safe":"different-body","api_key":"SECRET-DUP3"}'
+        home = tmp_path / "home"
+        telemetry_dir = home / "telemetry"
+        telemetry_dir.mkdir(mode=0o700, parents=True)
+        os.chmod(telemetry_dir, 0o700)
+        owner = _make_owner(home, "session")
+        recorder = ObservationRecorder.capture(home, "session")
+        assert recorder is not None
+        sock_path = short_socket_path(home, "dup-restart")
+
+        # Receiver run 1
+        w1 = store.Writer(database_path(home))
+        w1.start()
+        s1 = CaptureServer(telemetry_dir, w1, home=home, socket_path=sock_path)
+        s1.start()
+        gen1 = s1.generation
+        try:
+            o1 = recorder.begin_final_body(owner, "dup-restart-att", BytesBodyRef(raw), _facts(len(raw)), socket_path=sock_path).wait(timeout=hang_guard(20))
+            assert o1.status == "available"
+            assert s1.wait_idle(timeout=hang_guard(10))
+            # The active entry has retired. Same-size different content must
+            # not be answered using the first attempt's in-memory receipt.
+            changed = raw.replace(b"dup-restart", b"new-content")
+            conflicted = recorder.begin_final_body(
+                owner, "dup-restart-att", BytesBodyRef(changed), _facts(len(raw)), socket_path=sock_path,
+            ).wait(timeout=hang_guard(20))
+            assert conflicted.status == "redacted_conflict"
+        finally:
+            s1.close()
+            w1.close()
+
+        # Receiver run 2 (new receiver_generation)
+        w2 = store.Writer(database_path(home))
+        w2.start()
+        s2 = CaptureServer(telemetry_dir, w2, home=home, socket_path=sock_path)
+        s2.start()
+        assert s2.generation != gen1
+        try:
+            # Identical redacted content + facts -> idempotent available, still 1 row!
+            lease2 = BytesBodyRef(raw)
+            o2 = recorder.begin_final_body(owner, "dup-restart-att", lease2, _facts(len(raw)), socket_path=sock_path).wait(timeout=hang_guard(20))
+            assert o2.status == "available"
+            assert o2.redacted_hash == o1.redacted_hash
+            assert lease2.read_passes == 2
+            assert _row_counts(home) == (1, 1, 1, 1)
+
+            # Different content for same attempt_id -> redacted_conflict, original preserved!
+            o3 = recorder.begin_final_body(owner, "dup-restart-att", BytesBodyRef(other), _facts(len(other)), socket_path=sock_path).wait(timeout=hang_guard(20))
+            assert o3.status == "redacted_conflict"
+            assert _row_counts(home) == (1, 1, 1, 1)
+            assert reader.observation_content(home, owner, "call-1", "provider_attempt", 0) == (
+                "available",
+                ["o", [[0, "safe", "dup-restart"], [1, REDACTED_SECRET, REDACTED_SECRET]]],
+            )
+        finally:
+            s2.close()
+            w2.close()
+        return
+
+    if scenario in ("capacity-refused-staging", "capacity-refused-finalize-simultaneous"):
+        raw = b'{"safe":"' + b"E" * 70_000 + b'"}'
+        # Staging alone needs >= 2*65,557 (~131 KiB) + DB size; finalize simultaneously needs staging + worst_plain + worst_compressed.
+        probe_home = tmp_path / "probe"
+        probe_home.mkdir()
+        probe_tdir = probe_home / "telemetry"
+        probe_tdir.mkdir(mode=0o700)
+        store.open_database(database_path(probe_home))
+        base_db = sum(
+            (database_path(probe_home).with_name(database_path(probe_home).name + s)).stat().st_size
+            for s in ("", "-wal", "-shm")
+            if (database_path(probe_home).with_name(database_path(probe_home).name + s)).exists()
+        )
+        shutil.rmtree(probe_home)
+        if scenario == "capacity-refused-staging":
+            cap = base_db + 30_000  # smaller than one 65,557-byte ciphertext record!
+        else:
+            # Enough for staging (~132 KiB) + metadata, NOT enough for simultaneous staging + redacted + compressed!
+            cap = base_db + 2 * CIPHERTEXT_RECORD_BYTES + 40_000
+
+        with _capture_env(tmp_path, max_bytes=cap) as env:
+            lease = BytesBodyRef(raw)
+            outcome = env.recorder.begin_final_body(
+                env.owner, "att-cap", lease, _facts(len(raw)), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(20))
+            assert outcome.status == "capacity_refused"
+            assert outcome.redacted_hash is None
+            assert lease.released
+            _assert_zero_spools(env)
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        return
+
+    if scenario in ("bounded-compressed-publication", "bounded-incompressible-publication"):
+        raw = (b"q" * (2 << 20) if scenario == "bounded-compressed-publication"
+               else random.Random(5).randbytes(2 << 20).hex().encode("ascii"))
+        commit_peak: list[int] = []
+
+        def hook(cut: str, _info: dict[str, object]) -> None:
+            if cut == "after_finalize_before_commit":
+                tracemalloc.start()
+            elif cut == "before_commit_sql":
+                commit_peak.append(tracemalloc.get_traced_memory()[1])
+                tracemalloc.stop()
+
+        try:
+            with _capture_env(tmp_path, fault_hook=hook) as env:
+                facts = _facts(len(raw), media_type="text/plain")
+                lease = BytesBodyRef(raw)
+                result = env.recorder.begin_final_body(
+                    env.owner, "large-publish", lease, facts, socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(30))
+                assert result.status == "available"
+                assert commit_peak and commit_peak[0] < 1 << 20, commit_peak
+                assert reader.observation_content(env.home, env.owner, facts.group_id, facts.kind, 0) == (
+                    "available", raw.decode(),
+                )
+                _assert_zero_spools(env)
+        finally:
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+        return
+
+    raise AssertionError(f"unhandled scenario {scenario}")
+
+
+@pytest.mark.parametrize(("case_id", "payload"), _PUBLIC_TABLE, ids=[row[0] for row in _PUBLIC_TABLE])
+def test_public_capture_v2_matrix(tmp_path: Path, case_id: str, payload: object) -> None:
+    """One public table-driven test across ObservationRecorder.begin_final_body, real socket, sole writer, and reader."""
+    if isinstance(payload, _BodyCase):
+        _run_body_case(tmp_path, payload)
+    else:
+        assert isinstance(payload, str)
+        _run_lifecycle_scenario(tmp_path, payload)
+
+
+# -- Focused crypto, filesystem, RSS, and architecture gates ---------------------------
+
+
+def test_aead_roundtrip_distinct_ciphertext_and_counter_exhaustion(tmp_path: Path) -> None:
+    """Verify AES-256-GCM 65,541->65,557 record size, distinct ciphertexts, and counter-wrap refusal."""
+    key = AESGCM.generate_key(bit_length=256)
+    ct = AESGCM(key).encrypt(b"\x01\x02\x03\x04" + b"\x00" * 8, b"\x00" * PLAINTEXT_RECORD_BYTES, b"aad")
+    assert len(ct) == CIPHERTEXT_RECORD_BYTES
+
+    tdir = tmp_path / "telemetry"
+    tdir.mkdir(mode=0o700)
+    os.chmod(tdir, 0o700)
+    ledger = SpoolLedger(tdir)
+    ledger.open_and_cleanup()
+    try:
+        gen = b"\xaa" * 16
+        cts: list[bytes] = []
+        for idx in range(2):
+            stage = EncryptedCanonicalStage(ledger, ("s", "i"), f"same-{idx}", gen)
+            stage.append(b'"identical-canonical-plaintext"')
+            stage.seal_validated()
+            sf = _stage_file_path(tdir)
+            cts.append(sf.read_bytes())
+            stage.abort()
+        assert len(cts[0]) == CIPHERTEXT_RECORD_BYTES
+        assert cts[0] != cts[1], "identical attempts must produce unrelated ciphertext"
+        assert b"identical-canonical-plaintext" not in cts[0]
+
+        # Counter exhaustion must refuse before wrap with generic transform_integrity_failed.
+        stage_wrap = EncryptedCanonicalStage(ledger, ("s", "i"), "wrap", gen)
+        # test-contract: seam exercise counter exhaustion boundary without writing 2^62 records
+        stage_wrap._canon_counter = MAX_CANONICAL_COUNTER
+        with pytest.raises(TransformIntegrityError, match="^transform_integrity_failed$"):
+            stage_wrap.seal_validated()
+        stage_wrap.abort()
+    finally:
+        ledger.close()
+
+
+def test_secure_0600_unsafe_entries_and_core_dump_disable(tmp_path: Path) -> None:
+    """Verify RLIMIT_CORE==0, 0600 spool creation, and refusal of symlink/hardlink/bad-mode/FIFO/bad-dir."""
+    disable_core_dumps()
+    soft, _ = resource.getrlimit(resource.RLIMIT_CORE)
+    assert soft == 0
+
+    # Bad directory mode (0o755) must be refused.
+    bad_dir = tmp_path / "bad_dir"
+    bad_dir.mkdir(mode=0o755)
+    os.chmod(bad_dir, 0o755)
+    with pytest.raises(UnsafeSpoolError):
+        SpoolLedger(bad_dir).open_and_cleanup()
+
+    # Symlink telemetry directory must be refused.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir(mode=0o700)
+    os.chmod(real_dir, 0o700)
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(UnsafeSpoolError):
+        SpoolLedger(link_dir).open_and_cleanup()
+
+    # Unsafe existing spool entries: symlink, hardlink, bad mode 0o644, FIFO.
+    for kind in ("symlink", "hardlink", "mode644", "fifo"):
+        tdir = tmp_path / f"unsafe-{kind}"
+        tdir.mkdir(mode=0o700)
+        os.chmod(tdir, 0o700)
+        target = tdir / "capture-stage-evil.enc"
+        if kind == "symlink":
+            outside = tmp_path / "outside.txt"
+            outside.write_text("x")
+            target.symlink_to(outside)
+        elif kind == "hardlink":
+            other = tdir / "other.txt"
+            other.write_bytes(b"x")
+            os.link(other, target)
+        elif kind == "mode644":
+            target.write_bytes(b"x")
+            os.chmod(target, 0o644)
+        elif kind == "fifo":
+            os.mkfifo(target, 0o600)
+        with pytest.raises(UnsafeSpoolError):
+            SpoolLedger(tdir).open_and_cleanup()
+
+
+def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -> None:
+    """Verify >1 MiB giant scalars and 1,500-deep nesting stay bounded in memory with exactly 2 body reads."""
+    with _capture_env(tmp_path) as env:
+        # 1. Giant 1.5 MiB assignment/URL/embedded-JSON scalars
+        giant_safe = "S" * (700 * 1024)
+        giant_secret = "A" * (700 * 1024) + " password=GIANT-SECRET-TAIL"
+        raw_giant = json.dumps({"safe": giant_safe, "payload": giant_secret}).encode()
+        lease = BytesBodyRef(raw_giant)
+
+        tracemalloc.start()
+        try:
+            _, peak_before = tracemalloc.get_traced_memory()
+            outcome = env.recorder.begin_final_body(
+                env.owner, "giant-att", lease, _facts(len(raw_giant), group_id="giant"), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(60))
+            _, peak_after = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert outcome.status == "available"
+        assert lease.read_passes == 2
+        assert lease.released
+        # Incremental traced Python heap stays well below the 16 MiB worker + 8 MiB client cap.
+        assert (peak_after - peak_before) < 16 * 1024 * 1024
+        res = reader.observation_content(env.home, env.owner, "giant", "provider_attempt", 0)
+        assert res.status == "available"
+        members = _v2_obj_map(res.content)
+        assert members == [(0, "safe", giant_safe), (1, "payload", REDACTED_SECRET)]
+        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"GIANT-SECRET-TAIL",))
+        _assert_zero_spools(env)
+
+        # 2. Deep nesting (depth 1,500 > Python default recursion limit 1000 & > 64-frame in-memory stack!)
+        depth = 1500
+        raw_deep = (b"[" * depth) + b'"password=DEEP-SECRET"' + (b"]" * depth)
+        lease_deep = BytesBodyRef(raw_deep)
+        out_deep = env.recorder.begin_final_body(
+            env.owner, "deep-att", lease_deep, _facts(len(raw_deep), group_id="deep", attempt_ordinal=1),
+            socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(60))
+        assert out_deep.status == "available"
+        assert lease_deep.read_passes == 2
+        assert lease_deep.released
+        res_deep = reader.observation_content(env.home, env.owner, "deep", "provider_attempt", 1)
+        assert res_deep.status == "available"
+        # Unwrap 1,500 tagged arrays iteratively to confirm leaf was suppressed.
+        cur = res_deep.content
+        for _ in range(depth):
+            assert isinstance(cur, list) and len(cur) == 2 and cur[0] == "a"
+            cur = cur[1][0]
+        assert cur == REDACTED_SECRET
+        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"DEEP-SECRET",))
+        _assert_zero_spools(env)
+
+
+
+def _scratch_files(directory: Path) -> list[Path]:
+    return list(directory.glob("capture-parser-*.enc"))
+
+
+@pytest.mark.parametrize("tamper_pass", [0, 1, 2])
+def test_parser_scratch_pass_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper_pass: int,
+) -> None:
+    key = b"private-parser-key-witness"
+    width = 513
+    depth = 192
+    obj = b"{" + b",".join(b'"' + key + str(i).encode() + b'":0' for i in range(width)) + b"}"
+    body = b'{"child":' * depth + obj + b"}" * depth
+    snapshots: list[tuple[int, str, bytes]] = []
+    boundaries: list[tuple[str, bool]] = []
+    context: dict[str, object] = {}
+    ready: list[tuple[dict[str, object], bool]] = []
+    tag_keys: set[bytes] = set()
+    aead_keys: set[bytes] = set()
+    scratch_module = sys.modules.get("zeta.telemetry._parser_scratch")
+    if scratch_module is not None:
+        def observe_aead(key: bytes) -> AESGCM:
+            aead_keys.add(key)
+            return AESGCM(key)
+
+        monkeypatch.setattr(scratch_module, "AESGCM", observe_aead)
+    send = capture.send_json_frame
+    blake2b = hashlib.blake2b
+
+    def observe_send(sock, frame_type, obj):
+        if frame_type == FrameType.PASS1_READY:
+            ready.append((obj, not _scratch_files(tmp_path / "home" / "telemetry")))
+        send(sock, frame_type, obj)
+
+    def observe_tag(*args, **kwargs):
+        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
+            tag_keys.add(bytes(kwargs["key"]))
+        return blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(capture, "send_json_frame", observe_send)
+    monkeypatch.setattr(hashlib, "blake2b", observe_tag)
+
+    def hook(point: str, data: dict[str, object]) -> None:
+        directory = tmp_path / "home" / "telemetry"
+        if point == "parser_scratch_sorted":
+            pass_no = int(str(data["pass"]))
+            paths = _scratch_files(directory)
+            if len(paths) != 1:
+                return
+            path = paths[0]
+            raw = path.read_bytes()
+            snapshots.append((pass_no, path.name, raw))
+            context["safe_hook_fields"] = set(data) == {"pass", "merged"}
+            context["merge_seen"] = data["merged"]
+            context["mode"] = stat.S_IMODE(path.stat().st_mode)
+            if pass_no == tamper_pass:
+                with path.open("r+b") as f:
+                    f.write(bytes([raw[0] ^ 1]))
+        elif point in ("after_pass1_end", "after_pass2_end", "after_finalize_before_commit"):
+            boundaries.append((point, not _scratch_files(directory)))
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        for attempt in range(2 if not tamper_pass else 1):
+            lease = BytesBodyRef(body)
+            outcome = env.recorder.begin_final_body(
+                env.owner, f"parser-{attempt}", lease,
+                _facts(len(body), group_id=f"parser-{attempt}"), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(30))
+            assert outcome.status == ("transform_integrity_failed" if tamper_pass else "available"), (
+                f"pass {tamper_pass} parser scratch tamper must refuse publication"
+            )
+            _assert_zero_spools(env)
+        assert snapshots, "both passes must sort encrypted parser scratch, not retain live object key maps"
+        assert [p for p, _, _ in snapshots] == ([1, 2, 1, 2] if not tamper_pass else list(range(1, tamper_pass + 1)))
+        assert context == {"safe_hook_fields": True, "merge_seen": True, "mode": 0o600}
+        assert len(tag_keys) == len(aead_keys) == len(snapshots)
+        assert tag_keys.isdisjoint(aead_keys), "each pass must separate AEAD and comparison keys"
+        assert len(ready) == (2 if not tamper_pass else int(tamper_pass == 2))
+        assert all(set(payload) == {"total_wire_bytes", "record_count"} and clean for payload, clean in ready)
+        if not tamper_pass:
+            assert ready[0] == ready[1], "READY carries only safe counts"
+        assert all(clean for _, clean in boundaries), "scratch must be removed before READY or finalize"
+        assert len({name for _, name, _ in snapshots}) == len(snapshots)
+        assert len({raw for _, _, raw in snapshots}) == len(snapshots), "no cross-pass or cross-attempt scratch token"
+        assert all(key not in raw for _, _, raw in snapshots), "source keys must not be persisted as plaintext"
+
+
+def test_parser_scratch_bounds_live_object_state(tmp_path: Path) -> None:
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    ledger = SpoolLedger(directory)
+    ledger.open_and_cleanup()
+    try:
+        session = TwoPassTransformSession(ledger, ("s", "i"), "ram", "application/json", b"a" * 16)
+        def chunks():
+            # Leave thousands of live ancestors, each with its own already-seen key.
+            for _ in range(8192):
+                yield b'{"child":'
+            yield b'{"k0":0'
+            # Keep the innermost object open while growing its width.
+            for i in range(1, 8192):
+                yield f',"k{i}":0'.encode()
+            yield b"}" * 8193
+
+        def feed_bounded(feed):
+            scale = 1 if sys.platform == "darwin" else 1024
+            rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            tracemalloc.start()
+            try:
+                count = 0
+                for chunk in chunks():
+                    feed(chunk)
+                    count += len(chunk)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            rss_growth = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - rss_before) * scale
+            assert peak < 1024 * 1024, f"live parser heap grows with input depth/width: {peak} bytes"
+            assert rss_growth < 16 * 1024 * 1024, f"incremental worker RSS: {rss_growth} bytes"
+            return count
+
+        try:
+            session.begin_pass1()
+            count = feed_bounded(session.feed_pass1)
+            session.end_pass1(count)
+            session.begin_pass2()
+            assert feed_bounded(session.feed_pass2) == count
+            finalized = session.end_pass2(count)
+            ledger.purge_file(finalized.compressed_file)
+            ledger.purge_file(finalized.redacted_file)
+        finally:
+            session.abort()
+        assert not _scratch_files(directory)
+    finally:
+        ledger.close()
+
+
+def test_parser_scratch_compares_exact_keys_on_tag_collision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blake2b = hashlib.blake2b
+
+    class ConstantTag:
+        def update(self, _data: bytes) -> None:
+            pass
+
+        def digest(self) -> bytes:
+            return b"\0" * 16
+
+    def collide(*args, **kwargs):
+        if kwargs.get("digest_size") == 16 and kwargs.get("key"):
+            return ConstantTag()
+        return blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "blake2b", collide)
+    # Differ only in the first byte, behind identical encrypted key fragments.
+    tail = b"q" * 500
+    first = b'"a' + tail + b'":0'
+    others = b",".join(b'"' + str(i).encode() + b'":0' for i in range(130))
+    prefix = b"{" + first + b"," + others + b',"'
+    with _capture_env(tmp_path) as env:
+        for label, initial, expected in (
+            ("distinct", b"b", "available"),
+            ("duplicate", b"\\u0061", "content_invalid"),
+        ):
+            body = prefix + initial + tail + b'":0}'
+            lease = BytesBodyRef(body)
+            outcome = env.recorder.begin_final_body(
+                env.owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
+            ).wait(timeout=hang_guard(30))
+            assert outcome.status == expected, "comparison tags are not decoded-key equality"
+            assert lease.read_passes == (2 if label == "distinct" else 1)
+            _assert_zero_spools(env)
+
+
+def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
+    from zeta.telemetry.spool import CapacityRefused
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    ledger = SpoolLedger(directory, max_bytes=4096)
+    ledger.open_and_cleanup()
+    try:
+        session = TwoPassTransformSession(ledger, ("s", "i"), "cap", "application/json", b"a" * 16)
+        session.begin_pass1()
+        try:
+            # The writer has not flushed the small safe tape. Only scratch
+            # can use this much disk: one long, still-open object key.
+            with pytest.raises(CapacityRefused):
+                session.feed_pass1(b'{"' + b"a" * 8192)
+            (path,) = _scratch_files(directory)
+            assert 0 < path.stat().st_size <= ledger.max_bytes
+        finally:
+            session.abort()
+        assert not _scratch_files(directory)
+    finally:
+        ledger.close()
+
+
+def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
+    first_in_transform = threading.Event()
+    second_admitted = threading.Event()
+    transform_threads: list[threading.Thread] = []
+    release_first = threading.Event()
+
+    def hook(point: str, data: dict[str, object]) -> None:
+        if point == "after_hello" and data.get("attempt_id") == "second":
+            second_admitted.set()
+        if point == "pass1_chunk":
+            transform_threads.append(threading.current_thread())
+            if not first_in_transform.is_set():
+                first_in_transform.set()
+                if not release_first.wait(timeout=hang_guard(15)):
+                    raise OSError("test did not release the first transform")
+
+    with _capture_env(tmp_path, fault_hook=hook) as env:
+        body = b'{"safe":"independent capture"}'
+
+        def start(label: str):
+            return env.recorder.begin_final_body(
+                env.owner, label, BytesBodyRef(body), _facts(len(body), group_id=label), socket_path=env.socket_path,
+            )
+
+        first = start("first")
+        try:
+            assert first_in_transform.wait(timeout=hang_guard()), "first attempt did not start its transform"
+            second = start("second")
+            assert second_admitted.wait(timeout=hang_guard()), "socket admission stalled behind transform work"
+        finally:
+            release_first.set()
+        assert first.wait(timeout=hang_guard()).status == "available"
+        assert second.wait(timeout=hang_guard()).status == "available"
+        assert len(transform_threads) == 2
+        assert transform_threads[0] is transform_threads[1], "distinct captures must share the sole transform worker"
+        _assert_zero_spools(env)

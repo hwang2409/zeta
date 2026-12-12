@@ -624,6 +624,15 @@ def observation_content(home: Path, owner: SessionOwner, group_id: str, kind: st
     ))
 
 
+def attempt_manifest(home: Path, owner: SessionOwner, attempt_id: str) -> tuple[str, content.AttemptManifest | None]:
+    """Read one owned v2 attempt manifest off-loop with exact owner liveness checks."""
+    if owner.liveness(home) != "live":
+        return "deleted", None
+    return _snapshot(home, lambda connection: content.read_attempt_manifest(
+        connection, home, owner, attempt_id,
+    ))
+
+
 def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> T:
     """Run ``read`` in one read transaction after checking the schema. Never creates the file."""
     path = database_path(home)

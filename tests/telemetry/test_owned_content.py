@@ -18,7 +18,7 @@ from zeta.session_incarnation import (
 )
 from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.paths import database_path
-from zeta.telemetry.redaction import canonicalize
+from zeta.telemetry.redaction import ContentInvalidError, canonicalize
 
 
 @pytest.mark.parametrize(("dirty", "other", "media"), [
@@ -33,14 +33,22 @@ from zeta.telemetry.redaction import canonicalize
     ({"argv": ["--client-token", "fixture-secret-one", "other"], "env": {"API_KEY": "fixture-secret-one"}},
      {"argv": ["--client-token", "fixture-secret-two", "other"], "env": {"API_KEY": "fixture-secret-two"}}, None),
     (b"token=fixture-secret-one&a=2", b"token=fixture-secret-two&a=2", "application/x-www-form-urlencoded"),
-    (b'{"token":"fixture-secret-one"', b'{"token":"fixture-secret-two"', "application/json"),
-    (b"\xfffixture-secret-one", b"\xfffixture-secret-two", "application/octet-stream"),
 ])
 def test_mutating_secrets_never_changes_canonical_bytes_or_hash(dirty, other, media):
     result = canonicalize(dirty, media_type=media)
     assert b"fixture-secret" not in result.data
     assert result == canonicalize(other, media_type=media)
     assert result.hash == hashlib.sha256(result.data).hexdigest()
+    assert result.representation_version == 2
+
+
+@pytest.mark.parametrize(("bad", "media"), [
+    (b'{"token":"fixture-secret-one"', "application/json"),
+    (b"\xfffixture-secret-one", "application/octet-stream"),
+])
+def test_malformed_or_unsupported_media_fails_closed_without_omission_marker(bad, media):
+    with pytest.raises(ContentInvalidError):
+        canonicalize(bad, media_type=media)
 
 
 @pytest.mark.parametrize("label", ["Authorization", "Cookie", "X-Api-Key", "token", "client_secret"])
@@ -52,7 +60,7 @@ def test_nested_sensitive_pairs_redact_before_hashing(label):
     assert b"fixture-secret-one" not in redacted.data
     assert redacted == canonicalize(shape("fixture-secret-two"))
     assert redacted == canonicalize(shape("[secret omitted]"))
-    assert b'["accept","application/json"],[8,3]' in redacted.data
+    assert b'["a",["accept","application/json"]],["a",[8,3]]' in redacted.data
 
 
 def _owner(home, name):
@@ -97,7 +105,7 @@ def test_redacted_dedup_and_owner_tombstone_free_startup(tmp_path, db):
         content.insert(db, tmp_path, content.Observation(pair, "call", "acp", 0,
                                                         {"text": "safe", "token": f"fixture-secret-{index}"}), now)
     assert _counts(db) == (2, 2, 1)
-    assert _read(tmp_path, owner) == ("available", {"text": "safe", "token": "[secret omitted]"})
+    assert _read(tmp_path, owner) == ("available", ["o", [[0, "text", "safe"], [1, "[secret omitted]", "[secret omitted]"]]])
     for path in database_path(tmp_path).parent.iterdir():
         assert b"fixture-secret" not in path.read_bytes()
     _move_to_trash(tmp_path, "session")
@@ -137,7 +145,7 @@ def test_transcript_resolution_matches_exact_root_run_row_and_redacted_hash(tmp_
     def resolve(row):
         return _read(tmp_path, owner, kind="logical_call_part", load=lambda _: row)
 
-    assert resolve(source) == ("available", {"password": "[secret omitted]", "text": "branch row"})
+    assert resolve(source) == ("available", ["o", [[0, "[secret omitted]", "[secret omitted]"], [1, "text", "branch row"]]])
     assert resolve(replace(source, value={"text": "changed"})) == ("hash_mismatch", None)
     assert resolve(replace(source, entry_seq=8)) == ("hash_mismatch", None)
     assert resolve(replace(source, entry_id="other")) == ("hash_mismatch", None)
@@ -177,7 +185,7 @@ def test_sweep_budgets_and_restart_resume(tmp_path, db):
                        ((*key, "call", index) for index in range(2051)))
         db.executemany("INSERT INTO content_refs VALUES(?,?,?,'acp',?,NULL,'[]')",
                        ((*key, "call", index) for index in range(2051)))
-        db.executemany("INSERT INTO content_blobs VALUES(?,'zlib',1,1,?)",
+        db.executemany("INSERT INTO content_blobs VALUES(?,'zlib',1,1,?,2)",
                        ((str(index).zfill(64), b"a") for index in range(513)))
     _move_to_trash(tmp_path, "session")
     ticks = iter([0, .051])
@@ -213,7 +221,7 @@ async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, 
         digest = str(index).zfill(64)
         size = 8 << 20
         with db:
-            db.execute("INSERT INTO content_blobs VALUES(?,'zlib',?,?,zeroblob(?))", (digest, size, size, size))
+            db.execute("INSERT INTO content_blobs VALUES(?,'zlib',?,?,zeroblob(?),2)", (digest, size, size, size))
             db.execute("INSERT INTO content_observations VALUES(?,?,?,'acp',?,0)", (*key, "call", index))
             db.execute("INSERT INTO content_refs VALUES(?,?,?,'acp',?,?,NULL)", (*key, "call", index, digest))
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")

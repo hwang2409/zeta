@@ -1,0 +1,718 @@
+"""Two-pass bounded streaming canonical v2 transform over an immutable body.
+
+Supports UTF-8 JSON/+json, UTF-8 text/plain, and ASCII
+application/x-www-form-urlencoded. Uses iterative parsing with a spill-backed
+safe structural stack, one monotonic LexicalSuppressor, closed ordinal metadata,
+and private AES-256-GCM staging.
+"""
+
+from __future__ import annotations
+
+import codecs
+import json
+import math
+from collections.abc import Callable
+from typing import Literal
+
+from ._json_stream import (
+    _DIGITS,
+    _HEX_DIGITS,
+    _MARKER_JSON,
+    REPRESENTATION_VERSION,
+    ContentInvalidError,
+    _EmbeddedJsonSpeculator,
+    _PathAllocator,
+    _StreamingJsonParser,
+    is_supported_media_type,
+    normalize_media_type,
+)
+from ._parser_scratch import ParserScratch
+from .encrypted_stage import (
+    EncryptedCanonicalStage,
+    FaultCallback,
+    FinalizedContent,
+    ScalarTx,
+)
+from .lexical import LexicalDecision, LexicalSuppressor, SensitiveNameMatcher
+from .metadata import (
+    BodyChangedError,
+    MetadataTapeVerifier,
+    MetadataTapeWriter,
+    NodeKind,
+    RecordKind,
+    ScalarDecisionCode,
+    StructuralReason,
+)
+from .spool import SpoolLedger
+
+
+class _StreamingScalarRunner:
+    """Shared scalar pipeline for ``text/plain`` and form-urlencoded keys/values."""
+
+    def __init__(
+        self,
+        *,
+        arena: ParserScratch,
+        tape: MetadataTapeWriter | MetadataTapeVerifier,
+        path_alloc: _PathAllocator,
+        stage: EncryptedCanonicalStage | None,
+        path_id: int,
+        parent_path: int,
+        step: int,
+        allow_embedded: bool = True,
+        target: ScalarTx | None = None,
+    ) -> None:
+        self._tape = tape
+        self._stage = stage
+        self._path_id = path_id
+        self._parent_path = parent_path
+        self._step = step
+        self._target = target
+        self._lex = LexicalSuppressor()
+        self._tx = stage.begin_scalar() if stage is not None else None
+        self._emb = _EmbeddedJsonSpeculator(
+            arena=arena,
+            tape=tape,
+            path_alloc=path_alloc,
+            stage=stage,
+        )
+        self._emb.arm(path_id, parent_path, step, enabled=allow_embedded)
+        tape.emit(RecordKind.NODE, NodeKind.STRING, path_id, parent_path, step)
+
+    def feed_text(self, text: str) -> None:
+        if not text:
+            return
+        if self._tx is not None and not self._lex.suppressed:
+            assert self._stage is not None
+            self._stage.append_decoded(self._tx, text.encode())
+        self._lex.feed(text)
+        self._emb.feed_text(text)
+
+    def finish(self) -> None:
+        if self._emb.try_commit(self._tx, self._target):
+            self._tx = None
+            return
+        decision = self._lex.finish()
+        self._tape.emit(
+            RecordKind.SCALAR,
+            ScalarDecisionCode.SUPPRESS if decision == LexicalDecision.SUPPRESS else ScalarDecisionCode.EMIT,
+            self._path_id,
+            self._parent_path,
+            self._step,
+        )
+        if self._stage is not None and self._tx is not None:
+            if decision == LexicalDecision.SUPPRESS:
+                self._stage.commit_marker(self._tx, target=self._target)
+            else:
+                self._stage.commit_safe(self._tx, json_escape=True, target=self._target)
+            self._tx = None
+
+    def cleanup(self) -> None:
+        self._emb.cleanup()
+        if self._stage is not None and self._tx is not None:
+            self._stage.discard_tx(self._tx)
+            self._tx = None
+
+
+class _StreamingTextParser:
+    """Strict UTF-8 ``text/plain`` streaming parser."""
+
+    def __init__(
+        self,
+        *,
+        arena: ParserScratch,
+        tape: MetadataTapeWriter | MetadataTapeVerifier,
+        path_alloc: _PathAllocator,
+        stage: EncryptedCanonicalStage | None,
+    ) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._scalar = _StreamingScalarRunner(
+            arena=arena,
+            tape=tape,
+            path_alloc=path_alloc,
+            stage=stage,
+            path_id=path_alloc.alloc(),
+            parent_path=0,
+            step=0,
+            allow_embedded=True,
+        )
+
+    def feed_bytes(self, chunk: bytes) -> None:
+        try:
+            text = self._utf8.decode(chunk, final=False)
+        except UnicodeDecodeError as exc:
+            raise ContentInvalidError("invalid UTF-8") from exc
+        if text:
+            self._scalar.feed_text(text)
+
+    def finish_bytes(self) -> None:
+        try:
+            tail = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            raise ContentInvalidError("truncated UTF-8") from exc
+        if tail:
+            self._scalar.feed_text(tail)
+        self._scalar.finish()
+
+    def cleanup(self) -> None:
+        self._scalar.cleanup()
+
+
+class _StreamingFormParser:
+    """Strict ASCII ``application/x-www-form-urlencoded`` streaming parser."""
+
+    def __init__(
+        self,
+        *,
+        arena: ParserScratch,
+        tape: MetadataTapeWriter | MetadataTapeVerifier,
+        path_alloc: _PathAllocator,
+        stage: EncryptedCanonicalStage | None,
+    ) -> None:
+        self._arena = arena
+        self._tape = tape
+        self._path_alloc = path_alloc
+        self._stage = stage
+
+        self._root_path = path_alloc.alloc()
+        tape.emit(RecordKind.NODE, NodeKind.ARRAY, self._root_path, 0, 0)
+        if stage is not None:
+            stage.append(b'["a",[')
+
+        self._ordinal = 0
+        self._has_any = False
+        self._in_val = False
+        self._cur_pair_path = 0
+        self._pct_state = 0
+        self._pct_h1 = ""
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._key_sens = SensitiveNameMatcher()
+        self._cur_scalar: _StreamingScalarRunner | None = None
+
+    def _new_scalar(self, path_id: int, step: int) -> _StreamingScalarRunner:
+        return _StreamingScalarRunner(
+            arena=self._arena,
+            tape=self._tape,
+            path_alloc=self._path_alloc,
+            stage=self._stage,
+            path_id=path_id,
+            parent_path=self._cur_pair_path,
+            step=step,
+            allow_embedded=True,
+        )
+
+    def _begin_pair(self) -> None:
+        if self._ordinal > 0 and self._stage is not None:
+            self._stage.append(b",")
+        self._cur_pair_path = self._path_alloc.alloc()
+        self._tape.emit(RecordKind.NODE, NodeKind.ARRAY, self._cur_pair_path, self._root_path, self._ordinal)
+        if self._stage is not None:
+            self._stage.append(b'["a",[')
+        self._key_sens.reset()
+        self._cur_scalar = self._new_scalar(self._path_alloc.alloc(), 0)
+        self._in_val = False
+        self._pct_state = 0
+        self._utf8.reset()
+
+    def _decode_char(self, ch: str) -> str:
+        if self._pct_state == 1:
+            if ch in _HEX_DIGITS:
+                self._pct_h1 = ch
+                self._pct_state = 2
+                return ""
+            raise ContentInvalidError("invalid percent encoding in form data")
+        if self._pct_state == 2:
+            if ch in _HEX_DIGITS:
+                byte = int(self._pct_h1 + ch, 16)
+                self._pct_state = 0
+                self._pct_h1 = ""
+                try:
+                    return self._utf8.decode(bytes((byte,)), final=False)
+                except UnicodeDecodeError as exc:
+                    raise ContentInvalidError("invalid UTF-8 percent escape in form data") from exc
+            raise ContentInvalidError("invalid percent encoding in form data")
+        if ch == "%":
+            self._pct_state = 1
+            return ""
+        try:
+            flushed = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            raise ContentInvalidError("truncated UTF-8 percent escape in form data") from exc
+        self._utf8.reset()
+        return flushed + (" " if ch == "+" else ch)
+
+    def _flush_decoder(self) -> str:
+        if self._pct_state != 0:
+            raise ContentInvalidError("incomplete percent escape in form data")
+        try:
+            out = self._utf8.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            raise ContentInvalidError("truncated UTF-8 percent escape in form data") from exc
+        self._utf8.reset()
+        return out
+
+    def feed_bytes(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        try:
+            text = chunk.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ContentInvalidError("non-ASCII form data") from exc
+        for ch in text:
+            if not self._has_any:
+                self._has_any = True
+                self._begin_pair()
+            if not self._in_val:
+                if ch == "&":
+                    raise ContentInvalidError("form field missing '='")
+                if ch == "=":
+                    tail = self._flush_decoder()
+                    assert self._cur_scalar is not None
+                    if tail:
+                        self._key_sens.feed(tail)
+                        self._cur_scalar.feed_text(tail)
+                    self._cur_scalar.finish()
+                    self._cur_scalar = None
+                    if self._stage is not None:
+                        self._stage.append(b",")
+                    val_pid = self._path_alloc.alloc()
+                    if self._key_sens.finish():
+                        self._tape.emit(RecordKind.REDACT_NODE, StructuralReason.SENSITIVE_PAIR, val_pid, self._cur_pair_path, 1)
+                        if self._stage is not None:
+                            self._stage.append(_MARKER_JSON)
+                    else:
+                        self._cur_scalar = self._new_scalar(val_pid, 1)
+                    self._in_val = True
+                    continue
+                decoded = self._decode_char(ch)
+                if decoded:
+                    self._key_sens.feed(decoded)
+                    assert self._cur_scalar is not None
+                    self._cur_scalar.feed_text(decoded)
+            else:
+                if ch == "&":
+                    tail = self._flush_decoder()
+                    if self._cur_scalar is not None:
+                        if tail:
+                            self._cur_scalar.feed_text(tail)
+                        self._cur_scalar.finish()
+                        self._cur_scalar = None
+                    if self._stage is not None:
+                        self._stage.append(b"]]")
+                    self._ordinal += 1
+                    self._begin_pair()
+                    continue
+                decoded = self._decode_char(ch)
+                if decoded and self._cur_scalar is not None:
+                    self._cur_scalar.feed_text(decoded)
+
+    def finish_bytes(self) -> None:
+        if self._has_any:
+            if not self._in_val:
+                raise ContentInvalidError("form field missing '='")
+            tail = self._flush_decoder()
+            if self._cur_scalar is not None:
+                if tail:
+                    self._cur_scalar.feed_text(tail)
+                self._cur_scalar.finish()
+                self._cur_scalar = None
+            if self._stage is not None:
+                self._stage.append(b"]]")
+        if self._stage is not None:
+            self._stage.append(b"]]")
+
+    def cleanup(self) -> None:
+        if self._cur_scalar is not None:
+            self._cur_scalar.cleanup()
+            self._cur_scalar = None
+
+
+class TwoPassTransformSession:
+    """Two-pass bounded transform state machine over one immutable body lease."""
+
+    def __init__(
+        self,
+        ledger: SpoolLedger,
+        owner_tag: tuple[str, str],
+        attempt_id: str,
+        media_type: str,
+        receiver_generation: bytes,
+        *,
+        fault_hook: FaultCallback | None = None,
+        check_active: Callable[[], None] | None = None,
+        force_tx_spill: bool = False,
+    ) -> None:
+        self._ledger = ledger
+        self._owner_tag = owner_tag
+        self._attempt_id = attempt_id
+        self._media_type = normalize_media_type(media_type)
+        if not is_supported_media_type(self._media_type):
+            raise ContentInvalidError(f"unsupported media type: {self._media_type}")
+        self._receiver_generation = receiver_generation
+        self._fault_hook = fault_hook
+        self._check_active = check_active
+        self._force_tx_spill = force_tx_spill
+        self._arena: ParserScratch | None = None
+
+        self._phase: Literal["init", "pass1", "pass1_done", "pass2", "done", "aborted"] = "init"
+        self._pass1_wire_bytes = 0
+        self._pass2_wire_bytes = 0
+        self._pass1_records = 0
+
+        self._tape_writer: MetadataTapeWriter | None = None
+        self._tape_verifier: MetadataTapeVerifier | None = None
+        self._stage: EncryptedCanonicalStage | None = None
+        self._parser: _StreamingJsonParser | _StreamingTextParser | _StreamingFormParser | None = None
+
+    def _make_parser(
+        self,
+        tape: MetadataTapeWriter | MetadataTapeVerifier,
+        stage: EncryptedCanonicalStage | None,
+    ) -> _StreamingJsonParser | _StreamingTextParser | _StreamingFormParser:
+        self._arena = ParserScratch(
+            self._ledger, self._owner_tag, self._attempt_id, self._receiver_generation,
+            1 if stage is None else 2, check_active=self._check_active, fault_hook=self._fault_hook,
+        )
+        kwargs = {
+            "arena": self._arena,
+            "tape": tape,
+            "path_alloc": _PathAllocator(),
+            "stage": stage,
+        }
+        if self._media_type == "application/json" or self._media_type.endswith("+json"):
+            return _StreamingJsonParser(**kwargs)
+        if self._media_type == "text/plain":
+            return _StreamingTextParser(**kwargs)
+        return _StreamingFormParser(**kwargs)
+
+    def begin_pass1(self) -> None:
+        if self._phase != "init":
+            raise BodyChangedError()
+        self._tape_writer = MetadataTapeWriter(self._ledger, self._owner_tag, self._attempt_id)
+        self._parser = self._make_parser(self._tape_writer, stage=None)
+        self._pass1_wire_bytes = 0
+        self._phase = "pass1"
+
+    def feed_pass1(self, chunk: bytes) -> None:
+        if self._phase != "pass1" or self._parser is None:
+            raise BodyChangedError()
+        self._pass1_wire_bytes += len(chunk)
+        self._parser.feed_bytes(chunk)
+
+    def end_pass1(self, declared_wire_bytes: int) -> int:
+        if self._phase != "pass1" or self._parser is None or self._tape_writer is None:
+            raise BodyChangedError()
+        if declared_wire_bytes != self._pass1_wire_bytes:
+            raise BodyChangedError()
+        self._finish_parser()
+        self._pass1_records = self._tape_writer.finish()
+        self._phase = "pass1_done"
+        if self._fault_hook is not None:
+            self._fault_hook("after_pass1_end", {"record_count": self._pass1_records})
+        return self._pass1_records
+
+    def begin_pass2(self) -> None:
+        if self._phase != "pass1_done" or self._tape_writer is None or self._tape_writer.spool_file is None:
+            raise BodyChangedError()
+        self._tape_verifier = MetadataTapeVerifier(
+            self._ledger,
+            self._tape_writer.spool_file,
+            self._owner_tag,
+            self._attempt_id,
+        )
+        self._stage = EncryptedCanonicalStage(
+            self._ledger,
+            self._owner_tag,
+            self._attempt_id,
+            self._receiver_generation,
+            fault_hook=self._fault_hook,
+            check_active=self._check_active,
+            force_tx_spill=self._force_tx_spill,
+        )
+        self._parser = self._make_parser(self._tape_verifier, stage=self._stage)
+        self._pass2_wire_bytes = 0
+        self._phase = "pass2"
+
+    def feed_pass2(self, chunk: bytes) -> None:
+        if self._phase != "pass2" or self._parser is None:
+            raise BodyChangedError()
+        self._pass2_wire_bytes += len(chunk)
+        if self._pass2_wire_bytes > self._pass1_wire_bytes:
+            raise BodyChangedError()
+        try:
+            self._parser.feed_bytes(chunk)
+        except ContentInvalidError:
+            raise BodyChangedError() from None
+
+    def end_pass2(self, declared_wire_bytes: int) -> FinalizedContent:
+        if (
+            self._phase != "pass2"
+            or self._parser is None
+            or self._tape_verifier is None
+            or self._stage is None
+            or self._tape_writer is None
+        ):
+            raise BodyChangedError()
+        if declared_wire_bytes != self._pass2_wire_bytes or declared_wire_bytes != self._pass1_wire_bytes:
+            raise BodyChangedError()
+        try:
+            self._finish_parser()
+        except ContentInvalidError:
+            raise BodyChangedError() from None
+
+        count = self._tape_verifier.finish()
+        if count != self._pass1_records:
+            raise BodyChangedError()
+        self._tape_verifier.cleanup()
+        self._tape_verifier = None
+
+        if self._fault_hook is not None:
+            self._fault_hook("after_pass2_end", {"record_count": count})
+        if self._check_active is not None:
+            self._check_active()
+
+        self._stage.seal_validated()
+        self._tape_writer.purge()
+        self._tape_writer = None
+
+        finalized = self._stage.finalize()
+        self._phase = "done"
+        return finalized
+
+    def _finish_parser(self) -> None:
+        assert self._parser is not None and self._arena is not None
+        self._parser.finish_bytes()
+        self._parser.cleanup()
+        self._parser = None
+        self._arena.finish()
+        self._arena = None
+
+    def abort(self) -> None:
+        self._phase = "aborted"
+        # Dropping the whole pass needs no stack replay (which may be corrupt).
+        self._parser = None
+        if self._arena is not None:
+            self._arena.close()
+            self._arena = None
+        if self._tape_verifier is not None:
+            self._tape_verifier.cleanup()
+            self._tape_verifier = None
+        if self._tape_writer is not None:
+            self._tape_writer.purge()
+            self._tape_writer = None
+        if self._stage is not None:
+            self._stage.abort()
+            self._stage = None
+
+
+def _parse_canonical_v2_iterative(text: str) -> object:
+    """Iterative (non-recursive) strict compact UTF-8 canonical v2 JSON parser."""
+    n = len(text)
+    pos = 0
+    if n == 0:
+        raise ValueError("empty canonical v2")
+
+    def parse_string() -> str:
+        nonlocal pos
+        if pos >= n or text[pos] != '"':
+            raise ValueError("expected string")
+        pos += 1
+        out: list[str] = []
+        start = pos
+        while pos < n:
+            ch = text[pos]
+            if ch == '"':
+                if pos > start:
+                    out.append(text[start:pos])
+                pos += 1
+                return "".join(out)
+            if ch == "\\":
+                if pos > start:
+                    out.append(text[start:pos])
+                pos += 1
+                if pos >= n:
+                    raise ValueError("truncated escape")
+                esc = text[pos]
+                pos += 1
+                if esc in ('"', "\\", "b", "f", "n", "r", "t"):
+                    out.append({'"': '"', "\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}[esc])
+                elif esc == "u":
+                    if pos + 4 > n:
+                        raise ValueError("truncated \\u escape")
+                    hx = text[pos : pos + 4]
+                    if hx != hx.lower() or any(c not in _HEX_DIGITS for c in hx):
+                        raise ValueError("non-canonical \\u escape")
+                    cp = int(hx, 16)
+                    if cp >= 0x20 or cp in (0x08, 0x09, 0x0A, 0x0C, 0x0D):
+                        raise ValueError("non-canonical \\u escape for printable/short char")
+                    out.append(chr(cp))
+                    pos += 4
+                else:
+                    raise ValueError("non-canonical escape")
+                start = pos
+                continue
+            if ord(ch) < 0x20:
+                raise ValueError("unescaped control char")
+            pos += 1
+        raise ValueError("unterminated string")
+
+    def parse_number() -> int | float:
+        nonlocal pos
+        start = pos
+        if pos < n and text[pos] == "-":
+            pos += 1
+        if pos >= n:
+            raise ValueError("invalid number")
+        if text[pos] == "0":
+            pos += 1
+        elif text[pos] in _DIGITS:
+            while pos < n and text[pos] in _DIGITS:
+                pos += 1
+        else:
+            raise ValueError("invalid number")
+        is_float = False
+        if pos < n and text[pos] == ".":
+            is_float = True
+            pos += 1
+            if pos >= n or text[pos] not in _DIGITS:
+                raise ValueError("invalid fraction")
+            while pos < n and text[pos] in _DIGITS:
+                pos += 1
+        if pos < n and text[pos] in ("e", "E"):
+            is_float = True
+            pos += 1
+            if pos < n and text[pos] in ("+", "-"):
+                pos += 1
+            if pos >= n or text[pos] not in _DIGITS:
+                raise ValueError("invalid exponent")
+            while pos < n and text[pos] in _DIGITS:
+                pos += 1
+        raw = text[start:pos]
+        if is_float:
+            val = float(raw)
+            if not math.isfinite(val) or json.dumps(val, allow_nan=False) != raw:
+                raise ValueError("non-canonical or non-finite float")
+            return val
+        if raw == "-0":
+            raise ValueError("non-canonical -0")
+        return int(raw)
+
+    stack: list[list[object]] = []
+    root_assigned = False
+    root: object = None
+
+    def attach(value: object) -> None:
+        nonlocal root, root_assigned
+        if not stack:
+            if root_assigned:
+                raise ValueError("trailing canonical v2 value")
+            root = value
+            root_assigned = True
+            return
+        frame = stack[-1]
+        if frame[0] == "a":
+            items = frame[1]
+            assert isinstance(items, list)
+            items.append(value)
+        else:
+            member = frame[3]
+            assert isinstance(member, list)
+            member.append(value)
+            members = frame[1]
+            assert isinstance(members, list)
+            members.append(member)
+            frame[2] = int(frame[2]) + 1
+            frame[3] = None
+
+    def expect_literal(lit: str) -> None:
+        nonlocal pos
+        if not text.startswith(lit, pos):
+            raise ValueError(f"expected {lit!r}")
+        pos += len(lit)
+
+    while True:
+        if pos >= n:
+            raise ValueError("unexpected EOF")
+        ch = text[pos]
+        if ch == "[":
+            pos += 1
+            tag = parse_string()
+            if tag not in ("o", "a"):
+                raise ValueError("invalid canonical v2 type tag")
+            expect_literal(",[")
+            if pos < n and text[pos] == "]":
+                pos += 1
+                expect_literal("]")
+                attach([tag, []])
+            elif tag == "a":
+                stack.append(["a", []])
+                continue
+            else:
+                expect_literal("[0,")
+                key = parse_string()
+                expect_literal(",")
+                stack.append(["o", [], 0, [0, key]])
+                continue
+        elif ch == '"':
+            attach(parse_string())
+        elif ch == "-" or ch in _DIGITS:
+            attach(parse_number())
+        elif ch == "t":
+            expect_literal("true")
+            attach(True)
+        elif ch == "f":
+            expect_literal("false")
+            attach(False)
+        elif ch == "n":
+            expect_literal("null")
+            attach(None)
+        else:
+            raise ValueError("invalid canonical v2 value")
+
+        while stack:
+            frame = stack[-1]
+            if frame[0] == "a":
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    break
+                expect_literal("]]")
+                stack.pop()
+                attach(["a", frame[1]])
+            else:
+                expect_literal("]")
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    expected_ord = int(frame[2])
+                    expect_literal(f"[{expected_ord},")
+                    key = parse_string()
+                    expect_literal(",")
+                    frame[3] = [expected_ord, key]
+                    break
+                expect_literal("]]")
+                stack.pop()
+                attach(["o", frame[1]])
+        if not stack:
+            break
+
+    if pos != n or not root_assigned:
+        raise ValueError("trailing bytes in canonical v2")
+    return root
+
+
+def validate_canonical_v2_bytes(data: bytes) -> object:
+    """Validate compact UTF-8 canonical v2 bytes iteratively (arbitrary depth) and return parsed structure."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid UTF-8 in canonical v2") from exc
+    return _parse_canonical_v2_iterative(text)
+
+
+__all__ = [
+    "REPRESENTATION_VERSION",
+    "ContentInvalidError",
+    "TwoPassTransformSession",
+    "is_supported_media_type",
+    "normalize_media_type",
+    "validate_canonical_v2_bytes",
+]
