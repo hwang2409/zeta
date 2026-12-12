@@ -241,7 +241,12 @@ def notification_lane_candidate(
     packed = Message(
         MessageRole.SYSTEM,
         [TextContent("\n".join([*settled, *unresolved.values(), *unknown]))],
-        metadata={"eviction_receipt": "notification", _VERSION: NOTIFICATION_BUNDLE_VERSION, _COUNT: len(unresolved)},
+        metadata={
+            "context_evicted": True,
+            "eviction_receipt": "notification",
+            _VERSION: NOTIFICATION_BUNDLE_VERSION,
+            _COUNT: len(unresolved),
+        },
     )
     replaced = {source.source_seq for source in selected}
     retained = [(seq, message) for seq, message in records if seq not in replaced and not is_notification_receipt(message)]

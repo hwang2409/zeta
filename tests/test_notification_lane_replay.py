@@ -71,7 +71,17 @@ async def test_repeated_fresh_eviction_growth():
                 )
                 projected = provider_messages(context.messages)
                 assert backend.calls == 0
-                (receipt,) = [m for m in projected if m.metadata.get('eviction_receipt') == 'notification']
+                (receipt,) = [m for m in context.messages if is_notification_receipt(m)]
+                assert not any(is_notification_receipt(m) for m in projected)
+                expected_projected = f'[zeta] context eviction: {receipt.content[0].text}'
+                (projected_receipt,) = [
+                    m for m in projected
+                    if m.metadata.get('zeta_event') == 'eviction_receipt'
+                    and m.content
+                    and isinstance(m.content[0], TextContent)
+                    and m.content[0].text == expected_projected
+                ]
+                assert projected_receipt.content[0].text.removeprefix('[zeta] context eviction: ') == receipt.content[0].text
                 assert store.compaction_marker_count() == marker_count + 1
                 marker = store.latest_compaction_marker()
                 assert marker is not None and marker.data.get('kind') == EVICTION_KIND
