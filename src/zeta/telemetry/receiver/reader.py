@@ -565,7 +565,7 @@ def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, An
     if receiver is None:
         return {**live, "receiver": "stopped"}
     return {**live, "receiver": receiver.state, "health": {
-        **live["health"], "receiver": receiver.health, "storage": receiver.storage,
+        **live["health"], "receiver": receiver.health, "storage": receiver.storage, "capture": receiver.capture,
     }}
 
 

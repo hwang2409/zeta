@@ -10,10 +10,13 @@ from __future__ import annotations
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...project_inbox import KINDS
 from ...telemetry.health import (
+    CAPTURE_NUMBERS,
     STORAGE_NUMBERS,
     CapacityState,
     CapacityWarning,
     CapState,
+    CaptureMode,
+    CaptureState,
     Kind,
     Outcome,
     Reason,
@@ -256,6 +259,16 @@ _PROCESS_HEALTH = _object({
                           "reason": _enum(*Reason), "count": _OFFSET}),
     },
 })
+_CAPTURE_COUNT = _nullable({"type": "integer", "minimum": 0, "maximum": (1 << 63) - 1})
+_CAPTURE_HEALTH = _object({
+    "mode": _nullable(_enum(*CaptureMode)),
+    "state": _nullable(_enum(*CaptureState)),
+    "receiver_generation": _nullable({"type": "string", "pattern": "^[0-9a-f]{8}$"}),
+    **dict.fromkeys(CAPTURE_NUMBERS, _CAPTURE_COUNT),
+    "outcomes_not_durable_while_receiver_down": _nullable(BOOLEAN),
+    "selected_mode": _nullable(_enum(*CaptureMode)),
+    "qualification_evidence_version": _nullable({"type": "string", "pattern": "^[A-Za-z0-9.+!_-]{1,128}$", "maxLength": 128}),
+})
 DEFS["telemetry_health"] = _object({
     "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),
     "storage": _nullable(_object({
@@ -264,6 +277,7 @@ DEFS["telemetry_health"] = _object({
         "capacity_state": _nullable(_enum(*CapacityState)),
         "capacity_warning": _nullable(_enum(*CapacityWarning)),
     })),
+    "capture": _nullable(_CAPTURE_HEALTH),
 })
 _TELEMETRY_LIVE = {
     "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),

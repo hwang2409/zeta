@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ...session_incarnation import SessionOwner
 from ..capture_client import (
@@ -34,6 +35,7 @@ from ..encrypted_stage import (
     FaultCallback,
     TransformIntegrityError,
 )
+from ..health import CaptureMode, CaptureState, _capture_health
 from ..spool import (
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
@@ -102,6 +104,7 @@ class CaptureServer:
         self._connections: dict[threading.Thread, socket.socket] = {}
         self._worker_lock = threading.Lock()
         self._worker = CaptureWorker(self._generation_bytes)
+        self._worker_death_counted = False
         self._restart_at = 0.0
         self._raw_connections = 0
         self._stopping = threading.Event()
@@ -110,6 +113,12 @@ class CaptureServer:
         self._wake_r: int = -1
         self._wake_w: int = -1
         self._accept_thread: threading.Thread | None = None
+        self._state = CaptureState.STARTING
+        self._crash_count = 0
+        self._shutdown_count = 0
+        self._worker_restart_count = 0
+        self._health_snapshot: dict[str, Any] = {}
+        self._publish_health_locked()
 
     @property
     def generation(self) -> str:
@@ -123,6 +132,25 @@ class CaptureServer:
     def ledger(self) -> SpoolLedger:
         return self._ledger
 
+    @property
+    def health_snapshot(self) -> dict[str, Any]:
+        """Latest cached immutable capture-health snapshot; reads perform no I/O or locking."""
+        return self._health_snapshot
+
+    def _publish_health_locked(self) -> None:
+        snapshot = _capture_health({
+            "mode": CaptureMode.RECEIVER_CHILD,
+            "state": self._state,
+            "receiver_generation": self._generation_hex[:8],
+            "active_streams": len(self._connections),
+            "crash_count": self._crash_count,
+            "shutdown_count": self._shutdown_count,
+            "worker_restart_count": self._worker_restart_count,
+            "outcomes_not_durable_while_receiver_down": True,
+        })
+        assert snapshot is not None
+        self._health_snapshot = snapshot
+
     def start(self) -> int:
         """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen."""
         disable_core_dumps()
@@ -133,6 +161,9 @@ class CaptureServer:
             self._worker.start()
             self._bind_socket()
         except BaseException:
+            with self._lock:
+                self._state = CaptureState.FAILED
+                self._publish_health_locked()
             self._writer.attach_capture_ledger(None)
             self._worker.close()
             self._ledger.close()
@@ -187,6 +218,10 @@ class CaptureServer:
         selector = selectors.DefaultSelector()
         selector.register(self._listener, selectors.EVENT_READ, data="accept")
         selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        with self._lock:
+            if not self._stopping.is_set():
+                self._state = CaptureState.READY
+                self._publish_health_locked()
         self._ready.set()
         next_sweep = time.monotonic() + self._owner_sweep_interval
         try:
@@ -246,6 +281,7 @@ class CaptureServer:
                     daemon=True,
                 )
                 self._connections[handler] = conn
+                self._publish_health_locked()
                 handler.start()
                 return
         # Refusal must not block the accept loop on an overloaded peer.
@@ -269,6 +305,7 @@ class CaptureServer:
                 pass
             with self._lock:
                 self._connections.pop(threading.current_thread(), None)
+                self._publish_health_locked()
                 if not self._connections:
                     self._idle_cond.notify_all()
 
@@ -391,21 +428,45 @@ class CaptureServer:
                     record.done.set()
                 self._attempts.pop(key, None)
 
+    def _record_worker_death_locked(self, *, restart_delay: float | None = None) -> None:
+        """Close a dead/broken worker and count its crash once; caller holds _worker_lock."""
+        if self._worker_death_counted:
+            return
+        self._worker_death_counted = True
+        self._worker.close()
+        if restart_delay is not None:
+            self._restart_at = time.monotonic() + restart_delay
+        with self._lock:
+            self._crash_count += 1
+            if not self._stopping.is_set():
+                self._state = CaptureState.DEGRADED
+            self._publish_health_locked()
+
     def _restore_worker(self) -> None:
         if not self._worker_lock.acquire(blocking=False):
             return
         try:
             if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
                 return
-            self._worker.close()
+            self._record_worker_death_locked()
             replacement = CaptureWorker(secrets.token_bytes(16))
             try:
                 replacement.start()
             except (BadIPC, OSError, EOFError):
                 self._restart_at = time.monotonic() + 1
+                with self._lock:
+                    if not self._stopping.is_set():
+                        self._state = CaptureState.DEGRADED
+                    self._publish_health_locked()
             else:
                 self._worker = replacement
+                self._worker_death_counted = False
                 self._generation_hex = replacement.generation.hex()
+                with self._lock:
+                    self._worker_restart_count += 1
+                    if not self._stopping.is_set():
+                        self._state = CaptureState.READY
+                    self._publish_health_locked()
                 if self._fault_hook is not None:
                     self._fault_hook("worker_replaced", {"generation": self.generation})
         finally:
@@ -454,7 +515,11 @@ class CaptureServer:
 
         try:
             check_active()
-            if generation != self.generation or not self._worker.alive():
+            if not self._worker.alive():
+                self._record_worker_death_locked()
+                self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
+                return
+            if generation != self.generation:
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
             if select.select([conn], [], [], 0)[0]:
@@ -470,8 +535,7 @@ class CaptureServer:
                 )
             except (OSError, BadIPC, EOFError):
                 # A broken child cannot keep a named file alive past cleanup.
-                self._worker.close()
-                self._restart_at = time.monotonic() + 0.1
+                self._record_worker_death_locked(restart_delay=0.1)
                 return
             if isinstance(finalized, str):
                 terminal_status = finalized
@@ -531,7 +595,13 @@ class CaptureServer:
                 record.done.set()
 
     def close(self) -> None:
+        first_close = not self._stopping.is_set()
         self._stopping.set()
+        with self._lock:
+            self._state = CaptureState.STOPPING
+            if first_close:
+                self._shutdown_count += 1
+            self._publish_health_locked()
         if self._wake_w >= 0:
             try:
                 os.write(self._wake_w, b"x")

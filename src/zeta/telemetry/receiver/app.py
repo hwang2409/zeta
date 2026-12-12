@@ -108,6 +108,7 @@ def create_app(
     idle: IdleTimer | None = None,
     *,
     capture_factory=None,
+    capture_health: Callable[[], dict[str, Any] | None] | None = None,
     max_bytes: int | None = None,
     sample_interval: float = SAMPLE_INTERVAL_SECONDS,
 ) -> Starlette:
@@ -124,6 +125,7 @@ def create_app(
         sample_interval=sample_interval,
     )
     accepting = True
+    capture = None
     dropped_foreign_home = 0  # spans from another zeta home's exporter; only the count is kept
 
     last_ingest_ns = None
@@ -188,6 +190,11 @@ def create_app(
     async def health(request: Request) -> Response:
         idle.touch()
         depth, high_water = writer.queue_health()
+        capture_snapshot = (
+            capture_health()
+            if capture_health is not None
+            else (None if capture is None else capture.health_snapshot)
+        )
         return JSONResponse({
             "health": {
                 "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
@@ -198,13 +205,15 @@ def create_app(
             "otlp_url": OTLP_URL,
             "ready": True,
             "storage": writer.storage_status,
+            "capture": capture_snapshot,
             "dropped": {"foreign_home": dropped_foreign_home},
         })
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        nonlocal accepting
+        nonlocal accepting, capture
         capture = capture_factory(writer) if capture_factory is not None else None
+        app.state.capture = capture
         try:
             await asyncio.to_thread(writer.start)
             if capture is not None:

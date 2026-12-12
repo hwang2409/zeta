@@ -1283,7 +1283,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null}}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1373,6 +1373,51 @@ stats. An external collector does not expose its own health through zeta.
 - `storage.capacity_warning`: sticky episode warning (`pinned_reader`,
   `schema_or_page_size_change`, `normal_path_overshoot`, `measurement_failed`,
   or `null` when none).
+- `capture`: `null` when unavailable or when reading from an older receiver
+  that does not emit capture health. Every unknown or unowned metric is `null`,
+  not zero; unknown enum values, out-of-range numbers (`< 0` or `>= 2^63`),
+  non-boolean flags, and malformed display identifiers are normalized to `null`
+  at the receiver allowlist boundary. The cached in-memory snapshot carries:
+  - `mode`: closed enum `receiver_process` or `receiver_child` (or `null`);
+  - `state`: closed enum `disabled`, `starting`, `ready`, `degraded`,
+    `stopping`, or `failed` (or `null`);
+  - `receiver_generation`: short 8-hex display prefix only (or `null`; the full
+    32-hex protocol generation never leaves local capture protocol state);
+  - stream and credit gauges: `active_streams`, `raw_credits`,
+    `raw_credits_high_water`, `canonical_credits`,
+    `canonical_credits_high_water`, `compression_credits`,
+    `compression_credits_high_water`;
+  - terminal-control depths: `client_terminal_control_depth`,
+    `client_terminal_control_high_water`, `receiver_terminal_control_depth`,
+    `receiver_terminal_control_high_water`;
+  - terminal and lifecycle totals: `accepted_count`, `available_count`,
+    `deleted_count`, `redacted_conflict_count`, `capacity_refused_count`,
+    `transform_integrity_failed_count`, `timeout_count`, `partial_frame_count`,
+    `queue_full_count`, `crash_count`, `shutdown_count`;
+  - outage and control-history counters: `receiver_down_unrecorded_attempts`,
+    `client_terminal_overflow`, `control_history_lost`,
+    `control_outcome_unknown`, `retired_incarnation_count`, and boolean
+    `outcomes_not_durable_while_receiver_down`;
+  - spool accounting and active-transform phase counts: `safe_spool_bytes`,
+    `safe_spool_reservations`, `safe_spool_count`, `safe_spool_oldest_age_ns`,
+    `encrypted_staging_bytes`, `encrypted_staging_reservations`,
+    `encrypted_staging_count`, `encrypted_staging_oldest_age_ns`,
+    `active_transforms_pass1`, `active_transforms_merge`,
+    `active_transforms_pass2`, `active_transforms_finalize`,
+    `active_transforms_commit`, `cancellation_count`;
+  - worker lifecycle and qualification fields: `worker_restart_count`,
+    `last_progress_age_ns`, `last_terminal_ack_age_ns`, `selected_mode`
+    (`receiver_process`, `receiver_child`, or `null`), and
+    `qualification_evidence_version` (bounded safe version token or `null`).
+  In TUI `/status`, viewing a child session labels home/parent telemetry
+  sections with `parent otel ...` so parent state stays distinct from the
+  viewed child session.
+- Restart and reconnect scope for `health.capture`: built-in receivers
+  (`zeta otel receiver`), `zeta serve` processes, TUIs, and affected long-lived
+  zeta child sessions must restart to load the capture-health projection, and
+  protocol clients must reconnect (and reload `serve-protocol.schema.json` if
+  they validate frames strictly) before consuming `health.capture`. Older
+  receivers remain readable with `health.capture: null`.
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.
