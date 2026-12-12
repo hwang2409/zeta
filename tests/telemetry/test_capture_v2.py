@@ -127,7 +127,6 @@ def _capture_env(
         writer,
         home=home,
         socket_path=sock_path,
-        max_bytes=max_bytes,
         fault_hook=fault_hook,
         force_tx_spill=force_tx_spill,
     )
@@ -228,7 +227,7 @@ def _v2_obj_map(node: object) -> list[tuple[int, str, object]]:
 def _assert_zero_spools(env: _CaptureEnv) -> None:
     snap = env.server.ledger.snapshot()
     assert snap["file_count"] == 0, snap
-    assert snap["reserved_bytes"] == 0, snap
+    assert snap["tracked_fd_count"] == 0, snap
     assert snap["spool_bytes"] == 0, snap
     leftovers = [p.name for p in env.telemetry_dir.iterdir() if p.name.startswith("capture-") and p.name != "capture-v2.sock"]
     assert leftovers == [], leftovers
@@ -735,8 +734,8 @@ _LIFECYCLE_SCENARIOS = (
     "duplicate-before-commit",
     "duplicate-after-commit-before-ack",
     "duplicate-after-restart-and-conflict",
-    "capacity-refused-staging",
-    "capacity-refused-finalize-simultaneous",
+    "capacity-refused-over-cap-hello",
+    "capacity-refused-during-transform",
     "v1-readable-and-v2-only-writes",
 )
 
@@ -1392,36 +1391,54 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             w2.close()
         return
 
-    if scenario in ("capacity-refused-staging", "capacity-refused-finalize-simultaneous"):
+    if scenario in ("capacity-refused-over-cap-hello", "capacity-refused-during-transform"):
         raw = b'{"safe":"' + b"E" * 70_000 + b'"}'
-        # Staging alone needs >= 2*65,557 (~131 KiB) + DB size; finalize simultaneously needs staging + worst_plain + worst_compressed.
         probe_home = tmp_path / "probe"
         probe_home.mkdir()
         probe_tdir = probe_home / "telemetry"
         probe_tdir.mkdir(mode=0o700)
         store.open_database(database_path(probe_home))
-        base_db = sum(
-            (database_path(probe_home).with_name(database_path(probe_home).name + s)).stat().st_size
-            for s in ("", "-wal", "-shm")
-            if (database_path(probe_home).with_name(database_path(probe_home).name + s)).exists()
-        )
+        from zeta.telemetry.receiver.capacity import measure_retained_files
+        base_db = measure_retained_files(database_path(probe_home)).used_bytes
         shutil.rmtree(probe_home)
-        if scenario == "capacity-refused-staging":
-            cap = base_db + 30_000  # smaller than one 65,557-byte ciphertext record!
+        if scenario == "capacity-refused-over-cap-hello":
+            # Start over cap so startup latches refusing before capture readiness.
+            with _capture_env(tmp_path, max_bytes=max(1, base_db - 1)) as env:
+                assert not env.writer.capacity.admits_raw()
+                lease = BytesBodyRef(raw)
+                outcome = env.recorder.begin_final_body(
+                    env.owner, "att-cap-hello", lease, _facts(len(raw)), socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(20))
+                assert outcome.status == "capacity_refused"
+                assert outcome.redacted_hash is None
+                assert lease.released
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (0, 0, 0, 0)
         else:
-            # Enough for staging (~132 KiB) + metadata, NOT enough for simultaneous staging + redacted + compressed!
-            cap = base_db + 2 * CIPHERTEXT_RECORD_BYTES + 40_000
+            # Start below cap (headroom for SHM + control WAL), then cross cap during encrypted staging frames.
+            raw = b'{"safe":"' + b"E" * 140_000 + b'"}'
+            cap = base_db + 110_000
+            env_box: list[_CaptureEnv] = []
+            sampled = False
 
-        with _capture_env(tmp_path, max_bytes=cap) as env:
-            lease = BytesBodyRef(raw)
-            outcome = env.recorder.begin_final_body(
-                env.owner, "att-cap", lease, _facts(len(raw)), socket_path=env.socket_path,
-            ).wait(timeout=hang_guard(20))
-            assert outcome.status == "capacity_refused"
-            assert outcome.redacted_hash is None
-            assert lease.released
-            _assert_zero_spools(env)
-            assert _row_counts(env.home) == (0, 0, 0, 0)
+            def hook(cut: str, info: dict[str, object]) -> None:
+                nonlocal sampled
+                if cut == "pass2_stage_append" and info.get("frame_index") == 1 and not sampled:
+                    sampled = True
+                    env_box[0].writer.capacity.sample("timer")
+
+            with _capture_env(tmp_path, max_bytes=cap, fault_hook=hook) as env:
+                env_box.append(env)
+                lease = BytesBodyRef(raw)
+                outcome = env.recorder.begin_final_body(
+                    env.owner, "att-cap-mid", lease, _facts(len(raw)), socket_path=env.socket_path,
+                ).wait(timeout=hang_guard(20))
+                assert sampled
+                assert outcome.status == "capacity_refused"
+                assert outcome.redacted_hash is None
+                assert lease.released
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
     if scenario in ("bounded-compressed-publication", "bounded-incompressible-publication"):
@@ -1749,27 +1766,25 @@ def test_parser_scratch_compares_exact_keys_on_tag_collision(tmp_path: Path, mon
             _assert_zero_spools(env)
 
 
-def test_parser_scratch_reserves_before_writing(tmp_path: Path) -> None:
-    from zeta.telemetry.spool import CapacityRefused
+def test_parser_scratch_spools_tracked_and_purged(tmp_path: Path) -> None:
     from zeta.telemetry.transform import TwoPassTransformSession
 
     directory = tmp_path / "telemetry"
     directory.mkdir(mode=0o700)
-    ledger = SpoolLedger(directory, max_bytes=4096)
+    ledger = SpoolLedger(directory)
     ledger.open_and_cleanup()
     try:
         session = TwoPassTransformSession(ledger, ("s", "i"), "cap", "application/json", b"a" * 16)
         session.begin_pass1()
         try:
-            # The writer has not flushed the small safe tape. Only scratch
-            # can use this much disk: one long, still-open object key.
-            with pytest.raises(CapacityRefused):
-                session.feed_pass1(b'{"' + b"a" * 8192)
+            session.feed_pass1(b'{"' + b"a" * 8192)
             (path,) = _scratch_files(directory)
-            assert 0 < path.stat().st_size <= ledger.max_bytes
+            assert path.stat().st_size > 0
+            assert ledger.snapshot()["spool_bytes"] >= path.stat().st_size
         finally:
             session.abort()
         assert not _scratch_files(directory)
+        assert ledger.snapshot()["spool_bytes"] == 0
     finally:
         ledger.close()
 

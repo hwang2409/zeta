@@ -52,9 +52,12 @@ TELEMETRY_READ_V1 = (
 STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_export_ns": 0, "raw_days": 0, "rollup_days": 0,
           "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0, "health": {
               "receiver": None, "exporter": None, "storage": {
-                  "db_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "logical_bytes": 0, "raw_cutoff_ns": None,
-                  "raw_retained_ns": 0, "last_commit_ns": None, "last_prune_ns": None, "last_reclaim_ns": None,
-                  "orphan_count": None, "cap_state": "within_cap",
+                  "db_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "journal_bytes": 0, "spool_bytes": 0,
+                  "used_bytes": 0, "peak_bytes": None, "max_bytes": 0, "low_water_bytes": 0, "normal_overshoot_bytes": 0,
+                  "logical_bytes": 0, "raw_cutoff_ns": None, "raw_retained_ns": 0,
+                  "last_commit_ns": None, "last_prune_ns": None, "last_reclaim_ns": None,
+                  "episode_started_ns": None, "warning_since_ns": None, "last_measurement_ns": None, "last_checkpoint_ns": None,
+                  "orphan_count": None, "cap_state": "within_cap", "capacity_state": None, "capacity_warning": None,
               },
           }}
 POINT = {"start_ns": 0, "end_ns": 0, "sessions": 0, "traces": 0, "spans": 0, "errors": 0, "model_calls": 0, "tool_calls": 0,
@@ -549,7 +552,7 @@ async def _v4_backfill(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     await _write(root, [])
     await _write(root, [])  # Restarting again must not repeat the backfill.
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
         assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (5,)
     params = {"start_ns": retained, "end_ns": retained + HOUR}
     async with _serve(root) as client:

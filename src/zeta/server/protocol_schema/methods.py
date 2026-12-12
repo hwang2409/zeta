@@ -11,6 +11,8 @@ from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...project_inbox import KINDS
 from ...telemetry.health import (
     STORAGE_NUMBERS,
+    CapacityState,
+    CapacityWarning,
     CapState,
     Kind,
     Outcome,
@@ -256,7 +258,12 @@ _PROCESS_HEALTH = _object({
 })
 DEFS["telemetry_health"] = _object({
     "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),
-    "storage": _nullable(_object({**dict.fromkeys(STORAGE_NUMBERS, _NS), "cap_state": _nullable(_enum(*CapState))})),
+    "storage": _nullable(_object({
+        **dict.fromkeys(STORAGE_NUMBERS, _NS),
+        "cap_state": _nullable(_enum(*CapState)),
+        "capacity_state": _nullable(_enum(*CapacityState)),
+        "capacity_warning": _nullable(_enum(*CapacityWarning)),
+    })),
 })
 _TELEMETRY_LIVE = {
     "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),

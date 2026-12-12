@@ -745,7 +745,11 @@ def _format_health_section(section: str, values: Mapping[str, Any] | None) -> li
             lines.extend(_format_observation_counts(value))
         else:
             label = key.removesuffix("_ns").replace("_", " ")
-            lines.append(f"  {label}: {_display_health_value(key, value)}")
+            if key == "capacity_warning" and value is None and values.get("capacity_state") is not None:
+                display = "none"
+            else:
+                display = _display_health_value(key, value)
+            lines.append(f"  {label}: {display}")
     return lines
 
 

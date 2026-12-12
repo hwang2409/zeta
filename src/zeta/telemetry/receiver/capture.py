@@ -49,8 +49,8 @@ from ..transform import (
 from . import content
 from ._capture_ipc import BadIPC
 from ._capture_worker import CaptureWorker
+from .capacity import AdmittedFinalized
 from .control_stream import recover
-from .paths import MAX_BYTES
 from .store import Writer
 
 _MAX_CAPTURE_CONNECTIONS = 32
@@ -62,6 +62,7 @@ class _AttemptRecord:
     owner: SessionOwner
     connection: socket.socket
     cancelling: threading.Event = field(default_factory=threading.Event)
+    refused_by_capacity: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     status: str = "in_flight"
     redacted_hash: str | None = None
@@ -78,7 +79,6 @@ class CaptureServer:
         *,
         home: Path | None = None,
         socket_path: Path | None = None,
-        max_bytes: int = MAX_BYTES,
         fault_hook: FaultCallback | None = None,
         force_tx_spill: bool = False,
         owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
@@ -87,7 +87,7 @@ class CaptureServer:
         self._home = home or directory.parent
         self._writer = writer
         self._socket_path = socket_path or (directory / CAPTURE_SOCKET_NAME)
-        self._ledger = SpoolLedger(directory, db_path=directory / "telemetry.sqlite3", max_bytes=max_bytes)
+        self._ledger = SpoolLedger(directory)
         self._fault_hook = fault_hook
         self._force_tx_spill = force_tx_spill
         self._owner_sweep_interval = owner_sweep_interval
@@ -127,14 +127,16 @@ class CaptureServer:
         """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen."""
         disable_core_dumps()
         removed = self._ledger.open_and_cleanup()
+        self._writer.attach_capture_ledger(self._ledger, on_refusal_purge=self._on_refusal_purge)
         try:
+            self._writer.capacity.sample("startup")
             self._worker.start()
             self._bind_socket()
         except BaseException:
+            self._writer.attach_capture_ledger(None)
             self._worker.close()
             self._ledger.close()
             raise
-        self._writer.attach_capture_ledger(self._ledger)
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
@@ -205,11 +207,25 @@ class CaptureServer:
         finally:
             selector.close()
 
-    def _sweep_active_owners(self) -> None:
+    def _on_refusal_purge(self, admitted: AdmittedFinalized | None) -> None:
         with self._lock:
-            entries = tuple(self._attempts.values())
-        for record in entries:
+            items = list(self._attempts.items())
+        for (session, inc, attempt_id, _gen), record in items:
+            if record.done.is_set():
+                continue
+            if admitted is not None and ((session, inc), attempt_id) == (admitted.owner_tag, admitted.attempt_id):
+                continue
+            record.refused_by_capacity.set()
+
+    def _sweep_active_owners(self) -> None:
+        admitted = self._writer.capacity.admitted_in_flight
+        with self._lock:
+            items = list(self._attempts.items())
+        for (session, inc, attempt_id, _gen), record in items:
             if not record.done.is_set() and record.owner.liveness(self._home) != "live":
+                if admitted is not None and ((session, inc), attempt_id) == (admitted.owner_tag, admitted.attempt_id):
+                    self._writer.request_owner_purge()
+                    continue
                 record.cancelling.set()
                 try:
                     record.connection.shutdown(socket.SHUT_RDWR)
@@ -328,8 +344,29 @@ class CaptureServer:
 
         raw_slot = False
         try:
+            if not self._writer.capacity.admits_raw():
+                replay_status, replay_hash, replay_bytes = self._writer.lookup_committed_attempt(
+                    owner, attempt_id, facts_json,
+                )
+                if replay_status == "available" and replay_hash is not None and replay_bytes is not None:
+                    record.status = "available"
+                    record.redacted_hash = replay_hash
+                    record.canonical_bytes = replay_bytes
+                    record.done.set()
+                    self._send_complete(conn, replay_hash, replay_bytes)
+                    return
+                if replay_status in ("redacted_conflict", "source_absent", "source_replaced", "stopping"):
+                    record.status = replay_status
+                    record.done.set()
+                    self._send_error(conn, replay_status, frame_type=FrameType.REFUSE)
+                    return
+                record.status = "capacity_refused"
+                record.done.set()
+                self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
+                return
             with self._lock:
                 if self._raw_connections >= _MAX_CAPTURE_CONNECTIONS or self._stopping.is_set():
+                    record.status = "capacity_refused"
                     self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
                     return
                 self._raw_connections += 1
@@ -397,15 +434,21 @@ class CaptureServer:
         owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         terminal_status = "connection_lost"
 
-        def check_active() -> None:
+        def check_base_active() -> None:
             if self._stopping.is_set() or record.cancelling.is_set():
                 raise CaptureCancelledError("cancelled")
             state = owner.liveness(self._home)
             if state != "live":
                 raise CaptureCancelledError(state)
 
+        def check_active() -> None:
+            check_base_active()
+            if record.refused_by_capacity.is_set() or not self._writer.capacity.admits_raw():
+                raise CapacityRefused("capacity_refused")
+
         def check_commit() -> None:
-            check_active()
+            # Past the sole-writer admission cut, a later capacity latch cannot revoke this task.
+            check_base_active()
             if select.select([conn], [], [], 0)[0]:
                 raise CaptureCancelledError("cancelled")
 
@@ -420,8 +463,11 @@ class CaptureServer:
             send_json_frame(conn, FrameType.ADMIT,
                             {"receiver_generation": generation, "chunk_size": MAX_CHUNK_BYTES, "credits": 16})
             try:
-                finalized = self._worker.transform(conn, self._ledger, owner_tag, attempt_id, facts,
-                                                   check_active, self._fault_hook, self._force_tx_spill)
+                finalized = self._worker.transform(
+                    conn, self._ledger, owner_tag, attempt_id, facts,
+                    check_active, self._fault_hook, self._force_tx_spill,
+                    admits_raw=lambda: not record.refused_by_capacity.is_set() and self._writer.capacity.admits_raw(),
+                )
             except (OSError, BadIPC, EOFError):
                 # A broken child cannot keep a named file alive past cleanup.
                 self._worker.close()
@@ -439,6 +485,8 @@ class CaptureServer:
                     "canonical_bytes": finalized.canonical_bytes, "compressed_file": finalized.compressed_file,
                     "redacted_file": finalized.redacted_file,
                 })
+            # Release the redundant uncompressed spool before sole-writer SQLite copy; only compressed_file is pinned.
+            self._ledger.purge_file(finalized.redacted_file)
             check_commit()
             obs = content.FinalizedObservation(
                 owner=owner, attempt_id=attempt_id, group_id=facts.group_id, kind=facts.kind,

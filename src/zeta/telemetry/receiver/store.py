@@ -16,16 +16,31 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ...session_incarnation import SessionOwner
 from ..encrypted_stage import FaultCallback
-from ..health import CapState, Counts, Kind, Outcome, Reason
+from ..health import (
+    STORAGE_NUMBERS,
+    CapacityState,
+    CapState,
+    Counts,
+    Kind,
+    Outcome,
+    Reason,
+)
 from ..spool import CapacityRefused, SpoolFile, SpoolLedger
 from . import content, control
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
+from .capacity import (
+    SAMPLE_INTERVAL_SECONDS,
+    AdmittedFinalized,
+    CapacityMonitor,
+    CapacitySnapshot,
+    CapacityTimer,
+)
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 SCHEMA_VERSION = 8
@@ -568,8 +583,16 @@ _SWEEP_START: dict[str, bytes | str] = {"traces": b"", "sessions": ""}
 _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
-type _FinalizedTask = tuple[content.FinalizedObservation, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request
+@dataclass(frozen=True, slots=True)
+class _LookupAttempt:
+    owner: SessionOwner
+    attempt_id: str
+    facts_json: str
+
+
+_WAKE = object()
+type _FinalizedTask = tuple[content.FinalizedObservation, SpoolFile, FaultCallback | None, Callable[[], None] | None]
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -581,11 +604,21 @@ class _IngestQueue(queue.Queue[_Work | None]):
         self._bytes = self._high_water = 0
         self._control_entries = 0
         self._controls = deque()
+        self._woken = False
+
+    def wake(self) -> None:
+        with self.not_empty:
+            self._woken = True
+            self.not_empty.notify()
 
     def put_control(self, item: _Work) -> None:
         request = item[0]
-        assert isinstance(request, control.Request)
-        cost = max(1, len(request.batch.entries)) if request.batch else 1
+        if isinstance(request, control.Request):
+            cost = max(1, len(request.batch.entries)) if request.batch else 1
+        elif isinstance(request, _LookupAttempt):
+            cost = 1
+        else:
+            raise TypeError(f"unexpected control-lane payload {type(request).__name__}")
         with self.not_empty:
             if self._control_entries + cost > 16_384:
                 raise queue.Full
@@ -609,17 +642,20 @@ class _IngestQueue(queue.Queue[_Work | None]):
             self.not_empty.notify()
 
     def _qsize(self) -> int:
-        return len(self.queue) + len(self._controls)
+        return len(self.queue) + len(self._controls) + int(self._woken)
 
-    def _get(self) -> _Work | None:
+    def _get(self) -> Any:
         if self._controls:
             item, cost = self._controls.popleft()
             self._control_entries -= cost
             return item
-        item = super()._get()
-        if item is not None:
-            self._bytes -= item[2]
-        return item
+        if self.queue:
+            item = super()._get()
+            if item is not None:
+                self._bytes -= item[2]
+            return item
+        self._woken = False
+        return _WAKE
 
     def snapshot(self) -> tuple[int, int]:
         with self.mutex:
@@ -636,15 +672,34 @@ def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now
     }
 
 
+def _probe_layout(path: Path) -> tuple[int, int, int] | None:
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)
+    except sqlite3.Error:
+        return None
+    try:
+        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        return user_version, schema_version, page_size
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
     def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns,
                  counts: Counts | None = None, sweep_clock: Callable[[], float] = time.monotonic,
-                 max_bytes: int = MAX_BYTES) -> None:
+                 max_bytes: int | None = None,
+                 sample_interval: float = SAMPLE_INTERVAL_SECONDS) -> None:
         self._path = path; self._clock_ns = clock_ns
         self._home = path.parent.parent
-        self._max_bytes = max_bytes
+        self._explicit_max_bytes = max_bytes
         self._sweep_clock = sweep_clock
         self._content_sweep: content.Sweep | None = None
         self._next_sweep = 0.0
@@ -652,42 +707,102 @@ class Writer:
         self._connection: sqlite3.Connection
         self._queue = _IngestQueue()
         self._capture_ledger: SpoolLedger | None = None
+        self._on_refusal_purge: Callable[[AdmittedFinalized | None], None] | None = None
         self._counts = counts or Counts()
         self._last_commit_ns: int | None = None
         self._last_prune_ns: int | None = None
         self._last_reclaim_ns: int | None = None
         self._thread = threading.Thread(target=self._run, name="zeta-otel-receiver-writer", daemon=True)
         self._ready = threading.Event(); self._startup_error: BaseException | None = None
+        self._step_lock = threading.Lock()
+        self._reclaim_wake = threading.Event()
+        self._reclaim_pending_blobs: list[str] = []
+        self._owner_sweep_requested = False
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
+        self._incremental = False
         self._sweep = dict(_SWEEP_START)
         # a projection is swept once its cursor ends a pass that began at the start after the last deletion and found no orphan
         self._clean_pass = dict.fromkeys(_SWEEP_KEY, True)
         self._swept: set[str] = set()
         self.committed_sequence = 0
-        self.storage_status: dict[str, Any] | None = None  # published as one snapshot by the writer thread
+        self._sql_meta: dict[str, Any] | None = None
+        cap_source: int | Callable[[], int] = max_bytes if max_bytes is not None else (lambda: MAX_BYTES)
+        self._capacity = CapacityMonitor(
+            path,
+            cap_bytes=cap_source,
+            clock_ns=clock_ns,
+            require_db=False,
+            on_need_reclaim=self._on_need_reclaim,
+        )
+        self._capacity_timer = CapacityTimer(self._capacity, interval_seconds=sample_interval)
+
+    @property
+    def capacity(self) -> CapacityMonitor:
+        return self._capacity
+
+    @property
+    def storage_status(self) -> dict[str, Any] | None:
+        meta = self._sql_meta
+        if meta is None:
+            return None
+        snap = self._capacity.snapshot()
+        if snap.used_bytes is None:
+            cap_state = CapState.OVER_CAP
+        elif snap.capacity_state == CapacityState.AVAILABLE and snap.used_bytes <= snap.max_bytes:
+            cap_state = CapState.WITHIN_CAP
+        elif snap.db_bytes is not None and snap.db_bytes > snap.max_bytes and (meta["stalled"] or not meta["incremental"]):
+            cap_state = CapState.RECLAIM_REQUIRED
+        else:
+            cap_state = CapState.PRUNING
+        snap_fields = snap.to_storage_dict()
+        last_reclaim = snap_fields["last_reclaim_ns"]
+        meta_reclaim = meta["fields"].get("last_reclaim_ns")
+        if meta_reclaim is not None and (last_reclaim is None or meta_reclaim > last_reclaim):
+            snap_fields["last_reclaim_ns"] = meta_reclaim
+        merged = {**dict.fromkeys(STORAGE_NUMBERS), **meta["fields"], **snap_fields}
+        return {
+            **{key: merged.get(key) for key in STORAGE_NUMBERS},
+            "cap_state": cap_state,
+            "capacity_state": snap.capacity_state,
+            "capacity_warning": snap.capacity_warning,
+        }
 
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
         self._thread.start(); self._ready.wait()
         if self._startup_error is not None: raise self._startup_error
 
-    def attach_capture_ledger(self, ledger: SpoolLedger | None) -> None:
-        """Use the receiver-owned physical accounting while capture is active."""
-        self._capture_ledger = ledger
+    def start_capacity_timer(self) -> None:
+        """Start the dedicated off-loop 250 ms capacity sampling timer."""
+        self._capacity_timer.start()
 
-    @contextmanager
-    def _capture_growth(self, amount: int):
-        ledger = self._capture_ledger
-        if ledger is None:
-            if database_size(self._path).total + amount > self._max_bytes:
-                raise CapacityRefused("capacity_refused")
-            yield
-            return
-        ledger.reserve_extra("sqlite-writer", amount)
-        try:
-            yield
-        finally:
-            ledger.release_extra("sqlite-writer")
+    def stop_capacity_timer(self) -> None:
+        """Stop the dedicated off-loop capacity sampling timer."""
+        self._capacity_timer.stop()
+
+    def attach_capture_ledger(
+        self,
+        ledger: SpoolLedger | None,
+        *,
+        on_refusal_purge: Callable[[AdmittedFinalized | None], None] | None = None,
+    ) -> None:
+        """Attach the receiver-owned spool inventory to the capacity monitor while capture is active."""
+        self._capture_ledger = ledger
+        self._on_refusal_purge = on_refusal_purge
+        self._capacity.attach_ledger(ledger)
+
+    def _on_need_reclaim(self, snap: CapacitySnapshot) -> None:
+        self._reclaim_wake.set()
+        if self._thread.is_alive() and not self._stopping.is_set():
+            self._queue.wake()
+
+    def request_owner_purge(self) -> None:
+        """Schedule an exact-owner deletion sweep (deferred behind any admitted in-flight commit)."""
+        self._owner_sweep_requested = True
+        self._capacity.set_owner_purge_pending(True)
+        self._reclaim_wake.set()
+        if self._thread.is_alive() and not self._stopping.is_set():
+            self._queue.wake()
 
     def queue_health(self) -> tuple[int, int]:
         return self._queue.snapshot()
@@ -698,6 +813,35 @@ class Writer:
     def submit_content(self, observation: content.Observation) -> asyncio.Future[None]:
         """Nonblocking admission; only the writer processes the immutable payload."""
         return self._enqueue(observation)
+
+    def lookup_committed_attempt(
+        self,
+        owner: SessionOwner,
+        attempt_id: str,
+        facts_json: str,
+        *,
+        timeout: float = 1.0,
+    ) -> tuple[str, str | None, int | None]:
+        """Read-only lookup on the sole writer control lane for lost-ack replay during refusal."""
+        if self._stopping.is_set() or not self._thread.is_alive():
+            return "stopping", None, None
+        done = threading.Event()
+        result: list[object] = []
+
+        def reply(value: object) -> None:
+            result.append(value)
+            done.set()
+
+        try:
+            self._queue.put_control((_LookupAttempt(owner, attempt_id, facts_json), reply, 0))
+        except queue.Full:
+            return "absent", None, None
+        if not done.wait(timeout=timeout):
+            return "absent", None, None
+        outcome = result[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome  # type: ignore[return-value]
 
     def submit_finalized_sync(
         self,
@@ -734,7 +878,7 @@ class Writer:
             done.set()
 
         try:
-            self._queue.put(((observation, fault_hook, guard), reply, observation.compressed_bytes), timeout=timeout)
+            self._queue.put(((observation, spool, fault_hook, guard), reply, observation.compressed_bytes), timeout=timeout)
         except BaseException:
             release()
             raise
@@ -767,31 +911,12 @@ class Writer:
         return result[0]
 
     def _control(self, request: control.Request) -> dict:
-        ledger = self._capture_ledger
-        reserved = False
-
-        def reserve() -> None:
-            nonlocal reserved
-            if reserved:
-                return
-            # Control effects and fixed hash/index rows require fresh pages;
-            # duplicates and refusals must not require a payload reservation.
-            entries = len(request.batch.entries) if request.batch else 0
-            amount = (entries + 32) * 8192
-            try:
-                if ledger is not None:
-                    ledger.reserve_extra("sqlite-writer", amount)
-                    reserved = True
-                elif database_size(self._path).total + amount > self._max_bytes:
-                    raise CapacityRefused()
-            except CapacityRefused:
-                raise control.ControlRefused("capacity_refused") from None
-
         try:
-            return control.transact(self._connection, self._home, request, self._clock_ns, reserve)
+            return control.transact(self._connection, self._home, request, self._clock_ns)
         finally:
-            if reserved:
-                ledger.release_extra("sqlite-writer")
+            self._observe_layout()
+            self._update_sql_meta(self._clock_ns())
+            self._capacity.sample("control")
 
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
         loop = asyncio.get_running_loop(); future = loop.create_future()
@@ -799,12 +924,42 @@ class Writer:
             if future.done(): return
             future.set_exception(outcome) if isinstance(outcome, BaseException) else future.set_result(outcome)
         self._queue.put_nowait((item, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes)); return future
+
     def close(self) -> None:
         self._stopping.set()
+        self.stop_capacity_timer()
         try: self._queue.put(None, timeout=GRACEFUL_COMMIT_TIMEOUT_SECONDS)
         except queue.Full: return
         if self._thread.ident is not None:
             self._thread.join(GRACEFUL_COMMIT_TIMEOUT_SECONDS)
+
+    def _observe_layout(self) -> None:
+        c = self._connection
+        user_version = int(c.execute("PRAGMA user_version").fetchone()[0])
+        schema_version = int(c.execute("PRAGMA schema_version").fetchone()[0])
+        page_size = int(c.execute("PRAGMA page_size").fetchone()[0])
+        self._capacity.observe_db_layout(
+            user_version=user_version,
+            schema_version=schema_version,
+            page_size=page_size,
+        )
+
+    def _update_sql_meta(self, now_ns: int, *, stalled: bool | None = None) -> None:
+        c = self._connection
+        oldest = c.execute("SELECT MIN(start_ns) FROM spans").fetchone()[0]
+        prev_stalled = False if self._sql_meta is None else bool(self._sql_meta["stalled"])
+        self._sql_meta = {
+            "incremental": self._incremental,
+            "stalled": prev_stalled if stalled is None else stalled,
+            "fields": {
+                **storage_usage(c, oldest, self._clock_ns()),
+                "last_commit_ns": self._last_commit_ns,
+                "last_prune_ns": self._last_prune_ns,
+                "last_reclaim_ns": self._last_reclaim_ns,
+                "raw_cutoff_ns": now_ns - RAW_DAYS * DAY_NS,
+                "orphan_count": 0 if self._swept == set(_SWEEP_KEY) else None,
+            },
+        }
 
     def _catch_up(self) -> None:
         try:
@@ -815,10 +970,10 @@ class Writer:
         self.committed_sequence = self._connection.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
         # Finish before serving so reads never see partial projections and ingest never replays a backfilled span.
         while not self._stopping.is_set() and not self._backfill_step(self._clock_ns()):
-            pass
+            self._capacity.sample("commit")
         sweep = content.Sweep(self._home, clock=self._sweep_clock)
         while not self._stopping.is_set() and not sweep.step(self._connection):
-            pass
+            self._capacity.sample("reclaim")
         self._next_sweep = self._sweep_clock() + content.SWEEP_INTERVAL_SECONDS
         deadline = time.monotonic() + STARTUP_SECONDS
         while not self._stopping.is_set() and time.monotonic() < deadline:
@@ -828,10 +983,22 @@ class Writer:
 
     def _run(self) -> None:
         try:
+            pre_layout = _probe_layout(self._path)
+            if pre_layout is not None:
+                self._capacity.observe_db_layout(
+                    user_version=pre_layout[0],
+                    schema_version=pre_layout[1],
+                    page_size=pre_layout[2],
+                )
+                self._capacity.sample("startup")
             open_database(self._path)
             self._connection = _connect(self._path)
             try:
+                self._capacity.set_require_db(True)
                 self._incremental = self._connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+                self._observe_layout()
+                self._update_sql_meta(self._clock_ns())
+                self._capacity.sample("startup")
                 self._catch_up()
             except BaseException: self._connection.close(); raise
         except BaseException as exc:  # noqa: BLE001 - start() re-raises it to the lifespan
@@ -839,49 +1006,103 @@ class Writer:
         finally: self._ready.set()
         try:
             while True:
+                reclaim_active = self._reclaim_should_continue()
                 try:
-                    timeout = (0 if self._content_sweep else
-                               max(0, self._next_sweep - self._sweep_clock()))
+                    timeout = (
+                        0 if (self._content_sweep is not None or reclaim_active or self._owner_sweep_requested)
+                        else max(0, self._next_sweep - self._sweep_clock())
+                    )
                     item = self._queue.get(timeout=timeout)
                 except queue.Empty:
                     item = ()
                 if item is None:
                     break
-                if item:
+                if item and item is not _WAKE:
                     rows, reply, _ = item
                     self._dispatch(rows, reply)
                 if not self._stopping.is_set():
                     self._maintain_content()
+                if not self._stopping.is_set():
+                    self._maintain_capacity()
         finally:
             self._connection.close()
 
+    def _reclaim_should_continue(self) -> bool:
+        state = self._capacity.snapshot().capacity_state
+        if state in (CapacityState.REFUSING, CapacityState.RECLAIMING):
+            return True
+        return state == CapacityState.RECLAIM_STALLED and self._reclaim_wake.is_set()
+
     def _dispatch(self, rows: _Payload,
                   reply: Callable[[object], None]) -> None:
-        try:
-            if isinstance(rows, control.Request):
-                outcome = self._control(rows)
-            elif isinstance(rows, content.Observation):
-                if database_size(self._path).total >= self._max_bytes - (128 << 20):
-                    raise content.ContentRefused("content_stalled")
-                outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
-            elif isinstance(rows, tuple) and len(rows) == 3 and isinstance(rows[0], content.FinalizedObservation):
-                finalized, fault_hook, check_active = rows
-                with self._capture_growth(2 * finalized.compressed_bytes + 64 * 1024):
-                    outcome = content.insert_finalized(
-                        self._connection, self._home, finalized, self._clock_ns(),
-                        fault_hook=fault_hook, check_active=check_active,
+        if isinstance(rows, tuple) and len(rows) == 4 and isinstance(rows[0], content.FinalizedObservation):
+            self._dispatch_finalized(rows, reply)
+            return
+        with self._step_lock:
+            try:
+                if isinstance(rows, _LookupAttempt):
+                    outcome: object = content.lookup_committed_attempt(
+                        self._connection, self._home, rows.owner, rows.attempt_id, rows.facts_json,
                     )
-            else:
-                outcome = self._commit(rows)
-        except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
-            outcome = exc
+                elif isinstance(rows, control.Request):
+                    outcome = self._control(rows)
+                elif isinstance(rows, content.Observation):
+                    if not self._capacity.admits_raw():
+                        raise content.ContentRefused("capacity_refused")
+                    outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
+                    self._observe_layout()
+                    self._update_sql_meta(self._clock_ns())
+                    self._capacity.sample("commit")
+                else:
+                    if not self._capacity.admits_raw():
+                        self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.CAPACITY_REFUSED, len(rows))
+                        raise CapacityRefused("capacity_refused")
+                    outcome = self._commit(rows)
+            except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
+                outcome = exc
         reply(outcome)
+
+    def _dispatch_finalized(self, task: _FinalizedTask, reply: Callable[[object], None]) -> None:
+        finalized, spool, fault_hook, check_active = task
+        ledger = self._capture_ledger
+        owner_tag = (finalized.owner.source_session_id, finalized.owner.source_incarnation_id)
+        if fault_hook is not None:
+            try:
+                fault_hook("before_writer_admission_cut", {"attempt_id": finalized.attempt_id})
+            except Exception as exc:  # noqa: BLE001
+                reply(exc)
+                return
+        if ledger is None or not self._capacity.try_admit_finalized(
+            spool, finalized.compressed_fd, ledger, owner_tag, finalized.attempt_id,
+        ):
+            reply(CapacityRefused("capacity_refused"))
+            return
+        outcome: object
+        try:
+            if fault_hook is not None:
+                fault_hook("after_writer_admission_cut", {"attempt_id": finalized.attempt_id})
+            with self._step_lock:
+                outcome = content.insert_finalized(
+                    self._connection, self._home, finalized, self._clock_ns(),
+                    fault_hook=fault_hook, check_active=check_active,
+                )
+        except Exception as exc:  # noqa: BLE001 - preserve non-capacity r17 failure truth past the cut
+            outcome = exc
+        with self._step_lock:
+            self._observe_layout()
+            self._update_sql_meta(self._clock_ns())
+        self._capacity.sample("commit")
+        try:
+            reply(outcome)
+        finally:
+            self._capacity.finish_admitted_finalized(spool.file_id)
 
     def _maintain_content(self) -> None:
         now = self._sweep_clock()
         if self._content_sweep is None:
-            if now < self._next_sweep:
+            if not self._owner_sweep_requested and now < self._next_sweep:
                 return
+            self._owner_sweep_requested = False
             try:
                 self._control(control.Request("sweep"))
             except control.ControlRefused:
@@ -890,22 +1111,164 @@ class Writer:
             self._next_sweep = now + content.SWEEP_INTERVAL_SECONDS
         deadline = now + content.WRITER_QUANTUM_SECONDS
         # Do not spend the 5s ingest busy timeout in a running maintenance turn.
-        self._connection.execute("PRAGMA busy_timeout = 0")
-        try:
-            while not self._stopping.is_set() and self._sweep_clock() < deadline:
-                try:
-                    if self._content_sweep.step(self._connection):
+        with self._step_lock:
+            self._connection.execute("PRAGMA busy_timeout = 0")
+            try:
+                while not self._stopping.is_set() and self._sweep_clock() < deadline:
+                    try:
+                        done = self._content_sweep.step(self._connection)
+                        self._observe_layout()
+                        self._update_sql_meta(self._clock_ns())
+                        self._capacity.sample("reclaim")
+                        if done:
+                            self._content_sweep = None
+                            self._capacity.set_owner_purge_pending(False)
+                            return
+                    except sqlite3.OperationalError:
+                        # Busy disk or a concurrent read snapshot: try again on a later turn.
                         self._content_sweep = None
+                        self._next_sweep = min(self._next_sweep, self._sweep_clock() + 1)
                         return
-                except sqlite3.OperationalError:
-                    # Busy disk or a concurrent read snapshot: try again on a later turn.
-                    self._content_sweep = None
-                    self._next_sweep = min(self._next_sweep, self._sweep_clock() + 1)
-                    return
-                if not self._queue.empty():
-                    return
-        finally:
-            self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                    if not self._queue.empty():
+                        return
+            finally:
+                self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+
+    def _maintain_capacity(self) -> None:
+        snap = self._capacity.snapshot()
+        if snap.capacity_state == CapacityState.AVAILABLE:
+            self._reclaim_wake.clear()
+            self._reclaim_pending_blobs.clear()
+            return
+        if snap.capacity_state == CapacityState.RECLAIM_STALLED and not self._reclaim_wake.is_set():
+            return
+        self._reclaim_wake.clear()
+        with self._step_lock:
+            self._reclaim_step_locked(self._clock_ns())
+
+    def _reclaim_step_locked(self, now_ns: int) -> None:
+        self._observe_layout()
+        snap = self._capacity.snapshot()
+        if snap.used_bytes is None:
+            snap = self._capacity.sample("reclaim")
+            if snap.used_bytes is None:
+                self._update_sql_meta(now_ns, stalled=True)
+                return
+
+        self._capacity.begin_reclaim()
+
+        # 1. Exact-owner deletion has priority over size reclamation and must finish before resume.
+        if self._owner_sweep_requested and self._content_sweep is None:
+            self._owner_sweep_requested = False
+            self._content_sweep = content.Sweep(self._home, clock=self._sweep_clock)
+        if self._content_sweep is not None:
+            self._capacity.set_owner_purge_pending(True)
+            done = self._content_sweep.step(self._connection)
+            self._observe_layout()
+            self._update_sql_meta(now_ns)
+            self._capacity.sample("reclaim")
+            if done:
+                self._content_sweep = None
+                self._capacity.set_owner_purge_pending(False)
+            else:
+                return
+        else:
+            self._capacity.set_owner_purge_pending(False)
+
+        # 2. Purge refused/incomplete spools without touching any admitted in-flight task.
+        admitted = self._capacity.admitted_in_flight
+        if self._capture_ledger is not None:
+            self._capture_ledger.purge_refused_spools(
+                excluded_file_id=admitted.file_id if admitted is not None else None,
+                excluded_attempt=(admitted.owner_tag, admitted.attempt_id) if admitted is not None else None,
+            )
+        if self._on_refusal_purge is not None:
+            self._on_refusal_purge(admitted)
+
+        # 3. Checkpoint and vacuum any existing WAL/freelist before evicting live rows.
+        freelist_before = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
+        before_bytes = self._capacity.sample("reclaim").used_bytes
+        if before_bytes is None:
+            self._update_sql_meta(now_ns, stalled=True)
+            return
+        checkpointed = self._reclaim_pages(before_bytes=before_bytes)
+        if not checkpointed:
+            self._update_sql_meta(now_ns, stalled=True)
+            return
+        after_cp = self._capacity.sample("checkpoint")
+        if after_cp.capacity_state == CapacityState.AVAILABLE:
+            self._stalled_bytes = None
+            self._reclaim_pending_blobs.clear()
+            self._update_sql_meta(now_ns, stalled=False)
+            return
+        if after_cp.used_bytes is None:
+            self._update_sql_meta(now_ns, stalled=True)
+            return
+        freelist_after = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
+        if self._incremental and (freelist_after < freelist_before or (after_cp.used_bytes < before_bytes and freelist_after > 0)):
+            self._update_sql_meta(now_ns, stalled=False)
+            return
+
+        # 4. Bounded age expiry and orphan projection cleanup.
+        _, age_rows = self._age_step(now_ns)
+        _, orphans = self._sweep_orphans()
+        if age_rows or orphans:
+            self._forget_sweeps()
+            self._last_prune_ns = self._clock_ns()
+            self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=False)
+            self._capacity.sample("checkpoint")
+            return
+
+        # 5. Bounded orphan blob cleanup (from previous content deletions or interrupted sweeps).
+        removed_blobs, self._reclaim_pending_blobs = content.purge_orphan_blobs(
+            self._connection, self._reclaim_pending_blobs,
+        )
+        if removed_blobs:
+            self._last_prune_ns = self._clock_ns()
+            self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=False)
+            self._capacity.sample("checkpoint")
+            return
+
+        if not self._incremental:
+            self._capacity.mark_reclaim_stalled()
+            self._update_sql_meta(now_ns, stalled=True)
+            return
+
+        # 6. Delete oldest retained content observations in bounded chunks.
+        deleted_content, freed_blobs = content.delete_oldest_chunk(self._connection)
+        if deleted_content:
+            self._last_prune_ns = self._clock_ns()
+            self._reclaim_pending_blobs.extend(freed_blobs)
+            if self._reclaim_pending_blobs:
+                _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
+                    self._connection, self._reclaim_pending_blobs,
+                )
+            self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._update_sql_meta(now_ns, stalled=False)
+            self._capacity.sample("checkpoint")
+            return
+
+        # 7. Delete oldest retained raw spans in bounded chunks (preserve 90-day scalar rollups).
+        freelist_pre_span = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
+        deleted_spans = self._delete_chunk("spans", "1", (), "start_ns,trace_id,span_id")
+        if deleted_spans:
+            self._forget_sweeps()
+            self._last_prune_ns = self._clock_ns()
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            final_snap = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
+            freelist_post_span = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
+            if not cp_ok or final_snap.used_bytes is None:
+                self._update_sql_meta(now_ns, stalled=True)
+                return
+            if final_snap.capacity_state == CapacityState.AVAILABLE or final_snap.used_bytes < after_cp.used_bytes or freelist_post_span > freelist_pre_span:
+                self._update_sql_meta(now_ns, stalled=False)
+                return
+
+        # 8. No further reclaimable victim (or deletion freed no pages).
+        self._capacity.mark_reclaim_stalled()
+        self._update_sql_meta(now_ns, stalled=True)
 
     def _commit(self, rows: list[dict[str, Any]]) -> int:
         c = self._connection
@@ -940,7 +1303,10 @@ class Writer:
         self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.EXPIRED, expired)
         self._counts.add(Kind.SPAN, Outcome.ACCEPTED, Reason.OK, len(rows) - expired)
         self.committed_sequence = sequence
-        self.maintenance_step(self._last_commit_ns)
+        self._observe_layout()
+        self._update_sql_meta(self._last_commit_ns)
+        self._capacity.sample("commit")
+        self._maintenance_step_locked(self._last_commit_ns)
         if self._content_sweep is None:
             self._next_sweep = self._sweep_clock()
         return sequence
@@ -976,22 +1342,35 @@ class Writer:
             c.row_factory = None
         return len(rows) < PRUNE_CHUNK
 
-    def _reclaim_pages(self) -> bool:
-        before = database_size(self._path).total
-        checkpointed = self._checkpoint_and_vacuum()
-        if database_size(self._path).total < before:
+    def _reclaim_pages(self, *, before_bytes: int | None = None) -> bool:
+        if before_bytes is None:
+            before_bytes = self._capacity.snapshot().used_bytes
+        checkpointed, busy = self._checkpoint_and_vacuum()
+        after_bytes = self._capacity.sample("reclaim").used_bytes
+        reduced = (
+            before_bytes is not None
+            and after_bytes is not None
+            and after_bytes < before_bytes
+        )
+        if reduced:
             self._last_reclaim_ns = self._clock_ns()
+        self._capacity.record_checkpoint(succeeded=checkpointed, busy=busy, bytes_reduced=reduced)
         return checkpointed
 
-    def _checkpoint_and_vacuum(self) -> bool:
-        """Bounded incremental reclaim; return false if a reader pins the WAL."""
+    def _checkpoint_and_vacuum(self) -> tuple[bool, bool]:
+        """Bounded non-blocking incremental reclaim; return ``(succeeded, busy)`` immediately if a reader pins WAL."""
         c = self._connection
-        if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-            return False
-        if self._incremental:
-            c.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})")
-            return not c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
-        return True
+        c.execute("PRAGMA busy_timeout = 0")
+        try:
+            if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                return False, True
+            if self._incremental:
+                c.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})")
+                if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    return False, True
+            return True, False
+        finally:
+            c.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
     def _delete_chunk(self, table: str, where: str, args: tuple[Any, ...], order: str) -> int:
         """Delete up to ``PRUNE_CHUNK`` oldest rows in one transaction, with the traces and sessions they orphan."""
@@ -1041,52 +1420,65 @@ class Writer:
                 return family, rows
         return None, 0
 
-    def _size_step(self, measured: int) -> tuple[int, bool]:
+    def _size_step(self, measured: int, max_bytes: int) -> tuple[int, bool]:
         """Try one oldest raw chunk when physical reclaim is possible. Keep rollups and dedup history."""
-        if measured <= MAX_BYTES:
+        if measured <= max_bytes:
             self._stalled_bytes = None
             return 0, False
         if not self._incremental or (self._stalled_bytes is not None and measured <= self._stalled_bytes):
             return 0, True
         rows = self._delete_chunk("spans", "1", (), "start_ns,trace_id,span_id")
-        checkpointed = not rows or self._reclaim_pages()
-        after = database_size(self._path).total
+        checkpointed = not rows or self._reclaim_pages(before_bytes=measured)
+        after_snap = self._capacity.sample("checkpoint" if checkpointed else "reclaim")
+        after = after_snap.used_bytes
+        if after is None:
+            return rows, True
         stalled = checkpointed and (not rows or after >= measured)
         self._stalled_bytes = after if stalled else None
         return rows, stalled
 
     def maintenance_step(self, now_ns: int) -> dict[str, Any]:
         """One bounded age, orphan, and cap pass. Cap pressure never overrides age on rollups or fingerprints."""
-        before = database_size(self._path).total
+        with self._step_lock:
+            return self._maintenance_step_locked(now_ns)
+
+    def _maintenance_step_locked(self, now_ns: int) -> dict[str, Any]:
+        self._observe_layout()
+        before_snap = self._capacity.sample("reclaim")
+        before = before_snap.used_bytes or 0
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
         size_rows, stalled = 0, False
-        checkpointed = self._reclaim_pages()
+        checkpointed = self._reclaim_pages(before_bytes=before_snap.used_bytes)
         if checkpointed:
-            size_rows, stalled = self._size_step(database_size(self._path).total)
+            mid_snap = self._capacity.sample("checkpoint")
+            if mid_snap.used_bytes is not None:
+                size_rows, stalled = self._size_step(mid_snap.used_bytes, mid_snap.max_bytes)
+            else:
+                stalled = True
         if age_rows or orphans or size_rows:
             self._forget_sweeps()
             self._last_prune_ns = self._clock_ns()
-        size = database_size(self._path)
-        over = size.total > MAX_BYTES
-        cap_state = CapState.WITHIN_CAP
-        if over:
-            cap_state = CapState.RECLAIM_REQUIRED if size.db_bytes > MAX_BYTES and (stalled or not self._incremental) else CapState.PRUNING
-        self.storage_status = self._storage_snapshot(now_ns, size, cap_state)
-        return {"age_family": age_family, "age_rows": age_rows, "size_family": "raw" if size_rows else None, "size_rows": size_rows,
-                "swept_keys": swept_keys, "bytes_before": before, "bytes_after": size.total, "cap_state": cap_state,
-                "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over, "over_cap": over,
-                "stalled": over and (stalled or not checkpointed)}
-
-    def _storage_snapshot(self, now_ns: int, size: DatabaseSize, cap_state: CapState) -> dict[str, Any]:
-        c = self._connection
-        oldest = c.execute("SELECT MIN(start_ns) FROM spans").fetchone()[0]
+        if stalled or not checkpointed:
+            self._capacity.mark_reclaim_stalled()
+        after_snap = self._capacity.sample("checkpoint" if checkpointed else "reclaim")
+        after = after_snap.used_bytes
+        over = after is None or after > after_snap.max_bytes or after_snap.capacity_state != CapacityState.AVAILABLE
+        is_stalled = over and (stalled or not checkpointed or after is None)
+        self._update_sql_meta(now_ns, stalled=is_stalled)
+        status = self.storage_status
+        assert status is not None
         return {
-            **size._asdict(), **storage_usage(c, oldest, self._clock_ns()),
-            "used_bytes": size.total, "max_bytes": MAX_BYTES, "cap_state": cap_state,
-            "last_commit_ns": self._last_commit_ns,
-            "last_prune_ns": self._last_prune_ns,
-            "last_reclaim_ns": self._last_reclaim_ns,
-            "raw_cutoff_ns": now_ns - RAW_DAYS * DAY_NS,
-            "orphan_count": 0 if self._swept == set(_SWEEP_KEY) else None,
+            "age_family": age_family,
+            "age_rows": age_rows,
+            "size_family": "raw" if size_rows else None,
+            "size_rows": size_rows,
+            "swept_keys": swept_keys,
+            "bytes_before": before,
+            "bytes_after": after,
+            "cap_state": status["cap_state"],
+            "capacity_state": status["capacity_state"],
+            "caught_up": age_family is None and self._swept == set(_SWEEP_KEY) and not over,
+            "over_cap": over,
+            "stalled": is_stalled,
         }

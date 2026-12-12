@@ -52,27 +52,17 @@ class DescriptorSpools:
 
     def create_file(self, kind, owner, attempt):
         (key,), fd = self._call('create', kind, want_fd=True)
-        file = self.files[key] = SimpleNamespace(file_id=key, fd=fd, written=0, reserved=0)
+        file = self.files[key] = SimpleNamespace(file_id=key, fd=fd, written=0)
         return file
 
-    def reserve(self, file, size):
-        self._call('reserve', file.file_id, size)
-        file.reserved += size
-
-    def reserve_outputs(self, redacted, plain, compressed, packed):
-        self._call('outputs', redacted.file_id, plain, compressed.file_id, packed)
-        redacted.reserved += plain
-        compressed.reserved += packed
-
-    def write_reserved(self, file, data):
+    def write(self, file, data):
         if data:
             self._call('append', file.file_id, data=data)
             file.written += len(data)
-            file.reserved = max(file.reserved, file.written)
 
     def truncate(self, file, length):
         self._call('truncate', file.file_id, length)
-        file.written = file.reserved = length
+        file.written = length
 
     @staticmethod
     def close_fd(file):

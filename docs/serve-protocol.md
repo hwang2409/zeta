@@ -1297,12 +1297,16 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
   `external` for another configured endpoint, or `null`.
 - `last_export`: `ok` or `error` for this serve process's latest export
   batch, and `last_export_ns` when it finished; both `null` before the first.
-- `used_bytes`: the database file plus its `-wal` and `-shm` files.
+- `used_bytes`: complete inode-deduplicated retained bytes across the database,
+  `-wal`, `-shm`, `-journal`, and capture spools (or `null` when measurement
+  failed).
 - `oldest_raw_ns`: the earliest stored span start, or `null`.
 - `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
-- `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
-  spans; cap-driven pruning removes only raw spans. Rollups and dedup
-  fingerprints still expire by age.
+- `over_cap`: `used_bytes` is above `max_bytes`, measurement failed, or the
+  receiver is in a capacity refusal episode. New raw/content work is refused
+  with `capacity_refused` while bounded reclaim and checkpoint reduce usage
+  strictly below `low_water_bytes`. Rollups and dedup fingerprints still expire
+  by age.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
@@ -1331,7 +1335,8 @@ stats. An external collector does not expose its own health through zeta.
   `dropped`, and `failed`. Reasons are closed enums in the schema: `ok`,
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
-  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`.
+  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
+  `capacity_refused`.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
@@ -1341,23 +1346,33 @@ stats. An external collector does not expose its own health through zeta.
   Counts never carry raw errors, IDs,
   URLs, or span names.
 - `storage`: `null` without a database sample. `db_bytes`, `wal_bytes`,
-  and `shm_bytes` are physical file sizes; absent sidecars count as zero.
-  `logical_bytes` is allocated SQLite pages minus freelist pages times page
-  size. `raw_cutoff_ns` is the last writer maintenance pass's age-policy
-  cutoff, not a claim that every older span has been removed. `raw_retained_ns`
-  is the sampled age of the oldest raw span (`null` when there are none).
-  `last_commit_ns` is the last successful ingest commit; `last_prune_ns`
-  records an actual retention or orphan deletion; `last_reclaim_ns` records
-  observed byte reduction during checkpoint/incremental vacuum, not a full
-  rebuild. `orphan_count` is zero only after a clean pass of the scalar
-  trace/session projections; it is unknown while the pass is incomplete.
+  `shm_bytes`, `journal_bytes`, and `spool_bytes` are physical file sizes;
+  absent sidecars count as zero. `used_bytes` is their inode-deduplicated total
+  (or `null` on measurement failure), `peak_bytes` is the monotonic peak of the
+  current refusal episode (or `null` outside an episode), and `max_bytes`,
+  `low_water_bytes`, and `normal_overshoot_bytes` are the resolved soft-cap
+  thresholds. `logical_bytes` is allocated SQLite pages minus freelist pages
+  times page size. `raw_cutoff_ns` is the last writer maintenance pass's
+  age-policy cutoff, not a claim that every older span has been removed.
+  `raw_retained_ns` is the sampled age of the oldest raw span (`null` when
+  there are none). `last_commit_ns` is the last successful ingest commit;
+  `last_prune_ns` records an actual retention or orphan deletion;
+  `last_reclaim_ns` records observed byte reduction during
+  checkpoint/incremental vacuum, not a full rebuild; `last_measurement_ns`,
+  `last_checkpoint_ns`, `episode_started_ns`, and `warning_since_ns` track
+  sampled capacity episodes. `orphan_count` is zero only after a clean pass of
+  the scalar trace/session projections; it is unknown while the pass is
+  incomplete.
 - `storage.cap_state`: `within_cap` when physical usage is at or below the
   cap, `pruning` while over the cap without a known need for offline reclaim
   (including a pinned WAL), `over_cap_reclaim_required` when the database
   file alone exceeds the cap and incremental reclaim is stalled or unavailable,
-  or `over_cap`
-  when usage exceeds the cap but current writer progress is unknown. This
-  does not imply that admission stopped or that future content reserves apply.
+  or `over_cap` when usage exceeds the cap or is unknown.
+- `storage.capacity_state`: sampled soft-cap controller state (`available`,
+  `refusing`, `reclaiming`, `reclaim_stalled`, or `null` when unavailable).
+- `storage.capacity_warning`: sticky episode warning (`pinned_reader`,
+  `schema_or_page_size_change`, `normal_path_overshoot`, `measurement_failed`,
+  or `null` when none).
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.

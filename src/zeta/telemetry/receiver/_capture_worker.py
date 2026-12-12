@@ -18,6 +18,7 @@ from ..encrypted_stage import (
 from ..metadata import RECORD_BYTES, RECORD_STRUCT
 from ..spool import CapacityRefused
 from ._capture_ipc import BadIPC, receive, send
+from .paths import MAX_BYTES
 
 _META_ARGS = {1: range(1, 7), 2: range(1, 6), 3: (0,), 4: (0, 1), 5: (1, 2), 6: (0,)}
 _ENCRYPTED_WIDTH = {"stage": CIPHERTEXT_RECORD_BYTES, "tx": _TX_RECORD_BYTES, "parser": PARSER_RECORD_BYTES}
@@ -83,7 +84,7 @@ class CaptureWorker:
             self.process.wait(timeout=2)
             self.process = None
 
-    def transform(self, stream, ledger, owner, attempt, facts, check, hook, spill):
+    def transform(self, stream, ledger, owner, attempt, facts, check, hook, spill, *, admits_raw=None):
         assert self.channel is not None
         channel = self.channel
         files = {}
@@ -91,6 +92,7 @@ class CaptureWorker:
                        hook is not None, spill], fd=stream.fileno())
         deadline = time.monotonic() + 30
         cancellation = None
+        capacity_refused = False
         while True:
             try:
                 check()
@@ -98,6 +100,13 @@ class CaptureWorker:
                 if cancellation is None:
                     cancellation = exc
                     deadline = time.monotonic() + 1.5
+            except CapacityRefused:
+                if not capacity_refused:
+                    capacity_refused = True
+                    deadline = time.monotonic() + 1.5
+            if not capacity_refused and admits_raw is not None and not admits_raw():
+                capacity_refused = True
+                deadline = time.monotonic() + 1.5
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise BadIPC()
@@ -111,12 +120,14 @@ class CaptureWorker:
             if op == 'complete' and len(args) == 5:
                 if cancellation is not None:
                     raise cancellation
+                if capacity_refused or (admits_raw is not None and not admits_raw()):
+                    return 'capacity_refused'
                 digest, plain, packed, redacted_key, compressed_key = args
                 redacted = _file(files, redacted_key, 'redacted')
                 compressed = _file(files, compressed_key, 'compressed')
                 if (type(digest) is not str or not re.fullmatch('[a-f0-9]{64}', digest)
-                        or _size(plain, ledger.max_bytes) != redacted.written
-                        or _size(packed, ledger.max_bytes) != compressed.written
+                        or _size(plain, MAX_BYTES) != redacted.written
+                        or _size(packed, MAX_BYTES) != compressed.written
                         or os.fstat(redacted.fd).st_size != plain or os.fstat(compressed.fd).st_size != packed
                         or len(files) != 2):
                     raise BadIPC()
@@ -127,6 +138,10 @@ class CaptureWorker:
                 return args[0]
             if cancellation is not None:
                 send(channel, ['cancel'])
+                continue
+            if capacity_refused or (admits_raw is not None and not admits_raw()):
+                capacity_refused = True
+                send(channel, ['capacity'])
                 continue
             deadline = time.monotonic() + 30
             try:
@@ -161,11 +176,6 @@ class CaptureWorker:
             except OSError:
                 send(channel, ["integrity"])
                 return
-        elif op == 'reserve' and len(args) == 2:
-            ledger.reserve(_file(files, args[0]), _size(args[1], ledger.max_bytes))
-        elif op == 'outputs' and len(args) == 4:
-            ledger.reserve_outputs(_file(files, args[0], 'redacted'), _size(args[1], ledger.max_bytes),
-                                   _file(files, args[2], 'compressed'), _size(args[3], ledger.max_bytes))
         elif op == 'append' and len(args) == 1 and data:
             file = _file(files, args[0])
             if file.kind == "meta":
@@ -176,7 +186,7 @@ class CaptureWorker:
                     raise BadIPC()
             elif file.kind in _ENCRYPTED_WIDTH and len(data) != _ENCRYPTED_WIDTH[file.kind]:
                 raise BadIPC()
-            ledger.write_reserved(file, data)
+            ledger.write(file, data)
         elif op == 'truncate' and len(args) == 2:
             file = _file(files, args[0], 'meta')
             ledger.truncate(file, _size(args[1], file.written))

@@ -354,7 +354,8 @@ def test_active_owner_sweep_prevents_publication_after_deletion(tmp_path, phase)
         release.set()
         assert server.wait_idle(timeout=2)
         assert server.ledger.snapshot()["file_count"] == 0
-        assert server.ledger.snapshot()["reserved_bytes"] == 0
+        assert server.ledger.snapshot()["spool_bytes"] == 0
+        assert server.ledger.snapshot()["tracked_fd_count"] == 0
     finally:
         release.set()
         server.close()
@@ -498,7 +499,8 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
                 if cut.startswith("partial"):
                     assert client.recv(1) == b"", "a partial chunk must time out without a commit"
         assert server.wait_idle(), "invalid input left an attempt active"
-        assert server.ledger.snapshot()["reserved_bytes"] == 0
+        assert server.ledger.snapshot()["spool_bytes"] == 0
+        assert server.ledger.snapshot()["tracked_fd_count"] == 0
         assert not list(directory.glob("capture-*.bin"))
         assert not list(directory.glob("capture-*.enc"))
     finally:

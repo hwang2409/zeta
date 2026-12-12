@@ -89,14 +89,13 @@ def _apply(db: sqlite3.Connection, home: Path, batch: Batch, now: int) -> None:
                    ((now // DAY_NS, reason, count, CONTROL_COUNTER_MAX) for reason, count in batch.counters))
 
 
-def _command(db: sqlite3.Connection, home: Path, request: Request, now: int, reserve: Callable[[], None]) -> dict:
+def _command(db: sqlite3.Connection, home: Path, request: Request, now: int) -> dict:
     action = request.action
     if action == "sweep":
         db.execute("DELETE FROM capture_control_counts WHERE day<?", (now // DAY_NS - 89,))
         db.execute("DELETE FROM capture_terminals WHERE committed_at<=?", (now - 90 * DAY_NS,))
         return {}
     if action == "lease":
-        reserve()
         incarnation, token = secrets.token_hex(16), secrets.token_hex(16)
         db.execute("INSERT INTO capture_incarnations(id,token_hash,init_expires,expires) VALUES(?,?,?,?)",
                    (incarnation, hashlib.sha256(token.encode()).digest(), now + INIT_NS, now + 89 * DAY_NS))
@@ -140,7 +139,6 @@ def _command(db: sqlite3.Connection, home: Path, request: Request, now: int, res
                 raise ControlRefused("control_gap")
             if batch.final and drained != watermark_raw:
                 raise ControlRefused("control_final_requires_drain")
-            reserve()
             _apply(db, home, batch, now)
             db.execute("INSERT INTO capture_commits VALUES(?,?,?,?)", (incarnation, sequence, batch.safe_hash, now))
             deadline = min(now + DAY_NS, expires + DAY_NS) if batch.final else None
@@ -158,8 +156,7 @@ def _command(db: sqlite3.Connection, home: Path, request: Request, now: int, res
     raise ControlRefused("control_gap")
 
 
-def transact(db: sqlite3.Connection, home: Path, request: Request, clock: Callable[[], int],
-             reserve: Callable[[], None]) -> dict:
+def transact(db: sqlite3.Connection, home: Path, request: Request, clock: Callable[[], int]) -> dict:
     info = {"action": request.action, "incarnation": request.incarnation, "seq": request.seq}
     if request.fault:
         request.fault("before_control_transaction", info)
@@ -170,7 +167,7 @@ def transact(db: sqlite3.Connection, home: Path, request: Request, clock: Callab
         _retire(db, now)
         db.execute("SAVEPOINT capture_effects")
         try:
-            result = _command(db, home, request, now, reserve)
+            result = _command(db, home, request, now)
         except ControlRefused:
             db.execute("ROLLBACK TO capture_effects")
             db.commit()  # retirement and clock remain authoritative even on refusal
@@ -181,7 +178,7 @@ def transact(db: sqlite3.Connection, home: Path, request: Request, clock: Callab
         if clock() < now or (request.action == "batch" and clock() // 10**9 != now // 10**9):
             db.rollback()
             return transact(db, home, Request(request.action, request.incarnation, request.token,
-                                              request.seq, request.batch), clock, reserve)
+                                              request.seq, request.batch), clock)
         db.commit()
     except BaseException:
         db.rollback()

@@ -18,11 +18,13 @@ from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
 from ...session_incarnation import SessionOwner
-from ..health import STORAGE_NUMBERS, CapState
+from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
 from ..runtime import _SESSION_ID
+from ..spool import UnsafeSpoolError
 from . import content
+from .capacity import low_water_bytes, measure_retained_files, normal_overshoot_bytes
 from .page import keyset_page
-from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path, database_size
+from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path
 from .process import OTLP_URL, home_health
 from .store import (
     BUSY_TIMEOUT_MS,
@@ -568,16 +570,60 @@ def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, An
 
 
 def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection | None, oldest_raw_ns: int | None) -> dict[str, Any] | None:
-    path = database_path(home)
-    size = database_size(path)
-    if not size.db_bytes and connection is None:
-        return None
     sample = live["health"]["storage"]
     usage = {} if connection is None else storage_usage(connection, oldest_raw_ns, time.time_ns())
-    cap = CapState.OVER_CAP if size.total > MAX_BYTES else CapState.WITHIN_CAP
+    if sample is not None and (sample.get("capacity_state") is not None or sample.get("last_measurement_ns") is not None):
+        merged = {**dict.fromkeys(STORAGE_NUMBERS), **usage, **sample}
+        if sample.get("logical_bytes") is None and "logical_bytes" in usage:
+            merged["logical_bytes"] = usage["logical_bytes"]
+        if sample.get("raw_retained_ns") is None and "raw_retained_ns" in usage:
+            merged["raw_retained_ns"] = usage["raw_retained_ns"]
+        return {
+            **{key: merged.get(key) for key in STORAGE_NUMBERS},
+            "cap_state": sample.get("cap_state"),
+            "capacity_state": sample.get("capacity_state"),
+            "capacity_warning": sample.get("capacity_warning"),
+        }
+
+    path = database_path(home)
+    try:
+        measurement = measure_retained_files(path, require_db=False, missing_dir_ok=True)
+    except (OSError, UnsafeSpoolError):
+        merged = {
+            **dict.fromkeys(STORAGE_NUMBERS),
+            **(sample or {}),
+            **usage,
+            "used_bytes": None,
+            "max_bytes": MAX_BYTES,
+            "low_water_bytes": low_water_bytes(MAX_BYTES),
+            "normal_overshoot_bytes": normal_overshoot_bytes(MAX_BYTES),
+        }
+        return {
+            **{key: merged.get(key) for key in STORAGE_NUMBERS},
+            "cap_state": CapState.OVER_CAP,
+            "capacity_state": None,
+            "capacity_warning": CapacityWarning.MEASUREMENT_FAILED,
+        }
+    if not measurement.used_bytes and connection is None and sample is None:
+        return None
+    cap = CapState.OVER_CAP if measurement.used_bytes > MAX_BYTES else CapState.WITHIN_CAP
     if cap == CapState.OVER_CAP and sample and sample["cap_state"] in (CapState.PRUNING, CapState.RECLAIM_REQUIRED):
         cap = sample["cap_state"]
-    return {**dict.fromkeys(STORAGE_NUMBERS), **(sample or {}), **size._asdict(), **usage, "cap_state": cap}
+    merged = {
+        **dict.fromkeys(STORAGE_NUMBERS),
+        **(sample or {}),
+        **measurement.as_file_dict(),
+        **usage,
+        "max_bytes": MAX_BYTES,
+        "low_water_bytes": low_water_bytes(MAX_BYTES),
+        "normal_overshoot_bytes": normal_overshoot_bytes(MAX_BYTES),
+    }
+    return {
+        **{key: merged.get(key) for key in STORAGE_NUMBERS},
+        "cap_state": cap,
+        "capacity_state": None if sample is None else sample.get("capacity_state"),
+        "capacity_warning": None if sample is None else sample.get("capacity_warning"),
+    }
 
 
 def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -595,7 +641,17 @@ def tui_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, Any]:
 def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connection: sqlite3.Connection | None) -> dict[str, Any]:
     oldest_raw, oldest_rollup = (None, None) if connection is None else _oldest(connection)
     storage = _storage(home, live, connection, oldest_raw)
-    used = 0 if storage is None else sum(storage[key] for key in ("db_bytes", "wal_bytes", "shm_bytes"))
+    max_bytes = storage["max_bytes"] if (storage is not None and storage.get("max_bytes") is not None) else MAX_BYTES
+    if storage is None:
+        used: int | None = 0
+        over_cap = False
+    else:
+        used = storage["used_bytes"]
+        over_cap = (
+            storage.get("capacity_state") in (CapacityState.REFUSING, CapacityState.RECLAIMING, CapacityState.RECLAIM_STALLED)
+            or used is None
+            or used > max_bytes
+        )
     return {
         "enabled": connection is not None and endpoint is not None,
         "receiver": live["receiver"],
@@ -604,11 +660,11 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
         "last_export_ns": live["last_export_ns"],
         "raw_days": RAW_DAYS,
         "rollup_days": ROLLUP_DAYS,
-        "max_bytes": MAX_BYTES,
+        "max_bytes": max_bytes,
         "used_bytes": used,
         "oldest_raw_ns": oldest_raw,
         "oldest_rollup_ns": oldest_rollup,
-        "over_cap": used > MAX_BYTES,
+        "over_cap": over_cap,
         "health": {**live["health"], "storage": storage},
     }
 

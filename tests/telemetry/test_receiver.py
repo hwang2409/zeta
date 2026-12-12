@@ -753,3 +753,130 @@ async def test_receiver_rejects_delete_or_replace_during_ingest(tmp_path, monkey
             assert _rows(path, table) == [], f"writer committed {table} after {error}"
     finally:
         await await_or_fail(asyncio.to_thread(writer.close), what="close content writer")
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path, monkeypatch):
+    """Receiver /health -> allowlist -> zeta serve telemetry_status -> real TUI renderer parity."""
+    from tests.telemetry.test_serve_read_contract import _serve
+    from zeta.core.slash import SlashStatus
+    from zeta.telemetry.health import health_view, receiver_health
+    from zeta.telemetry.receiver import process
+    from zeta.telemetry.receiver.capacity import low_water_bytes, normal_overshoot_bytes
+    from zeta.tui.app import _status_card_lines
+
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    os.chmod(directory, 0o700)
+    (directory / "home-id").write_text(HOME_ID + "\n")
+    cap = 2 << 20
+    app = create_app(directory, HOME_ID, max_bytes=cap)
+    with TestClient(app, base_url="http://127.0.0.1:4323") as client:
+        assert client.post("/v1/traces", content=_body(_span(1)), headers=PROTOBUF).status_code == 200
+        # Create a validated named capture spool pushing usage over cap so spool_bytes and episode fields are non-null.
+        spool_path = directory / "capture-stage-paritytest01.enc"
+        fd = os.open(spool_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        try:
+            os.write(fd, b"X" * (cap + 65_536))
+        finally:
+            os.close(fd)
+        try:
+            app.state.writer.capacity.sample("timer")
+            # OTLP /v1/traces must be refused with 503 capacity_refused while latched.
+            refused = client.post("/v1/traces", content=_body(_span(2)), headers=PROTOBUF)
+            assert refused.status_code == 503
+            assert refused.json() == {"error": "capacity_refused"}
+            payload = client.get("/health").json()
+        finally:
+            spool_path.unlink(missing_ok=True)
+
+    storage = payload["storage"]
+    assert storage["capacity_state"] in ("refusing", "reclaiming", "reclaim_stalled")
+    assert storage["max_bytes"] == cap
+    assert storage["low_water_bytes"] == low_water_bytes(cap)
+    assert storage["normal_overshoot_bytes"] == normal_overshoot_bytes(cap)
+    assert storage["spool_bytes"] >= cap + 65_536
+    assert storage["used_bytes"] > storage["db_bytes"] + storage["wal_bytes"] + storage["shm_bytes"]
+    assert storage["peak_bytes"] >= storage["used_bytes"]
+    assert storage["episode_started_ns"] is not None
+    assert storage["last_measurement_ns"] is not None
+
+    live_health, allowlisted_storage = receiver_health(payload)
+    assert live_health is not None and allowlisted_storage is not None
+    for field in (
+        "db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes",
+        "used_bytes", "peak_bytes", "max_bytes", "low_water_bytes", "normal_overshoot_bytes",
+        "capacity_state", "capacity_warning", "episode_started_ns", "warning_since_ns",
+        "last_measurement_ns", "last_checkpoint_ns", "last_reclaim_ns",
+    ):
+        assert allowlisted_storage[field] == storage[field], field
+
+    # Serve wire path must preserve exact receiver snapshot (never recompute used_bytes as DB+WAL+SHM only).
+    monkeypatch.setattr(process, "running_health", lambda host, port: payload)
+    async with _serve(tmp_path) as serve:
+        reply = await serve.request("cap-status", "telemetry_status")
+    result = reply["result"]
+    assert result["max_bytes"] == cap
+    assert result["used_bytes"] == storage["used_bytes"]
+    assert result["over_cap"] is True
+    for field in (
+        "db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes",
+        "used_bytes", "peak_bytes", "max_bytes", "low_water_bytes", "normal_overshoot_bytes",
+        "capacity_state", "capacity_warning", "episode_started_ns", "warning_since_ns",
+        "last_measurement_ns", "last_checkpoint_ns", "last_reclaim_ns",
+    ):
+        assert result["health"]["storage"][field] == storage[field], field
+
+    # Real TUI /status card renderer must display all soft-cap state, thresholds, totals, and timestamps.
+    status = SlashStatus(
+        session_id="status", provider="codex", model="test", retained_tail=6,
+        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+        pending_approvals=(), otel_live={
+            "receiver": "ready", "last_export": None, "last_export_ns": None,
+            "health": result["health"],
+        },
+    )
+    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=120))
+    assert f"capacity state: {storage['capacity_state']}" in rendered
+    assert "capacity warning: none" in rendered
+    assert f"used bytes: {storage['used_bytes']}" in rendered
+    assert f"peak bytes: {storage['peak_bytes']}" in rendered
+    assert f"max bytes: {cap}" in rendered
+    assert f"low water bytes: {low_water_bytes(cap)}" in rendered
+    assert f"normal overshoot bytes: {normal_overshoot_bytes(cap)}" in rendered
+    assert f"spool bytes: {storage['spool_bytes']}" in rendered
+    assert "journal bytes: 0" in rendered
+    assert "episode started:" in rendered
+    assert "last measurement:" in rendered
+    assert "otlp_request rejected/capacity_refused: 1" in rendered
+
+    # Old receiver payload (missing new slice-2b fields) stays readable via nullable allowlisted fields.
+    old_payload = {
+        "home_id": HOME_ID,
+        "health": payload["health"],
+        "storage": {
+            "db_bytes": 4096, "wal_bytes": 0, "shm_bytes": 0, "logical_bytes": 4096,
+            "raw_cutoff_ns": 100, "raw_retained_ns": 50, "last_commit_ns": 200,
+            "last_prune_ns": None, "last_reclaim_ns": None, "orphan_count": 0, "cap_state": "within_cap",
+        },
+    }
+    _, old_storage = receiver_health(old_payload)
+    assert old_storage is not None
+    assert old_storage["db_bytes"] == 4096
+    assert old_storage["capacity_state"] is None
+    assert old_storage["capacity_warning"] is None
+    assert old_storage["peak_bytes"] is None
+    assert old_storage["journal_bytes"] is None
+    assert old_storage["spool_bytes"] is None
+    old_status = SlashStatus(
+        session_id="status", provider="codex", model="test", retained_tail=6,
+        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+        pending_approvals=(), otel_live={
+            "receiver": "ready", "last_export": None, "last_export_ns": None,
+            "health": health_view(receiver=live_health, storage=old_storage),
+        },
+    )
+    old_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(old_status, width=120))
+    assert "capacity state: unavailable" in old_rendered
+    assert "capacity warning: unavailable" in old_rendered

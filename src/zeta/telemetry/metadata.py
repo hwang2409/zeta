@@ -116,7 +116,7 @@ class MetadataTapeWriter:
     def _flush(self) -> None:
         if not self._buf or self._file is None:
             return
-        self._ledger.write_reserved(self._file, self._buf)
+        self._ledger.write(self._file, self._buf)
         self._buf.clear()
 
     def checkpoint(self) -> TapeCheckpoint:
@@ -191,7 +191,7 @@ class MetadataTapeVerifier:
 
     def _flush_spec_buf(self) -> None:
         if self._spec_buf and self._spec_stack:
-            self._ledger.write_reserved(self._spec_stack[-1], self._spec_buf)
+            self._ledger.write(self._spec_stack[-1], self._spec_buf)
             self._spec_buf.clear()
 
     def begin_speculative(self) -> None:

@@ -1181,7 +1181,8 @@
                           "receiver_unavailable",
                           "export_failed",
                           "store_failed",
-                          "disconnected"
+                          "disconnected",
+                          "capacity_refused"
                         ]
                       }
                     },
@@ -1193,7 +1194,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 120,
+                  "maxItems": 128,
                   "type": "array"
                 },
                 "process_generation": {
@@ -1318,7 +1319,8 @@
                           "receiver_unavailable",
                           "export_failed",
                           "store_failed",
-                          "disconnected"
+                          "disconnected",
+                          "capacity_refused"
                         ]
                       }
                     },
@@ -1330,7 +1332,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 120,
+                  "maxItems": 128,
                   "type": "array"
                 },
                 "process_generation": {
@@ -1411,6 +1413,36 @@
                     }
                   ]
                 },
+                "capacity_state": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "available",
+                        "refusing",
+                        "reclaiming",
+                        "reclaim_stalled"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "capacity_warning": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "pinned_reader",
+                        "schema_or_page_size_change",
+                        "normal_path_overshoot",
+                        "measurement_failed"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "db_bytes": {
                   "anyOf": [
                     {
@@ -1422,7 +1454,51 @@
                     }
                   ]
                 },
+                "episode_started_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "journal_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_checkpoint_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "last_commit_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_measurement_ns": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1466,7 +1542,51 @@
                     }
                   ]
                 },
+                "low_water_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "max_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "normal_overshoot_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "orphan_count": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_bytes": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1510,7 +1630,40 @@
                     }
                   ]
                 },
+                "spool_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "used_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "wal_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "warning_since_ns": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1524,16 +1677,29 @@
               },
               "required": [
                 "cap_state",
+                "capacity_state",
+                "capacity_warning",
                 "db_bytes",
+                "episode_started_ns",
+                "journal_bytes",
+                "last_checkpoint_ns",
                 "last_commit_ns",
+                "last_measurement_ns",
                 "last_prune_ns",
                 "last_reclaim_ns",
                 "logical_bytes",
+                "low_water_bytes",
+                "max_bytes",
+                "normal_overshoot_bytes",
                 "orphan_count",
+                "peak_bytes",
                 "raw_cutoff_ns",
                 "raw_retained_ns",
                 "shm_bytes",
-                "wal_bytes"
+                "spool_bytes",
+                "used_bytes",
+                "wal_bytes",
+                "warning_since_ns"
               ],
               "type": "object"
             },
