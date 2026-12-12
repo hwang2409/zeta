@@ -2929,6 +2929,10 @@ failures, then returns to `idle`.
 {"jsonrpc":"2.0","method":"event","params":{"event":"error","session_id":"abc123","error":{"code":"backend_error","message":"provider failed"},"data":{}}}
 ```
 
+`harness_error` identifies a local turn failure in the zeta harness. Its
+`message` carries the local failure reason. It is not a provider failure and
+does not trigger provider retry, failover, or an account hold.
+
 If a background child cannot settle because a session file is not regular
 or has another hard link, the runtime publishes one live `error` with code
 `session_storage_integrity` for the root session. This is a background error,
