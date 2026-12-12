@@ -1,8 +1,10 @@
-"""Owned observations, content-addressed payloads, and bounded writer maintenance."""
+"""Owned observations, content-addressed v2 payloads, v1 read-only compat, and bounded maintenance."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -13,7 +15,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ...session_incarnation import SessionOwner
-from ..redaction import MAX_CONTENT_BYTES, REPRESENTATION_VERSION, canonicalize
+from ..encrypted_stage import FaultCallback, TransformIntegrityError
+from ..redaction import REPRESENTATION_VERSION, ContentInvalidError, canonicalize
+from ..spool import read_exact
+from ..transform import validate_canonical_v2_bytes
 
 # One discriminated table keeps liveness queries and deletion in one index.
 # Each ordered part/output is its own observation; each may have one payload.
@@ -21,6 +26,9 @@ KINDS = frozenset({
     "logical_call", "logical_call_part", "provider_attempt", "attempt_output",
     "tool", "acp", "effect", "decision", "version",
 })
+_KINDS_SQL = ",".join(map(repr, sorted(KINDS)))
+
+# Schema-6 tables (created on fresh DBs before MIGRATION_7 applies v2 columns/tables).
 SCHEMA = (
     """CREATE TABLE content_blobs (
         hash TEXT PRIMARY KEY, codec TEXT NOT NULL CHECK(codec='zlib'),
@@ -29,7 +37,7 @@ SCHEMA = (
     ) WITHOUT ROWID""",
     f"""CREATE TABLE content_observations (
         source_session_id TEXT NOT NULL, source_incarnation_id TEXT NOT NULL,
-        group_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ({','.join(map(repr, sorted(KINDS)))})),
+        group_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ({_KINDS_SQL})),
         ordinal INTEGER NOT NULL CHECK(ordinal>=0), created_ns INTEGER NOT NULL,
         PRIMARY KEY(source_session_id, source_incarnation_id, group_id, kind, ordinal)
     ) WITHOUT ROWID""",
@@ -44,15 +52,57 @@ SCHEMA = (
     ) WITHOUT ROWID""",
     "CREATE INDEX content_blob_refs ON content_refs(blob_hash)",
 )
+
+# Schema-7 migration: canonical v2 version column (existing v1 rows default to 1) + attempt manifests.
+MIGRATION_7 = (
+    "ALTER TABLE content_blobs ADD COLUMN representation_version INTEGER NOT NULL DEFAULT 1 CHECK(representation_version IN (1, 2))",
+    f"""CREATE TABLE content_attempts (
+        source_session_id TEXT NOT NULL,
+        source_incarnation_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ({_KINDS_SQL})),
+        ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+        blob_hash TEXT NOT NULL REFERENCES content_blobs(hash),
+        representation_version INTEGER NOT NULL CHECK(representation_version=2),
+        canonical_bytes INTEGER NOT NULL CHECK(canonical_bytes>=0),
+        safe_facts TEXT NOT NULL,
+        terminal_status TEXT NOT NULL CHECK(terminal_status='available'),
+        created_ns INTEGER NOT NULL,
+        PRIMARY KEY(source_session_id, source_incarnation_id, attempt_id),
+        FOREIGN KEY(source_session_id, source_incarnation_id, group_id, kind, ordinal)
+            REFERENCES content_observations ON DELETE CASCADE
+    ) WITHOUT ROWID""",
+    "CREATE INDEX content_attempt_blobs ON content_attempts(blob_hash)",
+)
+
 _OWNER = "source_session_id,source_incarnation_id"
 _KEY = f"{_OWNER},group_id,kind,ordinal"
 _MATCH = f"({_KEY})=(?,?,?,?,?)"
 _JOIN = f"LEFT JOIN content_refs USING ({_KEY})"
 
+# Independent maintenance purge work limit (replaces the deleted 8 MiB v1 transform constant).
+PURGE_BYTES_BUDGET = 8 * 1024 * 1024
+_DECOMPRESS_CHUNK = 65_536
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+
 
 class Result(NamedTuple):
     status: str
     content: object = None
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptManifest:
+    attempt_id: str
+    group_id: str
+    kind: str
+    ordinal: int
+    blob_hash: str
+    representation_version: int
+    canonical_bytes: int
+    safe_facts: dict[str, object]
+    terminal_status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +125,16 @@ class TranscriptRef:
         if self.owner.source_session_id != self.root_session_id:
             raise ValueError("source reference must inherit its top-level owner")
         if (type(self.entry_seq) is not int or not 0 <= self.entry_seq < 2**63
-                or not re.fullmatch(r"[0-9a-f]{64}", self.expected_redacted_hash)):
+                or not _SHA256_RE.fullmatch(self.expected_redacted_hash)):
             raise ValueError("invalid source reference")
+        if self.representation_version not in (1, REPRESENTATION_VERSION):
+            raise ValueError("unsupported representation version")
         for label in (self.entry_id, self.child_run_id, self.block_identity, self.tool_call_id):
-            if label is not None and (not label or len(label) > 256 or canonicalize(label).data != json.dumps(label).encode("ascii")):
+            if label is not None and (
+                not label
+                or len(label) > 256
+                or canonicalize(label).data != json.dumps(label, ensure_ascii=False).encode("utf-8")
+            ):
                 raise ValueError("invalid source identity")
 
     def resolve(self, home: Path, load: Callable[[TranscriptRef], SourceValue | None]) -> Result:
@@ -99,12 +155,15 @@ class TranscriptRef:
             self.entry_seq, self.entry_id, self.block_identity, self.tool_call_id,
         ):
             return Result("hash_mismatch")
-        content = canonicalize(found.value)
-        if content.hash != self.expected_redacted_hash:
+        try:
+            canonical = canonicalize(found.value)
+        except ContentInvalidError:
+            return Result("unavailable")
+        if canonical.hash != self.expected_redacted_hash:
             return Result("hash_mismatch")
         if self.owner.liveness(home) != "live":
             return Result("deleted")
-        return Result("available", json.loads(content.data))
+        return Result("available", validate_canonical_v2_bytes(canonical.data))
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,12 +193,155 @@ class Observation:
                 self.group_id, self.kind, self.ordinal)
 
 
+@dataclass(frozen=True, slots=True)
+class FinalizedObservation:
+    """Validated canonical v2 capture payload ready for sole-writer SQLite commit."""
+
+    owner: SessionOwner
+    attempt_id: str
+    group_id: str
+    kind: str
+    ordinal: int
+    redacted_hash: str
+    canonical_bytes: int
+    compressed_bytes: int
+    compressed_fd: int
+    safe_facts_json: str
+    representation_version: int = REPRESENTATION_VERSION
+
+    @property
+    def key(self) -> tuple[str, str, str, str, int]:
+        return (self.owner.source_session_id, self.owner.source_incarnation_id,
+                self.group_id, self.kind, self.ordinal)
+
+
 class ContentRefused(ValueError):
     pass
 
 
+class RedactedConflictError(ContentRefused):
+    def __init__(self) -> None:
+        super().__init__("redacted_conflict")
+
+
+def _stream_compress_bytes(data: bytes) -> bytes:
+    compressor = zlib.compressobj(level=1)
+    out = bytearray()
+    for off in range(0, len(data), _DECOMPRESS_CHUNK):
+        chunk = compressor.compress(data[off : off + _DECOMPRESS_CHUNK])
+        if chunk:
+            out.extend(chunk)
+    tail = compressor.flush()
+    if tail:
+        out.extend(tail)
+    return bytes(out)
+
+
+def _stream_decompress_and_verify(payload: bytes, expected_hash: str, expected_uncompressed: int) -> bytes:
+    """Bounded chunked zlib decompression with streaming SHA-256 and exact length verification."""
+    if expected_uncompressed < 0:
+        raise ValueError("negative uncompressed size")
+    decompressor = zlib.decompressobj()
+    hasher = hashlib.sha256()
+    out = bytearray()
+    view = memoryview(payload)
+    offset = 0
+    total_in = len(view)
+    while offset < total_in:
+        part = view[offset : offset + _DECOMPRESS_CHUNK]
+        offset += len(part)
+        # Bound each expansion step to avoid unbounded memory expansion on corrupt blobs.
+        remaining = expected_uncompressed - len(out) + 1
+        chunk = decompressor.decompress(part, max(1, remaining))
+        if chunk:
+            if len(out) + len(chunk) > expected_uncompressed:
+                raise ValueError("decompressed payload exceeded declared size")
+            hasher.update(chunk)
+            out.extend(chunk)
+        while decompressor.unconsumed_tail:
+            remaining = expected_uncompressed - len(out) + 1
+            chunk = decompressor.decompress(decompressor.unconsumed_tail, max(1, remaining))
+            if chunk:
+                if len(out) + len(chunk) > expected_uncompressed:
+                    raise ValueError("decompressed payload exceeded declared size")
+                hasher.update(chunk)
+                out.extend(chunk)
+            else:
+                break
+    tail = decompressor.flush()
+    if tail:
+        if len(out) + len(tail) > expected_uncompressed:
+            raise ValueError("decompressed payload exceeded declared size")
+        hasher.update(tail)
+        out.extend(tail)
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("incomplete or trailing zlib data")
+    if len(out) != expected_uncompressed:
+        raise ValueError("uncompressed byte count mismatch")
+    if hasher.hexdigest() != expected_hash:
+        raise ValueError("redacted hash mismatch")
+    return bytes(out)
+
+
+def _verify_compressed_spool_stream(
+    fd: int,
+    expected_compressed: int,
+    expected_uncompressed: int,
+    expected_hash: str,
+) -> bytes:
+    """Read compressed spool in bounded chunks and verify hash + uncompressed size before commit."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    decompressor = zlib.decompressobj()
+    hasher = hashlib.sha256()
+    compressed_buf = bytearray()
+    total_uncompressed = 0
+    try:
+        while True:
+            raw_in = read_exact(fd, _DECOMPRESS_CHUNK)
+            if not raw_in:
+                break
+            compressed_buf.extend(raw_in)
+            if len(compressed_buf) > expected_compressed:
+                raise TransformIntegrityError()
+            part = decompressor.decompress(raw_in, max(1, expected_uncompressed - total_uncompressed + 1))
+            if part:
+                total_uncompressed += len(part)
+                if total_uncompressed > expected_uncompressed:
+                    raise TransformIntegrityError()
+                hasher.update(part)
+            while decompressor.unconsumed_tail:
+                part = decompressor.decompress(
+                    decompressor.unconsumed_tail,
+                    max(1, expected_uncompressed - total_uncompressed + 1),
+                )
+                if part:
+                    total_uncompressed += len(part)
+                    if total_uncompressed > expected_uncompressed:
+                        raise TransformIntegrityError()
+                    hasher.update(part)
+                else:
+                    break
+        tail = decompressor.flush()
+        if tail:
+            total_uncompressed += len(tail)
+            if total_uncompressed > expected_uncompressed:
+                raise TransformIntegrityError()
+            hasher.update(tail)
+    except (OSError, zlib.error):
+        raise TransformIntegrityError() from None
+    if (
+        len(compressed_buf) != expected_compressed
+        or not decompressor.eof
+        or decompressor.unused_data
+        or total_uncompressed != expected_uncompressed
+        or hasher.hexdigest() != expected_hash
+    ):
+        raise TransformIntegrityError()
+    return bytes(compressed_buf)
+
+
 def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns: int) -> None:
-    """Writer-thread only. A deletion race rolls back both the observation and its payload."""
+    """Writer-thread only. Writes canonical v2 only; malformed/unsupported input fails closed."""
     owner = item.owner
     if (item.kind not in KINDS or not item.group_id or len(item.group_id) > 128
             or not 0 <= item.ordinal < 2**63 or (item.source and item.source.owner != owner)):
@@ -148,16 +350,21 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
     if state != "live":
         raise ContentRefused(state)
     if item.source is None:
-        canonical = canonicalize(item.value, media_type=item.media_type)
-        payload = zlib.compress(canonical.data, level=1)
-        if len(payload) > MAX_CONTENT_BYTES:
-            raise ContentRefused("oversize")
+        try:
+            canonical = canonicalize(item.value, media_type=item.media_type)
+        except ContentInvalidError:
+            raise ContentRefused("content_invalid") from None
+        payload = _stream_compress_bytes(canonical.data)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*item.key, now_ns))
         if item.source is None:
-            connection.execute("INSERT OR IGNORE INTO content_blobs VALUES(?,'zlib',?,?,?)",
-                               (canonical.hash, len(canonical.data), len(payload), payload))
+            connection.execute(
+                "INSERT OR IGNORE INTO content_blobs "
+                "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
+                "VALUES(?,'zlib',?,?,?,?)",
+                (canonical.hash, len(canonical.data), len(payload), payload, REPRESENTATION_VERSION),
+            )
             connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*item.key, canonical.hash))
         else:
             ref = item.source
@@ -169,34 +376,174 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
             raise ContentRefused(state)
 
 
+def insert_finalized(
+    connection: sqlite3.Connection,
+    home: Path,
+    item: FinalizedObservation,
+    now_ns: int,
+    *,
+    fault_hook: FaultCallback | None = None,
+) -> None:
+    """Writer-thread only. Commits a finalized canonical v2 capture idempotently."""
+    owner = item.owner
+    if (
+        item.representation_version != REPRESENTATION_VERSION
+        or item.kind not in KINDS
+        or not item.group_id
+        or len(item.group_id) > 128
+        or not item.attempt_id
+        or len(item.attempt_id) > 128
+        or not 0 <= item.ordinal < 2**63
+        or not _SHA256_RE.fullmatch(item.redacted_hash)
+        or item.canonical_bytes < 0
+        or item.compressed_bytes < 0
+    ):
+        raise TransformIntegrityError()
+    state = owner.liveness(home)
+    if state != "live":
+        raise ContentRefused(state)
+
+    payload = _verify_compressed_spool_stream(
+        item.compressed_fd,
+        item.compressed_bytes,
+        item.canonical_bytes,
+        item.redacted_hash,
+    )
+
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT group_id, kind, ordinal, blob_hash, canonical_bytes, safe_facts, representation_version "
+            "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
+            (owner.source_session_id, owner.source_incarnation_id, item.attempt_id),
+        ).fetchone()
+        if existing is not None:
+            e_group, e_kind, e_ord, e_hash, e_cbytes, e_facts, e_ver = existing
+            if (e_group, e_kind, e_ord, e_hash, e_cbytes, e_facts, e_ver) != (
+                item.group_id,
+                item.kind,
+                item.ordinal,
+                item.redacted_hash,
+                item.canonical_bytes,
+                item.safe_facts_json,
+                REPRESENTATION_VERSION,
+            ):
+                raise RedactedConflictError()
+            state = owner.liveness(home)
+            if state != "live":
+                raise ContentRefused(state)
+            return
+
+        # Also detect conflicting content at the same observation key across attempts.
+        existing_ref = connection.execute(
+            f"SELECT blob_hash FROM content_refs WHERE {_MATCH}",
+            item.key,
+        ).fetchone()
+        if existing_ref is not None:
+            if existing_ref[0] != item.redacted_hash:
+                raise RedactedConflictError()
+
+        connection.execute(
+            "INSERT OR IGNORE INTO content_blobs "
+            "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
+            "VALUES(?,'zlib',?,?,?,?)",
+            (item.redacted_hash, item.canonical_bytes, item.compressed_bytes, payload, REPRESENTATION_VERSION),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO content_observations VALUES(?,?,?,?,?,?)",
+            (*item.key, now_ns),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO content_refs VALUES(?,?,?,?,?,?,NULL)",
+            (*item.key, item.redacted_hash),
+        )
+        connection.execute(
+            "INSERT INTO content_attempts VALUES(?,?,?,?,?,?,?,?,?,?, 'available', ?)",
+            (
+                owner.source_session_id,
+                owner.source_incarnation_id,
+                item.attempt_id,
+                item.group_id,
+                item.kind,
+                item.ordinal,
+                item.redacted_hash,
+                REPRESENTATION_VERSION,
+                item.canonical_bytes,
+                item.safe_facts_json,
+                now_ns,
+            ),
+        )
+        if fault_hook is not None:
+            fault_hook("before_commit_sql", {"attempt_id": item.attempt_id})
+        state = owner.liveness(home)
+        if state != "live":
+            raise ContentRefused(state)
+
+
 def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_id: str,
          kind: str, ordinal: int, load: Callable[[TranscriptRef], SourceValue | None] | None) -> Result:
+    """Read v1 (read-only compat) or canonical v2 owned observation with exact liveness checks."""
     if owner.liveness(home) != "live":
         return Result("deleted")
     row = connection.execute(
-        f"SELECT blob_hash,source_ref,content FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
+        f"SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version "
+        f"FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
         (owner.source_session_id, owner.source_incarnation_id, group_id, kind, ordinal),
     ).fetchone()
     if row is None:
         return Result("unavailable")
-    digest, source, payload = row
+    digest, source, payload, uncompressed_bytes, rep_version = row
     try:
         if source is not None:
             if load is None:
                 return Result("unavailable")
             return TranscriptRef(owner, *json.loads(source)).resolve(home, load)
-        decompressor = zlib.decompressobj()
-        raw = decompressor.decompress(payload, MAX_CONTENT_BYTES + 1)
-        if len(raw) > MAX_CONTENT_BYTES or not decompressor.eof or decompressor.unused_data:
+        if payload is None or uncompressed_bytes is None or rep_version not in (1, 2):
             return Result("unavailable")
-        canonical = canonicalize(json.loads(raw))
-        if canonical.hash != digest or canonical.data != raw:
-            return Result("unavailable")
+        raw = _stream_decompress_and_verify(payload, digest, uncompressed_bytes)
+        if rep_version == 1:
+            # Read-only v1 compatibility branch: verify hash + JSON without running any v1 writer.
+            parsed = json.loads(raw.decode("utf-8"))
+        else:
+            parsed = validate_canonical_v2_bytes(raw)
         if owner.liveness(home) != "live":
             return Result("deleted")
-        return Result("available", json.loads(raw))
-    except (TypeError, ValueError, RecursionError, zlib.error):
+        return Result("available", parsed)
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError, zlib.error):
         return Result("unavailable")
+
+
+def read_attempt_manifest(
+    connection: sqlite3.Connection,
+    home: Path,
+    owner: SessionOwner,
+    attempt_id: str,
+) -> tuple[str, AttemptManifest | None]:
+    """Read one safe v2 attempt manifest with exact owner liveness checks."""
+    if owner.liveness(home) != "live":
+        return "deleted", None
+    row = connection.execute(
+        "SELECT attempt_id, group_id, kind, ordinal, blob_hash, representation_version, "
+        "canonical_bytes, safe_facts, terminal_status "
+        "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
+        (owner.source_session_id, owner.source_incarnation_id, attempt_id),
+    ).fetchone()
+    if row is None:
+        return "unavailable", None
+    if owner.liveness(home) != "live":
+        return "deleted", None
+    manifest = AttemptManifest(
+        attempt_id=row[0],
+        group_id=row[1],
+        kind=row[2],
+        ordinal=row[3],
+        blob_hash=row[4],
+        representation_version=row[5],
+        canonical_bytes=row[6],
+        safe_facts=json.loads(row[7]),
+        terminal_status=row[8],
+    )
+    return "available", manifest
 
 
 SWEEP_INTERVAL_SECONDS = 240  # leave one minute of the five-minute window for work
@@ -263,7 +610,10 @@ class Sweep:
         start = self.clock()
         count = 0
         limit = self.blob_limit
-        unreferenced = "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash)"
+        unreferenced = (
+            "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash) "
+            "AND NOT EXISTS(SELECT 1 FROM content_attempts WHERE blob_hash=content_blobs.hash)"
+        )
         next_key = self.blob_key
         with connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -281,7 +631,7 @@ class Sweep:
             bytes_deleted = 0
             for digest, size, orphan in rows:
                 if orphan:
-                    if bytes_deleted + size > MAX_CONTENT_BYTES:
+                    if bytes_deleted + size > PURGE_BYTES_BUDGET:
                         break
                     connection.execute("DELETE FROM content_blobs WHERE hash=?", (digest,))
                     bytes_deleted += size
@@ -300,6 +650,6 @@ def _budget(rows: sqlite3.Cursor):
     work = 0
     for *key, digest, size in rows:
         work += size
-        if work > MAX_CONTENT_BYTES:
+        if work > PURGE_BYTES_BUDGET:
             break
         yield key, digest

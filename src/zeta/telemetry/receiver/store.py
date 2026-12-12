@@ -18,12 +18,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..encrypted_stage import FaultCallback
 from ..health import CapState, Counts, Kind, Outcome, Reason
+from ..spool import CapacityRefused
 from . import content
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, DatabaseSize, database_size
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCALAR_PROJECTION_VERSION = 5
 PRUNE_CHUNK = 1_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
@@ -497,8 +499,12 @@ def open_database(path: Path) -> None:
                     schema_version=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN 4 ELSE 5 END,
                     v5_backfill_key=CASE WHEN EXISTS(SELECT 1 FROM spans) THEN X'' ELSE NULL END
                     WHERE singleton=1""")
-            for statement in content.SCHEMA:
-                connection.execute(statement)
+            if version < 6:
+                for statement in content.SCHEMA:
+                    connection.execute(statement)
+            if version < 7:
+                for statement in content.MIGRATION_7:
+                    connection.execute(statement)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -556,7 +562,8 @@ _SWEEP_START: dict[str, bytes | str] = {"traces": b"", "sessions": ""}
 _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 
-type _Payload = list[dict[str, Any]] | content.Observation
+type _FinalizedTask = tuple[content.FinalizedObservation, FaultCallback | None]
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -598,9 +605,11 @@ class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
     def __init__(self, path: Path, *, clock_ns: Callable[[], int] = time.time_ns,
-                 counts: Counts | None = None, sweep_clock: Callable[[], float] = time.monotonic) -> None:
+                 counts: Counts | None = None, sweep_clock: Callable[[], float] = time.monotonic,
+                 max_bytes: int = MAX_BYTES) -> None:
         self._path = path; self._clock_ns = clock_ns
         self._home = path.parent.parent
+        self._max_bytes = max_bytes
         self._sweep_clock = sweep_clock
         self._content_sweep: content.Sweep | None = None
         self._next_sweep = 0.0
@@ -635,6 +644,30 @@ class Writer:
     def submit_content(self, observation: content.Observation) -> asyncio.Future[None]:
         """Nonblocking admission; only the writer processes the immutable payload."""
         return self._enqueue(observation)
+
+    def submit_finalized_sync(
+        self,
+        observation: content.FinalizedObservation,
+        *,
+        fault_hook: FaultCallback | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        """Submit finalized canonical v2 content to the sole SQLite writer thread and await commit."""
+        if self._stopping.is_set() or not self._thread.is_alive():
+            raise content.ContentRefused("stopping")
+        done = threading.Event()
+        box: list[object] = []
+
+        def reply(outcome: object) -> None:
+            box.append(outcome)
+            done.set()
+
+        self._queue.put(((observation, fault_hook), reply, observation.compressed_bytes), timeout=timeout)
+        if not done.wait(timeout=timeout):
+            raise TimeoutError("sole writer commit timed out")
+        outcome = box[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
 
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
         loop = asyncio.get_running_loop(); future = loop.create_future()
@@ -697,9 +730,16 @@ class Writer:
                   reply: Callable[[object], None]) -> None:
         try:
             if isinstance(rows, content.Observation):
-                if database_size(self._path).total >= MAX_BYTES - (128 << 20):
+                if database_size(self._path).total >= self._max_bytes - (128 << 20):
                     raise content.ContentRefused("content_stalled")
                 outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
+            elif isinstance(rows, tuple) and len(rows) == 2 and isinstance(rows[0], content.FinalizedObservation):
+                finalized, fault_hook = rows
+                if database_size(self._path).total + finalized.compressed_bytes > self._max_bytes:
+                    raise CapacityRefused("capacity_refused")
+                outcome = content.insert_finalized(
+                    self._connection, self._home, finalized, self._clock_ns(), fault_hook=fault_hook,
+                )
             else:
                 outcome = self._commit(rows)
         except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
