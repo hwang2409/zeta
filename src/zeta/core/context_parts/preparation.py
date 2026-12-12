@@ -222,14 +222,26 @@ class ContextPreparation:
 
     async def notification_history(
         self, snapshot: TranscriptRows,
-    ) -> tuple[tuple[RawNotificationSource, ...], tuple[NotificationEvidence, ...], frozenset[tuple[str, str]]]:
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
         return await _run_preparation_job(
             self._store.session_id, "load notification sources",
             partial(self._load_notification_history, snapshot),
         )
 
     @staticmethod
-    def _load_notification_history(snapshot: TranscriptRows):
+    def _load_notification_history(
+        snapshot: TranscriptRows,
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
         sources = []
         notifications = {}
         latest = {}
@@ -257,11 +269,17 @@ class ContextPreparation:
                 snapshot.path, tuple(selected.values()), snapshot.source_identity,
             ).read()
         }
-        return tuple(
+        raw_sources = tuple(
             RawNotificationSource(ref.seq, Message.from_dict(decoded[ref.id].data["message"]),
                                   tuple(decoded[item.id] for item in joined))
             for ref, joined in sources
-        ), tuple(latest.values()), frozenset(inbox_done)
+        )
+        has_question_sources = any(
+            row.data.get("kind") == "child_question"
+            for source in raw_sources
+            for row in source.notifications
+        )
+        return raw_sources, tuple(latest.values()), frozenset(inbox_done), has_question_sources
 
     def _load_rows(
         self, refs: Sequence[object], loaded: dict[int, tuple[object, ConversationEntry]]

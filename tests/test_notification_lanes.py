@@ -265,3 +265,73 @@ async def test_raw_delivery_order_survives_warm_reopen(tmp_path):
     with ConversationStore(tmp_path, session_id=session_id) as store:
         (receipt,) = bundles(await ContextAssembler(store, token_budget=12_000).assemble_context(force=True))
         assert receipt.content[0].text.index('child_instance_id=root:z') < receipt.content[0].text.index('child_instance_id=root:a')
+
+
+@pytest.mark.asyncio
+async def test_fresh_non_question_history_skips_question_recovery_while_bundle_fails_closed(tmp_path):
+    from zeta.agent.background_owner import BackgroundAgentOwner
+
+    with ConversationStore(tmp_path) as store:
+        owner = BackgroundAgentOwner(store)
+        flow = StepDeliveryFlow(store)
+        task_exit = await flow.produce(NotificationInput(
+            'task_exit',
+            {
+                'origin': 'notification',
+                'kind': 'task_exited',
+                'task_id': 'task',
+                'headline': 'work',
+                'exit_code': 0,
+                'output_tail': '',
+                'background_owner': 'run_background',
+                'background_phase': 'natural_exit',
+            },
+            dedupe_key='task',
+        ))
+        assert (await flow.prepare_request('after_tools', [])).notification_ids == (task_exit.entries[0].id,)
+        await flow.acknowledge_active()
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent('consumed')]))
+        # An undelivered child_question is not in selected raw delivery sources.
+        await flow.produce(NotificationInput(
+            'child_question',
+            {**notification_payloads()['child_question'], 'child_instance_id': 'root:u', 'question_id': 'q-undelivered'},
+            dedupe_key='q-undelivered',
+        ))
+        assembler = ContextAssembler(store, token_budget=12_000)
+        requested_full: list[bool] = []
+
+        def lifecycle(full: bool):
+            requested_full.append(full)
+            return owner.pending_for_view(store, full)
+
+        assembler.notification_lifecycle = lifecycle
+        (receipt,) = bundles(await assembler.assemble_context(force=True))
+        assert '[notification nonlane] task_exited=1' in receipt.content[0].text
+        assert requested_full and not any(requested_full)
+
+        # Once a represented notification bundle exists, assembly fails closed until recovery is ready.
+        with pytest.raises(RuntimeError, match='notification recovery is not ready for context assembly'):
+            await assembler.assemble_context()
+        owner.notification_recovery_ready(store)
+        (reused,) = bundles(await assembler.assemble_context())
+        assert reused.content[0].text == receipt.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_fresh_question_history_fails_closed_until_recovery_ready(tmp_path):
+    from zeta.agent.background_owner import BackgroundAgentOwner
+
+    with ConversationStore(tmp_path) as store:
+        owner = BackgroundAgentOwner(store)
+        owner.conversation_channel.register_delivery_flow(None, StepDeliveryFlow(store))
+        try:
+            await deliver(store, 'child_question', 'root:1', question_id='q-1')
+            assembler = ContextAssembler(store, token_budget=12_000)
+            assembler.notification_lifecycle = lambda full: owner.pending_for_view(store, full)
+            with pytest.raises(RuntimeError, match='notification recovery is not ready for context assembly'):
+                await assembler.assemble_context(force=True)
+            owner.notification_recovery_ready(store)
+            (receipt,) = bundles(await assembler.assemble_context(force=True))
+            assert 'child_question=1' in receipt.content[0].text
+        finally:
+            await owner.conversation_channel.unregister_delivery_flow(None)

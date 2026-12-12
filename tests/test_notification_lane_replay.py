@@ -88,7 +88,7 @@ async def test_repeated_fresh_eviction_growth():
                 assert len(view_receipts) == 1
                 anchor_seq, marker_receipt = view_receipts[0]
                 assert marker_receipt.content[0].text == receipt.content[0].text
-                sources, _, _ = await preparation.notification_history(store.notification_branch_snapshot())
+                sources, _, _, _ = await preparation.notification_history(store.notification_branch_snapshot())
                 represented = [source for source in sources if source_start <= source.source_seq <= source_end]
                 represented_seqs = [source.source_seq for source in represented]
                 assert represented and represented_seqs == sorted(set(represented_seqs))

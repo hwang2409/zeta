@@ -32,6 +32,7 @@ from .context_parts.code_audit import code_projection, nested_approval_anchors
 from .store import ConversationEntry, ConversationStore
 from .store._client_delivery import without_client_delivery_marker
 from .store._delivery_fold import staged_notification_ids
+from .store._rows import NotificationEvidence
 from ..context_eviction import (
     EVICTION_KIND,
     HYSTERESIS_RATIO,
@@ -43,8 +44,8 @@ from ..context_eviction import (
 )
 from ..context_eviction import _fact_floor
 from ..context_eviction.notification_lanes import (
-    PendingQuestionSnapshot, current_unresolved_tokens, is_notification_receipt,
-    notification_lane_candidate, parse_bundle, plan_bounded_reuse,
+    PendingQuestionSnapshot, RawNotificationSource, current_unresolved_tokens,
+    is_notification_receipt, notification_lane_candidate, parse_bundle, plan_bounded_reuse,
 )
 from ..compaction import (
     CompactionPolicy,
@@ -874,7 +875,8 @@ class ContextAssembler(ContextMarkerMixin):
         if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
             history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
             if self._notification_stamp_matches(stamp):
-                lifecycle = self.notification_lifecycle(bool(history[0]))
+                _, _, _, has_question_sources = history
+                lifecycle = self.notification_lifecycle(has_question_sources)
                 plan = await asyncio.to_thread(
                     _cooperative_call, self._plan_eviction, **plan_args,
                     notification_history=history, pending_question_ids=lifecycle.pending_ids,
@@ -925,8 +927,13 @@ class ContextAssembler(ContextMarkerMixin):
         target_ratio: float,
         assembly_budget: int,
         reserved_estimator_tokens: int,
-        notification_history=None,
-        pending_question_ids=frozenset(),
+        notification_history: tuple[
+            tuple[RawNotificationSource, ...],
+            tuple[NotificationEvidence, ...],
+            frozenset[tuple[str, str]],
+            bool,
+        ] | None = None,
+        pending_question_ids: frozenset[tuple[str, str]] = frozenset(),
     ) -> _EvictionPlan:
         """Pure eviction planning. This method does not read or mutate the store."""
         active_markers = self._active_markers(branch)
@@ -1014,7 +1021,7 @@ class ContextAssembler(ContextMarkerMixin):
                 or i.message.metadata.get("zeta_event") == "agent_notifications"
             )
         }
-        sources, latest, inbox_done = notification_history
+        sources, latest, inbox_done, _ = notification_history
         lanes = notification_lane_candidate(
             records, sources=sources, latest=latest, pending_question_ids=pending_question_ids, inbox_done=inbox_done,
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
