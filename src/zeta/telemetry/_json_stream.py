@@ -877,33 +877,33 @@ class _StreamingJsonParser:
         elif ch not in _DIGITS:
             self._finish_number()
             return False
-        if not self._num_suppressed:
-            if len(self._num_buf) < 4096:
-                self._num_buf.append(ord(ch))
-            elif self._num_is_float:
-                raise ContentInvalidError("non-finite or excessive float representation")
-            elif self._stage is not None:
-                self._emit_out(bytes(self._num_buf))
-                self._num_buf.clear()
-                self._num_buf.append(ord(ch))
+        if len(self._num_buf) < 4096:
+            self._num_buf.append(ord(ch))
+        elif self._num_is_float:
+            raise ContentInvalidError("non-finite or excessive float representation")
+        elif not self._num_suppressed and self._stage is not None:
+            self._emit_out(bytes(self._num_buf))
+            self._num_buf.clear()
+            self._num_buf.append(ord(ch))
         return True
 
     def _finish_number(self) -> None:
         if self._num_state in (1, 4, 6, 7):
             raise ContentInvalidError("incomplete JSON number")
         self._tok_mode = 0
-        if not self._num_suppressed:
-            raw = bytes(self._num_buf)
-            if self._num_is_float:
-                try:
-                    val = float(raw.decode("ascii"))
-                except ValueError as exc:
-                    raise ContentInvalidError("invalid float") from exc
-                if not math.isfinite(val):
-                    raise ContentInvalidError("non-finite float")
+        raw = bytes(self._num_buf)
+        if self._num_is_float:
+            # Redaction changes emission, not whether the declared body is valid.
+            try:
+                val = float(raw)
+            except ValueError:
+                raise ContentInvalidError("invalid float") from None
+            if not math.isfinite(val):
+                raise ContentInvalidError("non-finite float")
+            if not self._num_suppressed:
                 self._emit_out(json.dumps(val, allow_nan=False).encode("ascii"))
-            else:
-                self._emit_out(b"0" if raw == b"-0" else raw)
+        elif not self._num_suppressed:
+            self._emit_out(b"0" if raw == b"-0" else raw)
         self._num_buf.clear()
         self._finish_value()
 

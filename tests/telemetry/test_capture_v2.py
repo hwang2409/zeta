@@ -323,6 +323,11 @@ _BODY_CASES: tuple[_BodyCase, ...] = (
         chunk_variants=(65_536, (10, 3, 2, 5, 1, 7), 1),
     ),
     _BodyCase(
+        name="invalid-number-under-sensitive-key",
+        raw=b'{"password":1e9999,"safe":42}',
+        expected_status="content_invalid",
+    ),
+    _BodyCase(
         name="safe-text-plain",
         raw="hello café 🚀 safe text".encode(),
         media_type="text/plain",
