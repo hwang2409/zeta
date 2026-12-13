@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import random
+import shutil
 import signal
 import socket
 import sqlite3
@@ -32,7 +33,6 @@ SEED = 50102
 MIB = 1 << 20
 FULL_PAIRS = 10
 BLOCK_SECONDS = 120
-MAX_RERUNS = 3
 AUTHORITY = "127.0.0.1:4323"  # Production Host guard; TCP destination is ephemeral.
 CANARY = b"sk-ant-api03-" + b"ZetaSyntheticGateCanary1234567890" * 3
 SIZES = {
@@ -82,6 +82,30 @@ def paired_stats(off, on):
     samples = sorted(statistics.mean(rng.choices(changes, k=len(changes))) for _ in range(10_000))
     return {"count": len(changes), "regression_percent": statistics.mean(changes),
             "ci95_percent": [samples[249], samples[9749]], "seed": SEED, "resamples": len(samples)}
+
+
+LATENCY_BUDGET = {"otlp": (1.0, 5.0), "health": (1.0, 5.0), "send_start": (1.0, 1.0)}
+
+
+def score_pairs(pairs):
+    metrics = {}
+    for kind, budgets in LATENCY_BUDGET.items():
+        for percentile, budget in zip(("p50", "p95"), budgets, strict=True):
+            off, on = ([pair[mode]["latency_ns"][kind][percentile] for pair in pairs] for mode in ("off", "on"))
+            scores = paired_stats(off, on)
+            lower, upper = scores["ci95_percent"]
+            outcome = ("pass" if scores["regression_percent"] <= budget and upper <= budget
+                       else "fail" if lower > budget else "inconclusive")
+            metrics[f"{kind}.{percentile}"] = scores | {"budget_percent": budget, "outcome": outcome}
+    outcomes = {metric["outcome"] for metric in metrics.values()}
+    outcome = "fail" if "fail" in outcomes else "inconclusive" if "inconclusive" in outcomes else "pass"
+    return {"pairs": len(pairs), "outcome": outcome, "metrics": metrics}
+
+
+def resources_ok(report, clients):
+    provider, _, child = report["increment"]
+    return (provider <= clients * 8 * MIB and child <= 16 * MIB
+            and report["aggregate_increment"] <= (clients * 8 + 16) * MIB)
 
 
 def record(kind, **fields):
@@ -264,12 +288,15 @@ def rss(pids):
     return [samples[pid] for pid in pids]
 
 
-async def measure_rss(pids, until, samples):
+async def measure_rss(pids, until, samples, *, smoke=False):
     target = now()
-    while target < until:
+    cadence = 10_000_000 if smoke else 50_000_000
+    while until is None or target < until:
         await asyncio.sleep(max(0, (target - now()) / 1e9))
-        samples.append((now(), await asyncio.to_thread(rss, pids)))
-        target += 50_000_000
+        started = now()
+        sizes = await asyncio.to_thread(rss, pids)
+        samples.append(((started + now()) // 2, sizes))
+        target = max(target + cadence, now())
 
 
 @contextmanager
@@ -303,7 +330,8 @@ def content_receipt(home, owner, name, handle, lease, size, timeout, *, capacity
     from zeta.telemetry.receiver import reader
 
     result = handle.wait(timeout)
-    receipt = {"attempt": name, "status": result.status, "reads": lease.read_passes, "read_bytes": lease.total_bytes_read}
+    receipt = {"attempt": name, "status": result.status, "reads": lease.read_passes, "read_bytes": lease.total_bytes_read,
+               "generation": result.receiver_generation, "released": lease.released}
     if result.status == "available":
         status, manifest = reader.attempt_manifest(home, owner, name)
         readback = reader.observation_content(home, owner, name, "provider_attempt", 0)
@@ -316,9 +344,12 @@ def content_receipt(home, owner, name, handle, lease, size, timeout, *, capacity
     return receipt
 
 
-def memory_receipt(memory, cutoff, terminal):
+def memory_receipt(memory, cutoff, terminal, *, smoke=False):
     baseline = [sizes for stamp, sizes in memory if cutoff - 10_000_000_000 <= stamp < cutoff]
     active = [sizes for stamp, sizes in memory if cutoff <= stamp <= terminal]
+    if smoke and not active:
+        # A miniature capture can complete between RSS samples. Smoke only checks plumbing.
+        active = [sizes for stamp, sizes in memory if stamp >= cutoff]
     if not baseline or not active:
         raise RuntimeError("missing RSS baseline or active samples")
     absolute = [statistics.median(col) for col in zip(*baseline, strict=True)]
@@ -404,7 +435,7 @@ async def block(port, pids, home, home_id, recorder, owner, bodies, label, secon
             sent = now()
             metrics["send_start"].append(sent - target)
             rows.append(("send_start", {"ordinal": i, "scheduled_ns": target, "started_ns": before, "send_ns": sent}))
-            if not (await asyncio.to_thread(handle.wait, 2)).status == "receiver_unavailable":
+            if (await asyncio.to_thread(handle.wait, 2)).status != "receiver_unavailable":
                 raise RuntimeError("send probe was not isolated")
 
     async def contend():
@@ -433,7 +464,7 @@ async def block(port, pids, home, home_id, recorder, owner, bodies, label, secon
             group.create_task(traffic("otlp"))
             group.create_task(traffic("health"))
             group.create_task(probes())
-            group.create_task(measure_rss(pids, end, memory))
+            group.create_task(measure_rss(pids, end, memory, smoke=smoke))
             contention = group.create_task(contend())
         await asyncio.sleep(max(0, (end - now()) / 1e9))
     finally:
@@ -477,17 +508,58 @@ async def block(port, pids, home, home_id, recorder, owner, bodies, label, secon
                       and spans_before <= spans_after and not any(delta.values()) and seq_after > seq_before),
     }
     cutoff = capture_window[0] if capture_window else start + int((.1 if smoke else 10) * 1e9)
-    memory_stats = memory_receipt(memory, cutoff, capture_window[-1] if capture_window else end)
+    memory_stats = memory_receipt(memory, cutoff, capture_window[-1] if capture_window else end, smoke=smoke)
     result = {
         "label": label, "window_ns": [start, end], "capture_window_ns": capture_window, "pids": pids,
         "rss": memory_stats, "reconciliation": reconcile, "overlap": overlap,
+        "admission_ok": overlap and all(0 <= row["admission_latency_ns"] <= 250_000_000 for row in captures),
+        "resource_ok": resources_ok(memory_stats, 2),
         "captures": captures, "latency_ns": {key: distribution(values) for key, values in metrics.items()},
         "child_replaced": current["capture"]["worker_restart_count"] != previous["capture"]["worker_restart_count"],
         "all_http_ok": all(row["status"] == 200 for metric, row in rows if metric != "send_start"),
+        "counts_ok": len(metrics["otlp"]) == len(metrics["health"]) == int(seconds * 40)
+                     and len(metrics["send_start"]) == (12 if smoke else 1000),
         "workload_overrun": any(row["body_ns"] > end for metric, row in rows if metric != "send_start"),
     }
     emit(raw, "block", **result)
     return result
+
+
+async def standalone(home, pids, port, recorder, owner, wire, name, body, smoke, raw, index):
+    memory = []
+    sampler = asyncio.create_task(measure_rss(pids, None, memory, smoke=smoke))
+    begin_ns = None
+    try:
+        await asyncio.sleep(.1 if smoke else 10)
+        begin_ns = now()
+        handle, lease = begin(recorder, owner, name, body)
+        try:
+            await asyncio.to_thread(handle.wait, 110)
+        finally:
+            if not handle.done:
+                handle.cancel()
+    finally:
+        sampler.cancel()
+        await asyncio.gather(sampler, return_exceptions=True)
+        for stamp, sizes in memory:
+            emit(raw, "rss", pair=index, fixture=name, monotonic_ns=stamp, bytes=sizes)
+    receipt = await asyncio.to_thread(content_receipt, home, owner, name, handle, lease, len(body), 0,
+                                      capacity_ok=name == "unbounded")
+    frames = wire.pop(f"zeta-capture-{name[:16]}", {})
+    admitted = frames.get("ADMIT")
+    terminal = frames.get("COMPLETE") or frames.get("REFUSE") or frames.get("ERROR")
+    receipt.update(begin_ns=begin_ns, frames_ns=frames, terminal_ns=terminal,
+                   admission_latency_ns=None if admitted is None else admitted - begin_ns,
+                   time_to_available_ns=None if receipt["status"] != "available" or terminal is None else terminal - begin_ns)
+    # A very short smoke transform or true capacity refusal can fit between two RSS samples.
+    if not smoke and receipt["status"] == "available" and admitted and terminal:
+        receipt["rss"] = memory_receipt(memory, admitted, terminal)
+    await quiescent(port)
+    emit(raw, "fixture_receipt", pair=index, **receipt)
+    if not receipt["verified"] or (not smoke and receipt["status"] == "available" and (
+            not receipt.get("rss") or not resources_ok(receipt["rss"], 1)
+            or not 0 <= receipt["admission_latency_ns"] <= 250_000_000)):
+        raise RuntimeError(f"standalone fixture failed: {name}")
 
 
 def no_canary(path):
@@ -540,14 +612,7 @@ async def pair(index, duration, smoke, run, raw, log):
                 reports = {mode: await block(port, pids, home, home_id, recorder, owner, bodies,
                                              f"{run}-{index}-{mode}", duration, smoke, raw, wire) for mode in order}
                 for name in ("raw_proxy", "anthropic", "unbounded"):
-                    body = bodies[name]
-                    handle, lease = begin(recorder, owner, name, body)
-                    receipt = await asyncio.to_thread(content_receipt, home, owner, name, handle, lease, len(body), 110,
-                                                      capacity_ok=name == "unbounded")
-                    emit(raw, "fixture_receipt", pair=index, **receipt)
-                    if not receipt["verified"]:
-                        raise RuntimeError(f"fixture failed: {name}")
-                await quiescent(port)
+                    await standalone(home, pids, port, recorder, owner, wire, name, bodies[name], smoke, raw, index)
         finally:
             ticker.cancel()
         receiver_samples = array("Q")
@@ -562,11 +627,18 @@ async def pair(index, duration, smoke, run, raw, log):
                     if begin_ns <= stamp <= end_ns:
                         gaps.append(gap)
                         emit(raw, "heartbeat", block=report["label"], role=role, monotonic_ns=stamp, gap_ns=gap)
-                        if window and window[0] <= stamp <= window[-1]:
+                        if window and window[0] <= stamp - gap and stamp <= window[-1]:
                             active.append(gap)
                 report.setdefault("heartbeat", {})[role] = distribution(gaps)
                 if active:
                     report.setdefault("capture_heartbeat", {})[role] = distribution(active)
+        on, off = reports["on"], reports["off"]
+        on["attributable_heartbeat"] = {
+            role: on.get("capture_heartbeat", {}).get(role, {}).get("max", 0)
+            for role in ("provider", "receiver")
+            if on.get("capture_heartbeat", {}).get(role, {}).get("max", 0) > off["heartbeat"][role]["max"]
+        }
+        emit(raw, "pair_result", pair=index, reports=reports)
         if not all(no_canary(file) for file in (home / "telemetry").iterdir() if file.is_file()):
             raise RuntimeError("stored synthetic canary was found")
         if (home / "telemetry" / "capture-v2.sock").exists():
@@ -586,6 +658,17 @@ def run_pair(index, duration, smoke, run, raw, log):
         if completed.returncode:
             raise RuntimeError(f"pair {index} provider exited with {completed.returncode}; see log")
         return json.loads(result.read_text())
+
+
+@contextmanager
+def bench_lock():
+    import fcntl
+
+    lock = Path.home() / ".zeta/scratch/perf/bench.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield str(lock)
 
 
 def git(*args):
@@ -618,14 +701,20 @@ def main():
                         "platform": platform.platform(), "python": platform.python_version(),
                         "cpus": os.cpu_count(), "load": os.getloadavg(), "wall_ns": time.time_ns(),
                         "monotonic_ns": now(), "smoke": args.smoke, "selected_mode": "receiver_child",
-                        "requested_pairs": args.pairs, "requested_block_seconds": args.block_seconds}
+                        "requested_pairs": args.pairs, "requested_block_seconds": args.block_seconds,
+                        "argv": sys.argv[1:], "machine": platform.machine(), "os_build": platform.version(),
+                        "tmp_free_bytes": shutil.disk_usage("/tmp").free,
+                        "output_free_bytes": shutil.disk_usage(args.output.parent).free}
             summary.update(metadata)
             emit(raw, "run", **metadata, run=run)
             if not Path(zeta.__file__).is_relative_to(ROOT / "src"):
                 raise RuntimeError("zeta must import from this worktree")
             if not args.smoke:
                 raise RuntimeError("full qualification is unavailable at this implementation checkpoint")
-            reports = run_pair(0, 2, True, run, raw, log)
+            with bench_lock() as lock:
+                emit(raw, "preflight", lock=lock, smoke=True, quietness_scored=False)
+                reports = run_pair(0, 2, True, run, raw, log)
+            summary["diagnostic_scores"] = score_pairs([reports])
             summary["pairs"].append(reports)
             summary["passed_smoke"] = all(row["reconciliation"]["zero_loss"] and row["reconciliation"]["attempts_exact"]
                                            and row["all_http_ok"] and not row["child_replaced"] for row in reports.values()) and (
@@ -642,6 +731,13 @@ def main():
                 summary["error"] = "synthetic canary found"
             json.dump(summary, output, indent=2)
             output.write("\n")
+            for file in (raw, output, log):
+                file.flush()
+                os.fsync(file.fileno())
+                os.fchmod(file.fileno(), 0o444)
+    if not args.smoke:
+        print(f"qualification unavailable; {summary_path}")
+        return 1
     print(f"smoke {'passed' if summary['passed_smoke'] else 'failed'}; not qualification; {summary_path}")
     return 0 if summary["passed_smoke"] else 1
 
