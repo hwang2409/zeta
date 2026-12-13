@@ -58,6 +58,7 @@ class FrameType(IntEnum):
     CLIENT_CLOSE = 22
     CLIENT_CLOSE_ACK = 23
     PROGRESS = 24
+    START = 25
 
 
 class ProtocolFrameError(RuntimeError):
@@ -327,7 +328,7 @@ class _CancellableStream:
         self._timeout = timeout
         sock.setblocking(False)
 
-    def _wait(self, event: int, timeout: float) -> None:
+    def _wait(self, event: int, timeout: float | None) -> None:
         if self._cancelled.is_set():
             raise _ClientCancelled()
         selector = selectors.DefaultSelector()
@@ -408,6 +409,13 @@ class _CancellableStream:
         if length > _frame_limit(frame_type):
             raise ProtocolFrameError("incoming frame exceeds bound")
         return frame_type, self._recv_exact(length, deadline)
+
+    def recv_start(self) -> tuple[FrameType, dict[str, object]]:
+        # The queue is not a stalled transfer. Wait for readiness, EOF, or
+        # cancellation before starting the normal per-frame I/O deadline.
+        self._wait(selectors.EVENT_READ, None)
+        kind, data = self.recv_frame()
+        return kind, decode_json_payload(data)
 
     def recv_result(self, phase: str) -> tuple[FrameType, dict[str, object]]:
         while True:
@@ -666,6 +674,12 @@ def start_capture(
                 return
 
             receiver_gen = str(msg["receiver_generation"])
+            ftype, msg = stream.recv_start()
+            if ftype in (FrameType.ERROR, FrameType.REFUSE):
+                handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
+                return
+            if ftype != FrameType.START:
+                raise ProtocolFrameError("capture start expected after admission")
             effective_chunk = max(1, min(chunk_size, int(msg.get("chunk_size", MAX_CHUNK_BYTES)), MAX_CHUNK_BYTES))
 
             offset = _stream_pass(

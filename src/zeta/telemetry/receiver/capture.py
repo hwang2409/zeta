@@ -7,6 +7,7 @@ SQLite writer thread) after encryption keys and staging ciphertext are destroyed
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import select
@@ -15,6 +16,7 @@ import socket
 import stat
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -71,6 +73,16 @@ class _AttemptRecord:
     canonical_bytes: int | None = None
 
 
+@dataclass(slots=True, eq=False)
+class _QueuedCapture:
+    record: _AttemptRecord
+    attempt_id: str
+    facts: CaptureFacts
+    generation: str
+    started: bool = False
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
 class CaptureServer:
     """Local AF_UNIX capture-v2 server backed by ``SpoolLedger`` and sole-writer ``Writer``."""
 
@@ -102,7 +114,9 @@ class CaptureServer:
         # A connection can submit at most one job and stays registered until
         # that job finishes. The connection limit also bounds the executor queue.
         self._connections: dict[threading.Thread, socket.socket] = {}
-        self._worker_lock = threading.Lock()
+        self._ingress = threading.Condition(self._lock)
+        self._pending: deque[_QueuedCapture] = deque()
+        self._transform_thread: threading.Thread | None = None
         self._worker = CaptureWorker(self._generation_bytes)
         self._worker_death_counted = False
         self._restart_at = 0.0
@@ -178,6 +192,12 @@ class CaptureServer:
             name="zeta-capture-v2-accept",
             daemon=True,
         )
+        self._transform_thread = threading.Thread(
+            target=self._drain_ingress,
+            name="zeta-capture-v2-transform",
+            daemon=True,
+        )
+        self._transform_thread.start()
         self._accept_thread.start()
         self._ready.wait(timeout=5.0)
         return removed
@@ -232,7 +252,6 @@ class CaptureServer:
                 if now >= next_sweep:
                     self._sweep_active_owners()
                     next_sweep = now + self._owner_sweep_interval
-                self._restore_worker()
                 for key, _ in selector.select(min(0.25, max(0, next_sweep - now))):
                     if key.data == "wake":
                         return
@@ -404,22 +423,19 @@ class CaptureServer:
                 self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
                 return
             with self._lock:
-                if self._raw_connections >= _MAX_CAPTURE_CONNECTIONS or self._stopping.is_set():
+                if self._stopping.is_set():
+                    record.status = "stopping"
+                elif self._raw_connections >= _MAX_CAPTURE_CONNECTIONS:
                     record.status = "capacity_refused"
-                    self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
-                    return
-                self._raw_connections += 1
-                raw_slot = True
-            if self._fault_hook is not None:
-                self._fault_hook("after_hello", {"attempt_id": attempt_id})
-            if not self._worker_lock.acquire(timeout=0.8):
-                record.status = "capacity_refused"
+                else:
+                    self._raw_connections += 1
+                    raw_slot = True
+            if not raw_slot:
                 self._send_error(conn, record.status, frame_type=FrameType.REFUSE)
                 return
-            try:
-                self._run_transform(conn, owner, attempt_id, facts, record, key[-1])
-            finally:
-                self._worker_lock.release()
+            if self._fault_hook is not None:
+                self._fault_hook("after_hello", {"attempt_id": attempt_id})
+            self._queue_capture(_QueuedCapture(record, attempt_id, facts, generation))
         finally:
             with self._lock:
                 if raw_slot:
@@ -430,8 +446,67 @@ class CaptureServer:
                     record.done.set()
                 self._attempts.pop(key, None)
 
-    def _record_worker_death_locked(self, *, restart_delay: float | None = None) -> None:
-        """Close a dead/broken worker and count its crash once; caller holds _worker_lock."""
+    def _queue_capture(self, job: _QueuedCapture) -> None:
+        record = job.record
+        conn = record.connection
+        with self._ingress:
+            if self._stopping.is_set():
+                record.status = "stopping"
+            elif job.generation != self.generation:
+                record.status = "connection_lost"
+            elif record.refused_by_capacity.is_set() or not self._writer.capacity.admits_raw():
+                record.status = "capacity_refused"
+            else:
+                # Serialize the small admission reply with FIFO insertion, without
+                # letting a stalled peer hold the ingress lock. No raw bytes arrive
+                # until START; waiting entries use only their existing lease/slot.
+                conn.setblocking(False)
+                send_json_frame(conn, FrameType.ADMIT, {"receiver_generation": job.generation})
+                conn.settimeout(2)
+                self._pending.append(job)
+                self._ingress.notify_all()
+                try:
+                    while not job.started:
+                        if self._stopping.is_set() or record.cancelling.is_set() or select.select([conn], [], [], 0)[0]:
+                            record.status = "cancelled"
+                            break
+                        if record.refused_by_capacity.is_set() or not self._writer.capacity.admits_raw():
+                            record.status = "capacity_refused"
+                            break
+                        self._ingress.wait(timeout=0.05)
+                finally:
+                    if not job.started:
+                        self._pending.remove(job)
+        if job.started:
+            # The transform owner borrows the socket until terminal and spool cleanup.
+            job.finished.wait()
+        elif record.status != "cancelled":
+            self._send_error(conn, record.status, frame_type=FrameType.REFUSE)
+
+    def _drain_ingress(self) -> None:
+        try:
+            while not self._stopping.is_set():
+                self._restore_worker()
+                with self._ingress:
+                    if self._stopping.is_set():
+                        return
+                    if not self._pending:
+                        self._ingress.wait(timeout=0.25)
+                        continue
+                    job = self._pending.popleft()
+                    job.started = True
+                    self._ingress.notify_all()
+                try:
+                    self._run_transform(job)
+                except Exception:  # noqa: BLE001 - isolate per-attempt failures from the FIFO owner.
+                    logging.getLogger(__name__).error("capture transform failed unexpectedly")
+                finally:
+                    job.finished.set()
+        finally:
+            self._worker.close()
+
+    def _record_worker_death(self, *, restart_delay: float | None = None) -> None:
+        """Close a dead/broken worker and count its crash once on the transform owner."""
         if self._worker_death_counted:
             return
         self._worker_death_counted = True
@@ -445,34 +520,29 @@ class CaptureServer:
             self._publish_health_locked()
 
     def _restore_worker(self) -> None:
-        if not self._worker_lock.acquire(blocking=False):
+        if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
             return
+        self._record_worker_death()
+        replacement = CaptureWorker(secrets.token_bytes(16))
         try:
-            if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
-                return
-            self._record_worker_death_locked()
-            replacement = CaptureWorker(secrets.token_bytes(16))
-            try:
-                replacement.start()
-            except (BadIPC, OSError, EOFError):
-                self._restart_at = time.monotonic() + 1
-                with self._lock:
-                    if not self._stopping.is_set():
-                        self._state = CaptureState.DEGRADED
-                    self._publish_health_locked()
-            else:
-                self._worker = replacement
-                self._worker_death_counted = False
+            replacement.start()
+        except (BadIPC, OSError, EOFError):
+            self._restart_at = time.monotonic() + 1
+            with self._lock:
+                if not self._stopping.is_set():
+                    self._state = CaptureState.DEGRADED
+                self._publish_health_locked()
+        else:
+            self._worker = replacement
+            self._worker_death_counted = False
+            with self._lock:
                 self._generation_hex = replacement.generation.hex()
-                with self._lock:
-                    self._worker_restart_count += 1
-                    if not self._stopping.is_set():
-                        self._state = CaptureState.READY
-                    self._publish_health_locked()
-                if self._fault_hook is not None:
-                    self._fault_hook("worker_replaced", {"generation": self.generation})
-        finally:
-            self._worker_lock.release()
+                self._worker_restart_count += 1
+                if not self._stopping.is_set():
+                    self._state = CaptureState.READY
+                self._publish_health_locked()
+            if self._fault_hook is not None:
+                self._fault_hook("worker_replaced", {"generation": self.generation})
 
     def _reply_to_duplicate(
         self, conn: socket.socket, owner: SessionOwner, record: _AttemptRecord, facts_json: str,
@@ -490,10 +560,10 @@ class CaptureServer:
         else:
             self._send_error(conn, record.status)
 
-    def _run_transform(
-        self, conn: socket.socket, owner: SessionOwner, attempt_id: str,
-        facts: CaptureFacts, record: _AttemptRecord, generation: str,
-    ) -> None:
+    def _run_transform(self, job: _QueuedCapture) -> None:
+        record = job.record
+        conn, owner = record.connection, record.owner
+        attempt_id, facts = job.attempt_id, job.facts
         owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         terminal_status = "connection_lost"
 
@@ -518,17 +588,15 @@ class CaptureServer:
         try:
             check_active()
             if not self._worker.alive():
-                self._record_worker_death_locked()
+                self._record_worker_death()
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
-            if generation != self.generation:
+            if job.generation != self.generation:
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
             if select.select([conn], [], [], 0)[0]:
                 raise CaptureCancelledError("cancelled")
-            conn.settimeout(2)
-            send_json_frame(conn, FrameType.ADMIT,
-                            {"receiver_generation": generation, "chunk_size": MAX_CHUNK_BYTES, "credits": 16})
+            send_json_frame(conn, FrameType.START, {"chunk_size": MAX_CHUNK_BYTES})
             try:
                 finalized = self._worker.transform(
                     conn, self._ledger, owner_tag, attempt_id, facts,
@@ -537,7 +605,7 @@ class CaptureServer:
                 )
             except (OSError, BadIPC, EOFError):
                 # A broken child cannot keep a named file alive past cleanup.
-                self._record_worker_death_locked(restart_delay=0.1)
+                self._record_worker_death(restart_delay=0.1)
                 return
             if isinstance(finalized, str):
                 terminal_status = finalized
@@ -609,7 +677,8 @@ class CaptureServer:
                 os.write(self._wake_w, b"x")
             except OSError:
                 pass
-        with self._lock:
+        with self._ingress:
+            self._ingress.notify_all()
             handlers = list(self._connections)
             for conn in self._connections.values():
                 try:
@@ -618,8 +687,8 @@ class CaptureServer:
                     pass
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=5.0)
-        with self._worker_lock:
-            self._worker.close()
+        if self._transform_thread is not None:
+            self._transform_thread.join()
         for handler in handlers:
             handler.join(timeout=5.0)
         if self._listener is not None:

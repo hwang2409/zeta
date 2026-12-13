@@ -1790,45 +1790,113 @@ def test_parser_scratch_spools_tracked_and_purged(tmp_path: Path) -> None:
         ledger.close()
 
 
-def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
-    first_in_transform = threading.Event()
-    second_admitted = threading.Event()
-    transform_pids: list[int] = []
-    release_first = threading.Event()
+def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatch) -> None:
+    from zeta.telemetry import capture_client
+
+    first_hello = threading.Event()
+    first_chunk = threading.Event()
+    release = threading.Event()
+    barrier = threading.Barrier(2)
+    replies = {name: threading.Event() for name in ("first", "second", "blocker", "cancel-queued")}
+    reply_kind = {}
+    child_pids = []
+    finalized = []
+    committed = []
+    writer_effects = []
+    recv_frame = capture_client._CancellableStream.recv_frame
+    connect = sqlite3.connect
+
+    def observe_reply(stream, **kwargs):
+        kind, data = recv_frame(stream, **kwargs)
+        name = threading.current_thread().name.removeprefix("zeta-capture-")
+        if name in replies and kind in (capture_client.FrameType.ADMIT, capture_client.FrameType.REFUSE):
+            reply_kind[name] = (kind, capture_client.decode_json_payload(data))
+            replies[name].set()
+        return kind, data
+
+    def observe_writer(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+
+        def trace(sql):
+            if sql.startswith(("INSERT INTO capture_incarnations", "INSERT INTO content_attempts")):
+                writer_effects.append((threading.get_ident(), id(conn)))
+
+        conn.set_trace_callback(trace)
+        return conn
 
     def hook(point: str, data: dict[str, object]) -> None:
-        if point == "after_hello" and data.get("attempt_id") == "second":
-            second_admitted.set()
-        if point == "pass1_chunk":
-            pid = data["worker_pid"]
-            assert isinstance(pid, int) and pid != os.getpid()
-            os.kill(pid, 0)
-            transform_pids.append(pid)
-            if not first_in_transform.is_set():
-                first_in_transform.set()
-                if not release_first.wait(timeout=hang_guard(15)):
-                    raise OSError("test did not release the first transform")
+        if point == "after_hello" and data["attempt_id"] in ("first", "second"):
+            if data["attempt_id"] == "first":
+                first_hello.set()
+            barrier.wait(timeout=hang_guard())
+            if data["attempt_id"] == "second" and not first_chunk.wait(timeout=hang_guard()):
+                raise OSError("first capture did not reach the child")
+        elif point == "pass1_chunk":
+            child_pids.append(data["worker_pid"])
+            first_chunk.set()
+            if not release.wait(timeout=hang_guard(15)):
+                raise OSError("test did not release the transform")
+        elif point == "after_finalize_before_commit":
+            finalized.append(data["attempt_id"])
+        elif point == "after_commit_before_ack":
+            committed.append(data["attempt_id"])
 
+    monkeypatch.setattr(capture_client._CancellableStream, "recv_frame", observe_reply)
+    monkeypatch.setattr(sqlite3, "connect", observe_writer)
     with _capture_env(tmp_path, fault_hook=hook) as env:
-        body = b'{"safe":"independent capture"}'
+        def start(label):
+            body = json.dumps({"safe": label}).encode()
+            lease = BytesBodyRef(body)
+            handle = env.recorder.begin_final_body(
+                env.owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
+            )
+            return handle, lease
 
-        def start(label: str):
-            return env.recorder.begin_final_body(
-                env.owner, label, BytesBodyRef(body), _facts(len(body), group_id=label), socket_path=env.socket_path,
+        def assert_admitted(label):
+            assert replies[label].wait(timeout=hang_guard()), f"no admission reply for {label}"
+            assert reply_kind[label][0] is capture_client.FrameType.ADMIT, (
+                f"{label} must be admitted while the first transform is held; got {reply_kind[label]}"
             )
 
-        first = start("first")
+        first, first_lease = start("first")
         try:
-            assert first_in_transform.wait(timeout=hang_guard()), "first attempt did not start its transform"
-            second = start("second")
-            assert second_admitted.wait(timeout=hang_guard()), "socket admission stalled behind transform work"
+            assert first_hello.wait(timeout=hang_guard())
+            second, second_lease = start("second")
+            assert first_chunk.wait(timeout=hang_guard())
+            assert_admitted("first")
+            assert_admitted("second")
+            assert not first.done and not second.done
+            assert second_lease.read_calls == 0
         finally:
-            release_first.set()
+            release.set()
         assert first.wait(timeout=hang_guard()).status == "available"
         assert second.wait(timeout=hang_guard()).status == "available"
-        assert len(transform_pids) == 2
-        assert transform_pids[0] == transform_pids[1], "distinct captures must share the sole transform child"
+        assert first_lease.released and second_lease.released
+        assert finalized == committed == ["first", "second"]
+
+        release.clear()
+        first_chunk.clear()
+        blocker, _ = start("blocker")
+        try:
+            assert first_chunk.wait(timeout=hang_guard())
+            queued, queued_lease = start("cancel-queued")
+            assert_admitted("cancel-queued")
+            queued.cancel()
+            assert queued.wait(timeout=hang_guard()).status == "cancelled"
+            assert queued_lease.released and queued_lease.read_calls == 0
+        finally:
+            release.set()
+        assert blocker.wait(timeout=hang_guard()).status == "available"
+        assert finalized == committed == ["first", "second", "blocker"]
+        assert _row_counts(env.home) == (3, 3, 3, 3)
+        assert len(writer_effects) == 4 and len(set(writer_effects)) == 1
+        (child_pid,) = set(child_pids)
+        assert child_pid != os.getpid()
+        os.kill(child_pid, 0)
         _assert_zero_spools(env)
+    assert not env.socket_path.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
 
 
 @pytest.mark.platform

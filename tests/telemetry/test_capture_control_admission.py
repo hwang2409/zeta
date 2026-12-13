@@ -477,6 +477,7 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
                 "attempt_id": "test-attempt", "facts": facts.to_safe_dict(),
             })
             assert recv_frame(client)[0] is FrameType.ADMIT
+            assert recv_frame(client)[0] is FrameType.START
             if cut == "duplicate_field":
                 client.sendall(encode_frame(FrameType.PASS1_BEGIN, b'{"generation":2,"generation":1}'))
                 kind, payload = recv_frame(client)
