@@ -9645,8 +9645,10 @@ def test_main_pty_normal_command_then_queued_enter_submits(
 def test_main_import_compatibility() -> None:
     from zeta.cli.main import main as cli_main
     from zeta.tui import main as tui_main
+    from zeta.tui.app import main as app_main
 
     assert tui_main is cli_main
+    assert app_main is cli_main
 
 
 def test_tui_import_does_not_load_cli() -> None:

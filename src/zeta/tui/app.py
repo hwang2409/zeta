@@ -1492,4 +1492,12 @@ class TUIApp(
 
 from .bootstrap import create_app, format_picker_row
 
-__all__ = ["TUIApp", "build_backend", "create_app", "format_picker_row"]
+__all__ = ["TUIApp", "build_backend", "create_app", "format_picker_row", "main"]
+
+
+def __getattr__(name: str) -> object:
+    if name == "main":
+        from ..cli.main import main
+
+        return main
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
