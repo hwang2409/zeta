@@ -140,6 +140,8 @@ class CaptureServer:
     def _publish_health_locked(self) -> None:
         snapshot = _capture_health({
             "mode": CaptureMode.RECEIVER_CHILD,
+            "selected_mode": CaptureMode.RECEIVER_CHILD,
+            "qualification_evidence_version": "zeta501-2d-r1",
             "state": self._state,
             "receiver_generation": self._generation_hex[:8],
             "active_streams": len(self._connections),

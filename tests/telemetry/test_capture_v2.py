@@ -1900,3 +1900,48 @@ def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -
             assert db.execute("SELECT status FROM capture_terminals WHERE attempt='flush-lost-receipt'").fetchall() == [
                 ("available",),
             ]
+
+
+def test_final_body_uses_one_child_for_overlapping_attempts(tmp_path, monkeypatch):
+    first_chunk, second_hello, release = (threading.Event() for _ in range(3))
+    pids = []
+
+    def no_local_transform(*args, **kwargs):
+        pytest.fail("final-body capture entered the receiver's local transform")
+
+    # This class remains usable by transcript canonicalization outside this test.
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    # test-contract: seam fail if the receiver enters a local transform instead of execing the child
+    monkeypatch.setattr(TwoPassTransformSession, "__init__", no_local_transform)
+
+    def fault(point, info):
+        if point == "after_hello" and info["attempt_id"] == "second":
+            second_hello.set()
+        if point == "pass1_chunk":
+            pids.append(info["worker_pid"])
+            if not first_chunk.is_set():
+                first_chunk.set()
+                assert release.wait(hang_guard())
+            else:
+                raise OSError("abort the second transform")
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        first, second = BytesBodyRef(b"{}"), BytesBodyRef(b"{}")
+        try:
+            a = env.recorder.begin_final_body(env.owner, "first", first, _facts(2), socket_path=env.socket_path)
+            assert first_chunk.wait(hang_guard())
+            b = env.recorder.begin_final_body(env.owner, "second", second, _facts(2), socket_path=env.socket_path)
+            assert second_hello.wait(hang_guard())
+            a.cancel()
+            release.set()
+            assert a.wait(hang_guard()).status == "cancelled"
+            assert b.wait(hang_guard()).status == "transform_integrity_failed"
+            assert len(pids) == 2 and pids[0] == pids[1] != os.getpid()
+            assert first.released and second.released
+            assert env.server.wait_idle(timeout=hang_guard())
+            ledger = env.server.ledger.snapshot()
+            assert (ledger["file_count"], ledger["tracked_fd_count"], ledger["spool_bytes"]) == (0, 0, 0)
+            assert _row_counts(env.home)[:3] == (0, 0, 0)
+        finally:
+            release.set()

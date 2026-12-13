@@ -617,3 +617,60 @@ def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_bef
                             [("old-live",), ("old-sealed",), ("pending-only",)])
         expected_commits = 1 if expire_before_ordinary_ack else 3
         assert db.execute("SELECT length(safe_payload_hash) FROM capture_commits").fetchall() == [(32,)] * expected_commits
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("receiver_present", [False, True], ids=["absent", "admission-timeout"])
+def test_recorder_does_not_read_before_admission(tmp_path, receiver_present):
+    import sqlite3
+    import threading
+    from contextlib import ExitStack
+
+    from zeta.telemetry.capture_client import BytesBodyRef
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    root = tmp_path / "sessions" / "session"
+    root.mkdir(parents=True)
+    create_incarnation(root)
+    owner = current_owner(tmp_path, "session")
+    recorder = ObservationRecorder.capture(tmp_path, "session")
+    assert owner is not None and recorder is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "admission-cut")
+    hello, release = threading.Event(), threading.Event()
+
+    def fault(point, info):
+        if point == "after_hello" and info["attempt_id"] == "without-admit":
+            hello.set()
+            assert release.wait(hang_guard())
+
+    with ExitStack() as stack:
+        if receiver_present:
+            writer = Writer(database_path(tmp_path))
+            stack.callback(writer.close)
+            writer.start()
+            server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
+            stack.callback(server.close)
+            stack.callback(release.set)
+            server.start()
+        body = BytesBodyRef(b"{}")
+        facts = CaptureFacts("POST", "messages", "application/json", "v2", 2, "session", 0, "admission-cut")
+        handle = recorder.begin_final_body(owner, "without-admit", body, facts, socket_path=path)
+        stack.callback(handle.cancel)
+        if receiver_present:
+            assert hello.wait(hang_guard())
+        expected = "admission_timeout" if receiver_present else "receiver_unavailable"
+        assert handle.wait(hang_guard()).status == expected
+        assert body.released and body.read_calls == 0
+        if receiver_present:
+            release.set()
+            # The next real admission drains the previous terminal before streaming.
+            probe = recorder.begin_final_body(owner, "probe", BytesBodyRef(b"{}"), facts, socket_path=path)
+            stack.callback(probe.cancel)
+            assert probe.wait(hang_guard()).status == "available"
+            assert server.wait_idle(timeout=hang_guard())
+            with closing(sqlite3.connect(database_path(tmp_path))) as db:
+                assert db.execute(
+                    "SELECT status FROM capture_terminals WHERE attempt='without-admit'"
+                ).fetchall() == [(expected,)]
