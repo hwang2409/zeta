@@ -54,6 +54,7 @@ from ..compaction import (
     SummaryInputTooLarge as _SummaryInputTooLarge,
 )
 from ..protocol.tool_batches import interrupted_tool_result, repair_tool_batches
+from ..protocol.usage import TOKEN_USAGE_KEYS
 from ..telemetry import SpanHandle, Telemetry
 from ..protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
@@ -402,13 +403,8 @@ class ContextAssembler(ContextMarkerMixin):
         model_usage = self._descendant_usage_by_model.setdefault(
             model, dict.fromkeys(self._descendant_usage, 0)
         )
-        for key, fallback in (
-            ("input_tokens", "prompt_tokens"),
-            ("output_tokens", "completion_tokens"),
-            ("cache_read_input_tokens", "cache_read_input_tokens"),
-            ("cache_creation_input_tokens", "cache_creation_input_tokens"),
-        ):
-            value = usage.get(key, usage.get(fallback))
+        for key in TOKEN_USAGE_KEYS:
+            value = usage.get(key)
             if type(value) is int and value >= 0:
                 self._descendant_usage[key] += value
                 model_usage[key] += value
