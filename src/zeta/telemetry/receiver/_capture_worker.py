@@ -84,7 +84,7 @@ class CaptureWorker:
             self.process.wait(timeout=2)
             self.process = None
 
-    def transform(self, stream, ledger, owner, attempt, facts, check, hook, spill, *, admits_raw=None):
+    def transform(self, stream, ledger, owner, attempt, facts, check, hook, spill):
         assert self.channel is not None
         channel = self.channel
         files = {}
@@ -92,7 +92,6 @@ class CaptureWorker:
                        hook is not None, spill], fd=stream.fileno())
         deadline = time.monotonic() + 30
         cancellation = None
-        capacity_refused = False
         while True:
             try:
                 check()
@@ -100,13 +99,6 @@ class CaptureWorker:
                 if cancellation is None:
                     cancellation = exc
                     deadline = time.monotonic() + 1.5
-            except CapacityRefused:
-                if not capacity_refused:
-                    capacity_refused = True
-                    deadline = time.monotonic() + 1.5
-            if not capacity_refused and admits_raw is not None and not admits_raw():
-                capacity_refused = True
-                deadline = time.monotonic() + 1.5
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise BadIPC()
@@ -120,8 +112,6 @@ class CaptureWorker:
             if op == 'complete' and len(args) == 5:
                 if cancellation is not None:
                     raise cancellation
-                if capacity_refused or (admits_raw is not None and not admits_raw()):
-                    return 'capacity_refused'
                 digest, plain, packed, redacted_key, compressed_key = args
                 redacted = _file(files, redacted_key, 'redacted')
                 compressed = _file(files, compressed_key, 'compressed')
@@ -138,10 +128,6 @@ class CaptureWorker:
                 return args[0]
             if cancellation is not None:
                 send(channel, ['cancel'])
-                continue
-            if capacity_refused or (admits_raw is not None and not admits_raw()):
-                capacity_refused = True
-                send(channel, ['capacity'])
                 continue
             deadline = time.monotonic() + 30
             try:

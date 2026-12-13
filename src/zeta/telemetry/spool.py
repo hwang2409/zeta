@@ -509,24 +509,3 @@ class SpoolLedger:
                 if not item.writer_pinned and not item.dup_fds:
                     self._files.pop(item.file_id, None)
             return len(targets)
-
-    def purge_refused_spools(
-        self,
-        *,
-        excluded_file_id: str | None = None,
-        excluded_attempt: tuple[tuple[str, str], str] | None = None,
-    ) -> int:
-        """Purge non-excluded spool files during refusal/reclaim without disturbing the admitted task."""
-        with self._lock:
-            removed = 0
-            for item in list(self._files.values()):
-                if item.file_id == excluded_file_id:
-                    continue
-                if excluded_attempt is not None and (item.owner_tag, item.attempt_id) == excluded_attempt:
-                    continue
-                if not item.unlinked or not item.closed:
-                    self._purge_locked(item)
-                    removed += 1
-                if not item.writer_pinned and not item.dup_fds:
-                    self._files.pop(item.file_id, None)
-            return removed

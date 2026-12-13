@@ -1150,7 +1150,12 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert live_capture["shutdown_count"] == 0
         assert live_capture["worker_restart_count"] == 0
         assert live_capture["outcomes_not_durable_while_receiver_down"] is True
-        owned_numbers = {"active_streams", "crash_count", "shutdown_count", "worker_restart_count"}
+        assert live_capture["raw_credits"] == 0
+        assert live_capture["raw_credits_high_water"] == 0
+        owned_numbers = {
+            "active_streams", "crash_count", "shutdown_count", "worker_restart_count",
+            "raw_credits", "raw_credits_high_water",
+        }
         for key in CAPTURE_NUMBERS:
             if key not in owned_numbers:
                 assert live_capture[key] is None, key
@@ -1176,7 +1181,8 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert "state: ready" in live_rendered
         assert f"receiver generation: {capture.generation[:8]}" in live_rendered
         assert capture.generation not in live_rendered
-        assert "raw credits: unavailable" in live_rendered
+        assert "raw credits: 0" in live_rendered
+        assert "raw credits high water: 0" in live_rendered
     assert capture.health_snapshot["state"] == CaptureState.STOPPING.value
     assert capture.health_snapshot["shutdown_count"] == 1
 

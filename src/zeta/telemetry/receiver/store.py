@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ...session_incarnation import SessionOwner
-from ..encrypted_stage import FaultCallback
+from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..health import (
     STORAGE_NUMBERS,
     CapacityState,
@@ -35,7 +35,6 @@ from ..spool import CapacityRefused, SpoolFile, SpoolLedger
 from . import content, control
 from .capacity import (
     SAMPLE_INTERVAL_SECONDS,
-    AdmittedFinalized,
     CapacityMonitor,
     CapacitySnapshot,
     CapacityTimer,
@@ -707,7 +706,6 @@ class Writer:
         self._connection: sqlite3.Connection
         self._queue = _IngestQueue()
         self._capture_ledger: SpoolLedger | None = None
-        self._on_refusal_purge: Callable[[AdmittedFinalized | None], None] | None = None
         self._counts = counts or Counts()
         self._last_commit_ns: int | None = None
         self._last_prune_ns: int | None = None
@@ -784,12 +782,9 @@ class Writer:
     def attach_capture_ledger(
         self,
         ledger: SpoolLedger | None,
-        *,
-        on_refusal_purge: Callable[[AdmittedFinalized | None], None] | None = None,
     ) -> None:
         """Attach the receiver-owned spool inventory to the capacity monitor while capture is active."""
         self._capture_ledger = ledger
-        self._on_refusal_purge = on_refusal_purge
         self._capacity.attach_ledger(ledger)
 
     def _on_need_reclaim(self, snap: CapacitySnapshot) -> None:
@@ -1087,10 +1082,13 @@ class Writer:
             except Exception as exc:  # noqa: BLE001
                 reply(exc)
                 return
-        if ledger is None or not self._capacity.try_admit_finalized(
+        if ledger is None:
+            reply(content.ContentRefused("stopping"))
+            return
+        if not self._capacity.try_admit_finalized(
             spool, finalized.compressed_fd, ledger, owner_tag, finalized.attempt_id,
         ):
-            reply(CapacityRefused("capacity_refused"))
+            reply(TransformIntegrityError("invalid finalized capture descriptor"))
             return
         outcome: object
         try:
@@ -1189,17 +1187,10 @@ class Writer:
         elif not self._clear_owner_purge_if_idle():
             return
 
-        # 2. Purge refused/incomplete spools without touching any admitted in-flight task.
-        admitted = self._capacity.admitted_in_flight
-        if self._capture_ledger is not None:
-            self._capture_ledger.purge_refused_spools(
-                excluded_file_id=admitted.file_id if admitted is not None else None,
-                excluded_attempt=(admitted.owner_tag, admitted.attempt_id) if admitted is not None else None,
-            )
-        if self._on_refusal_purge is not None:
-            self._on_refusal_purge(admitted)
+        # Live capture spools are owned by reserved attempts through cleanup.
+        # Startup handles crash leftovers; reclaim never unlinks a live attempt.
 
-        # 3. Checkpoint and vacuum any existing WAL/freelist before evicting live rows.
+        # Checkpoint and vacuum any existing WAL/freelist before evicting live rows.
         freelist_before = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
         before_bytes = self._capacity.sample("reclaim").used_bytes
         if before_bytes is None:
@@ -1223,7 +1214,7 @@ class Writer:
             self._update_sql_meta(now_ns, stalled=False)
             return
 
-        # 4. Bounded age expiry and orphan projection cleanup.
+        # Bounded age expiry and orphan projection cleanup.
         _, age_rows = self._age_step(now_ns)
         _, orphans = self._sweep_orphans()
         if age_rows or orphans:
