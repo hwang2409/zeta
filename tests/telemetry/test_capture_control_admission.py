@@ -511,6 +511,7 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
 @pytest.mark.platform
 @pytest.mark.parametrize("expire_before_ordinary_ack", [False, True])
 def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_before_ordinary_ack):
+    import queue
     import sqlite3
 
     from zeta.telemetry.capture_client import decode_json_payload
@@ -547,7 +548,7 @@ def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_bef
         server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
         try:
             server.start()
-            yield
+            yield writer
         finally:
             server.close()
             writer.close()
@@ -576,13 +577,30 @@ def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_bef
             return sender.recover(exchange)
 
     record("old-sealed")
+    with receiver() as writer:
+        put_control = writer._queue.put_control
+
+        def refuse_first_batch(item):
+            request, _, _ = item
+            if request.action == "batch":
+                raise queue.Full
+            put_control(item)
+
+        # test-contract: seam inject queue.Full at the sole-writer mailbox admission cut
+        writer._queue.put_control = refuse_first_batch
+        with pytest.raises(ControlRefused, match="^queue_full$"):
+            recover()
+        with closing(sqlite3.connect(database_path(tmp_path))) as db:
+            assert db.execute("SELECT count(*) FROM capture_terminals").fetchone() == (0,)
+    refused, = batches
+    batches.clear()
     with receiver(), pytest.raises(EOFError):
         recover()
     record("old-live")
     now = expiry - 2 * 10**9
     with receiver(), pytest.raises(EOFError):
         recover()
-    assert batches[0] == batches[1], "lost ACK and restart must replay exactly the old sealed bank"
+    assert refused == batches[0] == batches[1], "refusal, lost ACK and restart must replay the exact sealed bank"
     assert len(leases) == 1, "ordinary batch without its exact ACK must not allocate a pending identity"
 
     if expire_before_ordinary_ack:
