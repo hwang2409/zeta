@@ -855,7 +855,7 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
     from zeta.runtime.loop import AgentLoop
     from zeta.runtime.loop.persistence import DraftPersistence
     from zeta.skills import SkillCatalog
-    from zeta.tui import composer
+    from zeta.tui import _attachments
     from zeta.tui.app import TUIApp
 
     png = bytes.fromhex(
@@ -868,8 +868,8 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
     pinned = tmp_path / "pinned"
     store.session_dir.rename(pinned)
     store.session_dir.symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "pngpaste")
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "pngpaste")
     real_subprocess_run = subprocess.run
 
     def clipboard(command, **kwargs):
@@ -878,7 +878,7 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
         Path(command[1]).write_bytes(png)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", clipboard)
+    monkeypatch.setattr(_attachments.subprocess, "run", clipboard)
     try:
         draft = DraftPersistence(
             store.session_dir / "draft",
@@ -891,9 +891,9 @@ def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
         assert (pinned / "draft").is_file()
         draft.clear()
         assert not (pinned / "draft").exists()
-        path = composer.paste_image(store.session_dir, directory_fd=store.directory_fd)
+        path = _attachments.paste_image(store.session_dir, directory_fd=store.directory_fd)
         assert (pinned / path.name).read_bytes() == png
-        message = composer.build_user_message("image", tmp_path, (path,), session_store=store)
+        message = _attachments.build_user_message("image", tmp_path, (path,), session_store=store)
         assert message.content[1].mime_type == "image/png"
         async def delete_staged_attachment() -> None:
             app = TUIApp(

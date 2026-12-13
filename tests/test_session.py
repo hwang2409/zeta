@@ -2576,7 +2576,7 @@ def test_resume_picker_stays_within_shared_content_width(
     )
     session.loop.store.close()
     monkeypatch.setattr(
-        "zeta.tui.app.get_terminal_size",
+        "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=terminal_width, lines=24),
     )
     prompts: list[str] = []

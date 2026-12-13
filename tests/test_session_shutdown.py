@@ -30,7 +30,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
-from zeta.tui import composer, paste_runtime
+from zeta.tui import paste_runtime
 from zeta.tui.app import TUIApp, create_app
 
 
@@ -640,7 +640,6 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
         return staged
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
-    monkeypatch.setattr(composer, "paste_image", stage)
     app._paste_from_keybinding(SimpleNamespace(current_buffer=session.default_buffer))
     async with asyncio.timeout(10):
         while not entered.is_set():
