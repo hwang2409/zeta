@@ -3,7 +3,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -291,6 +293,93 @@ def test_reconciliation_key_deduplicates_entry_transaction(tmp_path: Path) -> No
     assert repeated.version == first.version
     assert repeated.state == first.state
     assert len(repeated.state.entries) == 1
+
+
+def test_entry_cas_reads_each_retained_manifest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zeta.project_memory_history as history
+
+    monkeypatch.setattr(history, "MAX_RETAINED_VERSIONS", 6)
+    registry, project_id = _registry(tmp_path)
+    initial = registry._create_entry_memory_for_test(project_id, _schema())
+    added = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=initial.digest,
+        operations=(AddOperation("state", "State 1", _source()),),
+        reconciliation_key=_key("rec-1"),
+    )
+    entry_id = next(iter(added.state.entries))
+    current = added
+    versions_by_key = {_key("rec-1"): added.version}
+    for seq in range(2, 6):
+        key = _key(f"rec-{seq}")
+        current = registry._compare_and_swap_entries(
+            project_id,
+            expected_digest=current.digest,
+            operations=(UpdateOperation(entry_id, _source(seq), text=f"State {seq}"),),
+            reconciliation_key=key,
+        )
+        versions_by_key[key] = current.version
+
+    project_root = registry.root / project_id
+    pointer_before = json.loads((project_root / "memory-current.json").read_text())
+    history_before = pointer_before["history"]
+    assert len(history_before) == 6
+    versions_dir = project_root / "memory-versions" / "versions"
+    versions_stat = versions_dir.stat()
+    versions_dir_id = (versions_stat.st_dev, versions_stat.st_ino)
+
+    opened_manifests: list[str] = []
+    real_open = os.open
+
+    def record_manifest_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        dir_fd = kwargs.get("dir_fd")
+        if isinstance(dir_fd, int) and isinstance(path, str) and path.endswith(".json"):
+            info = os.fstat(dir_fd)
+            if (info.st_dev, info.st_ino) == versions_dir_id:
+                opened_manifests.append(path)
+        return fd
+
+    # test-contract: complexity prove CAS reads each retained manifest at most once
+    monkeypatch.setattr(os, "open", record_manifest_open)
+
+    published = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=current.digest,
+        operations=(UpdateOperation(entry_id, _source(6), text="State 6"),),
+        reconciliation_key=_key("rec-6"),
+    )
+    assert published.changed is True
+    assert Counter(opened_manifests) == {f"{version}.json": 1 for version in history_before}
+    assert opened_manifests == [f"{version}.json" for version in reversed(history_before)]
+
+    pointer_after = json.loads((project_root / "memory-current.json").read_text())
+    assert pointer_after["current"] == published.version
+    assert pointer_after["history"] == [*history_before[1:], published.version]
+    assert not (versions_dir / f"{history_before[0]}.json").exists()
+
+    opened_manifests.clear()
+    duplicate_key = _key("rec-4")
+    duplicate = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=current.digest,
+        operations=(UpdateOperation(entry_id, _source(7), text="Must not apply"),),
+        reconciliation_key=duplicate_key,
+    )
+    assert duplicate.changed is False
+    assert duplicate.version == versions_by_key[duplicate_key]
+    assert duplicate.digest == published.digest
+    expected_reverse_prefix = [
+        f"{version}.json"
+        for version in reversed(pointer_after["history"])
+    ]
+    stop_index = expected_reverse_prefix.index(f"{versions_by_key[duplicate_key]}.json")
+    assert opened_manifests == expected_reverse_prefix[: stop_index + 1]
+    assert Counter(opened_manifests) == {
+        name: 1 for name in expected_reverse_prefix[: stop_index + 1]
+    }
 
 
 def test_old_state_preserves_unknown_expiry_provenance(tmp_path: Path) -> None:
