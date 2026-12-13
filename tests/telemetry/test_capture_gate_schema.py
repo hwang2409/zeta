@@ -7,8 +7,10 @@ import pytest
 from scripts.bench.telemetry_capture_gate import (
     CANARY,
     SIZES,
+    STAGES,
     distribution,
     fixture,
+    loop_samples,
     memory_receipt,
     paired_stats,
     record,
@@ -59,3 +61,13 @@ def test_capture_gate_report_and_fixture_contract():
     assert memory["increment"] == [20, 0, 30]
     assert memory["aggregate_peak"] == 90
     assert memory["aggregate_increment"] == 30
+
+    assert STAGES == (10, 20, 30)
+    staged = score_pairs([pair(99)] * 5 + [pair(103)] * 5)
+    assert staged["pairs"] == STAGES[0]
+    assert staged["metrics"]["otlp.p50"]["regression_percent"] == 1.0
+    assert staged["metrics"]["otlp.p50"]["outcome"] == "inconclusive"
+    assert score_pairs([pair(99)] * 15 + [pair(103)] * 5)["outcome"] == "pass"
+
+    # Include gaps that straddle either edge of the capture window.
+    assert loop_samples([2, 2, 11, 9, 13, 2, 20, 7], [5, 12]) == [(11, 9), (13, 2)]
