@@ -37,6 +37,7 @@ from ...protocol.types import (
     ThinkingContent,
     ToolUseContent,
 )
+from ...protocol.usage import provider_input_tokens
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
@@ -246,11 +247,11 @@ def _usage_tokens(usage: object) -> _Usage | None:
 
     if not isinstance(usage, Mapping):
         return None
-    counts = [
+    cache_read, cache_write, output = (
         value if type(value := usage.get(key)) is int and value >= 0 else None
-        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
-    ]
-    return sum(count or 0 for count in counts[:3]), counts[3] or 0, counts[1], counts[2]
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    )
+    return provider_input_tokens(usage) or 0, output or 0, cache_read, cache_write
 
 
 def _add_usage(left: _Usage, right: _Usage) -> _Usage:

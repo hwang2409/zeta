@@ -63,7 +63,7 @@ from .transport import (
     retry_after_seconds,
     sse_lines,
 )
-from .usage import normalize_usage
+from ..protocol.usage import normalize_usage
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,

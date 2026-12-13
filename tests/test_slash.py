@@ -46,7 +46,7 @@ from zeta.core.store import ConversationStore
 from zeta.core.store._rows import TranscriptRows
 from zeta.runtime.loop import AgentLoop
 from zeta.providers import PROVIDER_MODELS
-from zeta.providers.usage import normalize_usage
+from zeta.protocol.usage import normalize_usage
 from zeta.skills import discover_session_skills
 from zeta.tui import layout
 from zeta.tui.app import TUIApp
