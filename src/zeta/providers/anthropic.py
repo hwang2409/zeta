@@ -68,7 +68,7 @@ from .transport import (
     request_error,
     sse_lines,
 )
-from .usage import normalize_usage
+from ..protocol.usage import normalize_usage
 from ..protocol.types import (
     CompletionBackend,
     Message,

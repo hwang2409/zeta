@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ...agent.receipt import encode_json
 from ...protocol.types import Message, is_passive_harness_message
+from ...protocol.usage import provider_input_tokens
 from ..checkpoints import (
     ConversationEntry,
     ConversationIntegrityError,
@@ -138,15 +139,10 @@ def context_calibration_record(entry: ConversationEntry) -> ContextCalibrationRe
     usage = metadata.get("provider_usage")
     if not isinstance(usage, Mapping) or estimate is None:
         return None
-    values = [
-        usage.get("input_tokens", usage.get("prompt_tokens")),
-        usage.get("cache_read_input_tokens"),
-        usage.get("cache_creation_input_tokens"),
-    ]
-    actual_values = [value for value in values if type(value) is int and value >= 0]
+    actual = provider_input_tokens(usage)
     return (
-        ContextCalibrationRecord(estimate=estimate, actual=sum(actual_values))
-        if actual_values
+        ContextCalibrationRecord(estimate=estimate, actual=actual)
+        if actual is not None
         else None
     )
 
