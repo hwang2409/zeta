@@ -7016,7 +7016,7 @@ def test_agent_cards_remain_in_sequential_order() -> None:
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert rendered.index("task 0") < rendered.index("task 1")
-    assert len(transcript._agent_units) == 2
+    assert len(transcript._card_units) == 2
 
 
 def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
@@ -9645,10 +9645,8 @@ def test_main_pty_normal_command_then_queued_enter_submits(
 def test_main_import_compatibility() -> None:
     from zeta.cli.main import main as cli_main
     from zeta.tui import main as tui_main
-    from zeta.tui.app import main as app_main
 
     assert tui_main is cli_main
-    assert app_main is cli_main
 
 
 def test_tui_import_does_not_load_cli() -> None:

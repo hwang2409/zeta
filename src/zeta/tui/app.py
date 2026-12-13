@@ -8,9 +8,6 @@ import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from shutil import (
-    get_terminal_size,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.get_terminal_size
-)
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -26,13 +23,11 @@ from rich.text import Text
 from ..config.settings import (
     DEFAULT_VOICE_ENGINE,
     DEFAULT_VOICE_MODEL,
-    load_settings,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_settings
 )
 from ..core.approval import ApprovalPolicy
 from ..core.process_env import subprocess_env
 from ..core.project_context import (
     discover_project,
-    load_project_context,  # noqa: F401 — monkey-patched by tests via zeta.tui.app.load_project_context
     project_instructions_editor_command,
 )
 from ..core.session import SessionMetadata, env_home
@@ -1497,12 +1492,4 @@ class TUIApp(
 
 from .bootstrap import create_app, format_picker_row
 
-__all__ = ["TUIApp", "build_backend", "create_app", "format_picker_row", "main"]
-
-
-def __getattr__(name: str) -> object:
-    if name == "main":
-        from ..cli.main import main
-
-        return main
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__all__ = ["TUIApp", "build_backend", "create_app", "format_picker_row"]

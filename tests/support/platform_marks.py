@@ -121,7 +121,6 @@ PRODUCT_NEUTRAL = {
     "zeta.tools._shared.background_task_owner": "reads signal numbers from exit codes only",
     "zeta.tools.fetch": "getaddrinfo for the address check; its tests stub resolution",
     "zeta.tui.app": "the `!` shell escape only; every TUI test imports the app",
-    "zeta.tui.composer": "imports subprocess only so tests can patch paste",
 }
 _OS = {
     PROCESSES: "fork system popen setsid setpgid setpgrp getpgid waitpid wait wait4"

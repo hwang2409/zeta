@@ -406,7 +406,7 @@ def test_resume_picker_shows_names(
     manager = SessionManager(home)
     manager.rename(first.loop.store.session_id, "planning")
     monkeypatch.setattr(
-        "zeta.tui.app.get_terminal_size",
+        "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=200, lines=24),
     )
     monkeypatch.setattr("builtins.input", lambda prompt: "1")
@@ -612,7 +612,7 @@ def test_ephemeral_cleanup_when_create_app_raises(
     def _boom(*args_, **kwargs_):
         raise RuntimeError("simulated create_app failure")
 
-    monkeypatch.setattr("zeta.tui.app.load_settings", _boom)
+    monkeypatch.setattr("zeta.tui.bootstrap.load_settings", _boom)
 
     with pytest.raises(RuntimeError, match="simulated create_app failure"):
         create_app(build_parser().parse_args(["--provider", "codex", "--no-session"]))
