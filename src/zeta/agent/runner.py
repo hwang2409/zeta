@@ -63,7 +63,7 @@ from ..tools.finish import bind_finish_checks
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
-from . import budget
+from . import budget, run_consumer
 from . import child_context as _child_context
 from .background_lifecycle import (
     _complete_despite_cancellation,
@@ -75,7 +75,6 @@ from .child_context import (
     _child_model_and_budget,
     _compose_child_project_context,
     _prepare_child_project_context,
-    consume_run,
     refuse_held_child_backend,
     resolve_child_backend,
     snapshot_child_accounts,
@@ -1220,7 +1219,6 @@ async def _run_installed_child(
         recoverable=run_owner.recoverable,
     )
 
-    consume = consume_run if follow_up_loop else consume_child
     loop._background_owner.causal_episodes.associate_new_member(
         child_instance_id, loop.agent_instance_id
     )
@@ -1255,7 +1253,6 @@ async def _run_installed_child(
         }
     )
     if resumed_idle:
-        consume = consume_run
         run_kwargs.update(resumed_idle=True, tool_call_id=tool_call.id)
         run_kwargs.pop("origin", None)
     if activation is not None and not resumed_idle:
@@ -1306,6 +1303,11 @@ async def _run_installed_child(
             async with turn_context as (external_turn, idle_wait):
                 if restoring and activation is not None:
                     await activation.wait()
+                consume = (
+                    partial(run_consumer.consume_run, consume_child)
+                    if follow_up_loop or resumed_idle
+                    else consume_child
+                )
                 result = await consume(
                     child_loop,
                     initial_prompt,

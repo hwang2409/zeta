@@ -1225,7 +1225,7 @@ class ConversationLogMixin:
             self._write_deadline is not None
             and time.monotonic() >= self._write_deadline
         ):
-            from ._store import PendingPromptCommitTimeoutError
+            from ._pending_prompts import PendingPromptCommitTimeoutError
 
             raise PendingPromptCommitTimeoutError(
                 "pending prompt commit deadline exceeded"

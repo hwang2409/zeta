@@ -5,7 +5,7 @@ import gzip
 import threading
 import zlib
 from contextlib import contextmanager
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import httpx
@@ -1561,7 +1561,15 @@ async def test_fetch_pagination_reassembles_extracted_readable_text(
         + "word " * 12
         + "</p></article>"
     )
-    expected = fetch_tool._readable_content("https://example.com", "text/html", html)
+    with BytesIO(html.encode("utf-8")) as source, BytesIO() as destination:
+        fetch_tool._stream_readable_text(
+            source,
+            destination,
+            url="https://example.com",
+            content_type="text/html",
+            encoding="utf-8",
+        )
+        expected = destination.getvalue().decode("utf-8")
     offset = 0
     pages: list[str] = []
 

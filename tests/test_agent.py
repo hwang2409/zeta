@@ -70,6 +70,7 @@ from zeta.agent.finish_gate import (
     FinishGateResult,
     FinishGateState,
 )
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.agent.presets import (
     AGENT_PRESETS,
     GENERAL_PRESET,
@@ -122,9 +123,7 @@ from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 from zeta.tools.agent import (
     ChildApprovalPolicy,
-    FollowUpQueued,
     agent_model_policy,
-    send_to_run,
 )
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
@@ -11543,8 +11542,6 @@ async def test_consume_run_after_finish_gate_terminal(
     set. The import-time ``TERMINAL_DISPOSITION`` check covers the rest.
     """
 
-    from zeta.agent import runner as agent_runner
-
     outcome = _TERMINAL_EDGE_OUTCOME[kind]
     child_store = ConversationStore(tmp_path, session_id="run")
     gate_state = FinishGateState()
@@ -11571,8 +11568,6 @@ async def test_consume_run_after_finish_gate_terminal(
             "structuredContent": {"status": "completed"},
         }
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
@@ -11580,7 +11575,8 @@ async def test_consume_run_after_finish_gate_terminal(
     )
     try:
         result = await await_or_fail(
-            agent_runner.consume_run(
+            run_consumer_module.consume_run(
+                fake_consume_child,
                 child_loop,
                 "initial",
                 child_store=child_store,
@@ -13513,8 +13509,6 @@ async def test_consume_run_keeps_pending_entry_when_delivery_fails(
 ) -> None:
     """A failed follow-up delivery must leave the queue intact for recovery."""
 
-    from zeta.agent import runner as agent_runner
-
     child_store = ConversationStore(tmp_path, session_id="run")
     await asyncio.to_thread(child_store.append_pending_prompt, "follow up")
 
@@ -13527,14 +13521,13 @@ async def test_consume_run_keeps_pending_entry_when_delivery_fails(
             return {"content": [], "isError": False, "structuredContent": None}
         return {"content": [], "isError": True, "structuredContent": None}
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
         skill_catalog=SkillCatalog.empty(),
     )
-    result = await agent_runner.consume_run(
+    result = await run_consumer_module.consume_run(
+        fake_consume_child,
         child_loop,
         "initial",
         child_store=child_store,
@@ -13561,8 +13554,6 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zeta.agent import runner as agent_runner
-
     child_store = ConversationStore(tmp_path, session_id="run")
     child_store.start_agent_lifecycle(
         model="offline", handle="parent:run",
@@ -13614,14 +13605,13 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
         child_store.finish_agent_lifecycle(state, final_result=text)
         return {}
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
         skill_catalog=SkillCatalog.empty(),
     )
-    result = await agent_runner.consume_run(
+    result = await run_consumer_module.consume_run(
+        fake_consume_child,
         child_loop,
         "initial",
         child_store=child_store,
@@ -13828,8 +13818,6 @@ async def test_agent_send_starts_new_episode_after_previous_turn_closed(
     tmp_path: Path,
 ) -> None:
     """A closed turn does not make its still-resident run unreachable."""
-
-    from zeta.tools.agent import send_to_run
 
     backend = RunBackend()
     store = ConversationStore(tmp_path)
@@ -18285,9 +18273,9 @@ async def _run_until_idle_wait(
         await asyncio.wait_for(asyncio.Event().wait(), 10)
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18580,10 +18568,10 @@ async def test_child_that_finishes_after_reminder_never_notifies_parent_idle(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     try:
         await await_or_fail(
-            agent_runner_module.consume_run(
+            run_consumer_module.consume_run(
+                consume,
                 loop,
                 "work",
                 child_store=child,
@@ -18666,9 +18654,9 @@ async def test_follow_up_commit_suppresses_racing_stalled_admission(
     # test-contract: seam force input commit to overlap stalled admission
     monkeypatch.setattr(child, "commit_delivery_input", blocked_commit)
     monkeypatch.setattr(channel, "publish_idle", observed_idle)
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18810,9 +18798,9 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
         await wake()
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18939,9 +18927,9 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         await await_or_fail(wake(), what="idle notice wake")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -19060,9 +19048,9 @@ async def test_real_input_wins_over_immediate_reminder(
             "structuredContent": {"status": "done" if len(calls) == 2 else "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
-    await asyncio.wait_for(
-        agent_runner_module.consume_run(loop, "work", child_store=store), 10
+    await await_or_fail(
+        run_consumer_module.consume_run(consume, loop, "work", child_store=store),
+        what="consume run with real input",
     )
     assert calls == ["work", "real input"]
     assert run_consumer_module._IMMEDIATE_FINISH_REMINDER not in calls
@@ -19116,10 +19104,9 @@ async def test_no_immediate_reminder_while_child_owns_running_task_or_live_child
         await await_or_fail(asyncio.Event().wait(), what="idle wait")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(idle_waiting.wait(), 10)
@@ -19157,20 +19144,19 @@ async def test_reminder_not_repeated_when_child_ends_again_without_finish(
 
     async def wait_idle(_wake, _timeout):
         idle_waiting.set()
-        await release_idle.wait()
+        await await_or_fail(release_idle.wait(), what="release idle wait")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(idle_waiting.wait(), 2)
     assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
+        await await_or_fail(run, what="cancelled reminder run")
     await registry.close()
     store.close()
 
@@ -19210,8 +19196,9 @@ async def test_reminded_child_that_calls_finish_completes_with_report(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
-    result = await agent_runner_module.consume_run(loop, "work", child_store=store)
+    result = await run_consumer_module.consume_run(
+        consume, loop, "work", child_store=store
+    )
     expected = {
         "status": "done",
         "summary": "finished",
@@ -19262,10 +19249,9 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
         }
 
     loop._child_run_owner.reserve_idle_nudge = reserve
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await await_or_fail(admission_reached.wait(), what="idle nudge admission")
@@ -19328,10 +19314,9 @@ async def test_immediate_reminder_counts_toward_nudge_limit(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(limit_reached.wait(), 2)
@@ -19389,10 +19374,9 @@ async def test_non_explicit_finish_child_gets_no_reminder(
             "structuredContent": {"status": "done"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     monkeypatch.setattr(ConversationStore, "admit_step_delivery_terminal", gated_admit)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(loop, "work", child_store=store)
+        run_consumer_module.consume_run(consume, loop, "work", child_store=store)
     )
     try:
         await await_or_fail(
@@ -19457,9 +19441,9 @@ async def test_explicit_finish_child_ending_with_text_gets_one_immediate_reminde
         await await_or_fail(asyncio.Event().wait(), what="park idle child")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     task = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,
@@ -19539,9 +19523,9 @@ async def test_idle_child_is_running_during_wake_turn(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     task = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=child_store,
@@ -19660,7 +19644,8 @@ async def test_account_lock_exhaustion_keeps_child_alive_for_follow_up(
         notification_pending=lambda: flow.has_pending_edge,
     )
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            agent_runner_module.consume_child,
             loop,
             "start",
             child_store=store,
@@ -19808,9 +19793,9 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
             "structuredContent": {"status": "done"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,
@@ -19924,7 +19909,6 @@ async def test_idle_task_safety_timer_restarts_after_tasks_drain(
         await asyncio.wait_for(drained.wait(), timeout=10)
         returned.set()
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     monkeypatch.setattr(
         run_consumer_module,
         "asyncio",
@@ -19938,7 +19922,8 @@ async def test_idle_task_safety_timer_restarts_after_tasks_drain(
         run_consumer_module, "kill_tasks_after_deadline", controlled_task_deadline
     )
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=store,
@@ -20045,9 +20030,9 @@ async def _idle_nudge_run(
             "structuredContent": {"status": "done" if done else "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,

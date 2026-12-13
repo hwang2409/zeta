@@ -215,24 +215,6 @@ def test_complete_image_validation_requires_container_structure(
     assert detect_image_media_type(data, complete=True) is None
 
 
-def _oversized_webp() -> bytes:
-    chunk_size = LEGACY_IMAGE_SIZE
-    riff_size = chunk_size + 12
-    payload = b"\x2f\x00\x00\x00\x00" + b"x" * (chunk_size - 5)
-    return (
-        b"RIFF"
-        + riff_size.to_bytes(4, "little")
-        + b"WEBPVP8L"
-        + chunk_size.to_bytes(4, "little")
-        + payload
-    )
-
-
-def _oversized_lookalike() -> bytes:
-    prefix = b"RIFFxxxxWEBPthis is UTF-8 text\n"
-    return prefix + b"x" * (LEGACY_IMAGE_SIZE + 1 - len(prefix))
-
-
 def test_jpeg_entropy_scan_handles_stuffing_restarts_and_fill() -> None:
     # SOI, minimal SOS segment, stuffed data, restart marker, then EOI with fill.
     scan = b"\xff\xd8\xff\xda\x00\x02" + b"x" * 1024 + b"\xff\x00y\xff\xd3z"
@@ -245,22 +227,12 @@ def test_jpeg_entropy_scan_handles_stuffing_restarts_and_fill() -> None:
         ) == "incomplete"
 
 
-def _oversized_invalid_webp() -> bytes:
-    data = _oversized_webp()
-    return data[:12] + b"NOPE" + data[16:]
-
-
 def _no_eoi_progressive_jpeg() -> bytes:
     return b"\xff\xd8\xff\xc2\x00\x11" + b"progressive JPEG without EOI"
 
 
 def _jpeg_eoi_in_app_payload() -> bytes:
     return b"\xff\xd8\xff\xe1\x00\x05ab\xff\xd9"
-
-
-def _oversized_truncated_png() -> bytes:
-    data = PNG[:24]
-    return data + b"x" * (LEGACY_IMAGE_SIZE + 1 - len(data))
 
 
 def _malformed_webp_chunks() -> bytes:

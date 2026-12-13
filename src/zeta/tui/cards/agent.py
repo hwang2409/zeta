@@ -20,6 +20,7 @@ from rich.text import Text
 from ...agent.child_stream import live_child_text
 from ...agent.conversation_channel import has_follow_up_loop
 from ...agent.explicit_finish import format_idle_resource_usage, idle_resource_usage
+from ...agent.pending_delivery import FollowUpQueued, send_to_run
 from ...agent.receipt import (
     finish_report_truncation_note,
     has_agent_receipt_suffix,
@@ -37,7 +38,6 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
-from ...tools.agent import FollowUpQueued, send_to_run
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (

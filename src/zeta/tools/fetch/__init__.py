@@ -689,25 +689,6 @@ def _validate_readable_content_type(content_type: str) -> str:
     raise ValueError(f"refusing binary content-type: {content_type or media_type}")
 
 
-def _readable_content(url: str, content_type: str, body: str) -> str:
-    """Return readable content for compatibility callers with in-memory text."""
-
-    if _validate_readable_content_type(content_type) not in {
-        "text/html",
-        "application/xhtml+xml",
-    }:
-        return body
-    with io.BytesIO(body.encode("utf-8")) as source, io.BytesIO() as destination:
-        _stream_readable_text(
-            source,
-            destination,
-            url=url,
-            content_type=content_type,
-            encoding="utf-8",
-        )
-        return destination.getvalue().decode("utf-8")
-
-
 def _write_utf8_chunks(destination: BinaryIO, value: str) -> int:
     size = 0
     for start in range(0, len(value), 64 * 1024):

@@ -50,10 +50,6 @@ def _contents(**overrides: str) -> dict[str, str]:
     return {name: overrides.get(name, "") for name in LEGACY_FILES}
 
 
-def _normalized(text: str) -> str:
-    return " ".join(text.split())
-
-
 def test_migration_splits_lists_paragraphs_and_sections() -> None:
     state = """# Current state
 

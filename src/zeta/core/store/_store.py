@@ -3,36 +3,21 @@
 from __future__ import annotations
 
 import copy
-import fcntl  # noqa: F401 - re-exported by the compatibility store facade
 import json
-import math  # noqa: F401 - re-exported by the compatibility store facade
 import os
 import threading
-import time  # noqa: F401 - re-exported by the compatibility store facade
 import uuid
-import warnings  # noqa: F401 - re-exported by the compatibility store facade
 import weakref
-from collections.abc import (  # noqa: F401 - re-exported by store facade
-    Callable,
-    Iterable,
-    Iterator,
-    Mapping,
-)
-from contextlib import (  # noqa: F401 - re-exported by the store facade
-    AbstractContextManager,
-    ExitStack,
-    contextmanager,
-    nullcontext,
-)
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
-from typing import Any, Self  # noqa: F401 - re-exported by the store facade
+from typing import Any
 
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
 from ...protocol.types import (
     Message,
     MessageRole,
-    ToolCall,  # noqa: F401 - re-exported by the store facade
     ToolResult,
     ToolUseContent,
     require_new_message_origin,
@@ -93,13 +78,7 @@ from ._lifecycle import StoreLifecycleMixin
 from ._log import ConversationLogMixin, PersistedAppend, _DetachedLogState
 from ._notifications import NotificationStateMixin
 from ._observer import ObserverSnapshotMixin
-from ._pending_prompts import (
-    MAX_PENDING_PROMPT_TEXT,  # noqa: F401 - re-exported by store facade
-    PendingPromptCommitTimeoutError,  # noqa: F401 - re-exported by store facade
-    PendingPromptQueue,
-    PendingPromptsClosedError,  # noqa: F401 - re-exported by store facade
-    PendingPromptStoreMixin,
-)
+from ._pending_prompts import PendingPromptQueue, PendingPromptStoreMixin
 from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
@@ -115,9 +94,7 @@ from ._session_state import ChildMarkers, SessionStatePersistenceMixin
 from ._step_delivery import StepDeliveryStoreMixin
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
-    MAX_AGENT_NOTIFICATION_TEXT,  # noqa: F401 - re-exported by store facade
     NOTIFICATION_KINDS,
-    TASK_EXITED_NOTIFICATION_KIND,  # noqa: F401 - re-exported by store facade
     _ValidatedAgentNotification,
 )
 

@@ -20,6 +20,7 @@ import httpx
 import pytest
 
 from tests.support.http_servers import LoopbackHTTPServer
+from tests.support.owned import await_or_fail
 from zeta.core.store import ConversationStore
 from zeta.mcp.client import MCPResourceContent, translate_call_result
 from zeta.mcp.resources import fetch_resource
@@ -43,6 +44,19 @@ def _store(tmp_path: Path, name: str = "session") -> ConversationStore:
     return ConversationStore(
         tmp_path / "sessions", session_id=name, cwd=cwd, bash_cwd=cwd
     )
+
+
+def _retained_paths(spills: SpillStore) -> tuple[Path, ...]:
+    with spills._lock:
+        directory = spills._directory_identity
+        if directory is None:
+            return ()
+        with spills._byte_budget._lock:
+            return tuple(
+                spills.root / artifact.name
+                for artifact in spills._byte_budget._retained.values()
+                if artifact.directory == directory
+            )
 
 
 async def _next_loop_turn() -> None:
@@ -1013,7 +1027,7 @@ async def test_tiny_mcp_resources_have_a_bounded_shared_artifact_count(
 
             assert all(not path.exists() for path in paths[:-4])
             assert all(path.exists() for path in paths[-4:])
-            retained = first.spills.retained_paths() + second.spills.retained_paths()
+            retained = _retained_paths(first.spills) + _retained_paths(second.spills)
             assert len(retained) <= tree_cap // minimum
         finally:
             await second.close()
@@ -1056,18 +1070,13 @@ async def test_cross_store_reclaim_removes_owner_metadata(
         try:
             old_path = first.spills.write_bytes("tool", "old", 0, b"x")
             sibling_path = second.spills.write_bytes("tool", "sibling", 0, b"y")
-            retained_paths = getattr(first.spills, "retained_paths", None)
-            if retained_paths is None:
-                retained_paths = lambda: tuple(
-                    first.spills.root / name for name in first.spills._retained
-                )
 
             assert not old_path.exists()
-            assert retained_paths() == ()
+            assert _retained_paths(first.spills) == ()
 
             newest_path = first.spills.write_bytes("tool", "new", 0, b"z")
             assert not sibling_path.exists()
-            assert retained_paths() == (newest_path,)
+            assert _retained_paths(first.spills) == (newest_path,)
         finally:
             await second.close()
             await first.close()
@@ -1152,7 +1161,7 @@ def test_cross_store_reclaim_cannot_deadlock_two_writers(tmp_path: Path) -> None
         try:
             assert finished
             assert failures == []
-            retained = first.retained_paths() + second.retained_paths()
+            retained = _retained_paths(first) + _retained_paths(second)
             expected = sum(
                 max(path.stat().st_size, minimum) for path in retained if path.exists()
             )
@@ -1224,7 +1233,7 @@ async def test_read_after_cross_store_reclaim_reports_artifact_gone_and_repairs_
             assert reclaim_unlinked.wait(timeout=10)
             assert not victim.exists()
             assert os.read(reader_fd, 6) == b"victim"
-            assert first.spills.retained_paths() == (victim,)
+            assert _retained_paths(first.spills) == (victim,)
 
             result = await first.execute(
                 ToolCall("read-gone", "read", {"path": str(victim)})
@@ -1232,7 +1241,7 @@ async def test_read_after_cross_store_reclaim_reports_artifact_gone_and_repairs_
 
             assert result["isError"] is True
             assert "spill artifact is gone" in result["content"][0]["text"]
-            assert first.spills.retained_paths() == ()
+            assert _retained_paths(first.spills) == ()
         finally:
             os.close(reader_fd)
             release_reclaim.set()
@@ -1598,7 +1607,7 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
         holder.start()
         assert locked.wait(timeout=10)
 
-        write = asyncio.create_task(spill.awrite_bytes("async", "call", 0, b"complete"))
+        write = asyncio.create_task(spill.awrite_parts("async", "call", 0, [b"complete"]))
         try:
             heartbeat = asyncio.Event()
             asyncio.get_running_loop().call_soon(heartbeat.set)
@@ -1608,12 +1617,13 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
             write.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await write
+                await await_or_fail(write, what="canceled spill write")
 
             # Cancellation stops the await, not the worker. It must still publish
             # and release the advisory lock before a later writer runs.
-            path = await asyncio.wait_for(
-                spill.awrite_bytes("after", "call", 0, b"after"), timeout=10
+            path = await await_or_fail(
+                spill.awrite_parts("after", "call", 0, [b"after"]),
+                what="spill after releasing the advisory lock",
             )
             assert path.read_bytes() == b"after"
         finally:
@@ -1621,7 +1631,7 @@ async def test_async_spill_lock_wait_does_not_block_loop_or_leak_lock(
             if not write.done():
                 write.cancel()
                 with pytest.raises(asyncio.CancelledError):
-                    await write
+                    await await_or_fail(write, what="canceled spill write")
             holder.join(timeout=10)
             spill.close()
 
@@ -1662,7 +1672,7 @@ async def test_async_spill_double_cancel_joins_worker_before_close() -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(write, timeout=10)
 
-        retained = spill.retained_paths()
+        retained = _retained_paths(spill)
         assert len(retained) == 1
         assert retained[0].read_bytes() == b"complete"
         assert budget._used_bytes == minimum
