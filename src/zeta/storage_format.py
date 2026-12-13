@@ -25,13 +25,15 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
+from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 15
+WRITER_EPOCH: Final = 16
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
 
 class StorageFeature(StrEnum):
+    SESSION_INCARNATION = "session_incarnation"
     HISTORY_FIDELITY = "history_fidelity"
     TRANSCRIPT_REPAIR = "transcript_repair"
     PROJECT_WRITES = "project_writes"
@@ -51,6 +53,7 @@ class StorageFeature(StrEnum):
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
+    StorageFeature.SESSION_INCARNATION: 16,
     StorageFeature.HISTORY_FIDELITY: 2,
     StorageFeature.TRANSCRIPT_REPAIR: 4,
     StorageFeature.PROJECT_WRITES: 4,
@@ -1050,10 +1053,24 @@ def advance(
         except BlockingIOError as exc:
             raise StorageFormatError("stored-format home has active writers") from exc
         observed = _read_manifest(canonical, absent_epoch=0)
+        migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target_epoch
+        if migration and observed == target_epoch:
+            # Publication may have completed before the caller observed success.
+            directory_fd = os.open(canonical, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return
         if observed != expected_epoch:
             raise StorageFormatError(
                 f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
             )
+        if migration:
+            try:
+                migrate_incarnations(canonical)
+            except (OSError, ValueError) as exc:
+                raise StorageFormatError("cannot migrate session incarnations") from exc
         _publish_manifest(canonical, target_epoch)
     finally:
         os.close(fd)

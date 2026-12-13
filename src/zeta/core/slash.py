@@ -720,7 +720,9 @@ def _display_health_value(key: str, value: Any) -> str:
 
     if value is None:
         return "unavailable"
-    if key == "uptime_ns":
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if key == "uptime_ns" or key.endswith("_age_ns"):
         return f"{value / 1e9:.2f} s"
     if key == "raw_retained_ns":
         return f"{value / 3.6e12:.2f} h"
@@ -735,8 +737,8 @@ def _format_observation_counts(rows: Sequence[Mapping[str, Any]]) -> list[str]:
     ]
 
 
-def _format_health_section(section: str, values: Mapping[str, Any] | None) -> list[str]:
-    heading = f"otel {section} health:"
+def _format_health_section(section: str, values: Mapping[str, Any] | None, *, prefix: str = "otel") -> list[str]:
+    heading = f"{prefix} {section} health:"
     if values is None:
         return [f"{heading} unavailable"]
     lines = [heading]
@@ -745,18 +747,27 @@ def _format_health_section(section: str, values: Mapping[str, Any] | None) -> li
             lines.extend(_format_observation_counts(value))
         else:
             label = key.removesuffix("_ns").replace("_", " ")
-            lines.append(f"  {label}: {_display_health_value(key, value)}")
+            if key == "capacity_warning" and value is None and values.get("capacity_state") is not None:
+                display = "none"
+            else:
+                display = _display_health_value(key, value)
+            lines.append(f"  {label}: {display}")
     return lines
 
 
-def _format_otel_health(live: Mapping[str, Any] | None) -> list[str]:
+def _format_otel_health(live: Mapping[str, Any] | None, *, parent: bool = False) -> list[str]:
     if live is None:
         return []
+    prefix = "parent otel" if parent else "otel"
     last_export = _display_health_value("last_export_ns", live["last_export_ns"])
     return [
-        f"otel receiver state: {live['receiver'] or 'unavailable'}",
-        f"otel last export: {live['last_export'] or 'unavailable'} · {last_export}",
-        *(line for section, values in live["health"].items() for line in _format_health_section(section, values)),
+        f"{prefix} receiver state: {live['receiver'] or 'unavailable'}",
+        f"{prefix} last export: {live['last_export'] or 'unavailable'} · {last_export}",
+        *(
+            line
+            for section, values in live["health"].items()
+            for line in _format_health_section(section, values, prefix=prefix)
+        ),
     ]
 
 
@@ -886,7 +897,7 @@ def _format_status(status: SlashStatus) -> str:
             f"pending={pending}, in_progress={in_progress}, completed={completed}, "
             f"canceled={canceled}"
         )
-    lines.extend(_format_otel_health(status.otel_live))
+    lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
     return "\n".join(lines)
 
 

@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Mapping
 
 from ..skills import SkillCatalog
+from ..session_incarnation import create_incarnation
 from ..storage_format import advance, mapping_mutations, open_writer, release_later
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
@@ -327,6 +328,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     _storage_lease=staged._storage_lease,
                 ).close()
                 staged._write(metadata)
+                create_incarnation(staged.sessions_dir / session_id)
                 # mkdir atomically claims the ID without replacing any existing
                 # path, including a non-cooperating creator's empty directory.
                 with session_root(self.sessions_dir) as root_fd:

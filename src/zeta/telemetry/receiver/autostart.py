@@ -106,8 +106,8 @@ class ReceiverSupervisor:
             if running is not None:
                 failures = 0
                 if running["home_id"] == self.home_id:
-                    health, storage = receiver_health(running)
-                    self._state = ReceiverState("ready", health=health, storage=storage)
+                    health, storage, capture = receiver_health(running)
+                    self._state = ReceiverState("ready", health=health, storage=storage, capture=capture)
                 else:
                     self._state = ReceiverState("error", FOREIGN_HOME)
                 self._stopped.wait(POLL_SECONDS)

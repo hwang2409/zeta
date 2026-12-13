@@ -20,6 +20,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..health import Kind, Outcome, ProcessHealth, Reason
+from ..spool import CapacityRefused
+from .capacity import SAMPLE_INTERVAL_SECONDS
 from .process import AUTHORITY, OTLP_URL, URL
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
@@ -100,15 +102,30 @@ class _Guard:
             await self.app(scope, receive, send_with_headers)
 
 
-def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> Starlette:
+def create_app(
+    directory: Path,
+    home_id: str,
+    idle: IdleTimer | None = None,
+    *,
+    capture_factory=None,
+    capture_health: Callable[[], dict[str, Any] | None] | None = None,
+    max_bytes: int | None = None,
+    sample_interval: float = SAMPLE_INTERVAL_SECONDS,
+) -> Starlette:
     """Build the app; during its lifespan the writer thread migrates ``directory/telemetry.sqlite3`` and catches up.
 
     Each ingest and ``/health`` request touches ``idle``.
     """
     idle = idle or IdleTimer(math.inf)
     process_health = ProcessHealth()
-    writer = Writer(directory / "telemetry.sqlite3", counts=process_health.counts)
+    writer = Writer(
+        directory / "telemetry.sqlite3",
+        counts=process_health.counts,
+        max_bytes=max_bytes,
+        sample_interval=sample_interval,
+    )
     accepting = True
+    capture = None
     dropped_foreign_home = 0  # spans from another zeta home's exporter; only the count is kept
 
     last_ingest_ns = None
@@ -131,6 +148,8 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             return reject(Reason.OVERSIZE, 413, "body too large")
         if not accepting:
             return reject(Reason.STOPPING, 503, "receiver stopping")
+        if not writer.capacity.admits_raw():
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
         body = bytearray()
         try:
             async for chunk in request.stream():
@@ -152,6 +171,8 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             return reject(Reason.QUEUE_FULL, 503, "receiver busy")
         try:
             await committed
+        except CapacityRefused:
+            return reject(Reason.CAPACITY_REFUSED, 503, "capacity_refused")
         except Exception:  # noqa: BLE001 - writer failure is a retryable refusal
             process_health.counts.add(Kind.REQUEST, Outcome.FAILED, Reason.STORE_FAILED)
             return _error(503, "receiver could not store the batch")
@@ -169,6 +190,11 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
     async def health(request: Request) -> Response:
         idle.touch()
         depth, high_water = writer.queue_health()
+        capture_snapshot = (
+            capture_health()
+            if capture_health is not None
+            else (None if capture is None else capture.health_snapshot)
+        )
         return JSONResponse({
             "health": {
                 "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
@@ -179,18 +205,29 @@ def create_app(directory: Path, home_id: str, idle: IdleTimer | None = None) -> 
             "otlp_url": OTLP_URL,
             "ready": True,
             "storage": writer.storage_status,
+            "capture": capture_snapshot,
             "dropped": {"foreign_home": dropped_foreign_home},
         })
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        nonlocal accepting
-        await asyncio.to_thread(writer.start)  # migration and catch-up block; ingest is accepted only after them
+        nonlocal accepting, capture
+        capture = capture_factory(writer) if capture_factory is not None else None
+        app.state.capture = capture
         try:
+            await asyncio.to_thread(writer.start)
+            if capture is not None:
+                await asyncio.to_thread(capture.start)
+            await asyncio.to_thread(writer.start_capacity_timer)
             yield
         finally:
             accepting = False
-            await asyncio.to_thread(writer.close)
+            await asyncio.to_thread(writer.stop_capacity_timer)
+            try:
+                if capture is not None:
+                    await asyncio.to_thread(capture.close)
+            finally:
+                await asyncio.to_thread(writer.close)
 
     routes = [
         Route("/v1/traces", ingest, methods=["POST"]),

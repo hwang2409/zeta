@@ -3,7 +3,7 @@
 One `Sandbox` owns a per-run throwaway root: copied homes, the local provider
 stub, scrubbed environments, the network guard, and every spawned process.
 Leaving the `with` block (normally, on an exception, or on SIGTERM) stops the
-owned processes and removes the root. Imports no zeta code,
+owned processes and removes the root. Imports no zeta code at module load,
 so `bench.py` can load it before it re-executes on the measured tree.
 """
 
@@ -217,6 +217,8 @@ def copy_replay_home(
 
     With `children=False` each session's child-agent tree (`agents/`) is left out.
     """
+    from zeta.session_incarnation import LOCAL_NAMES, create_incarnation
+
     if not session_ids or any(
         sid in {"", ".", ".."} or Path(sid).parts != (sid,) or "\x00" in sid
         for sid in session_ids
@@ -232,7 +234,9 @@ def copy_replay_home(
         for sid in dict.fromkeys(session_ids):
             target = home / "sessions" / sid
             with contextlib.ExitStack() as locks:
-                _copy_session(sessions, sid, target, locks, frozenset() if children else frozenset({"agents"}))
+                skip = LOCAL_NAMES if children else LOCAL_NAMES | {"agents"}
+                _copy_session(sessions, sid, target, locks, skip)
+                create_incarnation(target)
             project = json.loads((target / "meta.json").read_text()).get("project_id")
             if project is not None:
                 if not isinstance(project, str) or not re.fullmatch(r"p_[0-9a-f]{32}", project):

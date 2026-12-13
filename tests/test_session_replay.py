@@ -264,3 +264,21 @@ def test_replay_holds_directory_lease_until_copy_finishes(
     assert result.out == ""
     assert "session changed during replay copy" in result.err
     assert lease.read_bytes() == b""
+
+
+@pytest.mark.platform
+def test_replay_command_gives_selected_session_a_fresh_incarnation(tmp_path, monkeypatch, runner):
+    from zeta.session_incarnation import current_owner
+
+    source, sid = _session(tmp_path)
+    owner = current_owner(source, sid)
+    assert owner is not None
+    probe = """
+import os, sys
+from pathlib import Path
+from zeta.session_incarnation import current_owner
+owner = current_owner(Path(os.environ['ZETA_HOME']), sys.argv[1])
+assert owner is not None and owner.source_incarnation_id != sys.argv[2]
+"""
+    assert _replay(monkeypatch, source, sid, [sys.executable, "-c", probe, sid, owner.source_incarnation_id]) == 0
+    assert current_owner(source, sid) == owner

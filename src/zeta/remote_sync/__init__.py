@@ -36,6 +36,7 @@ from ..core.session_metadata import SessionMetadata
 from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock
+from ..session_incarnation import LOCAL_NAMES, create_incarnation
 from ..session_retention.pin import RETENTION_PIN_FILENAME
 from ..storage_format import WriterLease, open_writer
 from .errors import RemoteSyncError
@@ -50,7 +51,7 @@ from .memory import (
 
 _SCHEMA = "zeta.session-transfer.v1"
 _MAX_CONVERSATION_HEADER_BYTES = 1024 * 1024
-_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", RUNTIME_LEASE_NAME})
+_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", RUNTIME_LEASE_NAME}) | LOCAL_NAMES
 _CREDENTIAL_NAMES = frozenset(
     {"oauth.json", "credentials.json", "tokens.json", "auth.json"}
 )
@@ -144,8 +145,9 @@ class LocalTransport:
                 staging = sessions / f".{session_id}.incoming-{os.getpid()}"
                 if staging.exists():
                     shutil.rmtree(staging)
-                shutil.copytree(snapshot, staging)
+                shutil.copytree(snapshot, staging, ignore=shutil.ignore_patterns(*LOCAL_NAMES))
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
+                create_incarnation(staging)
                 _atomic_replace_directory(staging, destination)
         except SessionInUseError as exc:
             raise RemoteSyncError(
@@ -346,6 +348,7 @@ def _pull_session(
                 _append_resume_hint(snapshot)
                 manifest = _make_manifest(snapshot, str(mapped), previous=previous)
                 _write_json(snapshot / "transfer.json", manifest)
+                create_incarnation(snapshot)
                 _atomic_replace_directory(snapshot, destination)
         except SessionInUseError as exc:
             raise RemoteSyncError(

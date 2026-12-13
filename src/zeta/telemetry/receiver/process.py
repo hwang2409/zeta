@@ -96,9 +96,10 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
+    from .capture import CaptureServer
 
     idle = IdleTimer(idle_seconds)
-    app = create_app(directory, home_id, idle)
+    app = create_app(directory, home_id, idle, capture_factory=lambda writer: CaptureServer(directory, writer))
     print(f"zeta otel receiver: {OTLP_URL}", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
     server.run(sockets=[listener])
@@ -113,8 +114,8 @@ def running_health(host: str, port: int) -> dict[str, Any] | None:
         response = connection.getresponse()
         if response.status != 200:
             return None
-        body = response.read(8193)
-        value = json.loads(body) if len(body) <= 8192 else None
+        body = response.read(16385)
+        value = json.loads(body) if len(body) <= 16384 else None
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
     finally:
@@ -131,8 +132,8 @@ def home_health(home: Path) -> ReceiverState | None:
     payload = running_health(HOST, PORT)
     if payload is None or payload["home_id"] != home_id:
         return None
-    health, storage = receiver_health(payload)
-    return ReceiverState("ready", health=health, storage=storage)
+    health, storage, capture = receiver_health(payload)
+    return ReceiverState("ready", health=health, storage=storage, capture=capture)
 
 
 def receiver_ready(home: Path) -> bool:

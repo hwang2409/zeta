@@ -1118,6 +1118,674 @@
     },
     "telemetry_health": {
       "properties": {
+        "capture": {
+          "anyOf": [
+            {
+              "properties": {
+                "accepted_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_streams": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_transforms_commit": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_transforms_finalize": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_transforms_merge": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_transforms_pass1": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "active_transforms_pass2": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "available_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "cancellation_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "canonical_credits": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "canonical_credits_high_water": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "capacity_refused_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "client_terminal_control_depth": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "client_terminal_control_high_water": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "client_terminal_overflow": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "compression_credits": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "compression_credits_high_water": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "control_history_lost": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "control_outcome_unknown": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "crash_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "deleted_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "encrypted_staging_bytes": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "encrypted_staging_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "encrypted_staging_oldest_age_ns": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "encrypted_staging_reservations": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_progress_age_ns": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_terminal_ack_age_ns": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mode": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "receiver_process",
+                        "receiver_child"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outcomes_not_durable_while_receiver_down": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "partial_frame_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "qualification_evidence_version": {
+                  "anyOf": [
+                    {
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9.+!_-]{1,128}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "queue_full_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "raw_credits": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "raw_credits_high_water": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "receiver_down_unrecorded_attempts": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "receiver_generation": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-f]{8}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "receiver_terminal_control_depth": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "receiver_terminal_control_high_water": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "redacted_conflict_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "retired_incarnation_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "safe_spool_bytes": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "safe_spool_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "safe_spool_oldest_age_ns": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "safe_spool_reservations": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "selected_mode": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "receiver_process",
+                        "receiver_child"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shutdown_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "disabled",
+                        "starting",
+                        "ready",
+                        "degraded",
+                        "stopping",
+                        "failed"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "timeout_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "transform_integrity_failed_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "worker_restart_count": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "accepted_count",
+                "active_streams",
+                "active_transforms_commit",
+                "active_transforms_finalize",
+                "active_transforms_merge",
+                "active_transforms_pass1",
+                "active_transforms_pass2",
+                "available_count",
+                "cancellation_count",
+                "canonical_credits",
+                "canonical_credits_high_water",
+                "capacity_refused_count",
+                "client_terminal_control_depth",
+                "client_terminal_control_high_water",
+                "client_terminal_overflow",
+                "compression_credits",
+                "compression_credits_high_water",
+                "control_history_lost",
+                "control_outcome_unknown",
+                "crash_count",
+                "deleted_count",
+                "encrypted_staging_bytes",
+                "encrypted_staging_count",
+                "encrypted_staging_oldest_age_ns",
+                "encrypted_staging_reservations",
+                "last_progress_age_ns",
+                "last_terminal_ack_age_ns",
+                "mode",
+                "outcomes_not_durable_while_receiver_down",
+                "partial_frame_count",
+                "qualification_evidence_version",
+                "queue_full_count",
+                "raw_credits",
+                "raw_credits_high_water",
+                "receiver_down_unrecorded_attempts",
+                "receiver_generation",
+                "receiver_terminal_control_depth",
+                "receiver_terminal_control_high_water",
+                "redacted_conflict_count",
+                "retired_incarnation_count",
+                "safe_spool_bytes",
+                "safe_spool_count",
+                "safe_spool_oldest_age_ns",
+                "safe_spool_reservations",
+                "selected_mode",
+                "shutdown_count",
+                "state",
+                "timeout_count",
+                "transform_integrity_failed_count",
+                "worker_restart_count"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "exporter": {
           "anyOf": [
             {
@@ -1181,7 +1849,8 @@
                           "receiver_unavailable",
                           "export_failed",
                           "store_failed",
-                          "disconnected"
+                          "disconnected",
+                          "capacity_refused"
                         ]
                       }
                     },
@@ -1193,7 +1862,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 120,
+                  "maxItems": 128,
                   "type": "array"
                 },
                 "process_generation": {
@@ -1318,7 +1987,8 @@
                           "receiver_unavailable",
                           "export_failed",
                           "store_failed",
-                          "disconnected"
+                          "disconnected",
+                          "capacity_refused"
                         ]
                       }
                     },
@@ -1330,7 +2000,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 120,
+                  "maxItems": 128,
                   "type": "array"
                 },
                 "process_generation": {
@@ -1411,6 +2081,36 @@
                     }
                   ]
                 },
+                "capacity_state": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "available",
+                        "refusing",
+                        "reclaiming",
+                        "reclaim_stalled"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "capacity_warning": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "pinned_reader",
+                        "schema_or_page_size_change",
+                        "normal_path_overshoot",
+                        "measurement_failed"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "db_bytes": {
                   "anyOf": [
                     {
@@ -1422,7 +2122,51 @@
                     }
                   ]
                 },
+                "episode_started_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "journal_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_checkpoint_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "last_commit_ns": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_measurement_ns": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1466,7 +2210,51 @@
                     }
                   ]
                 },
+                "low_water_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "max_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "normal_overshoot_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "orphan_count": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_bytes": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1510,7 +2298,40 @@
                     }
                   ]
                 },
+                "spool_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "used_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "wal_bytes": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "warning_since_ns": {
                   "anyOf": [
                     {
                       "minimum": 0,
@@ -1524,16 +2345,29 @@
               },
               "required": [
                 "cap_state",
+                "capacity_state",
+                "capacity_warning",
                 "db_bytes",
+                "episode_started_ns",
+                "journal_bytes",
+                "last_checkpoint_ns",
                 "last_commit_ns",
+                "last_measurement_ns",
                 "last_prune_ns",
                 "last_reclaim_ns",
                 "logical_bytes",
+                "low_water_bytes",
+                "max_bytes",
+                "normal_overshoot_bytes",
                 "orphan_count",
+                "peak_bytes",
                 "raw_cutoff_ns",
                 "raw_retained_ns",
                 "shm_bytes",
-                "wal_bytes"
+                "spool_bytes",
+                "used_bytes",
+                "wal_bytes",
+                "warning_since_ns"
               ],
               "type": "object"
             },
@@ -1544,6 +2378,7 @@
         }
       },
       "required": [
+        "capture",
         "exporter",
         "receiver",
         "storage"

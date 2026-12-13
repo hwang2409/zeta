@@ -14,7 +14,7 @@ import pytest
 from tests.support.owned import await_or_fail
 from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import reader, store
-from zeta.telemetry.receiver.paths import database_size
+from zeta.telemetry.receiver.capacity import measure_retained_files
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
 
@@ -98,7 +98,7 @@ A, B = "a" * 32, "b" * 32
 
 
 def _measured_minus_one(path: Path) -> int:
-    return database_size(path).total - 1
+    return measure_retained_files(path).used_bytes - 1
 
 
 @dataclass(frozen=True)
@@ -154,13 +154,13 @@ CASES = (
          seed=(span(1, NOW - 15 * DAY, session=A), span(3, NOW - DAY, session=B)), chunk=1, steps=1,
          expect={"spans": 1, "traces": 1, "sessions": 1}),
     Case("schema 1 migrates to incremental vacuum", schema=1, seed=(span(1, NOW - DAY),),
-         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": 5, "spans": 1, "hourly_series": 3}),
+         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": store.SCHEMA_VERSION, "spans": 1, "hourly_series": 3}),
     Case("schema 2 migrates to incremental vacuum", schema=2, seed=(span(1, NOW - DAY),),
-         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": 5, "spans": 1, "hourly_series": 3}),
+         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": store.SCHEMA_VERSION, "spans": 1, "hourly_series": 3}),
     Case("a file over the vacuum bound migrates without vacuum", schema=2, seed=(span(1, NOW - DAY),), vacuum_max=0,
-         expect={"PRAGMA auto_vacuum": 0, "PRAGMA user_version": 5, "spans": 1, "hourly_series": 3}),
+         expect={"PRAGMA auto_vacuum": 0, "PRAGMA user_version": store.SCHEMA_VERSION, "spans": 1, "hourly_series": 3}),
     Case("schema 3 migrates to an indexed span range", schema=3, seed=(span(1, NOW - DAY),),
-         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": 5, "SELECT schema_version FROM viewer_meta": 5,
+         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": store.SCHEMA_VERSION, "SELECT schema_version FROM viewer_meta": 5,
                  "SELECT start_ns FROM spans": NOW - DAY, "SELECT sum(spans) FROM hourly_series": 3}),
     Case("late duplicate after a migrated prune is not recounted", schema=2, seed=(span(1, NOW - 30 * DAY),), start_at_now=True,
          late=(span(1, NOW - 30 * DAY),),
@@ -341,11 +341,13 @@ def test_offline_reclaim_compacts_legacy_database_and_preserves_rows(reclaimable
         with TestClient(app, base_url="http://127.0.0.1:4323") as client:
             payload = client.get("/health").json()
             status = payload["storage"]
-            db, wal, shm = database_size(path)
-            assert (status["db_bytes"], status["wal_bytes"], status["shm_bytes"]) == (db, wal, shm)
-            assert status["used_bytes"] == db + wal + shm
+            measured = measure_retained_files(path)
+            assert (status["db_bytes"], status["wal_bytes"], status["shm_bytes"]) == (
+                measured.db_bytes, measured.wal_bytes, measured.shm_bytes,
+            )
+            assert status["used_bytes"] == measured.used_bytes
             assert status["max_bytes"] == store.MAX_BYTES
-            _, projected = receiver_health(payload)
+            _, projected, _ = receiver_health(payload)
             assert projected["cap_state"] == status["cap_state"]
             assert projected["logical_bytes"] > 0
             return status["cap_state"]

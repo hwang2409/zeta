@@ -1283,7 +1283,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null}}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1297,12 +1297,16 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
   `external` for another configured endpoint, or `null`.
 - `last_export`: `ok` or `error` for this serve process's latest export
   batch, and `last_export_ns` when it finished; both `null` before the first.
-- `used_bytes`: the database file plus its `-wal` and `-shm` files.
+- `used_bytes`: complete inode-deduplicated retained bytes across the database,
+  `-wal`, `-shm`, `-journal`, and capture spools (or `null` when measurement
+  failed).
 - `oldest_raw_ns`: the earliest stored span start, or `null`.
 - `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
-- `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
-  spans; cap-driven pruning removes only raw spans. Rollups and dedup
-  fingerprints still expire by age.
+- `over_cap`: `used_bytes` is above `max_bytes`, measurement failed, or the
+  receiver is in a capacity refusal episode. New raw/content work is refused
+  with `capacity_refused` while bounded reclaim and checkpoint reduce usage
+  strictly below `low_water_bytes`. Rollups and dedup fingerprints still expire
+  by age.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
@@ -1331,7 +1335,8 @@ stats. An external collector does not expose its own health through zeta.
   `dropped`, and `failed`. Reasons are closed enums in the schema: `ok`,
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
-  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`.
+  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
+  `capacity_refused`.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
@@ -1341,23 +1346,78 @@ stats. An external collector does not expose its own health through zeta.
   Counts never carry raw errors, IDs,
   URLs, or span names.
 - `storage`: `null` without a database sample. `db_bytes`, `wal_bytes`,
-  and `shm_bytes` are physical file sizes; absent sidecars count as zero.
-  `logical_bytes` is allocated SQLite pages minus freelist pages times page
-  size. `raw_cutoff_ns` is the last writer maintenance pass's age-policy
-  cutoff, not a claim that every older span has been removed. `raw_retained_ns`
-  is the sampled age of the oldest raw span (`null` when there are none).
-  `last_commit_ns` is the last successful ingest commit; `last_prune_ns`
-  records an actual retention or orphan deletion; `last_reclaim_ns` records
-  observed byte reduction during checkpoint/incremental vacuum, not a full
-  rebuild. `orphan_count` is zero only after a clean pass of the scalar
-  trace/session projections; it is unknown while the pass is incomplete.
+  `shm_bytes`, `journal_bytes`, and `spool_bytes` are physical file sizes;
+  absent sidecars count as zero. `used_bytes` is their inode-deduplicated total
+  (or `null` on measurement failure), `peak_bytes` is the monotonic peak of the
+  current refusal episode (or `null` outside an episode), and `max_bytes`,
+  `low_water_bytes`, and `normal_overshoot_bytes` are the resolved soft-cap
+  thresholds. `logical_bytes` is allocated SQLite pages minus freelist pages
+  times page size. `raw_cutoff_ns` is the last writer maintenance pass's
+  age-policy cutoff, not a claim that every older span has been removed.
+  `raw_retained_ns` is the sampled age of the oldest raw span (`null` when
+  there are none). `last_commit_ns` is the last successful ingest commit;
+  `last_prune_ns` records an actual retention or orphan deletion;
+  `last_reclaim_ns` records observed byte reduction during
+  checkpoint/incremental vacuum, not a full rebuild; `last_measurement_ns`,
+  `last_checkpoint_ns`, `episode_started_ns`, and `warning_since_ns` track
+  sampled capacity episodes. `orphan_count` is zero only after a clean pass of
+  the scalar trace/session projections; it is unknown while the pass is
+  incomplete.
 - `storage.cap_state`: `within_cap` when physical usage is at or below the
   cap, `pruning` while over the cap without a known need for offline reclaim
   (including a pinned WAL), `over_cap_reclaim_required` when the database
   file alone exceeds the cap and incremental reclaim is stalled or unavailable,
-  or `over_cap`
-  when usage exceeds the cap but current writer progress is unknown. This
-  does not imply that admission stopped or that future content reserves apply.
+  or `over_cap` when usage exceeds the cap or is unknown.
+- `storage.capacity_state`: sampled soft-cap controller state (`available`,
+  `refusing`, `reclaiming`, `reclaim_stalled`, or `null` when unavailable).
+- `storage.capacity_warning`: sticky episode warning (`pinned_reader`,
+  `schema_or_page_size_change`, `normal_path_overshoot`, `measurement_failed`,
+  or `null` when none).
+- `capture`: `null` when unavailable or when reading from an older receiver
+  that does not emit capture health. Every unknown or unowned metric is `null`,
+  not zero; unknown enum values, out-of-range numbers (`< 0` or `>= 2^63`),
+  non-boolean flags, and malformed display identifiers are normalized to `null`
+  at the receiver allowlist boundary. The cached in-memory snapshot carries:
+  - `mode`: closed enum `receiver_process` or `receiver_child` (or `null`);
+  - `state`: closed enum `disabled`, `starting`, `ready`, `degraded`,
+    `stopping`, or `failed` (or `null`);
+  - `receiver_generation`: short 8-hex display prefix only (or `null`; the full
+    32-hex protocol generation never leaves local capture protocol state);
+  - stream and credit gauges: `active_streams`, `raw_credits`,
+    `raw_credits_high_water`, `canonical_credits`,
+    `canonical_credits_high_water`, `compression_credits`,
+    `compression_credits_high_water`;
+  - terminal-control depths: `client_terminal_control_depth`,
+    `client_terminal_control_high_water`, `receiver_terminal_control_depth`,
+    `receiver_terminal_control_high_water`;
+  - terminal and lifecycle totals: `accepted_count`, `available_count`,
+    `deleted_count`, `redacted_conflict_count`, `capacity_refused_count`,
+    `transform_integrity_failed_count`, `timeout_count`, `partial_frame_count`,
+    `queue_full_count`, `crash_count`, `shutdown_count`;
+  - outage and control-history counters: `receiver_down_unrecorded_attempts`,
+    `client_terminal_overflow`, `control_history_lost`,
+    `control_outcome_unknown`, `retired_incarnation_count`, and boolean
+    `outcomes_not_durable_while_receiver_down`;
+  - spool accounting and active-transform phase counts: `safe_spool_bytes`,
+    `safe_spool_reservations`, `safe_spool_count`, `safe_spool_oldest_age_ns`,
+    `encrypted_staging_bytes`, `encrypted_staging_reservations`,
+    `encrypted_staging_count`, `encrypted_staging_oldest_age_ns`,
+    `active_transforms_pass1`, `active_transforms_merge`,
+    `active_transforms_pass2`, `active_transforms_finalize`,
+    `active_transforms_commit`, `cancellation_count`;
+  - worker lifecycle and qualification fields: `worker_restart_count`,
+    `last_progress_age_ns`, `last_terminal_ack_age_ns`, `selected_mode`
+    (`receiver_process`, `receiver_child`, or `null`), and
+    `qualification_evidence_version` (bounded safe version token or `null`).
+  In TUI `/status`, viewing a child session labels home/parent telemetry
+  sections with `parent otel ...` so parent state stays distinct from the
+  viewed child session.
+- Restart and reconnect scope for `health.capture`: built-in receivers
+  (`zeta otel receiver`), `zeta serve` processes, TUIs, and affected long-lived
+  zeta child sessions must restart to load the capture-health projection, and
+  protocol clients must reconnect (and reload `serve-protocol.schema.json` if
+  they validate frames strictly) before consuming `health.capture`. Older
+  receivers remain readable with `health.capture: null`.
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.

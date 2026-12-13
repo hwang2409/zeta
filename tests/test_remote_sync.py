@@ -27,6 +27,7 @@ import pytest
 
 from tests.support.branch_reads import branch_entries
 from tests.support.storage_homes import initialize_storage_home
+from tests.support.telemetry_deletion import STATES, deletion_environment
 from zeta import remote_sync as remote_sync_module
 from zeta import storage_format
 from zeta.cli.main import main as cli_main
@@ -72,6 +73,7 @@ from zeta.remote_sync.project_publish import (
     publish_local_project as publish_destination_project,
 )
 from zeta.remote_sync.ssh import SshTransport
+from zeta.session_incarnation import SIDECAR, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import (
     GATED_HOME_PATHS,
@@ -1023,12 +1025,18 @@ def test_install_replace_preserves_retention_pin(
                 force=True,
             )
 
+    source_owner = current_owner(local, session_id)
+    before = current_owner(destination.parent.parent, session_id)
+    assert source_owner is not None and before is not None and before != source_owner
+    assert all(path == destination / SIDECAR for path in destination.rglob(SIDECAR))
     pin = destination / ".retention-pin.json"
     pin.write_text('{"pinned":true,"schema_version":1}\n', encoding="utf-8")
     pin.chmod(0o600)
 
     reinstall()
 
+    after = current_owner(destination.parent.parent, session_id)
+    assert after is not None and after not in {source_owner, before}
     assert pin.read_text() == '{"pinned":true,"schema_version":1}\n'
 
 
@@ -1157,8 +1165,8 @@ pathlib.Path.rename = _record_rename'''
             elif target_path == destination:
                 events.append("install-rename")
 
-        def record_replace(source: str | Path, target: str | Path) -> None:
-            original_replace(source, target)
+        def record_replace(source: str | Path, target: str | Path, **kwargs) -> None:
+            original_replace(source, target, **kwargs)
 
         monkeypatch.setattr(remote_sync_module.shutil, "copyfile", record_copyfile)
         monkeypatch.setattr(remote_sync_module.os, "fsync", record_fsync)
@@ -3493,3 +3501,130 @@ def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> N
     assert values[0] == path.read_text(encoding="ascii").strip()
     assert len(values[0]) == 32
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["local-push", "local-pull", "ssh-push", "ssh-pull"])
+@pytest.mark.parametrize(
+    ("operation", "telemetry_state"),
+    [pytest.param("delete-stopped", state, id=f"delete-republish-{state}") for state in STATES]
+    + [pytest.param("same-history", None, id="same-history"),
+       pytest.param("force-during-purge", None, id="force-during-purge")],
+)
+async def test_republication_never_reveals_displaced_content(tmp_path, monkeypatch, route, operation, telemetry_state):
+    from tests.support.owned import await_or_fail, hang_guard
+    from zeta.telemetry.receiver import content, reader, store
+    from zeta.telemetry.receiver.paths import database_path
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    source, remote, target = (tmp_path / name for name in ("source", "remote", "target"))
+    for home in (source, remote, target):
+        _set_remote_epoch(home, writer_epoch())
+
+    async def off_loop(fn, *args, **kwargs):
+        return await await_or_fail(asyncio.to_thread(fn, *args, **kwargs), what="run session storage operation")
+
+    def create_source():
+        sid = _ssh_session(source)
+        opened = SessionManager(source).open(sid)
+        try:
+            opened.store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("identical history")]), MessageOrigin.USER,
+            ))
+        finally:
+            opened.store.close()
+        return sid
+
+    sid = await off_loop(create_source)
+    if route.startswith("ssh"):
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(remote), name="cloud")
+    else:
+        transport = LocalTransport(remote)
+    if route.endswith("pull"):
+        await off_loop(push_session, source, transport, session_id=sid)
+
+        def publish(*, force=False):
+            pull_session(target, transport, session_id=sid, force=force)
+    else:
+        target = remote
+
+        def publish(*, force=False):
+            push_session(source, transport, session_id=sid, force=force)
+
+    def remove_and_republish():
+        with deletion_environment(target, telemetry_state, monkeypatch):
+            SessionManager(target).delete(sid)
+            assert original.liveness(target) == "source_absent"
+            publish()
+
+    await off_loop(publish)
+    original = current_owner(target, sid)
+    assert original is not None
+    recorder = await off_loop(ObservationRecorder.capture, target, sid)
+    assert recorder is not None
+    path = database_path(target)
+    path.parent.mkdir()
+    writer = store.Writer(path)
+    await await_or_fail(asyncio.to_thread(writer.start), what="start test receiver")
+    entered, release = threading.Event(), threading.Event()
+    try:
+        observation = content.Observation(original, "call", "acp", 0, "old content")
+        await await_or_fail(writer.submit_content(observation), what="commit old incarnation content")
+
+        def read(owner):
+            return reader.observation_content(target, owner, "call", "acp", 0)
+
+        assert read(original) == ("available", "old content")
+        if operation == "force-during-purge":
+            # Start a real purge on a separate owner; park it between committed
+            # transactions so the forced install races the running pass.
+            deleted_sid = await off_loop(_ssh_session, target)
+            deleted = current_owner(target, deleted_sid)
+            assert deleted is not None
+            await await_or_fail(writer.submit_content(content.Observation(deleted, "call", "acp", 0, "stale")),
+                                what="commit the sweep's first victim")
+            await off_loop(lambda: SessionManager(target).delete(deleted_sid))
+            step = content.Sweep.step
+
+            def park(sweep, connection):
+                complete = step(sweep, connection)
+                if sweep.pending and not entered.is_set():
+                    entered.set()
+                    assert release.wait(hang_guard(10))
+                return complete
+
+            # test-contract: seam hold the real sweep between committed transactions
+            monkeypatch.setattr(content.Sweep, "step", park)
+            await await_or_fail(writer.submit([]), what="schedule a running sweep")
+            assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="reach a committed purge chunk")
+        else:
+            await await_or_fail(asyncio.to_thread(writer.close), what="stop receiver before publication")
+
+        if operation == "same-history":
+            def resume():
+                resumed = SessionManager(target).open(sid)
+                try:
+                    assert any("identical history" in str(entry) for entry in branch_entries(resumed.store))
+                finally:
+                    resumed.store.close()
+
+            await off_loop(resume)
+            assert read(original) == ("available", "old content")
+        # Resume and transfer may rewrite cwd and hints without changing the
+        # history. Force the reinstall when the destination still exists.
+        if operation == "delete-stopped":
+            await off_loop(remove_and_republish)
+        else:
+            await off_loop(publish, force=True)
+        current = current_owner(target, sid)
+        assert current is not None and current != original
+        assert read(original) == ("deleted", None)
+        assert read(current) == ("unavailable", None)
+        sent = []
+        assert await off_loop(recorder.submit_on_worker, sent.append) == "source_replaced"
+        assert sent == []
+    finally:
+        release.set()
+        await await_or_fail(asyncio.to_thread(writer.close), what="shut down test receiver")

@@ -19,6 +19,7 @@ import pytest
 import zeta
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, join_spawned, wait_ready
+from tests.support.telemetry_deletion import STATES, deletion_environment
 from zeta import attention_forks
 from zeta.attention_forks import (
     ATTENTION_FORK_POLICY,
@@ -639,33 +640,44 @@ def test_failed_fork_publication_removes_session_and_releases_lease(
     opened.store.close()
 
 
+@pytest.mark.platform
+@pytest.mark.parametrize("telemetry_state", STATES)
 def test_failed_fork_binding_removes_created_session(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, telemetry_state
 ) -> None:
     opened = _session(tmp_path)
-    anchor = opened.store.append_message(
-        Message(MessageRole.ASSISTANT, [TextContent("Choose")])
-    )
-    attention = AttentionStore(opened.store.session_dir, writer_epoch=5).request(
-        session_id=opened.store.session_id,
-        project_id=None,
-        entry_id=anchor.id,
-        entry_seq=anchor.seq,
-        title="Question",
-        why="Need a choice.",
-    )
-    manager = SessionManager(tmp_path)
-    sessions_before = {path.name for path in manager.sessions_dir.iterdir()}
+    try:
+        anchor = opened.store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent("Choose")])
+        )
+        sid = opened.store.session_id
+        attention = AttentionStore(opened.store.session_dir, writer_epoch=5).request(
+            session_id=sid,
+            project_id=None,
+            entry_id=anchor.id,
+            entry_seq=anchor.seq,
+            title="Question",
+            why="Need a choice.",
+        )
+        manager = SessionManager(tmp_path)
+        sessions_before = {path.name for path in manager.sessions_dir.iterdir()}
+        attempted = []
 
-    def fail_bind(self, expected, fork_session_id):
-        raise OSError("binding publication failed")
+        def fail_bind(self, expected, fork_session_id):
+            attempted.append(fork_session_id)
+            raise OSError("binding publication failed")
 
-    monkeypatch.setattr(AttentionStore, "bind_fork", fail_bind)
-    with pytest.raises(OSError, match="binding publication failed"):
-        create_discussion_fork(tmp_path, opened.store.session_id, attention.id)
+        monkeypatch.setattr(AttentionStore, "bind_fork", fail_bind)
+        with (
+            deletion_environment(tmp_path, telemetry_state, monkeypatch),
+            pytest.raises(OSError, match="binding publication failed"),
+        ):
+            create_discussion_fork(tmp_path, sid, attention.id)
 
-    assert {path.name for path in manager.sessions_dir.iterdir()} == sessions_before
-    opened.store.close()
+        assert len(attempted) == 1 and attempted[0] not in sessions_before
+        assert {path.name for path in manager.sessions_dir.iterdir()} == sessions_before
+    finally:
+        opened.store.close()
 
 
 def _resolve_when_unlocked_before_fork_write(monkeypatch, home, session_id, attention_id):
