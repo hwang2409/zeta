@@ -266,16 +266,6 @@ class TranscriptWidget(
     def has_active_agent(self) -> bool:
         return any(unit.active_card for unit in self._tools.values())
 
-    @property
-    def _agent_units(self) -> dict[ToolLifecycleKey, _ToolUnit]:
-        """Keep the old diagnostic view while card selection stays generic."""
-
-        return {
-            call_id: unit
-            for call_id, unit in self._card_units.items()
-            if unit.card.supported
-        }
-
     def _bump_revision(self) -> None:
         self._revision += 1
         self._parsed_cache.clear()

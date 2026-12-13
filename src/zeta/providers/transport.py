@@ -22,7 +22,6 @@ from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import
-    close_resource,  # noqa: F401 - anthropic imports it from transport
     close_transport_resources,
     is_control_exception,
     merge_exception,

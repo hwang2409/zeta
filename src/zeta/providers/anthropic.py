@@ -19,10 +19,8 @@ import httpx
 
 from ..accounts.store import AccountCredentials
 from ..core.http_privacy import UpstreamResponse, response_from_error
-from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
+from ..oauth import OAuthTokens, _display_metadata
 from .anthropic_payload import (
-    ANTHROPIC_MAX_BASE64_CHARACTERS,
-    ANTHROPIC_MAX_IMAGE_DIMENSION,
     _validate_thinking_parameters,
     build_messages_payload as _build_messages_payload,
 )
@@ -62,7 +60,6 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
-    close_resource,
     close_transport_resources,
     is_control_exception,
     request_error,
@@ -71,6 +68,7 @@ from .transport import (
 from ..protocol.usage import normalize_usage
 from ..protocol.types import (
     CompletionBackend,
+    ContentBlock,
     Message,
     MessageRole,
     RedactedThinkingContent,

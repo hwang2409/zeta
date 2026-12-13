@@ -7016,7 +7016,7 @@ def test_agent_cards_remain_in_sequential_order() -> None:
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert rendered.index("task 0") < rendered.index("task 1")
-    assert len(transcript._agent_units) == 2
+    assert len(transcript._card_units) == 2
 
 
 def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:

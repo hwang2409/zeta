@@ -8,6 +8,7 @@ import subprocess
 import threading
 import warnings
 
+from zeta.cli.main import main as cli_main
 from zeta.providers.completion import owned_completion
 from zeta.tui import app as tui_app
 
@@ -60,7 +61,7 @@ def _build_backend(provider: str, model: str | None, **_kwargs: object):
 
 def main() -> int:
     tui_app.build_backend = _build_backend
-    return tui_app.main()
+    return cli_main()
 
 
 if __name__ == "__main__":
