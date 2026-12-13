@@ -2171,3 +2171,228 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
         health = env.server.health_snapshot
         assert health["raw_credits"] == 0
         assert health["raw_credits_high_water"] == 32
+
+
+@pytest.mark.parametrize("phase", ["pass1_chunk", "before_pass2_begin"])
+@pytest.mark.parametrize("cut", ["cancel", "disconnect", "no_progress"])
+def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase, cut):
+    import socket
+
+    from zeta.telemetry import capture_client as client
+
+    paused, release, blocked = threading.Event(), threading.Event(), threading.Event()
+    target = client.FrameType.PASS1_CHUNK if phase == "pass1_chunk" else client.FrameType.PASS2_CHUNK
+    send_frame = client._CancellableStream.send_frame
+    send = socket.socket.send
+    peer = None
+    written = 0
+
+    def send_with_small_buffer(stream, frame, data):
+        nonlocal peer
+        if frame == target and len(data) > 4096 and not release.is_set():
+            assert paused.wait(hang_guard()), "child did not halt at the pass milestone"
+            stream._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            assert stream._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < len(data)
+            peer = stream._sock
+        return send_frame(stream, frame, data)
+
+    def observe_send(sock, data, *args):
+        nonlocal written
+        try:
+            count = send(sock, data, *args)
+        except BlockingIOError:
+            if sock is peer:
+                blocked.set()
+            raise
+        if sock is peer:
+            written += count
+        return count
+
+    def fault(point, _):
+        if point == phase and not paused.is_set():
+            paused.set()
+            assert release.wait(hang_guard()), "test did not release the child broker"
+
+    monkeypatch.setattr(client._CancellableStream, "send_frame", send_with_small_buffer)
+    monkeypatch.setattr(socket.socket, "send", observe_send)
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        child = env.server._worker.process
+        assert child is not None
+        generation = env.server.generation
+        prefix = b'{"safe":"'
+        body = prefix + b"a" * (64 * 1024 - 2) + b'"}'
+        lease = BytesBodyRef(body)
+        handle = env.recorder.begin_final_body(
+            env.owner, "partial", lease, _facts(len(body)), socket_path=env.socket_path,
+            chunk_sizes=(len(prefix), 64 * 1024),
+        )
+        try:
+            assert blocked.wait(hang_guard()), "peer never blocked during its chunk write"
+            assert peer is not None and 0 < written < 64 * 1024, "no actual partial write"
+            assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
+            assert env.server.health_snapshot["raw_credits"] == 16
+            assert env.server._reserved_bytes == 2 * len(body)
+            if cut == "cancel":
+                handle.cancel()
+            elif cut == "disconnect":
+                peer.shutdown(socket.SHUT_RDWR)
+            outcome = handle.wait(timeout=hang_guard())
+            assert outcome.attempt_id == "partial"
+            assert outcome.status == ("cancelled" if cut == "cancel" else "connection_lost")
+            assert lease.released
+        finally:
+            release.set()
+        _assert_zero_spools(env)
+        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert _row_counts(env.home) == (0, 0, 0, 0)
+
+        retry = BytesBodyRef(b'{"safe":"reuse"}')
+        result = env.recorder.begin_final_body(
+            env.owner, "reuse", retry, _facts(retry.total_bytes), socket_path=env.socket_path,
+        ).wait(timeout=hang_guard())
+        assert (result.attempt_id, result.status) == ("reuse", "available")
+        _assert_zero_spools(env)
+        assert env.server.generation == generation
+        assert env.server._worker.process is child and child.poll() is None
+        assert _row_counts(env.home) == (1, 1, 1, 1)
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [("partial", outcome.status)]
+
+
+@pytest.mark.parametrize("phase", ["pass1_chunk", "pass2_scalar_staged"])
+def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, monkeypatch, phase):
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from zeta.telemetry.capture_client import (
+        FrameType,
+        decode_json_payload,
+        encode_frame,
+        pack_chunk_payload,
+        recv_frame,
+        send_json_frame,
+    )
+
+    in_pass, at_admission, control_accepted = (threading.Event() for _ in range(3))
+    resume_capture, resume_control, writer_closing = (threading.Event() for _ in range(3))
+
+    def fault(point, info):
+        if point == phase:
+            in_pass.set()
+            assert resume_capture.wait(hang_guard())
+        elif point == "after_hello" and info["attempt_id"] == "late":
+            at_admission.set()
+            assert resume_capture.wait(hang_guard())
+        elif point == "before_control_transaction" and info["action"] == "batch":
+            control_accepted.set()
+            assert resume_control.wait(hang_guard())
+
+    with _capture_env(tmp_path, fault_hook=fault) as env, ThreadPoolExecutor(1) as pool, ExitStack() as peers:
+        def read(peer, expected):
+            kind, payload = recv_frame(peer)
+            assert kind == expected
+            return decode_json_payload(payload)
+
+        def connect():
+            peer = peers.enter_context(closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)))
+            peer.settimeout(hang_guard())
+            peer.connect(str(env.socket_path))
+            send_json_frame(peer, FrameType.INIT_LEASE_REQUEST, {})
+            lease = read(peer, FrameType.INIT_LEASE)
+            send_json_frame(peer, FrameType.CLIENT_HELLO, {
+                "incarnation": lease["incarnation"], "token": lease["token"],
+                "observed_generation": None, "history_mode": "new",
+            })
+            read(peer, FrameType.CLIENT_STATE)
+            return peer, lease["incarnation"]
+
+        body = b'{"value":"safe"}'
+        facts = _facts(len(body))
+
+        def hello(peer, attempt):
+            send_json_frame(peer, FrameType.HELLO, {
+                "source_session_id": env.owner.source_session_id,
+                "source_incarnation_id": env.owner.source_incarnation_id,
+                "attempt_id": attempt, "facts": facts.to_safe_dict(),
+            })
+
+        capture, _ = connect()
+        late, _ = connect()
+        controls, incarnation = connect()
+        for peer in (capture, late):
+            send_json_frame(peer, FrameType.CONTROL_DRAIN, {"watermark": 0})
+            assert read(peer, FrameType.CONTROL_DRAIN_ACK) == {"watermark": 0}
+
+        child = env.server._worker.process
+        channel = env.server._worker.channel
+        listener = env.server._listener
+        assert child is not None and channel is not None and listener is not None
+        put = env.writer._queue.put
+
+        def observe_close(item, *args, **kwargs):
+            result = put(item, *args, **kwargs)
+            if item is None:
+                writer_closing.set()
+            return result
+
+        def shutdown():
+            env.server.close()
+            env.writer.close()
+
+        monkeypatch.setattr(env.writer._queue, "put", observe_close)
+        try:
+            hello(capture, "in-flight")
+            read(capture, FrameType.ADMIT)
+            read(capture, FrameType.START)
+            send_json_frame(capture, FrameType.PASS1_BEGIN, {"generation": 1})
+            capture.sendall(encode_frame(FrameType.PASS1_CHUNK, pack_chunk_payload(0, 0, body)))
+            if phase == "pass2_scalar_staged":
+                send_json_frame(capture, FrameType.PASS1_END, {"total_wire_bytes": len(body)})
+                read(capture, FrameType.PASS1_READY)
+                send_json_frame(capture, FrameType.PASS2_BEGIN, {"generation": 1})
+                capture.sendall(encode_frame(FrameType.PASS2_CHUNK, pack_chunk_payload(0, 0, body)))
+            # Deliberately never send the active pass's END.
+            assert in_pass.wait(hang_guard()), f"no in-flight milestone for {phase}"
+            hello(late, "late")
+            assert at_admission.wait(hang_guard())
+            send_json_frame(controls, FrameType.CONTROL_BATCH, {
+                "incarnation": incarnation, "seq": 1, "final": False,
+                "entries": [{"session": env.owner.source_session_id, "owner": env.owner.source_incarnation_id,
+                             "attempt": "accepted-control", "status": "cancelled"}],
+                "saturated_counters": {},
+            })
+            assert control_accepted.wait(hang_guard())
+            assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
+            assert env.server._reserved_bytes == 2 * len(body)
+            stopped = pool.submit(shutdown)
+            for peer in (capture, late, controls):
+                assert peer.recv(1) == b"", "shutdown must cut off peers before either gate is released"
+            assert env.server.health_snapshot["state"] == "stopping"
+            assert env.server.health_snapshot["raw_credits"] == 16
+            resume_capture.set()
+            assert writer_closing.wait(hang_guard()), "shutdown waited for capture completion"
+            assert child.poll() is not None
+            assert not env.socket_path.exists()
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        finally:
+            resume_capture.set()
+            resume_control.set()
+        stopped.result(timeout=hang_guard())
+
+        _assert_zero_spools(env)
+        assert channel.fileno() == listener.fileno() == -1
+        assert env.server._wake_r == env.server._wake_w == -1
+        assert not env.server._attempts and not env.server._pending and not env.server._connections
+        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert env.server.health_snapshot["raw_credits_high_water"] == 16
+        assert env.server.health_snapshot["active_streams"] == 0
+        assert env.server.health_snapshot["shutdown_count"] == 1
+        assert not env.writer._thread.is_alive()
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [
+                ("accepted-control", "cancelled"),
+            ]
+            assert db.execute("SELECT incarnation,sequence FROM capture_commits").fetchall() == [
+                (incarnation, (1).to_bytes(8)),
+            ]

@@ -693,3 +693,166 @@ def test_recorder_does_not_read_before_admission(tmp_path, receiver_present):
                 assert db.execute(
                     "SELECT status FROM capture_terminals WHERE attempt='without-admit'"
                 ).fetchall() == [(expected,)]
+
+
+@pytest.mark.platform
+def test_control_restart_retirement_reuses_capacity(tmp_path):
+    import sqlite3
+
+    from zeta.telemetry.capture_client import decode_json_payload
+    from zeta.telemetry.capture_control import (
+        CONTROL_ENTRY_BYTES,
+        DAY_NS,
+        Batch,
+        canonical,
+    )
+
+    # Scale the bank count down, not the entry width or crash/retirement protocol.
+    session_id = "s" * 96
+    session = tmp_path / "sessions" / session_id
+    session.mkdir(parents=True)
+    create_incarnation(session)
+    owner = current_owner(tmp_path, session_id)
+    assert owner is not None
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    path = short_socket_path(tmp_path, "retire")
+    db_path = database_path(tmp_path)
+    clock = 10**18
+    previous_child = None
+    generations = set()
+
+    def read(peer, expected):
+        frame, payload = recv_frame(peer)
+        assert frame is expected
+        return decode_json_payload(payload)
+
+    @contextmanager
+    def receiver(cut=None):
+        nonlocal previous_child
+
+        def fault(point, info):
+            if point == cut and info["action"] == "batch":
+                raise OSError("disconnect without acknowledging the batch")
+
+        writer = Writer(db_path, clock_ns=lambda: clock)
+        writer.start()
+        server = CaptureServer(directory, writer, socket_path=path, fault_hook=fault)
+        try:
+            assert previous_child is None or previous_child.poll() is not None
+            assert server.start() == 0
+            child, channel = server._worker.process, server._worker.channel
+            assert child is not None and child.poll() is None and channel is not None
+            previous_child = child
+            assert server.generation not in generations
+            generations.add(server.generation)
+            with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as peer:
+                peer.settimeout(hang_guard())
+                peer.connect(str(path))
+                yield peer, server.generation
+            assert server.wait_idle(timeout=hang_guard())
+            assert not server._attempts and not server._pending
+            assert server.health_snapshot["raw_credits_high_water"] == server._reserved_bytes_high_water == 0
+        finally:
+            server.close()
+            writer.close()
+        assert child.poll() is not None and channel.fileno() == -1
+        assert not path.exists()
+        snap = server.ledger.snapshot()
+        assert snap["tracked_fd_count"] == snap["file_count"] == snap["spool_bytes"] == 0
+        assert not list(directory.glob("capture-*"))
+        assert not writer._thread.is_alive()
+
+    def new(peer):
+        send_json_frame(peer, FrameType.INIT_LEASE_REQUEST, {})
+        lease = read(peer, FrameType.INIT_LEASE)
+        send_json_frame(peer, FrameType.CLIENT_HELLO, {
+            "incarnation": lease["incarnation"], "token": lease["token"],
+            "history_mode": "new", "observed_generation": None,
+        })
+        state = read(peer, FrameType.CLIENT_STATE)
+        assert state["history_state"] == "current" and state["watermark"] == 0
+        return lease["incarnation"], state["retire_at"]
+
+    def resume(peer, incarnation, observed_generation, history, watermark):
+        send_json_frame(peer, FrameType.CLIENT_HELLO, {
+            "incarnation": incarnation, "history_mode": "resume", "observed_generation": observed_generation,
+        })
+        state = read(peer, FrameType.CLIENT_STATE)
+        assert (state["history_state"], state["watermark"]) == (history, watermark)
+
+    def reconcile(terminals, commits, count, incarnations):
+        with closing(sqlite3.connect(db_path)) as db:
+            assert db.execute("SELECT session,owner,attempt,status FROM capture_terminals ORDER BY attempt").fetchall() == (
+                sorted(terminals, key=lambda row: row[2])
+            )
+            assert db.execute("SELECT incarnation,sequence,safe_payload_hash,committed_at FROM capture_commits ORDER BY incarnation,sequence").fetchall() == (
+                sorted(commits)
+            )
+            assert db.execute("SELECT reason,count FROM capture_control_counts").fetchall() == (
+                [("queue_full", count)] if count else []
+            )
+            assert {row[0] for row in db.execute("SELECT id FROM capture_incarnations")} == incarnations
+            assert db.execute("SELECT count(*) FROM content_attempts").fetchone() == (0,)
+        # No readers are pinned. Last writer close uses SQLite's normal WAL checkpoint.
+        wal = db_path.with_name(db_path.name + "-wal")
+        assert not wal.exists() or wal.stat().st_size == 0
+        return db_path.stat().st_size
+
+    with receiver():
+        pass
+    baseline = reconcile([], [], 0, set())
+    filled_sizes = []
+    for cycle in range(2):
+        terminals, commits, incarnations = [], [], set()
+        for bank in range(2):
+            with receiver("before_control_commit") as (peer, generation):
+                incarnation, expiry = new(peer)
+                incarnations.add(incarnation)
+                entries = []
+                for index in range(128):
+                    entry = {"session": session_id, "owner": owner.source_incarnation_id,
+                             "attempt": f"{cycle}-{bank}-{index:03d}", "status": "cancelled"}
+                    entry["attempt"] += "x" * (CONTROL_ENTRY_BYTES - len(canonical(entry)))
+                    assert len(canonical(entry)) == CONTROL_ENTRY_BYTES
+                    entries.append(entry)
+                batch = {"incarnation": incarnation, "seq": 1, "final": False, "entries": entries,
+                         "saturated_counters": {"queue_full": {"count": 1, "saturated": False}}}
+                send_json_frame(peer, FrameType.CONTROL_BATCH, batch)
+                assert peer.recv(1) == b""
+            reconcile(terminals, commits, bank, incarnations)
+
+            with receiver("after_control_commit") as (peer, restarted):
+                resume(peer, incarnation, generation, "current", 0)
+                send_json_frame(peer, FrameType.CONTROL_BATCH, batch)
+                assert peer.recv(1) == b""
+            terminals.extend((e["session"], e["owner"], e["attempt"], e["status"]) for e in entries)
+            commits.append((incarnation, (1).to_bytes(8), Batch.parse(batch).safe_hash, clock))
+            reconcile(terminals, commits, bank + 1, incarnations)
+
+            with receiver() as (peer, generation):
+                resume(peer, incarnation, restarted, "current", 1)
+                send_json_frame(peer, FrameType.CONTROL_BATCH, batch)
+                assert read(peer, FrameType.CONTROL_ACK) == {"incarnation": incarnation, "seq": 1}
+                send_json_frame(peer, FrameType.CONTROL_DRAIN, {"watermark": 1})
+                assert read(peer, FrameType.CONTROL_DRAIN_ACK) == {"watermark": 1}
+            filled = reconcile(terminals, commits, bank + 1, incarnations)
+        filled_sizes.append(filled)
+
+        clock = expiry
+        with receiver() as (peer, expired_generation):
+            # Ordinary commits are durable, but there is proof no old-final sequence committed.
+            resume(peer, incarnation, generation, "control_history_lost", 1)
+            send_json_frame(peer, FrameType.CONTROL_DRAIN, {"watermark": 1})
+            assert read(peer, FrameType.REFUSE)["reason"] == "control_history_lost"
+        reconcile(terminals, commits, 2, incarnations)
+
+        clock = expiry + DAY_NS
+        with receiver() as (peer, _):
+            resume(peer, incarnation, expired_generation, "control_outcome_unknown", 0)
+            send_json_frame(peer, FrameType.CONTROL_BATCH, batch)
+            assert read(peer, FrameType.REFUSE)["reason"] == "control_outcome_unknown"
+        assert reconcile([], [], 0, set()) <= filled
+
+    assert filled_sizes[0] > baseline
+    assert filled_sizes[1] <= filled_sizes[0], "replacement batches grew the checkpointed DB after retirement"
