@@ -15,6 +15,8 @@ from .history_projection import (
     HistoryProjection,
     _cache,
     _CachedProjection,
+    _cursor_size_delta,
+    _empty_history_page_size,
     _generation,
     _history_endpoint,
     _history_group,
@@ -191,6 +193,20 @@ def _fit_history_groups(
     body_size = 0
     codec = FrameCodec()
     request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    forward_empty_base = _empty_history_page_size(codec, request_id)
+    forward_end_empty = forward_empty_base + _cursor_size_delta(end)
+    backward_empty_base = (
+        _empty_history_page_size(
+            codec, request_id, next_before=None, history_validator=validator
+        )
+        if backward and validator is not None
+        else None
+    )
+    backward_end_empty = (
+        backward_empty_base + _cursor_size_delta(end)
+        if backward_empty_base is not None
+        else None
+    )
     for index in indexes:
         while index >= len(groups):
             next_index = len(groups)
@@ -204,6 +220,10 @@ def _fit_history_groups(
                 approval_origin=approval_origin,
                 backward=backward,
                 validator=validator,
+                codec=codec,
+                request_id=request_id,
+                forward_empty_size=forward_end_empty,
+                backward_empty_size=backward_end_empty,
             )
             cache_groups.append(forward)
             cache_sizes.append(forward_size)
@@ -211,6 +231,16 @@ def _fit_history_groups(
             sizes.append(size)
         cursor = index if backward else index + 1
         raw_group = projection.entry_groups[index]
+        page_empty_size = (
+            backward_empty_base + _cursor_size_delta(cursor or None)
+            if backward and backward_empty_base is not None
+            else (
+                forward_empty_base
+                + _cursor_size_delta(forward_next_offset(projection, cursor))
+                if not backward
+                else None
+            )
+        )
         reserve = child_run_lifecycle.baseline_reserve(groups[index]) if backward and child_runs else 0
         while True:
             fits, group, size = _history_group_fits(
@@ -229,6 +259,7 @@ def _fit_history_groups(
                 fidelity=fidelity,
                 content_read=content_read,
                 approval_origin=approval_origin,
+                empty_page_size=page_empty_size,
             )
             if fits or rows or not reserve:
                 break

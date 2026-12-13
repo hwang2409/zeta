@@ -187,11 +187,14 @@ def _bounded_history_value(value: object) -> object:
     return value
 
 
-def _history_frame_size(
+def _cursor_size_delta(cursor: int | None) -> int:
+    return 0 if cursor is None else len(str(cursor)) - len("null")
+
+
+def _empty_history_page_size(
     codec: FrameCodec,
     request_id: str,
     *,
-    messages_body_size: int,
     next_offset: int | None = None,
     next_before: int | None = None,
     history_validator: dict[str, object] | None = None,
@@ -203,7 +206,25 @@ def _history_frame_size(
             "next_before": next_before,
             "history_validator": history_validator,
         }
-    empty_page_size = codec.response_size(request_id, reply)
+    return codec.response_size(request_id, reply)
+
+
+def _history_frame_size(
+    codec: FrameCodec,
+    request_id: str,
+    *,
+    messages_body_size: int,
+    next_offset: int | None = None,
+    next_before: int | None = None,
+    history_validator: dict[str, object] | None = None,
+) -> int:
+    empty_page_size = _empty_history_page_size(
+        codec,
+        request_id,
+        next_offset=next_offset,
+        next_before=next_before,
+        history_validator=history_validator,
+    )
     return empty_page_size + messages_body_size
 
 
@@ -216,22 +237,26 @@ def _history_group_body_size(
 def _project_history_group(
     rows: list[dict[str, object]],
     envelope: dict[str, object],
+    *,
+    codec: FrameCodec | None = None,
+    request_id: str | None = None,
+    raw_group: tuple[dict[str, object], ...] | None = None,
+    raw_body_size: int | None = None,
+    empty_page_size: int | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int]:
     """Return the group raw, bounded, or as a marker, whichever fits alone in a
     page with this cursor envelope and the largest legal request id."""
-    codec = FrameCodec()
-    request_id = "\x00" * MAX_REQUEST_ID_BYTES
-    raw_group = tuple(rows)
-    raw_body_size = _history_group_body_size(codec, raw_group)
-    if (
-        _history_frame_size(
-            codec,
-            request_id,
-            messages_body_size=raw_body_size,
-            **envelope,
-        )
-        <= MAX_FRAME_BYTES
-    ):
+    if codec is None:
+        codec = FrameCodec()
+    if request_id is None:
+        request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    if empty_page_size is None:
+        empty_page_size = _empty_history_page_size(codec, request_id, **envelope)
+    if raw_group is None:
+        raw_group = tuple(rows)
+    if raw_body_size is None:
+        raw_body_size = _history_group_body_size(codec, raw_group)
+    if empty_page_size + raw_body_size <= MAX_FRAME_BYTES:
         return raw_group, raw_body_size
 
     group = tuple(
@@ -242,15 +267,7 @@ def _project_history_group(
         for row in rows
     )
     body_size = _history_group_body_size(codec, group)
-    if (
-        _history_frame_size(
-            codec,
-            request_id,
-            messages_body_size=body_size,
-            **envelope,
-        )
-        <= MAX_FRAME_BYTES
-    ):
+    if empty_page_size + body_size <= MAX_FRAME_BYTES:
         return group, body_size
     row_id = rows[0].get("id", "history") if rows else "history"
     group = (
@@ -749,6 +766,10 @@ def _history_group(
     approval_origin: bool,
     backward: bool,
     validator: dict[str, object] | None,
+    codec: FrameCodec | None = None,
+    request_id: str | None = None,
+    forward_empty_size: int | None = None,
+    backward_empty_size: int | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int, tuple[dict[str, object], ...], int]:
     raw = [
         _annotate_nested_history(row, projection)
@@ -763,12 +784,31 @@ def _history_group(
             approval_origin=approval_origin,
         )
     ]
-    forward, forward_size = _project_history_group(raw, {"next_offset": end})
+    if codec is None:
+        codec = FrameCodec()
+    if request_id is None:
+        request_id = "\x00" * MAX_REQUEST_ID_BYTES
+    raw_group = tuple(raw)
+    raw_body_size = _history_group_body_size(codec, raw_group)
+    forward, forward_size = _project_history_group(
+        raw,
+        {"next_offset": end},
+        codec=codec,
+        request_id=request_id,
+        raw_group=raw_group,
+        raw_body_size=raw_body_size,
+        empty_page_size=forward_empty_size,
+    )
     if not backward:
         return forward, forward_size, forward, forward_size
     response, response_size = _project_history_group(
         raw,
         {"next_before": end, "history_validator": validator},
+        codec=codec,
+        request_id=request_id,
+        raw_group=raw_group,
+        raw_body_size=raw_body_size,
+        empty_page_size=backward_empty_size,
     )
     return response, response_size, forward, forward_size
 
@@ -790,6 +830,7 @@ def _history_group_fits(
     fidelity: bool = False,
     content_read: bool = False,
     approval_origin: bool = False,
+    empty_page_size: int | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
     kwargs = (
@@ -797,10 +838,9 @@ def _history_group_fits(
         if backward
         else {"next_offset": forward_next_offset(projection, cursor)}
     )
-    if (
-        _history_frame_size(codec, request_id, messages_body_size=candidate, **kwargs)
-        <= MAX_FRAME_BYTES
-    ):
+    if empty_page_size is None:
+        empty_page_size = _empty_history_page_size(codec, request_id, **kwargs)
+    if empty_page_size + candidate <= MAX_FRAME_BYTES:
         return True, group, size
     if rows:
         return False, group, size
@@ -818,11 +858,16 @@ def _history_group_fits(
             approval_origin=approval_origin,
         )
     ]
-    group, size = _project_history_group(raw, kwargs)
+    group, size = _project_history_group(
+        raw,
+        kwargs,
+        codec=codec,
+        request_id=request_id,
+        empty_page_size=empty_page_size,
+    )
     candidate = body_size + int(bool(rows and group)) + size
     return (
-        _history_frame_size(codec, request_id, messages_body_size=candidate, **kwargs)
-        <= MAX_FRAME_BYTES,
+        empty_page_size + candidate <= MAX_FRAME_BYTES,
         group,
         size,
     )
