@@ -17,18 +17,20 @@ from ..capture_control import (
 from .control import Request
 
 
-def recover(conn: socket.socket, generation: str, write: Callable[[Request], dict], fault=None) -> bytes:
+def recover(conn: socket.socket, generation: str, write: Callable[[Request], dict], fault=None) -> tuple[FrameType, bytes]:
     """Return the raw HELLO bytes only after this stream drains its committed watermark."""
     incarnation: str | None = None
     drained: int | None = None
     conn.settimeout(1)
     while True:
         kind, payload = recv_frame(conn)
+        if kind in (FrameType.OUTPUT_BATCH, FrameType.OUTPUT_LINK, FrameType.OUTPUT_RECEIPT) and incarnation is None:
+            return kind, payload
         if kind == FrameType.HELLO:
             if incarnation is None or drained is None:
                 raise ControlRefused("control_drain_required")
             write(Request("raw", incarnation, seq=drained))
-            return payload
+            return kind, payload
         body = decode_json_payload(payload)
         if kind == FrameType.INIT_LEASE_REQUEST:
             fields(body)

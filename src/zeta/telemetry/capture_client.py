@@ -33,6 +33,18 @@ _ALLOWED_ENDPOINTS = frozenset({"messages", "responses", "chat", "websearch", "p
 _ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_normalized", "proxy_raw", "probe", "model_tool"})
 
 
+ATTEMPT_TERMINALS = frozenset({
+    "success", "transport_error", "cancelled", "generator_closed", "frame_rejected",
+    "upstream_status", "header_rejected", "auth_replay", "transient_replay",
+    "connect_replay", "client_disconnected", "closing", "process_lost",
+})
+
+OUTPUT_RECEIPT_REASONS = frozenset({
+    "output_active_limit", "capacity_refused", "telemetry_queue_budget", "content_invalid",
+    "receiver_unavailable", "queue_full", "connection_lost",
+})
+
+
 class FrameType(IntEnum):
     HELLO = 1
     ADMIT = 2
@@ -59,6 +71,9 @@ class FrameType(IntEnum):
     CLIENT_CLOSE_ACK = 23
     PROGRESS = 24
     START = 25
+    OUTPUT_BATCH = 26
+    OUTPUT_LINK = 27
+    OUTPUT_RECEIPT = 28
 
 
 class ProtocolFrameError(RuntimeError):
@@ -235,6 +250,10 @@ class CaptureOutcome:
 
 
 def _frame_limit(frame_type: FrameType) -> int:
+    if frame_type == FrameType.OUTPUT_RECEIPT:
+        return 4096
+    if frame_type == FrameType.OUTPUT_BATCH:
+        return 2 * MAX_CHUNK_BYTES + 4096
     return CONTROL_FRAME_BYTES if frame_type == FrameType.CONTROL_BATCH else _MAX_FRAME_PAYLOAD
 
 
@@ -576,6 +595,7 @@ def start_capture(
     socket_path: Path | None = None,
     chunk_size: int = MAX_CHUNK_BYTES,
     chunk_sizes: tuple[int, ...] | None = None,
+    on_unavailable: Callable[[], None] | None = None,
     connect_timeout: float = 2.0,
     io_timeout: float = 30.0,
 ) -> CaptureHandle:
@@ -591,7 +611,10 @@ def start_capture(
         if outcome.status not in TERMINALS:
             return
         if outcome.status == "receiver_unavailable":
-            sender.count(outcome.status)
+            if on_unavailable is None:
+                sender.count(outcome.status)
+            else:
+                on_unavailable()
             return
         try:
             sender.record(Terminal.parse(Terminal(owner_id, owner_incarnation,

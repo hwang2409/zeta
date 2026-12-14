@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
 from .recorder import ObservationRecorder
 
@@ -28,10 +29,13 @@ class LogicalCallContext:
     """
 
     __slots__ = (
+        "_assistant_reset",
         "_lock",
         "_next_ordinal",
+        "_previous_attempt",
         "group_id",
         "logical_owner_class",
+        "output",
         "recorder",
         "socket_path",
     )
@@ -50,13 +54,25 @@ class LogicalCallContext:
         self.socket_path = socket_path
         self._lock = threading.Lock()
         self._next_ordinal = 0
+        self._previous_attempt: str | None = None
+        self._assistant_reset = False
+        self.output: AttemptOutput | None = None
 
-    def next_attempt(self) -> tuple[str, int]:
+    def note_assistant_reset(self) -> None:
+        with self._lock:
+            self._assistant_reset = True
+
+    def next_attempt(self) -> tuple[str, int, str | None, bool]:
         with self._lock:
             ordinal = self._next_ordinal
             self._next_ordinal += 1
-        prefix = self.group_id[:80]
-        return f"{prefix}-a{ordinal}-{secrets.token_hex(6)}", ordinal
+            prefix = self.group_id[:80]
+            attempt = f"{prefix}-a{ordinal}-{secrets.token_hex(6)}"
+            previous, reset = self._previous_attempt, self._assistant_reset
+            self._previous_attempt = attempt
+            self.output = None
+            self._assistant_reset = False
+            return attempt, ordinal, previous, reset
 
 
 _CURRENT_CALL: ContextVar[LogicalCallContext | None] = ContextVar(
@@ -141,15 +157,16 @@ def observe_final_body(
     endpoint_class: str,
     serializer_version: str,
     logical_owner_class: str | None = None,
-) -> None:
+) -> AttemptOutput | None:
     """Offer the existing transport bytes without waiting for capture or commit."""
     active = current_logical_call()
     if active is None:
-        return
+        return None
     try:
+        on_unavailable = outage_counter(active.recorder.home)
         lease = BytesBodyRef(body)
         try:
-            attempt_id, ordinal = active.next_attempt()
+            attempt_id, ordinal, previous, reset = active.next_attempt()
             facts = CaptureFacts(
                 method="POST",
                 endpoint_class=endpoint_class,
@@ -162,13 +179,22 @@ def observe_final_body(
             )
             active.recorder.begin_final_body(
                 active.recorder.owner, attempt_id, lease, facts,
-                socket_path=active.socket_path,
+                socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
         except Exception:
             lease.release()
             raise
+        if endpoint_class != "websearch":
+            output = active.recorder.begin_attempt_output(
+                attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
+            )
+            active.output = output
+            if previous is not None:
+                output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
+            return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends
-        return
+        return None
+    return None
 
 
 __all__ = [

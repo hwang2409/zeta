@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,15 +22,20 @@ import tracemalloc
 import zlib
 from collections.abc import Callable
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.providers import anthropic, codex, ollama
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
+from zeta.subscription_proxy.responses import InvalidResponses, validated_sse
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
@@ -38,6 +44,7 @@ from zeta.telemetry.encrypted_stage import (
     EncryptedCanonicalStage,
     TransformIntegrityError,
 )
+from zeta.telemetry.final_body import logical_call_scope
 from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.metadata import (
     RECORD_BYTES,
@@ -49,6 +56,7 @@ from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
+from zeta.telemetry.redaction import canonicalize
 from zeta.telemetry.spool import (
     SpoolLedger,
     UnsafeSpoolError,
@@ -943,7 +951,7 @@ threading.Event().wait()
         short_ctx.cleanup()
 
 
-def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
+def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if scenario == "crash-subprocess-and-restart-cleanup":
         _run_crash_subprocess_scenario(tmp_path)
         return
@@ -1283,6 +1291,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
         raw = b'{"safe":"dup-before-commit","api_key":"SECRET-DUP1"}'
         entered = threading.Event()
         release = threading.Event()
+        coalesced = threading.Event()
 
         def hook(cut: str, info: dict[str, object]) -> None:
             if cut == "pass1_chunk" and not entered.is_set():
@@ -1290,12 +1299,24 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 assert release.wait(timeout=hang_guard(20))
 
         with _capture_env(tmp_path, fault_hook=hook) as env:
+            # test-contract: seam exact duplicates have no interim protocol reply
+            reply_to_duplicate = env.server._reply_to_duplicate
+
+            def observe_duplicate(conn, owner, record, facts_json):
+                coalesced.set()
+                return reply_to_duplicate(conn, owner, record, facts_json)
+
+            # test-contract: seam observe coalescing before delegating to the real reply
+            monkeypatch.setattr(env.server, "_reply_to_duplicate", observe_duplicate)
             lease1 = BytesBodyRef(raw)
             lease2 = BytesBodyRef(raw)
             h1 = env.recorder.begin_final_body(env.owner, "dup-att", lease1, _facts(len(raw)), socket_path=env.socket_path)
-            assert entered.wait(timeout=hang_guard(20))
-            h2 = env.recorder.begin_final_body(env.owner, "dup-att", lease2, _facts(len(raw)), socket_path=env.socket_path)
-            release.set()
+            try:
+                assert entered.wait(timeout=hang_guard(20))
+                h2 = env.recorder.begin_final_body(env.owner, "dup-att", lease2, _facts(len(raw)), socket_path=env.socket_path)
+                assert coalesced.wait(timeout=hang_guard(20)), "receiver did not coalesce duplicate HELLO"
+            finally:
+                release.set()
             o1 = h1.wait(timeout=hang_guard(20))
             o2 = h2.wait(timeout=hang_guard(20))
             assert o1.status == "available" and o2.status == "available"
@@ -1485,13 +1506,15 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
 
 
 @pytest.mark.parametrize(("case_id", "payload"), _PUBLIC_TABLE, ids=[row[0] for row in _PUBLIC_TABLE])
-def test_public_capture_v2_matrix(tmp_path: Path, case_id: str, payload: object) -> None:
+def test_public_capture_v2_matrix(
+    tmp_path: Path, case_id: str, payload: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One public table-driven test across ObservationRecorder.begin_final_body, real socket, sole writer, and reader."""
     if isinstance(payload, _BodyCase):
         _run_body_case(tmp_path, payload)
     else:
         assert isinstance(payload, str)
-        _run_lifecycle_scenario(tmp_path, payload)
+        _run_lifecycle_scenario(tmp_path, payload, monkeypatch)
 
 
 # -- Focused crypto, filesystem, RSS, and architecture gates ---------------------------
@@ -2397,3 +2420,514 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
             assert db.execute("SELECT incarnation,sequence FROM capture_commits").fetchall() == [
                 (incarnation, (1).to_bytes(8)),
             ]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_attempt_output_closes_scalar_before_redaction(tmp_path: Path, overflow: bool) -> None:
+    opened = threading.Event()
+    sealed = threading.Event()
+    terminal_receipts = 0
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        nonlocal terminal_receipts
+        if event == "after_commit_before_ack":
+            if facts["attempt_id"] == "attempt-o0":
+                opened.set()
+            if facts["attempt_id"] == "attempt-o1":
+                terminal_receipts += 1
+                if terminal_receipts == 1:
+                    raise OSError("fixture drops reply after terminal commit")
+                sealed.set()
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        attempt = env.recorder.begin_attempt_output("attempt", _facts(0), socket_path=env.socket_path)
+        assert attempt is not None
+        try:
+            assert opened.wait(hang_guard())
+            attempt.scalar_delta(("text",), "sk-")
+            attempt.scalar_delta(("text",), "A" * (70_000 if overflow else 32))
+            assert reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1).status == "unavailable"
+        finally:
+            attempt.finish("cancelled")
+        attempt.finish("success")
+        assert sealed.wait(hang_guard())
+        row = reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1)
+        assert row.status == "available"
+        tag, records = row.content
+        assert tag == "a"
+        [record] = records
+        scalar = {key: value for _, key, value in _v2_obj_map(record)}
+        value = {key: value for _, key, value in _v2_obj_map(scalar["value"])}
+        if overflow:
+            assert scalar["incomplete_reason"] == "telemetry_record_budget"
+            assert "text" not in value
+        else:
+            assert value["text"] == REDACTED_SECRET
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT terminal,next_ordinal FROM output_attempts").fetchall() == [("cancelled", 2)]
+
+
+def test_attempt_output_progress_does_not_take_input_admission(tmp_path: Path) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    output_committed = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_finalize_before_commit" and facts["attempt_id"] == "first":
+            held.set()
+            if not release.wait(hang_guard()):
+                raise TimeoutError("input gate was not released")
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "first-o0":
+            output_committed.set()
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        body = b'{"input":"safe"}'
+        first = env.recorder.begin_final_body(
+            env.owner, "first", BytesBodyRef(body), _facts(len(body)), socket_path=env.socket_path,
+        )
+        output = env.recorder.begin_attempt_output("first", _facts(len(body)), socket_path=env.socket_path)
+        assert output is not None
+        try:
+            assert held.wait(hang_guard())
+            second = env.recorder.begin_final_body(
+                env.owner, "replay", BytesBodyRef(body), _facts(len(body), attempt_ordinal=1),
+                socket_path=env.socket_path,
+            )
+            assert output_committed.wait(hang_guard()), "output must commit while input transform is held"
+        finally:
+            output.finish("transport_error")
+            release.set()
+        assert first.wait(timeout=hang_guard()).status == "available"
+        assert second.wait(timeout=hang_guard()).status == "available"
+
+
+@pytest.mark.parametrize(("refusal", "reason"), [("active", "output_active_limit"), ("cap", "capacity_refused")])
+def test_attempt_output_refusal_keeps_scalar_receipt(tmp_path: Path, refusal: str, reason: str) -> None:
+    sealed = threading.Event()
+    replies = 0
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        nonlocal replies
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "refused-receipt":
+            replies += 1
+            if replies == 1:
+                raise OSError("drop first receipt acknowledgement")
+            sealed.set()
+
+    with _capture_env(tmp_path, max_bytes=1 if refusal == "cap" else MAX_BYTES, fault_hook=fault) as env:
+        if refusal == "cap":
+            assert not env.writer.capacity.admits_raw()
+        # Keep the 16 content slots occupied until the independently admitted receipt commits.
+        held = []
+        stale_owner = _make_owner(env.home, "stale")
+        stale_recorder = ObservationRecorder.for_owner(env.home, stale_owner)
+        replacement = _delete_owner(env.home, "stale", replace=True)
+        try:
+            if refusal == "active":
+                for index in range(16):
+                    held.append(env.recorder.begin_attempt_output(f"held-{index}", _facts(0), socket_path=env.socket_path))
+            attempt = env.recorder.begin_attempt_output("refused", _facts(0), socket_path=env.socket_path)
+            assert attempt is not None, "content admission must not erase an actual attempt"
+            attempt.observe("accepted", "must-not-persist-refused-output")
+            attempt.finish("cancelled")
+            attempt.finish("success")
+            assert sealed.wait(hang_guard()), "refused content must still commit and replay a scalar terminal receipt"
+            stale = stale_recorder.begin_attempt_output("stale", _facts(0), socket_path=env.socket_path)
+            assert stale is not None
+            stale.finish("success")
+            # A second receipt through the same worker fences the stale send.
+            sealed.clear()
+            fence = env.recorder.begin_attempt_output("refused", _facts(0), socket_path=env.socket_path)
+            assert fence is not None
+            fence.finish("cancelled")
+            assert sealed.wait(hang_guard())
+            assert reader.attempt_output_state(env.home, env.owner, "refused").content == {
+                "batches": 0, "terminal": "cancelled", "content_incomplete": True, "incomplete_reason": reason,
+            }
+            assert reader.attempt_output_state(env.home, replacement, "stale").status == "unavailable"
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("SELECT group_id,terminal FROM output_attempts WHERE group_id IN ('refused','stale')").fetchall() == [
+                    ("refused", "cancelled"),
+                ]
+                assert db.execute("SELECT blob_hash FROM output_refs WHERE group_id='refused'").fetchall() == []
+            _inspect_no_secret_leak(env.telemetry_dir, None, (b"must-not-persist-refused-output",))
+            assert env.server.health_snapshot["raw_credits_high_water"] == 0
+        finally:
+            for attempt in held:
+                if attempt is not None:
+                    attempt.finish("cancelled")
+
+
+def test_attempt_output_process_loss_keeps_only_durable_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened = threading.Event()
+    swept = threading.Event()
+    step = content.Sweep.step
+
+    def signal_sweep(sweep: content.Sweep, db: sqlite3.Connection) -> bool:
+        done = step(sweep, db)
+        if done:
+            swept.set()
+        return done
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "lost-o0":
+            opened.set()
+
+    child_code = """
+import sys, threading
+from pathlib import Path
+from zeta.telemetry.capture_client import CaptureFacts
+from zeta.telemetry.recorder import ObservationRecorder
+recorder = ObservationRecorder.capture(Path(sys.argv[1]), 'session')
+facts = CaptureFacts('POST', 'messages', 'application/json', 'v2', 0, 'session', 0, 'call')
+output = recorder.begin_attempt_output('lost', facts, socket_path=Path(sys.argv[2]))
+output.scalar_delta(('text',), 'password=UNRESOLVED')
+threading.Event().wait(30)
+"""
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        child = subprocess.Popen([sys.executable, "-c", child_code, str(env.home), str(env.socket_path)])
+        try:
+            assert opened.wait(hang_guard())
+            assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
+                "batches": 1, "terminal": None,
+            }
+        finally:
+            child.kill()
+            child.wait(timeout=hang_guard())
+        monkeypatch.setattr(content.Sweep, "step", signal_sweep)
+        env.writer.request_owner_purge()
+        assert swept.wait(hang_guard())
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            rows = db.execute("SELECT terminal FROM output_attempts WHERE group_id='lost'").fetchall()
+        assert rows == [("process_lost",)], "maintenance must repair the stored open marker"
+        env.server.close()
+        env.writer.close()
+        restarted = store.Writer(database_path(env.home))
+        restarted.start()
+        try:
+            for _ in range(2):
+                assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
+                    "batches": 1, "terminal": "process_lost", "content_incomplete": True,
+                    "incomplete_reason": "process_lost",
+                }
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("SELECT terminal,incomplete_reason FROM output_attempts WHERE group_id='lost'").fetchall() == [
+                    ("process_lost", "process_lost"),
+                ]
+            assert reader.observation_content(env.home, env.owner, "lost", "attempt_output", 1).status == "unavailable"
+        finally:
+            restarted.close()
+
+
+@pytest.mark.parametrize("mebibytes", (2, 16))
+@pytest.mark.parametrize("provider", ("anthropic", "codex"))
+async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, mebibytes: int, provider: str) -> None:
+    from tests.test_codex import tool_stream
+
+    argument = {"body": "x" * (mebibytes << 20)}
+    tool_json = json.dumps(argument)
+    if provider == "codex":
+        records = tool_stream(arguments_done=tool_json)
+        decode = codex._decode_response
+    else:
+        decode = anthropic._decode_response
+        records = [
+            {"type": "message_start", "message": {"id": "msg", "model": "test", "role": "assistant", "usage": {}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call", "name": "read", "input": {}}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_json}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+    wire = b"".join(b"data: " + json.dumps(record).encode() + b"\n\n" for record in records)
+
+    async def parse(observation):
+        events = []
+        tracemalloc.start()
+        try:
+            async for event in decode(httpx.Response(200, content=wire), observation=observation):
+                if observation is not None:
+                    observation.event(event)
+                normalized = event.to_dict()
+                normalized["data"] = {
+                    k: v for k, v in event.data.items() if k not in {"stream_started_at", "max_progress_gap_s"}
+                }
+                events.append(normalized)
+            return events, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    with _capture_env(tmp_path) as env:
+        baseline, parser_peak = await parse(None)
+        attempt = env.recorder.begin_attempt_output("large", _facts(0), socket_path=env.socket_path)
+        assert attempt is not None
+        try:
+            observed, observed_peak = await parse(attempt)
+        finally:
+            attempt.finish("success")
+        assert observed == baseline
+        assert observed[-1]["type"] == "message_end"
+        assert observed_peak - parser_peak <= 1024 * 1024
+
+
+@pytest.mark.parametrize(("provider", "reason"), (
+    ("anthropic", None), ("anthropic", "decode_ambiguity"), ("anthropic", "eof_ambiguity"),
+    ("codex", None), ("ollama", None), ("ollama", "product_record_limit"),
+    ("raw", None), ("raw", "undecodable"),
+))
+async def test_malformed_provider_output_retains_only_redacted_record(
+    tmp_path: Path, provider: str, reason: str | None,
+) -> None:
+    secret = "sk-" + "A" * 32
+    payload = f"invalid with {secret}".encode()
+    if reason == "decode_ambiguity":
+        payload += " \ufffd".encode()
+    elif reason == "undecodable":
+        payload += b" \xff"
+    elif reason == "product_record_limit":
+        payload = payload.ljust(ollama.OLLAMA_MAX_STREAM_LINE_BYTES, b"x") + b" beyond-limit"
+    wire = payload + b"\n" if provider == "ollama" else b"data: " + payload + b"\n\n"
+    if reason == "eof_ambiguity":
+        wire = wire.removesuffix(b"\n\n")  # no line or event delimiter before EOF
+    raw_created = b'data: {"type":"response.created"}\n\n'
+    if provider == "raw":
+        wire = raw_created + wire
+    opened = threading.Event()
+    captured = threading.Event()
+    found = []
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "malformed-o0":
+            opened.set()
+        if event == "after_commit_before_ack" and "-o" in facts["attempt_id"]:
+            attempt, _ = facts["attempt_id"].rsplit("-o", 1)
+            state = reader.attempt_output_state(env.home, env.owner, attempt)
+            if state.status == "available" and state.content["terminal"] is not None:
+                found.append(attempt)
+                captured.set()
+
+    async def chunks():
+        yield wire
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        if provider == "ollama":
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=wire))) as client:
+                backend = ollama.OllamaBackend(client=client)
+                with (
+                    logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path),
+                    pytest.raises(
+                        ollama.OllamaError,
+                        match="stream line exceeded" if reason == "product_record_limit" else "malformed JSON",
+                    ),
+                ):
+                    async for _ in backend._complete_once((), ()):
+                        pytest.fail("malformed records must not publish product events")
+        else:
+            output = env.recorder.begin_attempt_output("malformed", _facts(0), socket_path=env.socket_path)
+            assert output is not None
+            assert await asyncio.to_thread(opened.wait, hang_guard())
+            try:
+                if provider == "raw":
+                    stream, error = validated_sse(chunks(), output), InvalidResponses
+                else:
+                    decode, error = (
+                        (anthropic._decode_response, anthropic.AnthropicStreamError)
+                        if provider == "anthropic" else (codex._decode_response, codex.CodexStreamError)
+                    )
+                    stream = decode(httpx.Response(200, content=wire), observation=output)
+                if provider == "raw":
+                    assert await anext(stream) == raw_created
+                with pytest.raises(error):
+                    async for _ in stream:
+                        pytest.fail("malformed records must not publish product events")
+            finally:
+                output.finish("frame_rejected")
+        assert await asyncio.to_thread(captured.wait, hang_guard())
+        records = []
+        [attempt] = found
+        state = reader.attempt_output_state(env.home, env.owner, attempt).content
+        assert state["terminal"] == ("transport_error" if provider == "ollama" else "frame_rejected")
+        for index in range(state["batches"]):
+            batch = reader.observation_content(env.home, env.owner, attempt, "attempt_output", index)
+            records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+        [rejected] = [record for record in records if record.get("disposition") == "rejected"]
+        if provider == "raw":
+            [accepted] = [record for record in records if record.get("disposition") == "raw"]
+            assert accepted["record_ordinal"] < rejected["record_ordinal"]
+        value = rejected["value"]
+        assert REDACTED_SECRET in value
+        assert secret[3:] not in value
+        assert len(value.encode()) <= 64 * 1024
+        if reason == "product_record_limit":
+            assert "beyond-limit" not in value
+        assert rejected.get("content_incomplete", False) is (reason is not None)
+        assert rejected.get("incomplete_reason") == reason
+
+
+def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(tmp_path: Path) -> None:
+    linked = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "accepted-link":
+            linked.set()
+
+    from zeta.storage_format import advance
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        advance(env.home, expected_epoch=0)
+        with ConversationStore(env.home / "sessions", session_id="session", cwd=tmp_path) as history:
+            result = history.append_message_with_approval_requests(
+                Message(MessageRole.ASSISTANT, [TextContent("assistant fixture")]),
+            )
+        output = env.recorder.begin_attempt_output("accepted", _facts(0), socket_path=env.socket_path)
+        assert output is not None
+        output.observe("accepted", "assistant fixture")
+        output.finish("success")
+        output.link_transcript(result)
+        assert linked.wait(hang_guard())
+        value = result.to_dict()
+        source = content.SourceValue(env.owner, None, result.seq, result.id, value)
+
+        def load(ref: content.TranscriptRef):
+            assert (ref.entry_seq, ref.entry_id, ref.expected_redacted_hash) == (result.seq, result.id, canonicalize(value).hash)
+            return source
+
+        assert reader.attempt_output_link(env.home, env.owner, "accepted", load).status == "available"
+        for wrong in (
+            replace(source, entry_seq=result.seq + 1),
+            replace(source, entry_id="wrong"),
+            replace(source, value={"changed": True}),
+        ):
+            assert reader.attempt_output_link(env.home, env.owner, "accepted", lambda _, wrong=wrong: wrong) == ("hash_mismatch", None)
+        assert reader.observation_content(env.home, env.owner, "accepted", "attempt_output", 0).status == "available"
+
+
+@pytest.mark.parametrize("terminal", ("success", "transport_error", "cancelled", "generator_closed", "compaction", "reconciliation", "retry"))
+@pytest.mark.platform
+async def test_ollama_terminal_retains_accepted_output(
+    tmp_path: Path, terminal: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.compaction import CompactionPolicy, SummaryCompletionError
+    from zeta.memory.provider import complete_reconciliation
+    from zeta.providers.completion import CompletionRetryBudget
+    from zeta.telemetry.owner import ProjectOwner
+
+    owner_failure = terminal in {"compaction", "reconciliation"}
+    paused = asyncio.Event()
+    attempts: list[str] = []
+    requests = 0
+    expect_attempts = 2 if terminal == "retry" else 1
+
+    class ProviderStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":{"content":"accepted prefix"}}\n'
+            if terminal == "transport_error" or terminal == "retry" and requests == 1:
+                raise httpx.ReadError("fixture disconnect")
+            if owner_failure:
+                yield b'{"message":{"content":42}}\n'
+                return
+            if terminal == "cancelled":
+                paused.set()
+                await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
+            yield b'{"message":{"content":""},"done":true}\n'
+
+    begin_attempt_output = ObservationRecorder.begin_attempt_output
+
+    def observe_attempt(recorder, attempt, facts, **kwargs):
+        attempts.append(attempt)
+        return begin_attempt_output(recorder, attempt, facts, **kwargs)
+
+    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
+
+    async def pull(backend, env):
+        with logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path):
+            stream = backend._complete_once((), ())
+            try:
+                await anext(stream)
+                assert (await anext(stream)).delta == "accepted prefix"
+                if terminal == "transport_error":
+                    with pytest.raises(ollama.OllamaError, match="fixture disconnect"):
+                        await anext(stream)
+                elif terminal == "cancelled":
+                    task = asyncio.create_task(anext(stream))
+                    try:
+                        await asyncio.wait_for(paused.wait(), hang_guard())
+                    finally:
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.wait_for(task, hang_guard())
+                elif terminal == "success":
+                    async for _ in stream:
+                        pass
+            finally:
+                await stream.aclose()
+
+    def upstream(_request):
+        nonlocal requests
+        requests += 1
+        return httpx.Response(200, stream=ProviderStream())
+
+    with _capture_env(tmp_path) as env:
+        owner = ProjectOwner.for_project("fixture") if terminal in {"reconciliation", "retry"} else env.owner
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            backend = ollama.OllamaBackend(client=client)
+            if owner_failure:
+                if terminal == "compaction":
+                    with (
+                        logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path),
+                        pytest.raises(SummaryCompletionError),
+                    ):
+                        await CompactionPolicy(backend)._complete_source_once(
+                            "fixture", backend=None, on_success=None, on_usage=None, on_retry=None, retry=False,
+                        )
+                else:
+                    with pytest.raises(RuntimeError, match="not a string"):
+                        await complete_reconciliation(
+                            backend, "fixture", CompletionRetryBudget(), project_id="fixture",
+                            capture_home=env.home, capture_socket_path=env.socket_path,
+                        )
+            elif terminal == "retry":
+                response = await complete_reconciliation(
+                    backend, "fixture", CompletionRetryBudget(), project_id="fixture",
+                    capture_home=env.home, capture_socket_path=env.socket_path,
+                )
+                assert response.text == "accepted prefix"
+            else:
+                await pull(backend, env)
+        assert len(attempts) == len(set(attempts)) == expect_attempts
+        pending = set(attempts)
+        states = {}
+        poll_interval = 0.01  # Bound read traffic; only a durable terminal row advances the wait.
+        try:
+            async with asyncio.timeout(hang_guard()):
+                while pending:
+                    for attempt in tuple(pending):
+                        result = await asyncio.to_thread(reader.attempt_output_state, env.home, owner, attempt)
+                        if result.status == "available" and result.content["terminal"] is not None:
+                            states[attempt] = result.content
+                            pending.remove(attempt)
+                    if pending:
+                        await asyncio.sleep(poll_interval)
+        except TimeoutError:
+            pytest.fail(f"missing durable terminal output for {sorted(pending)}; got {states}")
+
+        records_by_terminal = {}
+        for attempt, state in states.items():
+            records = []
+            for index in range(state["batches"]):
+                batch = reader.observation_content(env.home, owner, attempt, "attempt_output", index)
+                records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+            [scalar] = [record for record in records if record.get("disposition") == "scalar"]
+            assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "accepted prefix"
+            records_by_terminal[state["terminal"]] = (attempt, records)
+        if terminal == "retry":
+            assert set(records_by_terminal) == {"success", "transport_error"}
+            _, records = records_by_terminal["success"]
+            [replay] = [row["value"] for row in records if row.get("disposition") == "replay"]
+            assert {k: v for _, k, v in _v2_obj_map(replay)} == {
+                "previous_attempt": records_by_terminal["transport_error"][0], "assistant_reset": True,
+            }
+        else:
+            assert set(records_by_terminal) == {"transport_error" if owner_failure else terminal}

@@ -72,6 +72,7 @@ _MODULES = {
     "zeta.telemetry.receiver.process": PROCESSES,
     "zeta.telemetry.receiver.reclaim": FILE_LOCKS,
     "zeta.telemetry.spool": FILESYSTEM,
+    "zeta.telemetry.attempt_output": SOCKETS,
     "zeta.telemetry.capture_client": SOCKETS,
     "zeta.telemetry.receiver.capacity": FILESYSTEM,
     "zeta.telemetry.receiver.capture": SOCKETS,

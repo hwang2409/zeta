@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from ..core.abort import AbortSignal
+from ..core.checkpoints import ConversationEntry
 from ..core.http_privacy import response_from_error
 from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import ProviderLoginRequiredError
@@ -624,6 +625,13 @@ class ProviderStallError(RuntimeError):
 _ABANDONED = object()
 
 
+def commit_assistant(completion: CompletionRun, entry: ConversationEntry, child_run_id: str | None) -> None:
+    """Commit the completion and offer the append result, never a reconstructed link."""
+    completion.commit()
+    if isinstance(completion, CompletionRun):
+        completion._link_transcript(entry, child_run_id)
+
+
 class CompletionRun(AsyncIterator[StreamEvent]):
     """Public handle for one owner-managed completion."""
 
@@ -671,6 +679,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     def commit(self) -> None:
         self._committed = True
         self._control.budget.committed = True
+
+    def _link_transcript(self, entry: ConversationEntry, child_run_id: str | None) -> None:
+        if self._logical_call is not None and self._logical_call.output is not None:
+            self._logical_call.output.link_transcript(entry, child_run_id)
 
     async def __anext__(self) -> StreamEvent:
         while True:
@@ -945,6 +957,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     def _reset_emitted_output(self) -> None:
         if self._emitted:
+            if self._logical_call is not None:
+                self._logical_call.note_assistant_reset()
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 

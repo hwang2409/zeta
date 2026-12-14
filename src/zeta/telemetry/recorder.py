@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..session_incarnation import current_owner
+from .attempt_output import AttemptOutput
 from .capture_client import (
     MAX_CHUNK_BYTES,
     CaptureFacts,
@@ -60,6 +61,13 @@ class ObservationRecorder:
         send(self._owner)
         return "submitted"
 
+    def begin_attempt_output(
+        self, attempt: str, facts: CaptureFacts, *, socket_path: Path | None = None,
+        on_unavailable: Callable[[], None] | None = None,
+    ) -> AttemptOutput:
+        """Open an ordered output series owned by this recorder's exact source."""
+        return AttemptOutput(self._home, self._owner, attempt, facts, socket_path, on_unavailable)
+
     def begin_final_body(
         self,
         owner: CaptureOwner,
@@ -68,6 +76,7 @@ class ObservationRecorder:
         facts: CaptureFacts,
         *,
         socket_path: Path | None = None,
+        on_unavailable: Callable[[], None] | None = None,
         chunk_size: int = MAX_CHUNK_BYTES,
         chunk_sizes: tuple[int, ...] | None = None,
     ) -> CaptureHandle:
@@ -85,6 +94,7 @@ class ObservationRecorder:
             body_ref=body_ref,
             facts=facts,
             socket_path=socket_path,
+            on_unavailable=on_unavailable,
             chunk_size=chunk_size,
             chunk_sizes=chunk_sizes,
         )

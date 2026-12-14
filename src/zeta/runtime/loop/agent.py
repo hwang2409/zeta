@@ -85,6 +85,7 @@ from ...providers.completion import (
     CompletionRun,
     ProviderAccountSwitched,
     ResetPolicy,
+    commit_assistant,
 )
 from ...providers.must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from ...runtime.tool_setup import select_tool_registry
@@ -1330,9 +1331,7 @@ class AgentLoop(
                 if isinstance(block, ToolUseContent)
             ]
             _validate_unique_tool_call_ids(calls)
-            assistant_message, calls, preparation_errors = (
-                await self.tool_registry.prepare_tool_calls(assistant_message)
-            )
+            assistant_message, calls, preparation_errors = await self.tool_registry.prepare_tool_calls(assistant_message)
             approval_requests: list[ApprovalAuditRequest] = []
             try:
                 for tool_call in calls:
@@ -1341,7 +1340,7 @@ class AgentLoop(
                     request = await self.tool_registry.prepare_approval(tool_call)
                     if request is not None:
                         approval_requests.append(request.audit_record())
-                await self._append_turn_message_with_approvals(
+                assistant_entry = await self._append_turn_message_with_approvals(
                     durable_message(assistant_message),
                     approval_requests,
                 )
@@ -1349,7 +1348,7 @@ class AgentLoop(
                 for tool_call in calls:
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
-            completion.commit()
+            commit_assistant(completion, assistant_entry, self.agent_instance_id)
             if not calls and task_is_cancelling():
                 # The append deferred this cancel until the row was durable.
                 raise asyncio.CancelledError
