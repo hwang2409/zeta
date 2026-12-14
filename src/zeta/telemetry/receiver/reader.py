@@ -18,7 +18,7 @@ from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
 from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
-from ..owner import CaptureOwner, owner_liveness
+from ..owner import CaptureOwner, SessionOwner, owner_liveness
 from ..runtime import _SESSION_ID
 from ..spool import UnsafeSpoolError
 from . import content
@@ -678,6 +678,11 @@ def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: st
     return _snapshot(home, lambda connection: content.read(
         connection, home, owner, group_id, kind, ordinal, load,
     ))
+
+
+def attempt_output_link(home: Path, owner: SessionOwner, attempt: str,
+                        load: Callable[[content.TranscriptRef], content.SourceValue | None]) -> content.Result:
+    return _snapshot(home, lambda db: content.read_output_link(db, home, owner, attempt, load))
 
 
 def attempt_output_state(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:

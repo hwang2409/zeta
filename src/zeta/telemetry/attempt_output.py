@@ -11,19 +11,25 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..protocol.types import StreamEvent, StreamEventType, ThinkingContent
 from ..tools._shared._external_identity import identity
 from .capture_client import CaptureFacts, FrameType, encode_frame, recv_frame
 from .capture_path import capture_address
 from .capture_sender import sender_for
-from .owner import CaptureOwner, owner_to_wire
+from .owner import CaptureOwner, SessionOwner, owner_to_wire
+from .redaction import canonicalize
 from .spool import CAPTURE_SOCKET_NAME
+
+if TYPE_CHECKING:
+    from ..core.checkpoints import ConversationEntry
 
 TELEMETRY_RECORD_PREFIX_BYTES = 64 * 1024
 _BATCH_BYTES = 2 * TELEMETRY_RECORD_PREFIX_BYTES
 _PENDING_BYTES = 2 * _BATCH_BYTES
 _ACTIVE = threading.BoundedSemaphore(16)
+_LINKS = threading.BoundedSemaphore(4)
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zeta-attempt-output")
 
 
@@ -247,14 +253,43 @@ class AttemptOutput:
             self._worker = True
             _WRITER.submit(self._flush)
 
+    def link_transcript(self, entry: ConversationEntry, child_run_id: str | None = None) -> None:
+        """Offer the exact durable append result; keep the output blob regardless."""
+        if not isinstance(self._owner, SessionOwner) or self._terminal != "success" or entry.type != "message":
+            return
+        if not _LINKS.acquire(blocking=False):
+            sender_for(self._home).count("queue_full")
+            return
+        _WRITER.submit(self._write_link, entry, child_run_id)
+
+    def _write_link(self, entry: ConversationEntry, child_run_id: str | None) -> None:
+        try:
+            digest = canonicalize(entry.to_dict()).hash
+            payload = json.dumps({
+                **owner_to_wire(self._owner), "attempt_id": self.attempt_id,
+                "entry_seq": entry.seq, "entry_id": entry.id, "redacted_hash": digest,
+                "child_run_id": child_run_id,
+            }, separators=(",", ":")).encode()
+            self._exchange(encode_frame(FrameType.OUTPUT_LINK, payload))
+        except Exception:  # noqa: BLE001 - a link never blocks or changes the transcript append
+            sender_for(self._home).count("content_invalid")
+        finally:
+            _LINKS.release()
+
     def _send(self, payload: bytes, terminal: str | None) -> bool:
-        target = self._socket_path or (self._home / "telemetry" / CAPTURE_SOCKET_NAME)
         pid = os.getpid()
         header = json.dumps({
             **owner_to_wire(self._owner), "attempt_id": self.attempt_id,
             "ordinal": self._ordinal, "terminal": terminal, "pid": pid, "birth": _birth(pid),
         }, separators=(",", ":")).encode()
         frame = encode_frame(FrameType.OUTPUT_BATCH, header + b"\n" + payload)
+        if not self._exchange(frame):
+            return False
+        self._ordinal += 1
+        return True
+
+    def _exchange(self, frame: bytes) -> bool:
+        target = self._socket_path or (self._home / "telemetry" / CAPTURE_SOCKET_NAME)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, capture_address(target) as address:
                 conn.settimeout(5)
@@ -267,7 +302,6 @@ class AttemptOutput:
         if kind is not FrameType.COMPLETE:
             sender_for(self._home).count(json.loads(result)["reason"])
             return False
-        self._ordinal += 1
         return True
 
     def _flush(self) -> None:

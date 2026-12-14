@@ -39,7 +39,13 @@ from ..encrypted_stage import (
     TransformIntegrityError,
 )
 from ..health import CapacityState, CaptureMode, CaptureState, _capture_health
-from ..owner import CaptureOwner, owner_from_wire, owner_liveness, owner_storage_key
+from ..owner import (
+    CaptureOwner,
+    SessionOwner,
+    owner_from_wire,
+    owner_liveness,
+    owner_storage_key,
+)
 from ..redaction import ContentInvalidError, canonicalize
 from ..spool import (
     CAPTURE_SOCKET_NAME,
@@ -399,6 +405,33 @@ class CaptureServer:
         finally:
             self._output_admission.release()
 
+    def _serve_output_link(self, conn: socket.socket, packet: bytes) -> None:
+        if len(packet) > 4096 or not self._output_admission.acquire(blocking=False):
+            raise ControlRefused("capacity_refused")
+        try:
+            try:
+                raw = fields(decode_json_payload(packet), "owner_scope", "source_session_id", "source_incarnation_id",
+                             "attempt_id", "entry_seq", "entry_id", "redacted_hash", "child_run_id")
+                owner = owner_from_wire(raw)
+                attempt = raw["attempt_id"]
+                if not isinstance(owner, SessionOwner) or not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
+                    raise ValueError("invalid output link")
+                ref = content.TranscriptRef(
+                    owner, owner.source_session_id, integer(raw["entry_seq"], 2**63 - 1), raw["entry_id"],
+                    raw["redacted_hash"], raw["child_run_id"],
+                )
+            except (ValueError, TypeError, KeyError):
+                raise ControlRefused("content_invalid") from None
+            try:
+                self._writer.commit_output(content.OutputLink(attempt, ref))
+            except content.ContentRefused as exc:
+                raise ControlRefused(str(exc)) from None
+            if self._fault_hook is not None:
+                self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-link"})
+            send_json_frame(conn, FrameType.COMPLETE, {})
+        finally:
+            self._output_admission.release()
+
     def _parse_hello(self, conn: socket.socket, packet: bytes, generation: str) -> tuple[CaptureOwner, str, CaptureFacts, str] | None:
         hello = decode_json_payload(packet)
         if generation != self.generation:
@@ -433,6 +466,9 @@ class CaptureServer:
         kind, packet = recover(conn, generation, self._writer.capture_control, self._fault_hook)
         if kind is FrameType.OUTPUT_BATCH:
             self._serve_output(conn, packet)
+            return
+        if kind is FrameType.OUTPUT_LINK:
+            self._serve_output_link(conn, packet)
             return
         admitted = self._parse_hello(conn, packet, generation)
         if admitted is None:

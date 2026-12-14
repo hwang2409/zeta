@@ -66,6 +66,7 @@ class FrameType(IntEnum):
     PROGRESS = 24
     START = 25
     OUTPUT_BATCH = 26
+    OUTPUT_LINK = 27
 
 
 class ProtocolFrameError(RuntimeError):

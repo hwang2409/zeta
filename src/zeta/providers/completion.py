@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from ..core.abort import AbortSignal
+from ..core.checkpoints import ConversationEntry
 from ..core.http_privacy import response_from_error
 from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import ProviderLoginRequiredError
@@ -671,6 +672,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     def commit(self) -> None:
         self._committed = True
         self._control.budget.committed = True
+
+    def link_transcript(self, entry: ConversationEntry, child_run_id: str | None) -> None:
+        if self._logical_call is not None and self._logical_call.output is not None:
+            self._logical_call.output.link_transcript(entry, child_run_id)
 
     async def __anext__(self) -> StreamEvent:
         while True:

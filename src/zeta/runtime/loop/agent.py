@@ -1341,7 +1341,7 @@ class AgentLoop(
                     request = await self.tool_registry.prepare_approval(tool_call)
                     if request is not None:
                         approval_requests.append(request.audit_record())
-                await self._append_turn_message_with_approvals(
+                assistant_entry = await self._append_turn_message_with_approvals(
                     durable_message(assistant_message),
                     approval_requests,
                 )
@@ -1350,6 +1350,8 @@ class AgentLoop(
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
             completion.commit()
+            if isinstance(completion, CompletionRun):
+                completion.link_transcript(assistant_entry, self.agent_instance_id)
             if not calls and task_is_cancelling():
                 # The append deferred this cancel until the row was durable.
                 raise asyncio.CancelledError

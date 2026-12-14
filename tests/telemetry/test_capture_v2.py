@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import tracemalloc
 import zlib
 from collections.abc import Callable
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -30,8 +31,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
-from zeta.providers import anthropic, codex
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.providers import anthropic, codex, ollama
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
+from zeta.subscription_proxy.responses import InvalidResponses, validated_sse
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
@@ -40,6 +44,7 @@ from zeta.telemetry.encrypted_stage import (
     EncryptedCanonicalStage,
     TransformIntegrityError,
 )
+from zeta.telemetry.final_body import logical_call_scope
 from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.metadata import (
     RECORD_BYTES,
@@ -51,6 +56,7 @@ from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
+from zeta.telemetry.redaction import canonicalize
 from zeta.telemetry.spool import (
     SpoolLedger,
     UnsafeSpoolError,
@@ -2559,3 +2565,109 @@ async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, me
         assert observed == baseline
         assert observed[-1]["type"] == "message_end"
         assert observed_peak - parser_peak <= 1024 * 1024
+
+
+@pytest.mark.parametrize(("provider", "ambiguous"), (
+    ("anthropic", False), ("anthropic", True), ("codex", False), ("ollama", False), ("raw", False),
+))
+async def test_malformed_provider_output_retains_only_redacted_record(
+    tmp_path: Path, provider: str, ambiguous: bool,
+) -> None:
+    payload = ('invalid with sk-' + 'A' * 32 + (' \ufffd' if ambiguous else '')).encode()
+    wire = payload + b"\n" if provider == "ollama" else b"data: " + payload + b"\n\n"
+    opened = threading.Event()
+    captured = threading.Event()
+    found = []
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "malformed-o0":
+            opened.set()
+        if event == "after_commit_before_ack" and "-o" in facts["attempt_id"]:
+            attempt, _ = facts["attempt_id"].rsplit("-o", 1)
+            state = reader.attempt_output_state(env.home, env.owner, attempt)
+            if state.status == "available" and state.content["terminal"] is not None:
+                found.append(attempt)
+                captured.set()
+
+    async def chunks():
+        yield wire
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        if provider == "ollama":
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=wire))) as client:
+                backend = ollama.OllamaBackend(client=client)
+                with (
+                    logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path),
+                    pytest.raises(ollama.OllamaError, match="malformed JSON"),
+                ):
+                    async for _ in backend._complete_once((), ()):
+                        pytest.fail("malformed records must not publish product events")
+        else:
+            output = env.recorder.begin_attempt_output("malformed", _facts(0), socket_path=env.socket_path)
+            assert output is not None
+            assert await asyncio.to_thread(opened.wait, hang_guard())
+            try:
+                if provider == "raw":
+                    stream, error = validated_sse(chunks(), output), InvalidResponses
+                else:
+                    decode, error = (
+                        (anthropic._decode_response, anthropic.AnthropicStreamError)
+                        if provider == "anthropic" else (codex._decode_response, codex.CodexStreamError)
+                    )
+                    stream = decode(httpx.Response(200, content=wire), observation=output)
+                with pytest.raises(error):
+                    async for _ in stream:
+                        pytest.fail("malformed records must not publish product events")
+            finally:
+                output.finish("frame_rejected")
+        assert await asyncio.to_thread(captured.wait, hang_guard())
+        records = []
+        [attempt] = found
+        state = reader.attempt_output_state(env.home, env.owner, attempt).content
+        for index in range(state["batches"]):
+            batch = reader.observation_content(env.home, env.owner, attempt, "attempt_output", index)
+            records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+        [rejected] = [record for record in records if record.get("disposition") == "rejected"]
+        assert REDACTED_SECRET in rejected["value"]
+        assert 'A' * 32 not in rejected["value"]
+        assert rejected.get("content_incomplete", False) is ambiguous
+        if ambiguous:
+            assert rejected["incomplete_reason"] == "decode_ambiguity"
+
+
+def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(tmp_path: Path) -> None:
+    linked = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "accepted-link":
+            linked.set()
+
+    from zeta.storage_format import advance
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        advance(env.home, expected_epoch=0)
+        with ConversationStore(env.home / "sessions", session_id="session", cwd=tmp_path) as history:
+            result = history.append_message_with_approval_requests(
+                Message(MessageRole.ASSISTANT, [TextContent("assistant fixture")]),
+            )
+        output = env.recorder.begin_attempt_output("accepted", _facts(0), socket_path=env.socket_path)
+        assert output is not None
+        output.observe("accepted", "assistant fixture")
+        output.finish("success")
+        output.link_transcript(result)
+        assert linked.wait(hang_guard())
+        value = result.to_dict()
+        source = content.SourceValue(env.owner, None, result.seq, result.id, value)
+
+        def load(ref: content.TranscriptRef):
+            assert (ref.entry_seq, ref.entry_id, ref.expected_redacted_hash) == (result.seq, result.id, canonicalize(value).hash)
+            return source
+
+        assert reader.attempt_output_link(env.home, env.owner, "accepted", load).status == "available"
+        for wrong in (
+            replace(source, entry_seq=result.seq + 1),
+            replace(source, entry_id="wrong"),
+            replace(source, value={"changed": True}),
+        ):
+            assert reader.attempt_output_link(env.home, env.owner, "accepted", lambda _, wrong=wrong: wrong) == ("hash_mismatch", None)
+        assert reader.observation_content(env.home, env.owner, "accepted", "attempt_output", 0).status == "available"

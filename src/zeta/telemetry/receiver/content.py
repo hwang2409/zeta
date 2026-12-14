@@ -104,6 +104,7 @@ ATTEMPT_OUTPUT_SCHEMA = """CREATE TABLE output_attempts (
     terminal TEXT,
     pid INTEGER NOT NULL,
     birth TEXT NOT NULL,
+    transcript_ref TEXT,
     PRIMARY KEY(source_session_id, source_incarnation_id, group_id),
     FOREIGN KEY(source_session_id, source_incarnation_id, group_id, kind, first_ordinal)
         REFERENCES content_observations ON DELETE CASCADE
@@ -501,6 +502,46 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
+
+
+@dataclass(frozen=True, slots=True)
+class OutputLink:
+    attempt: str
+    source: TranscriptRef
+
+
+def insert_output_link(connection: sqlite3.Connection, home: Path, item: OutputLink) -> None:
+    ref = item.source
+    key = (*owner_storage_key(ref.owner), item.attempt)
+    location = json.dumps([ref.root_session_id, ref.entry_seq, ref.entry_id, ref.expected_redacted_hash, ref.child_run_id])
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        state = owner_liveness(ref.owner, home)
+        if state != "live":
+            raise ContentRefused(state)
+        cursor = connection.execute(
+            f"UPDATE output_attempts SET transcript_ref=? WHERE ({_OWNER},group_id)=(?,?,?) "
+            "AND terminal='success' AND (transcript_ref IS NULL OR transcript_ref=?)",
+            (location, *key, location),
+        )
+        if not cursor.rowcount:
+            raise RedactedConflictError()
+        state = owner_liveness(ref.owner, home)
+        if state != "live":
+            raise ContentRefused(state)
+
+
+def read_output_link(connection: sqlite3.Connection, home: Path, owner: SessionOwner, attempt: str,
+                     load: Callable[[TranscriptRef], SourceValue | None]) -> Result:
+    if owner_liveness(owner, home) != "live":
+        return Result("deleted")
+    row = connection.execute(
+        f"SELECT transcript_ref FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)",
+        (*owner_storage_key(owner), attempt),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return Result("unavailable")
+    return TranscriptRef(owner, *json.loads(row[0])).resolve(home, load)
 
 
 def read_output_state(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, attempt: str) -> Result:

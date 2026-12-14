@@ -35,6 +35,7 @@ class LogicalCallContext:
         "_previous_attempt",
         "group_id",
         "logical_owner_class",
+        "output",
         "recorder",
         "socket_path",
     )
@@ -55,6 +56,7 @@ class LogicalCallContext:
         self._next_ordinal = 0
         self._previous_attempt: str | None = None
         self._assistant_reset = False
+        self.output: AttemptOutput | None = None
 
     def note_assistant_reset(self) -> None:
         with self._lock:
@@ -68,6 +70,7 @@ class LogicalCallContext:
             attempt = f"{prefix}-a{ordinal}-{secrets.token_hex(6)}"
             previous, reset = self._previous_attempt, self._assistant_reset
             self._previous_attempt = attempt
+            self.output = None
             self._assistant_reset = False
             return attempt, ordinal, previous, reset
 
@@ -182,6 +185,7 @@ def observe_final_body(
             raise
         if endpoint_class != "websearch":
             output = active.recorder.begin_attempt_output(attempt_id, facts, socket_path=active.socket_path)
+            active.output = output
             if previous is not None and output is not None:
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
             return output
