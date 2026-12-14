@@ -12,7 +12,7 @@ import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from ...tools._shared._external_identity import identity
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
@@ -143,6 +143,18 @@ _V2_BLOB_PREFIX = "v2:"
 class Result(NamedTuple):
     status: str
     content: object = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedAttemptOutput:
+    terminal: str
+    records: tuple[object, ...]
+    incomplete_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedAttemptOutputFailure:
+    reason: Literal["advertised_content_missing", "advertised_content_corrupt_or_unreadable"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +425,10 @@ def _spool_chunks(fd: int, check_active: Callable[[], None] | None) -> Iterator[
         yield chunk
 
 
+class _MissingBlobPayload(ValueError):
+    pass
+
+
 def _read_v2_blob(
     connection: sqlite3.Connection, blob_key: str, canonical_bytes: int, compressed_bytes: int,
 ) -> bytes:
@@ -425,10 +441,14 @@ def _read_v2_blob(
             "SELECT ordinal,content FROM content_v2_payloads WHERE hash=? ORDER BY ordinal", (blob_key,),
         )
         for ordinal, (stored_ordinal, payload) in enumerate(rows):
+            if stored_ordinal > ordinal:
+                raise _MissingBlobPayload("missing compressed chunk")
             if stored_ordinal != ordinal or len(payload) != min(_DECOMPRESS_CHUNK, compressed_bytes - seen):
                 raise ValueError("invalid compressed chunk framing")
             seen += len(payload)
             yield payload
+        if seen < compressed_bytes:
+            raise _MissingBlobPayload("missing compressed chunk")
         if seen != compressed_bytes:
             raise ValueError("compressed byte count mismatch")
 
@@ -621,6 +641,47 @@ def commit(connection: sqlite3.Connection, home: Path, item: Observation | Outpu
         insert_output_link(connection, home, item)
 
 
+def _read_completed_output(connection: sqlite3.Connection, owner: CaptureOwner, attempt: str) -> Result:
+    key = (*owner_storage_key(owner), attempt)
+    row = connection.execute(
+        f"SELECT next_ordinal,terminal,incomplete_reason FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)",
+        key,
+    ).fetchone()
+    if row is None or row[1] is None:
+        return Result("unavailable")
+    count, terminal, incomplete_reason = row
+    try:
+        if (type(count) is not int or count < 0 or not isinstance(terminal, str)
+                or incomplete_reason is not None and not isinstance(incomplete_reason, str)):
+            raise ValueError("invalid output series metadata")
+        rows = connection.execute(
+            "SELECT ordinal,hash,codec,representation_version,uncompressed_bytes,compressed_bytes "
+            f"FROM content_observations LEFT JOIN output_refs USING ({_KEY}) "
+            "LEFT JOIN content_blobs ON hash=blob_hash "
+            f"WHERE ({_OWNER},group_id)=(?,?,?) AND kind='attempt_output' AND ordinal>=0 AND ordinal<? "
+            "ORDER BY ordinal",
+            (*key, count),
+        )
+        records: list[object] = []
+        for ordinal in range(count):
+            batch = rows.fetchone()
+            if batch is None or batch[0] != ordinal or batch[1] is None:
+                raise _MissingBlobPayload("missing advertised output batch")
+            _, digest, codec, version, size, compressed = batch
+            if (not isinstance(digest, str) or codec != "zlib" or version != 2
+                    or type(size) is not int or type(compressed) is not int or min(size, compressed) <= 0):
+                raise ValueError("invalid output blob metadata")
+            value = validate_canonical_v2_bytes(_read_v2_blob(connection, digest, size, compressed))
+            if not isinstance(value, list) or len(value) != 2 or value[0] != "a" or not isinstance(value[1], list):
+                raise ValueError("output batch is not an array")
+            records.extend(value[1])
+        return Result("available", CompletedAttemptOutput(terminal, tuple(records), incomplete_reason))
+    except _MissingBlobPayload:
+        return Result("terminal_failure", CompletedAttemptOutputFailure("advertised_content_missing"))
+    except (TypeError, ValueError, RecursionError, sqlite3.Error, zlib.error):
+        return Result("terminal_failure", CompletedAttemptOutputFailure("advertised_content_corrupt_or_unreadable"))
+
+
 def read_output_state(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, attempt: str) -> Result:
     if owner_liveness(owner, home) != "live":
         return Result("deleted")
@@ -777,10 +838,9 @@ def read(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, group_
     if owner_liveness(owner, home) != "live":
         return Result("deleted")
     owner_id, owner_inc = owner_storage_key(owner)
-    refs, source_column = ("output_refs", "NULL") if kind == "attempt_output" else ("content_refs", "source_ref")
     row = connection.execute(
-        f"SELECT blob_hash, {source_column}, content, uncompressed_bytes, representation_version, compressed_bytes "
-        f"FROM {refs} LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
+        "SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version, compressed_bytes "
+        f"FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
         (owner_id, owner_inc, group_id, kind, ordinal),
     ).fetchone()
     if row is None:
