@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import socket
@@ -23,11 +22,20 @@ import pytest
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import hang_guard
+from tests.support.provider_peers import (
+    FakeCodexCredential,
+    FakeOAuthAnthropicCredential,
+    FakeStreamWriter,
+    anthropic_sse_response,
+    codex_jwt,
+    codex_sse_response,
+    ollama_ndjson_response,
+)
 from tests.support.sockets import short_socket_path
 from zeta.accounts.store import AccountStore
 from zeta.accounts.usage import AccountUsage
 from zeta.agent.tool_results import validated_tool_result
-from zeta.codex import JWT_AUTH_CLAIM, CodexCredentialDriver, CodexLoginRequiredError
+from zeta.codex import CodexCredentialDriver, CodexLoginRequiredError
 from zeta.compaction import CompactionPolicy
 from zeta.core.abort import AbortSignal
 from zeta.core.context_parts.admission import SessionRequestAdmission
@@ -213,85 +221,6 @@ def _capture_env(
         writer.close()
 
 
-def _codex_jwt(account_id: str) -> str:
-    claims = base64.urlsafe_b64encode(
-        json.dumps({JWT_AUTH_CLAIM: {"chatgpt_account_id": account_id}}).encode()
-    )
-    return f"fake.{claims.decode().rstrip('=')}.fake"
-
-
-class _FakeOAuthAnthropicCredential:
-    def __init__(self, token: str = "sk-ant-oat01-secret-token-value") -> None:
-        self._token = token
-
-    async def access_token(self, client: httpx.AsyncClient) -> str:
-        del client
-        return self._token
-
-    async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        del client
-        return self._token
-
-    def auth_headers(self, token: str) -> dict[str, str]:
-        return {"authorization": f"Bearer {token}"}
-
-    def beta_header(self) -> str:
-        return "oauth-2025-04-20,claude-code-20250219"
-
-
-class _FakeCodexCredential:
-    def __init__(self, tmp_path: Path, token: str = "codex-oauth-secret-token") -> None:
-        self.path = tmp_path / "codex-auth.json"
-        self._token = token
-
-    async def access_token(self, client: httpx.AsyncClient) -> str:
-        del client
-        return self._token
-
-    async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        del client
-        return self._token
-
-    def auth_headers(self, token: str) -> dict[str, str]:
-        return {"authorization": f"Bearer {token}", "chatgpt-account-id": "acct-secret-123"}
-
-
-def _anthropic_sse_response(text: str = "ok") -> httpx.Response:
-    events = [
-        {"type": "message_start", "message": {"id": "msg_1", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 5, "output_tokens": 0}}},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
-        {"type": "message_stop"},
-    ]
-    payload = "".join(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events).encode()
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=payload)
-
-
-def _codex_sse_response(text: str = "ok") -> httpx.Response:
-    events = [
-        {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}},
-        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}},
-        {"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": ""}},
-        {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text},
-        {"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": text},
-        {"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": text}]}},
-        {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}},
-    ]
-    payload = "".join(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events).encode()
-    return httpx.Response(200, headers={"content-type": "text/event-stream", "content-length": str(len(payload))}, content=payload)
-
-
-def _ollama_ndjson_response(text: str = "ok") -> httpx.Response:
-    lines = [
-        {"model": "qwen3:8b", "message": {"role": "assistant", "content": text}, "done": False},
-        {"model": "qwen3:8b", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 4, "eval_count": 2},
-    ]
-    payload = "".join(json.dumps(row) + "\n" for row in lines).encode()
-    return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=payload)
-
-
 def _assert_safe_facts(facts: dict[str, object], *, expected_wire_bytes: int, forbidden_tokens: tuple[str, ...]) -> None:
     assert set(facts) == _SAFE_FACT_KEYS
     assert facts["wire_bytes"] == expected_wire_bytes
@@ -311,21 +240,6 @@ def _collect_strings(node: object) -> list[str]:
         for v in node.values():
             out.extend(_collect_strings(v))
     return out
-
-
-class _FakeStreamWriter:
-    def __init__(self) -> None:
-        self.chunks: list[bytes] = []
-        self._closing = False
-
-    def write(self, data: bytes) -> None:
-        self.chunks.append(data)
-
-    async def drain(self) -> None:
-        return None
-
-    def is_closing(self) -> bool:
-        return self._closing
 
 
 def test_typed_owner_union_and_raw_window_lifecycle(tmp_path: Path) -> None:
@@ -435,12 +349,12 @@ async def test_session_admission_all_providers_byte_and_object_identity(
             anthropic_requests.append(request)
             if anthropic_calls == 1:
                 return httpx.Response(503, text="temporary outage")
-            return _anthropic_sse_response("anthropic-ok")
+            return anthropic_sse_response("anthropic-ok")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_handler)) as client:
             backend = AnthropicBackend(
                 model="claude-sonnet-4-6",
-                token_store=_FakeOAuthAnthropicCredential(),
+                token_store=FakeOAuthAnthropicCredential(),
                 client=client,
                 diagnostics_path=tmp_path / "anthropic-diag.jsonl",
                 oauth_compat_setting=True,
@@ -488,11 +402,11 @@ async def test_session_admission_all_providers_byte_and_object_identity(
         # 2. Compact Codex.
         codex_requests: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (codex_requests.append(req), _codex_sse_response("codex-ok"))[1])
+            transport=httpx.MockTransport(lambda req: (codex_requests.append(req), codex_sse_response("codex-ok"))[1])
         ) as client:
             codex_backend = CodexBackend(
                 model="gpt-5.4",
-                token_store=_FakeCodexCredential(tmp_path),
+                token_store=FakeCodexCredential(tmp_path),
                 client=client,
                 diagnostics_path=tmp_path / "codex-diag.jsonl",
             )
@@ -525,7 +439,7 @@ async def test_session_admission_all_providers_byte_and_object_identity(
         # 3. Ollama including configured num_ctx.
         ollama_requests: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (ollama_requests.append(req), _ollama_ndjson_response("ollama-ok"))[1])
+            transport=httpx.MockTransport(lambda req: (ollama_requests.append(req), ollama_ndjson_response("ollama-ok"))[1])
         ) as client:
             ollama_backend = OllamaBackend(
                 model="qwen3:8b",
@@ -586,7 +500,7 @@ async def test_compaction_admitted_and_direct_fallback(
         sent: list[httpx.Request] = []
 
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (sent.append(req), _ollama_ndjson_response("compact summary"))[1])
+            transport=httpx.MockTransport(lambda req: (sent.append(req), ollama_ndjson_response("compact summary"))[1])
         ) as client:
             backend = OllamaBackend(model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=8192)
             # Admitted compaction path
@@ -628,7 +542,7 @@ async def test_memory_reconciliation_project_owner_without_session(
         spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
         sent: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (sent.append(req), _ollama_ndjson_response("memory update"))[1])
+            transport=httpx.MockTransport(lambda req: (sent.append(req), ollama_ndjson_response("memory update"))[1])
         ) as client:
             backend = OllamaBackend(model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=4096)
             resp = await complete_reconciliation(
@@ -671,7 +585,7 @@ async def test_normalized_subscription_proxy_uses_proxy_owner_without_session(
 
         sent: list[httpx.Request] = []
         upstream_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (sent.append(req), _anthropic_sse_response("proxy-ok"))[1])
+            transport=httpx.MockTransport(lambda req: (sent.append(req), anthropic_sse_response("proxy-ok"))[1])
         )
 
         def factory(provider: str, model: str, **kwargs: Any):
@@ -748,7 +662,7 @@ async def test_raw_codex_proxy_each_passthrough_iteration_distinct_attempt(
         credentials = named_account_credentials(env.home, "codex", "fixture")
         credentials.save(
             OAuthTokens(
-                access_token=_codex_jwt("acct-codex-1"),
+                access_token=codex_jwt("acct-codex-1"),
                 refresh_token="codex-raw-refresh-token",
                 expires_at=4_000_000_000,
             ),
@@ -763,7 +677,7 @@ async def test_raw_codex_proxy_each_passthrough_iteration_distinct_attempt(
                 return httpx.Response(
                     200,
                     json={
-                        "access_token": _codex_jwt("acct-codex-1"),
+                        "access_token": codex_jwt("acct-codex-1"),
                         "refresh_token": "codex-raw-refresh-token-2",
                         "expires_in": 3600,
                     },
@@ -775,14 +689,14 @@ async def test_raw_codex_proxy_each_passthrough_iteration_distinct_attempt(
                 if replay_kind == "auth":
                     return httpx.Response(401, headers={"content-length": "0"}, content=b"")
                 return httpx.Response(503, headers={"content-length": "0"}, content=b"")
-            return _codex_sse_response("raw-ok")
+            return codex_sse_response("raw-ok")
 
         raw_payload = json.dumps({
             "model": "gpt-5.4",
             "stream": True,
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "raw replay"}]}],
         }).encode("utf-8")
-        writer = _FakeStreamWriter()
+        writer = FakeStreamWriter()
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             wire = CodexWire(
                 credentials,
@@ -824,7 +738,7 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
         account = ws_creds.account
         ws_creds.save(
             OAuthTokens(
-                access_token=_codex_jwt("acct-ws-1"),
+                access_token=codex_jwt("acct-ws-1"),
                 refresh_token="codex-ws-refresh",
                 expires_at=4_000_000_000,
             ),
@@ -993,7 +907,7 @@ async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(
                 usage_hits.append(request)
                 return httpx.Response(200, json={"five_hour": {"utilization": 10.0, "resets_at": "2030-01-01T00:00:00Z"}})
             probe_hits.append(request)
-            return _anthropic_sse_response("x")
+            return anthropic_sse_response("x")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_probe_handler)) as client:
             anthropic_backend = AnthropicBackend(
@@ -1021,11 +935,11 @@ async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(
         # Codex probe
         codex_hits: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (codex_hits.append(req), _codex_sse_response("x"))[1])
+            transport=httpx.MockTransport(lambda req: (codex_hits.append(req), codex_sse_response("x"))[1])
         ) as client:
             codex_backend = CodexBackend(
                 model="gpt-5.4",
-                token_store=_FakeCodexCredential(tmp_path),
+                token_store=FakeCodexCredential(tmp_path),
                 client=client,
                 diagnostics_path=tmp_path / "p-codex.jsonl",
             )
@@ -1041,7 +955,7 @@ async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(
         # Ollama probe (includes num_ctx and num_predict=1)
         ollama_hits: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (ollama_hits.append(req), _ollama_ndjson_response("x"))[1])
+            transport=httpx.MockTransport(lambda req: (ollama_hits.append(req), ollama_ndjson_response("x"))[1])
         ) as client:
             ollama_backend = OllamaBackend(
                 model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=16_384
@@ -1073,7 +987,7 @@ async def test_codex_transport_stream_direct_and_scheduled_recovery_probe(
         payload = json.dumps({"model": "gpt-5.4", "stream": True, "input": []}).encode("utf-8")
         direct_reqs: list[httpx.Request] = []
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: (direct_reqs.append(req), _codex_sse_response("direct"))[1])
+            transport=httpx.MockTransport(lambda req: (direct_reqs.append(req), codex_sse_response("direct"))[1])
         ) as client:
             with logical_call_scope(
                 recorder=env.session_recorder,
@@ -1103,7 +1017,7 @@ async def test_codex_transport_stream_direct_and_scheduled_recovery_probe(
         )
         try:
             async with httpx.AsyncClient(
-                transport=httpx.MockTransport(lambda req: (sched_reqs.append(req), _ollama_ndjson_response("ok"))[1])
+                transport=httpx.MockTransport(lambda req: (sched_reqs.append(req), ollama_ndjson_response("ok"))[1])
             ) as client:
                 ollama = OllamaBackend(
                     model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=8192
@@ -1253,7 +1167,7 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return _anthropic_sse_response("fast-reply")
+            return anthropic_sse_response("fast-reply")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             backend = AnthropicBackend(
@@ -1290,11 +1204,11 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
 
         monkeypatch.setattr(ObservationRecorder, "begin_final_body", _boom)
         async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _req: _codex_sse_response("isolated-ok"))
+            transport=httpx.MockTransport(lambda _req: codex_sse_response("isolated-ok"))
         ) as client:
             codex_backend = CodexBackend(
                 model="gpt-5.4",
-                token_store=_FakeCodexCredential(tmp_path),
+                token_store=FakeCodexCredential(tmp_path),
                 client=client,
                 diagnostics_path=tmp_path / "iso-diag.jsonl",
             )

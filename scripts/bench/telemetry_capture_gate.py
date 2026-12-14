@@ -23,11 +23,14 @@ import time
 import traceback
 import uuid
 from array import array
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+PROVIDER_CONTEXT_ENV = "ZETA_GATE_OLLAMA_NUM_CTX"
+PROVIDER_ROUTES = ("anthropic", "codex", "ollama", "raw", "websearch")
 VERSION = "zeta501-2d-r1"
 SEED = 50102
 MIB = 1 << 20
@@ -93,7 +96,10 @@ LATENCY_BUDGET = {"otlp": (1.0, 5.0), "health": (1.0, 5.0), "send_start": (1.0, 
 
 def score_pairs(pairs):
     metrics = {}
-    for kind, budgets in LATENCY_BUDGET.items():
+    integrated = any(kind.startswith("send_start.") for kind in pairs[0]["on"]["latency_ns"])
+    budgets_by_kind = LATENCY_BUDGET | ({f"send_start.{route}": (1.0, 1.0) for route in PROVIDER_ROUTES}
+                                       if integrated else {})
+    for kind, budgets in budgets_by_kind.items():
         for percentile, budget in zip(("p50", "p95"), budgets, strict=True):
             off, on = ([pair[mode]["latency_ns"][kind][percentile] for pair in pairs] for mode in ("off", "on"))
             scores = paired_stats(off, on)
@@ -517,7 +523,7 @@ async def quiescent(port):
 
 
 async def block(port, pids, home, home_id, recorder, owner, probe_recorder, probe_owner,
-                bodies, label, seconds, smoke, raw, wire, inspect_receiver, windows):
+                bodies, label, seconds, smoke, raw, wire, inspect_receiver, windows, adapters=None):
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceResponse,
     )
@@ -533,6 +539,8 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     rows, offered, accepted, memory = [], set(), set(), []
     traffic_stop = threading.Event()
     capture_window, captures, live = [], [], []
+    provider_terminals, provider_refs, provider_commits = set(), set(), set()
+    provider_window = []
     start = now() + 30_000_000
     end = start + int(seconds * 1e9)
     windows[label] = (start, end)
@@ -583,6 +591,43 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
             await asyncio.sleep(.05 if smoke else .5)
 
     async def probes():
+        if adapters is not None:
+            from tests.support.provider_gate import observed_offers
+            from zeta.telemetry.owner import owner_storage_key
+
+            count = 1 if smoke else 50
+            interval = 8_000_000 if smoke else 36_000_000
+            provider_window.append(start)
+            for i in range(count):
+                for j, (route, workload) in enumerate(adapters.items()):
+                    target = start + interval * (i * len(adapters) + j)
+                    await asyncio.sleep(max(0, (target - now()) / 1e9))
+                    async with observed_offers() as offers:
+                        sends = await workload.send(recorder if label.endswith("-on") else None)
+                        require(len(offers) == int(label.endswith("-on")), "wrong capture mode at transport")
+                        sent, = sends
+                        if offers:
+                            offer, = offers
+                            result = await asyncio.to_thread(offer.handle.wait, 3)
+                            require(result.status == "available" and offer.lease.released
+                                    and offer.body_id == sent.body_id and offer.lease.total_bytes_read == 2 * sent.size,
+                                    "real send probe lost capture")
+                            identity = owner_storage_key(offer.owner)
+                            provider_terminals.add((*identity, offer.attempt, result.status))
+                            provider_refs.add((*identity, offer.facts.group_id, "provider_attempt", 0))
+                            control = await asyncio.to_thread(drain_controls, home)
+                            require(control["entries"] == 1, "real send probe control mismatch")
+                            provider_commits.add((control["incarnation"], control["sequence"].to_bytes(8),
+                                                  bytes.fromhex(control["sha256"])))
+                    elapsed = sent.wire_ns - sent.started_ns
+                    metrics.setdefault(f"send_start.{route}", []).append(elapsed)
+                    metrics["send_start"].append(elapsed)
+                    rows.append(("send_start", {"route": route, "ordinal": i, "scheduled_ns": target,
+                                                "started_ns": sent.started_ns, "send_ns": sent.wire_ns}))
+            provider_window.append(now())
+            require(provider_window[-1] < start + (100_000_000 if smoke else 10_000_000_000),
+                    "real send probe window overran contention start")
+            return
         count = 12 if smoke else 1000
         for i in range(count):
             target = start + (end - start) * i // count
@@ -666,6 +711,8 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     exact_terminals = {(owner.source_session_id, owner.source_incarnation_id, row["attempt"], row["status"])
                        for row in captures}
     expected_commit = {(drained["incarnation"], drained["sequence"].to_bytes(8), bytes.fromhex(drained["sha256"]))} if drained else set()
+    exact_terminals |= provider_terminals
+    expected_commit |= provider_commits
     committed = spans_after - spans_before
     before_counts, after_counts = observations(previous), observations(current)
     delta = {key: count - before_counts.get(key, 0) for key, count in after_counts.items()}
@@ -677,8 +724,9 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
         "accepted_spans": 8 * len(accepted), "projected_spans": span_count, "committed_spans": len(committed),
         "sequence": [seq_before, seq_after], "capture_attempts": sorted(attempts_after - attempts_before),
         "attempts_exact": (attempts_after == attempts_before | {row for row in exact_terminals if row[-1] == "available"}
-                           and refs_after == refs_before | {(*row[:3], "provider_attempt", 0) for row in exact_terminals
-                                                            if row[-1] == "available"}),
+                           and refs_after == refs_before | provider_refs | {(owner.source_session_id, owner.source_incarnation_id, row["attempt"],
+                                                                            "provider_attempt", 0) for row in captures
+                                                                           if row["status"] == "available"}),
         "terminals": sorted(terminals_after - terminals_before),
         "controls_exact": (terminals_after == terminals_before | exact_terminals and counts_after == counts_before
                            and commits_after == commits_before | expected_commit
@@ -692,7 +740,7 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     memory_stats = memory_receipt(memory, cutoff, capture_window[-1] if capture_window else end, smoke=smoke)
     result = {
         "label": label, "window_ns": [start, end], "capture_window_ns": capture_window, "pids": pids,
-        "rss": memory_stats, "reconciliation": reconcile, "overlap": overlap,
+        "rss": memory_stats, "reconciliation": reconcile, "provider_window_ns": provider_window, "overlap": overlap,
         "admission_ok": overlap and all(0 <= row["admission_latency_ns"] <= 250_000_000 for row in captures),
         "resource_ok": resources_ok(memory_stats, 2),
         "captures": captures, "latency_ns": {key: distribution(values) for key, values in metrics.items()},
@@ -708,7 +756,8 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
         "storage_peak": storage_peak(live),
         "all_http_ok": all(row["status"] == 200 for metric, row in rows if metric != "send_start"),
         "counts_ok": len(metrics["otlp"]) == len(metrics["health"]) == int(seconds * 40)
-                     and len(metrics["send_start"]) == (12 if smoke else 1000),
+                     and len(metrics["send_start"]) == ((1 if smoke else 50) * len(adapters) if adapters is not None
+                                                       else 12 if smoke else 1000),
         "workload_overrun": any(row["body_ns"] > end for metric, row in rows if metric != "send_start"),
     }
     emit(raw, "block", **result)
@@ -798,6 +847,134 @@ async def validate_fixture(home, name, smoke, raw, log):
     verify_stopped(home)
 
 
+
+async def provider_outage(home, recorder, workload, open_receiver):
+    """A real send succeeds while the receiver is absent; recovery counts it once."""
+    from tests.support.provider_gate import observed_offers, verify_available
+    from zeta.telemetry.owner import owner_storage_key
+
+    async with observed_offers() as offers:
+        sends = await workload.send(recorder, keep_body=True)
+        offer, = offers
+        outcome = await asyncio.to_thread(offer.handle.wait, 5)
+        require(outcome.status == "receiver_unavailable" and offer.lease.released
+                and offer.lease.total_bytes_read == 0 and offer.body_id == sends[0].body_id,
+                "absent receiver had an untruthful terminal")
+    with open_receiver():
+        async with observed_offers() as recovered:
+            sends = await workload.send(recorder, keep_body=True)
+            rows = await asyncio.to_thread(verify_available, home, sends, recovered, timeout=20)
+        control = await asyncio.to_thread(drain_controls, home)
+        _, _, attempts, terminals, counts, _, refs = await asyncio.to_thread(snapshot, home)
+        restored, = recovered
+        identity = owner_storage_key(restored.owner)
+        expected = (*identity, restored.attempt, "available")
+        require(attempts == terminals == {expected} and refs == {(*identity, restored.facts.group_id, "provider_attempt", 0)}
+                and control["entries"] == 1
+                and [(reason, count) for _, reason, count in counts] == [("receiver_unavailable", 1)],
+                "outage emitted content/terminal or recovery did not commit exactly once")
+    return {"outage": outcome.status, "outage_bytes_read": 0, "recovered": rows, "controls": control}
+
+
+def provider_rss(off, on):
+    """Subtract matching transport-only peaks, not a pre-serialization baseline."""
+    return {"increment": [max(0, b - a) for a, b in zip(off["peak"], on["peak"], strict=True)],
+            "aggregate_increment": max(0, on["aggregate_peak"] - off["aggregate_peak"])}
+
+
+async def validate_provider(home, name, smoke, num_ctx, raw, log):
+    from tests.support.provider_gate import (
+        ProviderWorkload,
+        observed_offers,
+        verify_available,
+    )
+    from zeta.telemetry.owner import owner_storage_key
+
+    recorder, _ = synthetic_owner(home)
+    workload = ProviderWorkload("ollama" if name == "outage" else name, home, full=not smoke, num_ctx=num_ctx)
+    home_id = uuid.uuid4().hex
+    if name == "outage":
+        result = await provider_outage(home, recorder, workload, lambda: receiver(home, home_id, log))
+        emit(raw, "provider_outage", **result)
+        verify_stopped(home)
+        return
+    reports = {}
+    with receiver(home, home_id, log) as (port, pids, heart_path, inspect_receiver):
+        await quiescent(port)
+        pulses = array("Q")
+        ticker = asyncio.create_task(heartbeat(pulses))
+        before = await asyncio.to_thread(snapshot, home)
+        try:
+            for mode in ("off", "on"):
+                samples = []
+                sampler = asyncio.create_task(measure_rss(pids, None, samples, smoke=smoke))
+                try:
+                    await asyncio.sleep(.1 if smoke else 1)
+                    async with observed_offers() as offers:
+                        start = now()
+                        sent = await workload.send(recorder if mode == "on" else None, keep_body=True)
+                        require(len(offers) == (len(sent) if mode == "on" else 0), "wrong number of body offers")
+                        # Hold the exact transport body in both modes. Do not include the
+                        # large decoded readback/oracle allocations in telemetry RSS.
+                        if offers:
+                            outcomes = await asyncio.gather(*(asyncio.to_thread(item.handle.wait, 240) for item in offers))
+                            require(all(outcome.status == "available" for outcome in outcomes), "healthy receiver lost content")
+                        await asyncio.sleep(.1)
+                        stop = now()
+                        reports[mode] = {"rss": memory_receipt(samples, start, stop, smoke=smoke),
+                                         "window_ns": [start, stop], "wire_bytes": [item.size for item in sent],
+                                         "send_start_ns": [item.wire_ns - item.started_ns for item in sent],
+                                         "last_send_ns": sent[-1].wire_ns}
+                        if offers:
+                            rows = await asyncio.to_thread(verify_available, home, sent, offers, timeout=0)
+                            control = await asyncio.to_thread(drain_controls, home)
+                            expected = {(*owner_storage_key(item.owner), item.attempt, "available") for item in offers}
+                            refs = {(*owner_storage_key(item.owner), item.facts.group_id, "provider_attempt",
+                                     item.facts.attempt_ordinal) for item in offers}
+                            _, _, attempts, terminals, counts, _, stored_refs = await asyncio.to_thread(snapshot, home)
+                            require(attempts == before[2] | expected and terminals == before[3] | expected
+                                    and counts == before[4] and stored_refs == before[6] | refs
+                                    and control["entries"] == len(offers), "provider fixture reconciliation failed")
+                            reports[mode].update(captures=rows, controls=control)
+                        del sent
+                finally:
+                    sampler.cancel()
+                    await asyncio.gather(sampler, return_exceptions=True)
+                    for stamp, sizes in samples:
+                        emit(raw, "rss", fixture=name, mode=mode, monotonic_ns=stamp, bytes=sizes)
+            await quiescent(port)
+            idle = await asyncio.to_thread(inspect_receiver, "inspect")
+            require(idle["child"] == pids[-1] and idle["canary_free"]
+                    and all(row["generation"] == idle["generation"] for row in reports["on"]["captures"])
+                    and not any(idle[key] for key in ("spool_bytes", "file_count", "tracked_fd_count", "raw_credits",
+                                                       "reserved", "active_streams")), "provider fixture did not clean up")
+        finally:
+            ticker.cancel()
+            await asyncio.gather(ticker, return_exceptions=True)
+    received = array("Q")
+    received.frombytes(heart_path.read_bytes())
+    for mode, report in reports.items():
+        report["heartbeat"] = {}
+        for role, samples in (("provider", pulses), ("receiver", received)):
+            gaps = loop_samples(samples, report["window_ns"])
+            report["heartbeat"][role] = distribution([gap for _, gap in gaps])
+            for stamp, gap in gaps:
+                emit(raw, "heartbeat", fixture=name, mode=mode, role=role, monotonic_ns=stamp, gap_ns=gap)
+    rss_delta = provider_rss(reports["off"]["rss"], reports["on"]["rss"])
+    # Large product serialization can block with capture either off or on. For
+    # the capture-only tail, use the absolute bound, not the serialization maximum.
+    tail_start = reports["on"]["last_send_ns"]
+    tail = [gap for stamp, gap in loop_samples(pulses, [tail_start, reports["on"]["window_ns"][1]])
+            if stamp - gap >= tail_start]
+    heartbeat_ok = bool(tail) and max(tail) <= 10_000_000 and all(
+        reports["on"]["heartbeat"][role]["max"] <= max(10_000_000, reports["off"]["heartbeat"][role]["max"])
+        for role in ("provider", "receiver")
+    )
+    emit(raw, "provider_fixture", fixture=name, num_ctx=num_ctx, modes=reports, rss_delta=rss_delta,
+         heartbeat_ok=heartbeat_ok, resource_ok=resources_ok(rss_delta, 1), storage_idle=idle)
+    verify_stopped(home)
+    require(smoke or (resources_ok(rss_delta, 1) and heartbeat_ok), f"provider resource gate failed: {name}")
+
 def scan_fd(fd, length):
     tail = b""
     for offset in range(0, length, 64 * 1024):
@@ -846,6 +1023,10 @@ def reconcile_heartbeat(raw, reports, windows, heart_path, provider, index):
             active = loop_samples(samples, report["capture_window_ns"]) if report["capture_window_ns"] else []
             report.setdefault("heartbeat", {})[role] = distribution([gap for _, gap in gaps]) if gaps else None
             report.setdefault("capture_heartbeat", {})[role] = distribution([gap for _, gap in active]) if active else None
+            probe_window = report.get("provider_window_ns")
+            if probe_window:
+                probe_gaps = loop_samples(samples, probe_window)
+                report.setdefault("adapter_heartbeat", {})[role] = distribution([gap for _, gap in probe_gaps])
             report.setdefault("heartbeat_coverage", {})[role] = bool(
                 gaps and gaps[0][0] - gaps[0][1] <= report["window_ns"][0] and gaps[-1][0] >= report["window_ns"][1]
                 and (not report["capture_window_ns"] or active))
@@ -865,6 +1046,12 @@ async def exercise_pair(home, index, duration, smoke, run, raw, log, wire):
     bodies = {name: fixture(name, smoke=smoke) for name in ("codex", "streaming")}
     emit(raw, "fixtures", pair=index, fixtures={name: {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
                                                for name, body in bodies.items()})
+    adapters = None
+    if setting := os.environ.get(PROVIDER_CONTEXT_ENV):
+        sys.path.insert(0, str(ROOT))
+        from tests.support.provider_gate import ProviderWorkload
+
+        adapters = {route: ProviderWorkload(route, home, full=False, num_ctx=int(setting)) for route in PROVIDER_ROUTES}
     provider = array("Q")
     reports, windows = {}, {}
     heart_path = home / "heartbeats"
@@ -891,7 +1078,7 @@ async def exercise_pair(home, index, duration, smoke, run, raw, log, wire):
             order = ("off", "on") if index % 2 == 0 else ("on", "off")
             for mode in order:
                 reports[mode] = await block(port, pids, home, home_id, recorder, owner, probe_recorder, probe_owner,
-                                            bodies, f"{run}-{index}-{mode}", duration, smoke, raw, wire, command, windows)
+                                            bodies, f"{run}-{index}-{mode}", duration, smoke, raw, wire, command, windows, adapters)
     finally:
         ticker.cancel()
         reconcile_heartbeat(raw, reports, windows, heart_path, provider, index)
@@ -900,6 +1087,8 @@ async def exercise_pair(home, index, duration, smoke, run, raw, log, wire):
     on["attributable_heartbeat"] = {}
     for role in ("provider", "receiver"):
         active = on["capture_heartbeat"][role]
+        if adapters is not None:
+            active = {"max": max(active["max"], on["adapter_heartbeat"][role]["max"])}
         baseline = off["heartbeat"][role]
         if active and baseline and active["max"] > baseline["max"]:
             on["attributable_heartbeat"][role] = active["max"]
@@ -927,6 +1116,10 @@ def pair_failures(reports, smoke):
             checks.update(workload_on_time=not row["workload_overrun"],
                           heartbeat_coverage=all(row["heartbeat_coverage"].values()))
             if mode == "on":
+                if row.get("adapter_heartbeat"):
+                    # The timed probe payloads are small; do not subtract an unrelated baseline spike.
+                    checks["adapter_heartbeat_ok"] = all(value["max"] <= 10_000_000
+                                                         for value in row["adapter_heartbeat"].values())
                 checks.update(resource_ok=row["resource_ok"], admission_ok=row["admission_ok"], terminal_deadline_ok=row["terminal_deadline_ok"],
                               heartbeat_ok=max(row["attributable_heartbeat"].values(), default=0) <= 10_000_000)
         failures.extend(f"{mode}:{key}" for key, ok in checks.items() if not ok)
@@ -1273,7 +1466,7 @@ def interruption():
     def requested(signum, _frame):
         stopped.append(signal.Signals(signum).name)
 
-    handlers = {sig: signal.signal(sig, requested) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    handlers = {sig: signal.signal(sig, requested) for sig in STOP_SIGNALS}
     try:
         yield stopped
     finally:
@@ -1349,6 +1542,7 @@ def checkout():
 
 
 def qualification(summary, raw, log, run, deadline, stopped, host):
+    require(int(os.environ.get(PROVIDER_CONTEXT_ENV, "0")) > 0, "qualification requires a positive Ollama context")
     valid = []
     pending = []
     attempts = reruns = 0
@@ -1386,14 +1580,20 @@ def qualification(summary, raw, log, run, deadline, stopped, host):
                    latency_outcome=scores["outcome"])
     require(scores["outcome"] == "pass", f"paired latency {scores['outcome']}")
     validate_supplemental(raw, log, deadline, stopped, host, smoke=False)
-    summary["qualification"] = "platform-pass"
 
 
 def validate_supplemental(raw, log, deadline, stopped, host, *, smoke):
-    for name in (*SIZES, "control_recovery"):
+    names = (*SIZES, "control_recovery")
+    if os.environ.get(PROVIDER_CONTEXT_ENV):
+        sys.path.insert(0, str(ROOT))
+        from tests.support.provider_gate import MATRIX
+
+        names += tuple(f"provider:{name}" for name in (*MATRIX, "outage"))
+    for name in names:
         with tempfile.TemporaryDirectory(prefix="zg-", dir="/tmp") as work:
             reasons = supervised(["--validate", work, name, str(int(smoke))], raw, log, work,
-                                 min(deadline, time.monotonic() + 180), stopped, host, phase=name)
+                                 min(deadline, time.monotonic() + (540 if name.startswith("provider:") else 180)),
+                                 stopped, host, phase=name)
             require(not reasons, f"external validity failed during {name}: {reasons}")
 
 
@@ -1414,12 +1614,21 @@ def git(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ollama-num-ctx", type=int, help="effective Ollama context (required for qualification)")
     parser.add_argument("--head", help="required full commit SHA for qualification")
     parser.add_argument("--pairs", type=int, default=FULL_PAIRS, choices=[FULL_PAIRS])
     parser.add_argument("--block-seconds", type=int, default=BLOCK_SECONDS, choices=[BLOCK_SECONDS])
     parser.add_argument("--smoke", action="store_true", help="miniature fixtures and one two-second pair; not qualification")
     parser.add_argument("--output", type=Path, required=True, help="new raw JSONL path; also writes .summary.json and .log")
     args = parser.parse_args()
+    if args.ollama_num_ctx is None and not args.smoke:
+        parser.error("--ollama-num-ctx is required for qualification")
+    if args.ollama_num_ctx is not None and args.ollama_num_ctx <= 0:
+        parser.error("--ollama-num-ctx must be positive")
+    if args.ollama_num_ctx is not None:
+        os.environ[PROVIDER_CONTEXT_ENV] = str(args.ollama_num_ctx)
+    else:
+        os.environ.pop(PROVIDER_CONTEXT_ENV, None)
     args.output = args.output.absolute()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     summary_path = args.output.with_suffix(".summary.json")
@@ -1428,39 +1637,74 @@ def main():
     if len(set(paths)) != 3 or any(os.path.lexists(p) for p in paths):
         parser.error("output paths must be distinct and must not exist")
     run = uuid.uuid4().hex[:16]
-    summary = record("summary", run=run, qualification="not-qualified", pairs=[], stages=[], passed_smoke=False)
-    with ExitStack() as stack, interruption() as stopped:
-        files = []
-        try:
-            for path in paths:
-                files.append(stack.enter_context(path.open("x")))
-            raw, output, log = files
+    summary = record("summary", run=run, pairs=[], stages=[])
+    with interruption() as stopped:
+        with args.output.open("x") as raw, log_path.open("x") as log:
             deadline = time.monotonic() + TOTAL_SECONDS
             try:
                 conduct(args, summary, raw, log, run, deadline, stopped)
             except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - preserve failed-run artifacts
-                summary.update(error=str(exc), passed_smoke=False, qualification="not-qualified")
+                summary["error"] = str(exc)
                 traceback.print_exc(file=log)
                 emit(raw, "error", name=type(exc).__name__, detail=str(exc))
-            raw.flush()
-            log.flush()
-            if not all(no_canary(path) for path in (args.output, log_path)) or CANARY in json.dumps(summary).encode():
-                summary.update(error="synthetic canary found", passed_smoke=False, qualification="not-qualified")
-            if stopped:
-                summary.update(error=f"interrupted: {stopped}", passed_smoke=False, qualification="not-qualified")
-            summary["valid_pairs"] = sum(item.get("verdict") == "valid" for item in summary["pairs"])
-            summary["excluded_pairs"] = sum(item.get("verdict") == "external_invalid" for item in summary["pairs"])
-            json.dump(summary, output, indent=2)
-            output.write("\n")
+            sync_artifact(raw)
+            sync_artifact(log)
+        return publish_terminal_evidence(summary_path, summary, (args.output, log_path), stopped, smoke=args.smoke)
+
+
+def sync_artifact(file):
+    file.flush()
+    os.fchmod(file.fileno(), 0o444)
+    os.fsync(file.fileno())
+
+
+def write_summary(file, summary):
+    json.dump(summary, file, indent=2)
+    file.write("\n")
+    sync_artifact(file)
+
+
+def publish_terminal_evidence(path, summary, artifacts, stopped, *, smoke):
+    """Keep the final path nonqualifying until the CLI can commit and exit."""
+    if not all(no_canary(artifact) for artifact in artifacts) or CANARY in json.dumps(summary).encode():
+        summary["error"] = "synthetic canary found"
+    if stopped:
+        summary["error"] = f"interrupted: {stopped}"
+    ok = "error" not in summary
+    summary.update(qualification="not-qualified", passed_smoke=ok and smoke,
+                   valid_pairs=sum(item.get("verdict") == "valid" for item in summary["pairs"]),
+                   excluded_pairs=sum(item.get("verdict") == "external_invalid" for item in summary["pairs"]))
+    with path.open("x") as baseline:
+        write_summary(baseline, summary)
+    # Persist the baseline name and the raw/log directory entries before staging a pass.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    print(f"{'smoke (not qualification)' if smoke else 'platform qualification'} evidence: {path}", flush=True)
+    if not ok or smoke:
+        return 0 if ok and not stopped else 1
+
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".qualification-", delete=False) as candidate:
+            staged = Path(candidate.name)
+            # Only the private candidate may say pass before the final check.
+            write_summary(candidate, summary | {"qualification": "integrated-platform-pass"})
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            if stopped or signal.sigpending() & STOP_SIGNALS:
+                return 1
+            os.replace(staged, path)
+            # The commit is terminal. Do not unblock a pending stop or run Python
+            # shutdown/cleanup after the qualifying summary becomes authoritative.
+            os._exit(0)
         finally:
-            for file in files:
-                file.flush()
-                os.fchmod(file.fileno(), 0o444)
-                os.fsync(file.fileno())
-    ok = summary["passed_smoke"] if args.smoke else summary["qualification"] == "platform-pass"
-    mode = "smoke (not qualification)" if args.smoke else "platform qualification"
-    print(f"{mode} {'passed' if ok else 'failed'}; {summary_path}")
-    return 0 if ok else 1
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def conduct(args, summary, raw, log, run, deadline, stopped):
@@ -1473,7 +1717,7 @@ def conduct(args, summary, raw, log, run, deadline, stopped):
             "uv_lock_sha256": hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest(), "argv": sys.argv[1:],
             "platform": platform.platform(), "python": platform.python_version(), "cpus": os.cpu_count(),
             "machine": platform.machine(), "os_build": platform.version(), "wall_ns": time.time_ns(), "monotonic_ns": now(),
-            "smoke": args.smoke, "selected_mode": "receiver_child", "requested_head": args.head,
+            "smoke": args.smoke, "ollama_num_ctx": args.ollama_num_ctx, "selected_mode": "receiver_child", "requested_head": args.head,
             "requested_pairs": args.pairs, "requested_block_seconds": args.block_seconds, "lock": lock,
             "stages": STAGES, "wall_budget_seconds": TOTAL_SECONDS, "external_rerun_budget": MAX_RERUNS,
         }
@@ -1495,7 +1739,6 @@ def conduct(args, summary, raw, log, run, deadline, stopped):
                 summary["failures"] = pair_failures(reports, True)
                 require(not summary["failures"], f"smoke block failed: {summary['failures']}")
                 validate_supplemental(raw, log, deadline, stopped, None, smoke=True)
-                summary["passed_smoke"] = True
             else:
                 host = HostValidity(raw, args.output.parent)
                 host.preflight(deadline, stopped)
@@ -1519,6 +1762,10 @@ if __name__ == "__main__":
         home = Path(work)
         if name == "control_recovery":
             control_recovery(home, sys.stdout, smoke=bool(int(smoke)))
+        elif name.startswith("provider:"):
+            sys.path.insert(0, str(ROOT))
+            asyncio.run(validate_provider(home, name.removeprefix("provider:"), bool(int(smoke)),
+                                          int(os.environ[PROVIDER_CONTEXT_ENV]), sys.stdout, sys.stderr))
         else:
             asyncio.run(validate_fixture(home, name, bool(int(smoke)), sys.stdout, sys.stderr))
     else:
