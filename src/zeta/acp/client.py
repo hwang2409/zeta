@@ -243,24 +243,49 @@ class BoundedACPTransport:
             if not _valid_envelope(message):
                 self._reject(-32600)
                 return None
+            self._observe_prompt_update(message, len(raw))
             if self._dispatchable(message, len(raw)):
-                self._observe_prompt_frame(message, len(raw))
+                self._observe_permission(message)
                 return message
         return None
 
-    def _observe_prompt_frame(self, message: dict[str, Any], size: int) -> None:
-        if self.activity is None or self.prompt_settled.is_set() or not self.prompting:
-            return
-        method = message.get("method")
+    def _prompt_params(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.prompting or self.prompt_settled.is_set():
+            return None
         params = message.get("params")
-        if not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+        return params if isinstance(params, dict) and params.get("sessionId") == self.session_id else None
+
+    def _observe_prompt_update(self, message: dict[str, Any], size: int) -> None:
+        activity = self.activity
+        if activity is None or message.get("method") != "session/update" or "id" in message:
             return
-        if method == "session/update":
-            update = params["update"]
-            tag = update.get("sessionUpdate")
-            if tag in ("tool_call", "tool_call_update"):
-                self.activity.observe(tag, update, incomplete="acp_progress_limit" if size > PROGRESS_BYTES else None)
-        elif method == "session/request_permission":
+        params = self._prompt_params(message)
+        if params is None:
+            return
+        update = params.get("update")
+        tag = update.get("sessionUpdate") if isinstance(update, dict) else None
+        if tag == "agent_message_chunk":
+            # Session observes this channel after enforcing its normalized output limit.
+            return
+        if tag in ("tool_call", "tool_call_update", "agent_thought_chunk"):
+            if size > PROGRESS_BYTES:
+                activity.observe(tag, None, incomplete="acp_progress_limit")
+            elif tag == "agent_thought_chunk":
+                content = update.get("content")
+                text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+                if isinstance(text, str):
+                    activity.scalar_delta((tag,), text)
+                else:
+                    activity.observe(tag, None, incomplete="unsupported_content_block")
+            else:
+                activity.observe(tag, update)
+            return
+        disposition = "unknown_update" if isinstance(tag, str) and tag not in _UPDATE_TYPES else "unsupported_update"
+        activity.observe(disposition, update, incomplete="unsupported_update_shape" if not isinstance(tag, str) else None)
+
+    def _observe_permission(self, message: dict[str, Any]) -> None:
+        if (self.activity is not None and message.get("method") == "session/request_permission"
+                and (params := self._prompt_params(message)) is not None):
             self.activity.observe("permission_request", {
                 "request_id": message["id"], "tool_call": params.get("toolCall"),
                 "options": params.get("options"),

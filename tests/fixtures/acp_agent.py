@@ -397,6 +397,11 @@ def run():
             pass
         return
     match SCENARIO:
+        case "future-update":
+            update("agent_thought_chunk", text="sk-")
+            update("future_update", rawOutput={"token": "future-fixture-secret"})
+            update("future_update", oversized="x" * 70_000)
+            update("agent_thought_chunk", text="D" * 40)
         case "utf8":
             raw(b"\xff" + SECRET.encode() + b"\n")
         case "json":
@@ -445,7 +450,8 @@ def run():
         while receive() is not None:
             pass
         return
-    update(tag="agent_thought_chunk", text="thinking")
+    if SCENARIO != "future-update":
+        update(tag="agent_thought_chunk", text="thinking")
     update(tag="tool_call", content=[], toolCallId="tool", title="inspect", status="completed", rawInput=SECRET, rawOutput=SECRET)
     update(text="hello \x1b\u202e\u200b\U000e0041")
     update(text=task)

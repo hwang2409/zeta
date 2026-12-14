@@ -1524,7 +1524,22 @@ async def test_external_child_authoritative_rows_match_without_capture(tmp_path)
             await client.event("child_ended", {"run_id": run_id})
             [transcript] = list((loop.store.session_dir / "agents").glob("*/conversation.jsonl"))
             rows = [json.loads(line) for line in transcript.read_text().splitlines()]
-            # Compare the full row envelope and body shape, not clock- or run-specific values.
-            snapshots.append([(row["type"], set(row), set(row["data"])) for row in rows])
-            assert any(row["type"] == "message" for row in rows)
+            snapshots.append(json.dumps(_normalize_external_rows(rows, home), sort_keys=True))
+    baseline = Path(__file__).parent / "fixtures" / "external-child-transcript-3701687dd.json"
     assert snapshots[0] == snapshots[1]
+    assert snapshots[0] == json.dumps(json.loads(baseline.read_text()), sort_keys=True)
+
+
+def _normalize_external_rows(rows, home):
+    ids = {row["id"]: f"entry-{i}" for i, row in enumerate(rows) if "id" in row}
+    for row in rows:
+        if row["type"] == "header":
+            assert datetime.fromisoformat(row["data"]["created_at"]).tzinfo is not None
+            row["data"]["created_at"] = "<timestamp>"
+            assert Path(row["data"]["cwd"]).resolve() == home.resolve()
+            row["data"]["cwd"] = "<fixture-home>"
+        if "id" in row:
+            row["id"] = ids[row["id"]]
+        if row.get("parent_id") in ids:
+            row["parent_id"] = ids[row["parent_id"]]
+    return rows

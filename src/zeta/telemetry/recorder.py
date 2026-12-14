@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from types import TracebackType
+from typing import Literal, Self
 from uuid import uuid4
 
 from ..session_incarnation import current_owner
@@ -110,3 +112,48 @@ class ObservationRecorder:
             chunk_size=chunk_size,
             chunk_sizes=chunk_sizes,
         )
+
+
+class Activity:
+    """Own one optional activity series and its terminal receipt."""
+
+    def __init__(self, recorder: ObservationRecorder | None,
+                 kind: Literal["native_tool", "acp_prompt", "acp_process"], identity: object) -> None:
+        self.output = recorder.begin_activity(kind, identity) if recorder is not None else None
+        self.id = self.output.attempt_id if self.output is not None else None
+        self.outcome = "success"
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, _type: type[BaseException] | None, exc: BaseException | None,
+                 _traceback: TracebackType | None) -> None:
+        self.finish(self.outcome if exc is None else self.failure_outcome(exc))
+
+    def failure_outcome(self, exc: BaseException) -> str:
+        if isinstance(exc, asyncio.CancelledError):
+            return "cancelled"
+        if isinstance(exc, GeneratorExit):
+            return "generator_closed"
+        return self.outcome if self.outcome != "success" else "failed"
+
+    def observe(self, name: str, value: object) -> None:
+        if self.output is not None:
+            self.output.observe(name, value)
+
+    def digest(self, name: str, text: str) -> None:
+        if self.output is not None:
+            self.output.digest(name, text)
+
+    def finish(self, terminal: str) -> None:
+        output, self.output = self.output, None
+        if output is not None:
+            output.finish(terminal)
+
+    def finish_process(self, terminal: str, code: int | None) -> None:
+        self.observe("process_exit", code)
+        self.finish(terminal)
+
+    def tool_result(self, result: dict[str, object]) -> None:
+        self.observe("result", result)
+        self.outcome = "cancelled" if result.get("isCanceled") else "failed" if result.get("isError") else "success"
