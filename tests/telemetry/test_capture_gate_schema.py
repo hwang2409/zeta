@@ -71,3 +71,26 @@ def test_capture_gate_report_and_fixture_contract():
 
     # Include gaps that straddle either edge of the capture window.
     assert loop_samples([2, 2, 11, 9, 13, 2, 20, 7], [5, 12]) == [(11, 9), (13, 2)]
+
+
+def test_integrated_gate_does_not_hide_one_route_or_memory_budget():
+    from scripts.bench.telemetry_capture_gate import (
+        LATENCY_BUDGET,
+        PROVIDER_ROUTES,
+        provider_rss,
+        resources_ok,
+    )
+
+    latency = {kind: {'p50': 100, 'p95': 100} for kind in
+               (*LATENCY_BUDGET, *(f'send_start.{route}' for route in PROVIDER_ROUTES))}
+    on = latency | {'send_start.codex': {'p50': 101, 'p95': 102}}
+    result = score_pairs([{'off': {'latency_ns': latency}, 'on': {'latency_ns': on}}] * 10)
+    assert result['outcome'] == 'fail'
+    assert result['metrics']['send_start.codex.p50']['outcome'] == 'pass'
+    assert result['metrics']['send_start.codex.p95']['outcome'] == 'fail'
+
+    mib = 1 << 20
+    off = {'peak': [100 * mib, 40 * mib, 20 * mib], 'aggregate_peak': 160 * mib}
+    on = {'peak': [108 * mib, 40 * mib, 36 * mib], 'aggregate_peak': 184 * mib}
+    assert resources_ok(provider_rss(off, on), 1)
+    assert not resources_ok(provider_rss(off, on | {'aggregate_peak': 184 * mib + 1}), 1)

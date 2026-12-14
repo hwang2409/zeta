@@ -1,0 +1,80 @@
+"""Deterministic adapter-gate checks. This does not qualify a host."""
+
+import asyncio
+import json
+
+import pytest
+
+from scripts.bench.telemetry_capture_gate import snapshot
+from tests.support.provider_gate import (
+    MATRIX,
+    ProviderWorkload,
+    observed_offers,
+    verify_available,
+)
+from tests.telemetry.test_final_body_adapters import _capture_env
+from zeta.subscription_proxy.request import BODY, decode_json
+
+pytestmark = pytest.mark.platform
+
+
+@pytest.mark.parametrize('case', MATRIX)
+async def test_provider_gate_full_tree(case, tmp_path):
+    with _capture_env(tmp_path) as env:
+        workload = ProviderWorkload(case, env.home, full=False, num_ctx=24_576)
+        async with observed_offers() as offers:
+            sent = await workload.send(env.session_recorder, socket_path=env.socket_path, keep_body=True)
+            rows = await asyncio.to_thread(verify_available, env.home, sent, offers, timeout=20)
+        assert len(snapshot(env.home)[2]) == len(rows)
+        if case == 'websearch':
+            assert rows[0]['facts']['logical_owner_class'] == 'model_tool'
+        if case == 'ollama':
+            assert json.loads(sent[0].body)['options']['num_ctx'] == 24_576
+
+
+@pytest.mark.parametrize(('case', 'scalar_key', 'count', 'size'), [
+    ('anthropic', 'data', 1, 10_000_000),
+    ('anthropic_multi', 'data', 2, 10_000_000),
+    ('codex', 'image_url', 1, 20_971_520),
+    ('codex_multi', 'image_url', 2, 20_971_520),
+    ('raw_connect', None, 0, BODY),
+    ('escape_large', None, 0, 32 * 1024 * 1024),
+])
+async def test_full_fixture_reaches_real_wire(case, scalar_key, count, size, tmp_path):
+    workload = ProviderWorkload(case, tmp_path, full=True, num_ctx=24_576)
+    sent = await workload.send(keep_body=True)
+    if scalar_key is not None:
+        def values(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key == scalar_key:
+                        yield len(child)
+                    else:
+                        yield from values(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from values(child)
+
+        assert list(values(json.loads(sent[0].body))) == [size] * count
+    elif case == 'raw_connect':
+        assert all(row.size == size and row.body is workload.raw for row in sent)
+        assert decode_json(sent[0].body)['model'] == 'gpt-5.4'
+    else:
+        assert sent[0].size > size
+
+
+async def test_provider_gate_receiver_outage_then_recovery(tmp_path):
+    from scripts.bench.telemetry_capture_gate import (
+        provider_outage,
+        receiver,
+        synthetic_owner,
+    )
+
+    # One request per state, no host timing gates or host workload.
+    recorder, _ = synthetic_owner(tmp_path)
+    workload = ProviderWorkload('ollama', tmp_path, full=False, num_ctx=24_576)
+    with (tmp_path / 'receiver.log').open('w+') as log:
+        result = await provider_outage(tmp_path, recorder, workload, lambda: receiver(tmp_path, 'gate', log))
+    assert result['outage'] == 'receiver_unavailable'
+    assert result['outage_bytes_read'] == 0
+    assert [row['status'] for row in result['recovered']] == ['available']
