@@ -596,7 +596,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
         "budget_label": budget_label,
-        "parent_state": parent_state if budget is None else "idle",
+        "parent_state": parent_state,
         "cwd": cwd if type(cwd) is str and cwd else None,
     }
 

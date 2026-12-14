@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from tests.test_server import _connect, _event, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
@@ -33,6 +34,10 @@ async def _hello(reader, writer, features):
     }))[-1]["result"]["capabilities"]["features"]
 
 
+async def _budget_event(reader, name):
+    return await await_or_fail(_event(reader, name), what=f"budget event {name!r}")
+
+
 async def test_budget_config_projection_and_immutable_restart(tmp_path):
     advance(tmp_path, expected_epoch=0, target_epoch=16)
     server = _server(tmp_path)
@@ -50,7 +55,7 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
         for _ in range(5):
             await owner.admit_turn(BudgetSource(sid, "foreground"))
         for transition in ("warning", "exhausted"):
-            assert (await _event(reader, "session_tree_budget_changed"))["data"]["transition"] == transition
+            assert (await _budget_event(reader, "session_tree_budget_changed"))["data"]["transition"] == transition
         exact = (await _request(reader, writer, 21, "resume", {"session_id": sid, FIELD: LIMITS}))[-1]["result"]
         assert exact[FIELD]["used"] == {"requests": 0, "tokens": 0, "provider_turns": 5}
         for limits, code in (({**LIMITS, "increase": True}, -32602), ({**LIMITS, "request_limit": 6}, -32005)):
@@ -59,7 +64,7 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
             if code == -32005:
                 assert error["data"] == {"code": "session_tree_budget_conflict", **LIMITS}
         await _request(reader, writer, 23, "send", {"text": "refused"})
-        failure = await _event(reader, "error")
+        failure = await _budget_event(reader, "error")
         assert failure["data"][FIELD]["exhausted"] == ["provider_turns"]
     finally:
         writer.close()
@@ -76,7 +81,7 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
         for method, params in (("resume", {"session_id": sid}), ("status", {})):
             assert FIELD not in (await _request(reader, writer, 3, method, params))[-1]["result"]
         await _request(reader, writer, 4, "send", {"text": "still refused"})
-        failure = await _event(reader, "error")
+        failure = await _budget_event(reader, "error")
         assert FIELD not in failure.get("data", {})
         assert failure["error"] == {
             "code": "session_tree_budget_exhausted", "message": "session tree usage budget exhausted",
@@ -123,17 +128,19 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
         }
         params = {"session_id": sid, "agent_type": "general", "task": "offline budget test"}
         first = (await _request(reader, writer, 3, "child_run_spawn", params))[-1]["result"]["data"]["run_id"]
-        warning = await _event(reader, "session_tree_budget_changed")
+        warning = await _budget_event(reader, "session_tree_budget_changed")
         assert warning["session_id"] == sid
         assert warning["data"]["source_session_id"] == first
         event = StreamEvent(StreamEventType.SESSION_TREE_BUDGET_CHANGED, data=warning["data"])
         assert render_event(event).plain == "root budget warning: tokens reached 80%"
         assert "budget 80%" in format_status(**viewed_session_status(app)).plain
         child = {"handle": first, "state": "waiting", "model": "offline"}
-        footer = format_status(**viewed_session_status(app)).plain
-        assert "waiting" in footer and "root budget 80%" in footer and "streaming" not in footer
+        segments = format_status(**viewed_session_status(app)).plain.split("  ")
+        assert "waiting" in segments
+        assert "parent: streaming" in segments
+        assert "root budget 80%" in segments
         second = (await _request(reader, writer, 4, "child_run_spawn", params))[-1]["result"]["data"]["run_id"]
-        exhausted = await _event(reader, "session_tree_budget_changed")
+        exhausted = await _budget_event(reader, "session_tree_budget_changed")
         assert exhausted["data"]["transition"] == "exhausted"
         assert "root budget exhausted" in format_status(**viewed_session_status(app)).plain
         assert second in render_event(StreamEvent(event.type, data=exhausted["data"])).plain
