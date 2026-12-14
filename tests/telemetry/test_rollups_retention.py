@@ -277,6 +277,64 @@ def test_storage_bounds_contract(case: Case, tmp_path: Path, monkeypatch) -> Non
     assert startup_calls and set(startup_calls) == {(True, True)}
 
 
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("fail_at", "error_code"),
+    [
+        pytest.param(None, None, id="success"),
+        pytest.param(1, sqlite3.SQLITE_BUSY, id="first-checkpoint-busy"),
+        pytest.param(1, sqlite3.SQLITE_LOCKED, id="first-checkpoint-locked"),
+        pytest.param(2, sqlite3.SQLITE_BUSY, id="vacuum-busy"),
+        pytest.param(2, sqlite3.SQLITE_LOCKED, id="vacuum-locked"),
+        pytest.param(3, sqlite3.SQLITE_BUSY, id="final-checkpoint-busy"),
+        pytest.param(3, sqlite3.SQLITE_LOCKED, id="final-checkpoint-locked"),
+        pytest.param(3, sqlite3.SQLITE_LOCKED_SHAREDCACHE, id="final-checkpoint-extended-locked"),
+        pytest.param(1, sqlite3.SQLITE_IOERR, id="unrelated-error"),
+    ],
+)
+def test_maintenance_checkpoint_contention(tmp_path, monkeypatch, fail_at, error_code):
+    checkpoint = "PRAGMA wal_checkpoint(TRUNCATE)"
+    vacuum = f"PRAGMA incremental_vacuum({store.VACUUM_PAGES})"
+    statements = []
+    injected = sqlite3.OperationalError("injected SQLite failure")
+    injected.sqlite_errorcode = error_code
+    armed = False
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if armed and sql in (checkpoint, vacuum):
+                statements.append(sql)
+                if len(statements) == fail_at:
+                    raise injected
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Connection, **kwargs))
+    now = NOW
+    writer = Writer(tmp_path / "telemetry.sqlite3", clock_ns=lambda: now)
+    writer.start()
+    try:
+        previous_checkpoint = writer.storage_status["last_checkpoint_ns"]
+        now += 1
+        armed = True
+        if error_code == sqlite3.SQLITE_IOERR:
+            with pytest.raises(sqlite3.OperationalError) as raised:
+                writer.maintenance_step(now)
+            assert raised.value is injected
+        else:
+            try:
+                result = writer.maintenance_step(now)
+            except sqlite3.OperationalError as exc:
+                result = exc
+            assert isinstance(result, dict), f"maintenance must return normally for checkpoint contention, got {result!r}"
+            assert result["size_rows"] == 0
+            assert writer.storage_status["last_checkpoint_ns"] == (now if fail_at is None else previous_checkpoint)
+        assert statements == [checkpoint, vacuum, checkpoint][:fail_at]
+        assert writer._connection.execute("PRAGMA busy_timeout").fetchone() == (store.BUSY_TIMEOUT_MS,)
+    finally:
+        writer.close()
+
+
 def test_legacy_oversize_does_not_delete_fresh_raw_to_free_physical_space(tmp_path, monkeypatch):
     path = tmp_path / "telemetry.sqlite3"
     _old_database(path, 2, (span(1, NOW - DAY),))

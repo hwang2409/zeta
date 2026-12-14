@@ -1374,6 +1374,10 @@ class Writer:
                 if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                     return False, True
             return True, False
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False, True
+            raise
         finally:
             c.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
