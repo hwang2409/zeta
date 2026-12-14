@@ -49,6 +49,7 @@ from .codex_payload import (
 )
 from .stream_diagnostics import StreamDiagnostics
 from .stream_errors import decode_stream_error
+from ..telemetry.attempt_output import AttemptOutput
 from .transport import (
     CodexResponsesTransport,
     HTTPClientLease,
@@ -284,7 +285,12 @@ class CodexBackend(CompletionBackend):
         stream_context: Any = None
         entered = False
         completed = False
+        observation: AttemptOutput | None = None
         primary_exception: BaseException | None = None
+        def bind_observation(value: AttemptOutput | None) -> None:
+            nonlocal observation
+            observation = value
+
         try:
             if token is None:
                 if probe:
@@ -322,6 +328,7 @@ class CodexBackend(CompletionBackend):
                 body,
                 endpoint_class="probe" if probe else "responses",
                 serializer_version="codex-responses-v1",
+                observe_attempt=bind_observation,
             )
             response = await stream_context.__aenter__()
             entered = True
@@ -337,8 +344,11 @@ class CodexBackend(CompletionBackend):
                 async for event in _decode_response(
                     response,
                     diagnostics_path=self.diagnostics_path,
+                    observation=observation,
                 ):
                     completed = is_completion_sentinel(event)
+                    if observation is not None:
+                        observation.event(event)
                     yield event
             except CodexBackendError as exc:
                 primary_exception = exc
@@ -385,6 +395,8 @@ class CodexBackend(CompletionBackend):
                 diagnostics_path=self.diagnostics_path,
                 provider="codex",
             )
+            if observation is not None:
+                observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 raise primary_exception
 
@@ -440,8 +452,9 @@ async def _decode_response(
     response: httpx.Response,
     *,
     diagnostics_path: Path | None = None,
+    observation: AttemptOutput | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    decoder = SSEEventAccumulator("Codex", CodexStreamError)
+    decoder = SSEEventAccumulator("Codex", CodexStreamError, observation)
     response_state = "not-started"
     items: dict[int, _ItemState] = {}
     blocks: dict[BlockKey, _BlockState] = {}
@@ -458,6 +471,14 @@ async def _decode_response(
                 diagnostics_path, provider="codex", count=reassembly.mismatches
             )
 
+    def translate(event: str, payload: dict[str, Any]) -> tuple[StreamEvent | None, str]:
+        try:
+            return _translate_event(event, payload, response_state, items, blocks, usage, response_data, reassembly)
+        except CodexStreamError:
+            if observation is not None:
+                observation.observe("rejected", {"event": event, "payload": payload})
+            raise
+
     async for line in sse_lines(response):
         record = decoder.feed(line)
         if record is None:
@@ -467,36 +488,18 @@ async def _decode_response(
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
         event, payload = record
         response_data["event_count"] = response_data.get("event_count", 0) + 1
-        translated, response_state = _translate_event(
-            event,
-            payload,
-            response_state,
-            items,
-            blocks,
-            usage,
-            response_data,
-            reassembly,
-        )
+        translated, response_state = translate(event, payload)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 record_mismatches()
             yield translated
-    record = decoder.finish()
+    record = decoder.finish(eof=True)
     if record is not None:
         report_provider_record(record[1].get("type", record[0]))
         progress.observe(record)
         response_data["max_progress_gap_s"] = progress.maximum_gap_s()
         response_data["event_count"] = response_data.get("event_count", 0) + 1
-        translated, response_state = _translate_event(
-            record[0],
-            record[1],
-            response_state,
-            items,
-            blocks,
-            usage,
-            response_data,
-            reassembly,
-        )
+        translated, response_state = translate(*record)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 record_mismatches()

@@ -12,6 +12,7 @@ from functools import cache
 from importlib.resources import files
 
 from ..providers.transport import CODEX_STREAM_BYTES
+from ..telemetry.attempt_output import AttemptOutput
 
 MODEL = "gpt-5.6-luna"
 MIB = 1 << 20
@@ -318,7 +319,8 @@ _LIVENESS = {"keepalive", "response.in_progress", "response.metadata", "done"}
 
 
 class _SSE:
-    def __init__(self) -> None:
+    def __init__(self, observation: AttemptOutput | None = None) -> None:
+        self.observation = observation
         self.created = self.terminal = self.done = False
         self.event: str | None = None
         self.data: list[str] = []
@@ -356,6 +358,8 @@ class _SSE:
             self.payload("\n".join(self.data))
         elif self.terminal:
             raise InvalidResponses
+        elif self.observation is not None:
+            self.observation.observe("raw", {"comment_or_heartbeat": True})
         wire = bytes(self.frame)
         self.event = None
         self.data.clear()
@@ -367,6 +371,8 @@ class _SSE:
             if not self.terminal or self.event is not None or self.frame != b"data: [DONE]\n\n" and self.frame != b"data: [DONE]\r\n\r\n":
                 raise InvalidResponses
             self.done = True
+            if self.observation is not None:
+                self.observation.observe("raw", "[DONE]")
             return
         item = _json(data.encode("utf-8")).load()
         name = item.get("type") if isinstance(item, dict) else None
@@ -382,12 +388,15 @@ class _SSE:
             self.terminal = True
         elif name not in _LIVENESS and not self.created:
             raise InvalidResponses
+        if self.observation is not None:
+            self.observation.raw_event(name, self.event, item)
 
 
-async def validated_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    parser = _SSE()
+async def validated_sse(chunks: AsyncIterator[bytes], observation: AttemptOutput | None = None) -> AsyncIterator[bytes]:
+    parser = _SSE(observation)
     line = bytearray()
     total = 0
+    incomplete = None
     try:
         async for chunk in chunks:
             total += len(chunk)
@@ -407,6 +416,15 @@ async def validated_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
                         yield frame
                 start = end
         if not parser.done or line or parser.frame:
+            incomplete = "eof_ambiguity"
             raise InvalidResponses
+    except InvalidResponses as exc:
+        if observation is not None:
+            if isinstance(exc, ResponsesLimit) or len(parser.frame) > MIB:
+                incomplete = "product_record_limit"
+            observation.rejected_bytes(parser.frame or line, incomplete=incomplete)
+        raise
     except (UnicodeError, json.JSONDecodeError, OverflowError, RecursionError) as exc:
+        if observation is not None:
+            observation.rejected_bytes(parser.frame, incomplete="undecodable" if isinstance(exc, UnicodeError) else None)
         raise InvalidResponses from exc

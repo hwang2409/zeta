@@ -92,7 +92,6 @@ class AttemptOutput:
         self._home = home
         self._owner = owner
         self.attempt_id = attempt_id
-        self._facts = facts
         self._socket_path = socket_path
         self._lock = threading.Lock()
         self._pending: deque[bytes] = deque()
@@ -106,7 +105,7 @@ class AttemptOutput:
         self._scalar_count = 0
         self._channel_overflow = False
         self._record_ordinal = 0
-        self._put(b'{"disposition":"open"}')
+        self.observe("open", {"group_id": facts.group_id, "attempt_ordinal": facts.attempt_ordinal})
 
     def observe(self, disposition: str, value: object, *, incomplete: str | None = None) -> None:
         try:
@@ -153,7 +152,9 @@ class AttemptOutput:
                 field = event.data.get(key)
                 if isinstance(field, str):
                     self.scalar_delta((key, *identity), field)
-                    value["data"] = {k: v for k, v in event.data.items() if k != key}
+                    if value["data"] is event.data:
+                        value["data"] = event.data.copy()
+                    value["data"].pop(key, None)
             self.observe("accepted", value)
         except Exception:  # noqa: BLE001 - observation must not alter the stream
             sender_for(self._home).count("content_invalid")

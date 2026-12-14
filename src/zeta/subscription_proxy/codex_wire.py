@@ -18,6 +18,7 @@ from ..providers.transport import (
     CodexResponsesTransport,
     HTTPClientLease,
 )
+from ..telemetry.attempt_output import AttemptOutput
 from ..telemetry.final_body import (
     logical_call_scope,
     process_generation,
@@ -86,15 +87,24 @@ class CodexWire:
     ) -> None:
         committed = False
 
-        async def consume(response: httpx.Response) -> None:
+        async def consume(response: httpx.Response, observation: AttemptOutput | None) -> None:
             nonlocal committed
             committed = True
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
-            async for frame in validated_sse(response.aiter_bytes()):
-                for offset in range(0, len(frame), 128 * 1024):
-                    writer.write(frame[offset : offset + 128 * 1024])
-                    async with asyncio.timeout(5):
-                        await writer.drain()
+            try:
+                async for frame in validated_sse(response.aiter_bytes(), observation):
+                    for offset in range(0, len(frame), 128 * 1024):
+                        writer.write(frame[offset : offset + 128 * 1024])
+                        async with asyncio.timeout(5):
+                            await writer.drain()
+            except InvalidResponses:
+                if observation is not None:
+                    observation.finish("frame_rejected")
+                raise
+            except (ConnectionError, TimeoutError):
+                if observation is not None:
+                    observation.finish("client_disconnected")
+                raise
 
         req_id = request_id or f"req_{uuid4().hex}"
         recorder = (

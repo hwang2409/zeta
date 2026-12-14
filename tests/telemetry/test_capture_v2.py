@@ -24,11 +24,13 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
+from zeta.providers import anthropic, codex
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.encrypted_stage import (
@@ -2506,3 +2508,54 @@ threading.Event().wait(30)
             "incomplete_reason": "process_lost",
         }
         assert reader.observation_content(env.home, env.owner, "lost", "attempt_output", 1).status == "unavailable"
+
+
+@pytest.mark.parametrize("mebibytes", (2, 16))
+@pytest.mark.parametrize("provider", ("anthropic", "codex"))
+async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, mebibytes: int, provider: str) -> None:
+    from tests.test_codex import tool_stream
+
+    argument = {"body": "x" * (mebibytes << 20)}
+    tool_json = json.dumps(argument)
+    if provider == "codex":
+        records = tool_stream(arguments_done=tool_json)
+        decode = codex._decode_response
+    else:
+        decode = anthropic._decode_response
+        records = [
+            {"type": "message_start", "message": {"id": "msg", "model": "test", "role": "assistant", "usage": {}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call", "name": "read", "input": {}}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_json}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+    wire = b"".join(b"data: " + json.dumps(record).encode() + b"\n\n" for record in records)
+
+    async def parse(observation):
+        events = []
+        tracemalloc.start()
+        try:
+            async for event in decode(httpx.Response(200, content=wire), observation=observation):
+                if observation is not None:
+                    observation.event(event)
+                normalized = event.to_dict()
+                normalized["data"] = {
+                    k: v for k, v in event.data.items() if k not in {"stream_started_at", "max_progress_gap_s"}
+                }
+                events.append(normalized)
+            return events, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    with _capture_env(tmp_path) as env:
+        baseline, parser_peak = await parse(None)
+        attempt = env.recorder.begin_attempt_output("large", _facts(0), socket_path=env.socket_path)
+        assert attempt is not None
+        try:
+            observed, observed_peak = await parse(attempt)
+        finally:
+            attempt.finish("success")
+        assert observed == baseline
+        assert observed[-1]["type"] == "message_end"
+        assert observed_peak - parser_peak <= 1024 * 1024

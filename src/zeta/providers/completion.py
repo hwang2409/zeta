@@ -945,6 +945,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     def _reset_emitted_output(self) -> None:
         if self._emitted:
+            if self._logical_call is not None:
+                self._logical_call.note_assistant_reset()
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
