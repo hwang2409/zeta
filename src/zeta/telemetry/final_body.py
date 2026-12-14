@@ -65,6 +65,23 @@ _CURRENT_CALL: ContextVar[LogicalCallContext | None] = ContextVar(
 _CAPTURE_HOME: ContextVar[tuple[Path, Path | None] | None] = ContextVar(
     "zeta_telemetry_capture_home", default=None
 )
+_TOOL_RECORDER: ContextVar[ObservationRecorder | None] = ContextVar(
+    "zeta_telemetry_tool_recorder", default=None
+)
+
+
+def current_tool_recorder() -> ObservationRecorder | None:
+    return _TOOL_RECORDER.get()
+
+
+@contextmanager
+def tool_recorder_scope(recorder: ObservationRecorder | None) -> Iterator[None]:
+    """Bind the executing session's recorder without opening a model call."""
+    token = _TOOL_RECORDER.set(recorder)
+    try:
+        yield
+    finally:
+        _TOOL_RECORDER.reset(token)
 
 
 def current_logical_call() -> LogicalCallContext | None:
@@ -159,8 +176,10 @@ __all__ = [
     "capture_home_scope",
     "current_capture_home",
     "current_logical_call",
+    "current_tool_recorder",
     "logical_call_scope",
     "observe_final_body",
     "process_generation",
+    "tool_recorder_scope",
     "use_logical_call",
 ]

@@ -13,7 +13,7 @@ import httpx
 from ...codex import CodexLoginRequiredError
 from ...core.abort import AbortSignal
 from ...protocol.types import StructuredToolResult
-from ...telemetry.final_body import logical_call_scope
+from ...telemetry.final_body import current_tool_recorder, logical_call_scope
 from .._web_clients import SessionWebClients
 from ..fetch import MAX_RESPONSE_BYTES, get_response, response_text
 from ..registry import ToolRegistry, _success_result, text_block
@@ -277,7 +277,7 @@ async def _websearch(
             else {}
         )
         with logical_call_scope(
-            recorder=getattr(registry, "capture_recorder", None),
+            recorder=current_tool_recorder(),
             logical_owner_class="model_tool",
         ):
             hosted = await codex.search(

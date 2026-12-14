@@ -11,24 +11,28 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import AsyncExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
+from tests.support.fake_backend import FakeBackend
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.accounts.store import AccountStore
 from zeta.accounts.usage import AccountUsage
-from zeta.codex import JWT_AUTH_CLAIM, CodexCredentialDriver
+from zeta.agent.tool_results import validated_tool_result
+from zeta.codex import JWT_AUTH_CLAIM, CodexCredentialDriver, CodexLoginRequiredError
 from zeta.compaction import CompactionPolicy
 from zeta.core.abort import AbortSignal
 from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.core.store import ConversationStore
+from zeta.core.tool_dispatch import execute_owned_tool
 from zeta.memory.provider import complete_reconciliation
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
@@ -50,6 +54,7 @@ from zeta.providers.recovery_schedule import (
     RecoverySchedule,
 )
 from zeta.providers.transport import CodexResponsesTransport
+from zeta.runtime.loop.agent import AgentLoop
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.skills import SkillCatalog
 from zeta.subscription_proxy.codex_wire import CodexWire
@@ -74,10 +79,10 @@ from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, RAW_DAYS, database_path
 from zeta.telemetry.recorder import ObservationRecorder
+from zeta.tools import websearch
 from zeta.tools._web_clients import SessionWebClients
 from zeta.tools.registry import ToolRegistry
 from zeta.tools.websearch import codex as codex_websearch
-from zeta.tools.websearch import register as register_websearch
 
 pytestmark = pytest.mark.platform
 
@@ -844,91 +849,128 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
 
         monkeypatch.setattr("zeta.tools._web_clients.httpx.AsyncClient", mock_client_factory)
 
+        # Both dispatches must enter tool execution before either resolves its recorder.
+        rendezvous = threading.Barrier(2)
+
         class _AcctCtx:
-            def backend_kwargs(self, provider: str) -> dict[str, Any]:
+            def __init__(self, *, concurrent: bool = False) -> None:
+                self.concurrent = concurrent
+
+            def backend_kwargs(self, provider: str) -> dict[str, object]:
                 assert provider == "codex"
+                if self.concurrent:
+                    self.concurrent = False
+                    rendezvous.wait(timeout=hang_guard(10))
                 return {"home": env.home, "account": account}
 
-        store_dir = env.home / "sessions" / "sess-root-1"
-        conv_store = ConversationStore(store_dir, cwd=str(tmp_path))
-        try:
-            registry = ToolRegistry(
-                tmp_path,
-                session_store=conv_store,
-                register_builtin=False,
-                skill_catalog=SkillCatalog([]),
-                account_context=_AcctCtx(),
-            )
-            registry.capture_recorder = env.session_recorder
-            register_websearch(registry)
-            try:
-                res = await registry.execute(
-                    ToolCall("call_ws_1", "websearch", {"query": "zeta telemetry"}),
-                    abort_signal=AbortSignal(),
-                )
-                assert res["structuredContent"]["backend"] == "codex"
+        second_dir = env.home / "sessions" / "sess-root-2"
+        second_dir.mkdir()
+        create_incarnation(second_dir)
+        second_recorder = ObservationRecorder.capture(env.home, second_dir.name)
+        assert second_recorder is not None
 
-                assert len(sent) == 1 and len(spy.calls) == 1
-                cap = spy.calls[0]
-                assert cap.owner == env.session_owner
-                assert sent[0].content == cap.body_bytes
-                assert sent[0].content is cap.body_obj
+        async with AsyncExitStack() as resources:
+            loops: list[AgentLoop] = []
+            recorders = (env.session_recorder, second_recorder)
+            session_dirs = (second_dir.with_name(env.session_owner.source_session_id), second_dir)
+            for recorder, session_dir in zip(recorders, session_dirs, strict=True):
+                conv_store = ConversationStore(session_dir, cwd=str(tmp_path))
+                resources.callback(conv_store.close)
+                skills = SkillCatalog.empty()
+                registry = ToolRegistry(
+                    tmp_path,
+                    session_store=conv_store,
+                    register_builtin=False,
+                    skill_catalog=skills,
+                    account_context=_AcctCtx(concurrent=True),
+                )
+                websearch.register(registry)
+                loop = AgentLoop(
+                    FakeBackend([]), conv_store, registry=registry, skill_catalog=skills,
+                    capture_recorder=recorder,
+                )
+                resources.push_async_callback(loop.close)
+                loops.append(loop)
+
+            queries = ("zeta telemetry session one", "zeta telemetry session two")
+            calls = [ToolCall(f"call_ws_{i}", "websearch", {"query": query}) for i, query in enumerate(queries)]
+            results = await asyncio.wait_for(
+                asyncio.gather(*(
+                    execute_owned_tool(loop, call, validated_tool_result)
+                    for loop, call in zip(loops, calls, strict=True)
+                )),
+                timeout=hang_guard(15),
+            )
+            for res in results:
+                assert not res.is_error, res.content
+                assert res.structured_content["backend"] == "codex"
+
+            assert len(sent) == len(spy.calls) == 2
+            owners_by_query = dict(zip(queries, (recorder.owner for recorder in recorders), strict=True))
+            assert spy.wait_all() == ["available", "available"]
+            sent_bodies = {request.content: request.content for request in sent}
+            for cap in spy.calls:
+                query = json.loads(cap.body_bytes)["input"][0]["content"][0]["text"]
+                assert cap.owner == owners_by_query.pop(query)
+                assert sent_bodies[cap.body_bytes] is cap.body_obj
                 assert cap.facts.logical_owner_class == "model_tool"
                 assert cap.facts.endpoint_class == "websearch"
                 assert cap.facts.kind == "provider_attempt"
-                assert spy.wait_all() == ["available"]
-                status, manifest = reader.attempt_manifest(env.home, env.session_owner, cap.attempt_id)
+                status, manifest = reader.attempt_manifest(env.home, cap.owner, cap.attempt_id)
                 assert status == "available" and manifest is not None
                 assert manifest.safe_facts["logical_owner_class"] == "model_tool"
                 assert manifest.safe_facts["endpoint_class"] == "websearch"
 
-                # Direct codex.search with explicit scope also classifies as model_tool.
-                with logical_call_scope(
-                    recorder=ObservationRecorder.for_owner(env.home, ProjectOwner.for_project("ws-direct")),
-                    logical_owner_class="session",
-                    socket_path=env.socket_path,
-                ):
-                    web_clients = SessionWebClients()
-                    try:
-                        direct_res = await codex_websearch.search(
-                            "direct query", AbortSignal(), home=env.home, account=account, web_clients=web_clients
-                        )
-                        assert direct_res.answer == "search answer"
-                    finally:
-                        await web_clients.close()
-                assert len(spy.calls) == 2
-                assert spy.calls[1].facts.logical_owner_class == "model_tool"
-                assert spy.calls[1].facts.endpoint_class == "websearch"
-                assert spy.wait_all() == ["available", "available"]
+            # Bare registry execution does not inherit the session's recorder.
+            bare = await loops[0].tool_registry.execute(
+                ToolCall("call_ws_bare", "websearch", {"query": "bare registry"}),
+            )
+            assert bare["structuredContent"]["backend"] == "codex"
+            assert len(spy.calls) == 2, "bare registry execution must not capture"
 
-                # DuckDuckGo fallback never invokes capture recorder.
-                calls_before = len(spy.calls)
+            web_clients = SessionWebClients()
+            resources.push_async_callback(web_clients.close)
+            shaped = await websearch._websearch(
+                SimpleNamespace(account_context=_AcctCtx(), web_clients=web_clients),
+                {"query": "registry-shaped caller"}, AbortSignal(),
+            )
+            assert shaped["structuredContent"]["backend"] == "codex"
+            assert len(sent) == 4 and len(spy.calls) == 2
 
-                def ddg_handler(request: httpx.Request) -> httpx.Response:
-                    html = '<a class="result__a" href="https://example.com/a">Example</a><a class="result__snippet">Snippet</a>'
-                    return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
-
-                monkeypatch.setattr(
-                    "zeta.tools._web_clients.httpx.AsyncClient",
-                    lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(ddg_handler)}),
+            # Direct codex.search with explicit scope also classifies as model_tool.
+            with logical_call_scope(
+                recorder=ObservationRecorder.for_owner(env.home, ProjectOwner.for_project("ws-direct")),
+                logical_owner_class="session",
+                socket_path=env.socket_path,
+            ):
+                direct_res = await codex_websearch.search(
+                    "direct query", AbortSignal(), home=env.home, account=account, web_clients=web_clients
                 )
-                from zeta.codex import CodexLoginRequiredError
+                assert direct_res.answer == "search answer"
+            assert len(spy.calls) == 3
+            assert spy.calls[2].facts.logical_owner_class == "model_tool"
+            assert spy.calls[2].facts.endpoint_class == "websearch"
+            assert spy.wait_all() == ["available", "available", "available"]
 
-                async def _no_codex(*_args: Any, **_kwargs: Any):
-                    raise CodexLoginRequiredError("no login")
+            # DuckDuckGo fallback never invokes capture, even in a recorded session.
+            def ddg_handler(request: httpx.Request) -> httpx.Response:
+                html = '<a class="result__a" href="https://example.com/a">Example</a><a class="result__snippet">Snippet</a>'
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
 
-                monkeypatch.setattr(codex_websearch, "search", _no_codex)
-                ddg_res = await registry.execute(
-                    ToolCall("call_ws_2", "websearch", {"query": "ddg fallback"}),
-                    abort_signal=AbortSignal(),
-                )
-                assert ddg_res["structuredContent"]["backend"] == "duckduckgo"
-                assert len(spy.calls) == calls_before
-            finally:
-                await registry.close()
-                registry.background_tasks.release_directory()
-        finally:
-            conv_store.close()
+            monkeypatch.setattr(
+                "zeta.tools._web_clients.httpx.AsyncClient",
+                lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(ddg_handler)}),
+            )
+
+            async def _no_codex(*_args: Any, **_kwargs: Any):
+                raise CodexLoginRequiredError("no login")
+
+            monkeypatch.setattr(codex_websearch, "search", _no_codex)
+            ddg_res = await execute_owned_tool(
+                loops[0], ToolCall("call_ws_ddg", "websearch", {"query": "ddg fallback"}), validated_tool_result,
+            )
+            assert ddg_res.structured_content["backend"] == "duckduckgo"
+            assert len(spy.calls) == 3
 
 
 async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(

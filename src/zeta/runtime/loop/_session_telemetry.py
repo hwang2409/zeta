@@ -22,7 +22,6 @@ class SessionTelemetryMixin:
         # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
         self.telemetry = telemetry or Telemetry.disabled()
         self.capture_recorder = recorder
-        self.tool_registry.capture_recorder = recorder
         self.context_assembler.telemetry = self.telemetry
         self.context_assembler.capture_recorder = recorder
         if (capture_home := self.telemetry.capture_home()) is not None:

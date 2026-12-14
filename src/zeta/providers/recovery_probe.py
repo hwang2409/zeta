@@ -81,6 +81,19 @@ def probe_owner(backend) -> ProbeOwner:
     return ProbeOwner.for_account(provider, raw_key, process_generation())
 
 
+def _resolve_probe_recorder(
+    backend: object, home: Path | None, sock: Path | None,
+) -> tuple[ObservationRecorder | None, Path | None]:
+    if home is None and (bound := current_capture_home()) is not None:
+        home, bound_sock = bound
+        sock = sock or bound_sock
+    elif home is None and (active := current_logical_call()) is not None:
+        home = active.recorder.home
+        sock = sock or active.socket_path
+    recorder = ObservationRecorder.for_owner(home, probe_owner(backend)) if home is not None else None
+    return recorder, sock
+
+
 async def probe_readiness(
     backend,
     *,
@@ -90,19 +103,7 @@ async def probe_readiness(
     try:
         if isinstance(credentials := getattr(backend, "token_store", None), AccountCredentials) and await _exhausted(backend, credentials):
             return Readiness.RETRY
-        home = capture_home
-        sock = capture_socket_path
-        if home is None and (bound := current_capture_home()) is not None:
-            home, bound_sock = bound
-            sock = sock or bound_sock
-        elif home is None and (active := current_logical_call()) is not None:
-            home = active.recorder.home
-            sock = sock or active.socket_path
-        recorder = (
-            ObservationRecorder.for_owner(home, probe_owner(backend))
-            if home is not None
-            else None
-        )
+        recorder, sock = _resolve_probe_recorder(backend, capture_home, capture_socket_path)
         messages = (Message(MessageRole.USER, [TextContent("x")]),)
         with logical_call_scope(
             recorder=recorder,

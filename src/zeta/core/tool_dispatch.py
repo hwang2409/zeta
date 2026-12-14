@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from ..protocol.types import (
     StreamEvent,
@@ -19,8 +19,12 @@ from ..protocol.types import (
     ToolResult,
 )
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.final_body import tool_recorder_scope
 from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
+
+if TYPE_CHECKING:
+    from ..telemetry.recorder import ObservationRecorder
 
 TaskResult = TypeVar("TaskResult")
 
@@ -106,6 +110,7 @@ def _runs_in_parallel(registry: _ToolRegistry, name: str) -> bool:
 class _AgentLoop(Protocol):
     tool_registry: _ToolRegistry | None
     telemetry: Telemetry
+    capture_recorder: ObservationRecorder | None
     agent_profile: str
     conversation_id: str
 
@@ -239,7 +244,8 @@ async def _traced_execute(
         agent_name=loop.agent_profile,
         conversation_id=loop.conversation_id,
     ) as span:
-        result = await registry.execute(tool_call, _span=span, **options)
+        with tool_recorder_scope(loop.capture_recorder):
+            result = await registry.execute(tool_call, _span=span, **options)
         if result.get("isError"):
             span.fail(None, code="tool_error")
         if loop.telemetry.enabled():
