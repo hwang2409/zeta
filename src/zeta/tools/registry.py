@@ -108,7 +108,6 @@ if TYPE_CHECKING:
     from ..runtime.project_registry_state import ProjectRegistryState
     from ..skills.agent_catalog import AgentCatalog
     from ..telemetry import SpanHandle
-    from ..telemetry.recorder import ObservationRecorder
 AbortSignal = ToolAbortSignal
 ToolHook = Callable[[str, dict[str, Any]], bool | str | Awaitable[bool | str] | None]
 ToolHandlerFactory = Callable[["ToolRegistry"], ToolHandler]
@@ -258,7 +257,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self.image_policy = image_policy
         self.account_context = account_context
         self.mcp_limits = mcp_limits
-        self.capture_recorder: ObservationRecorder | None = None
         self.tool_policy = ToolPolicy.create(
             tool_allow, tool_deny, allow_layers=tool_allow_layers
         )

@@ -113,6 +113,7 @@ from ._completion import (
     subscription_limit_failure,
     task_is_cancelling,
 )
+from ._session_telemetry import SessionTelemetryMixin
 from ._store_writes import StoreWriteMixin
 from .backend_owners import BackendOwnerMixin
 from .empty_turn import (
@@ -144,6 +145,7 @@ TaskResult = TypeVar("TaskResult")
 
 class AgentLoop(
     BackendOwnerMixin,
+    SessionTelemetryMixin,
     TurnPersistenceMixin,
     ChildResultPayloadMixin,
     PlanModeRuntimeMixin,
@@ -210,9 +212,6 @@ class AgentLoop(
         self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
         self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
         self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
-        # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
-        self.telemetry = telemetry or Telemetry.disabled()
-        self.capture_recorder = capture_recorder
         # span identity: the child runner sets the profile name and background flag
         self.agent_profile = "zeta"
         self.agent_background = False
@@ -242,8 +241,6 @@ class AgentLoop(
             )
         self._configure_transcript_index()
         self._background_owner = background_owner or BackgroundAgentOwner(store)
-        if (capture_home := self.telemetry.capture_home()) is not None:
-            self._background_owner.provider_recovery.set_capture_home(capture_home)
         self._tracked_tasks: set[asyncio.Task[Any]] = set()
         self._transcript_refresh_tasks: set[asyncio.Task[Any]] = set()
         self._agent_child_stores: dict[str, ConversationStore] = {}
@@ -297,7 +294,6 @@ class AgentLoop(
         self._mcp_schema_names: set[str] = set()
         self._provided_tool_schemas = tool_schemas is not None
         self.tool_registry._agent_owner = self._background_owner
-        self.tool_registry.capture_recorder = self.capture_recorder
         self.tool_registry.bind_session_store(store)
         # Route model-owned task exits into this loop's depth-aware wake so a
         # child exit lands in the child store without waking the shared root.
@@ -337,8 +333,7 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
-        self.context_assembler.telemetry = self.telemetry
-        self.context_assembler.capture_recorder = self.capture_recorder
+        self._configure_session_telemetry(telemetry, capture_recorder)
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
