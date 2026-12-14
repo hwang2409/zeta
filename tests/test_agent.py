@@ -10383,19 +10383,23 @@ async def test_agent_with_a_model_runs_the_child_on_that_provider(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "configured_model", "expected_model"),
+    ("model", "expected_model"),
     [
-        pytest.param("claude-opus-4-8", None, None, id="unconfigured"),
-        pytest.param("gpt-5.4", None, "gpt-5.4", id="profile"),
-        pytest.param(None, None, "gpt-5.4", id="omitted"),
-        pytest.param("claude-opus-5-5", "claude-opus-5-5", "claude-opus-5-5", id="settings"),
-        pytest.param("claude-sonnet-4-6", None, "claude-sonnet-4-6", id="parent"),
+        pytest.param("gpt-6.3-astra", "gpt-6.3-astra", id="unadvertised-prefix"),
+        pytest.param("codex-auto-review", "codex-auto-review", id="static-catalog"),
+        pytest.param("live-review", "live-review", id="live-catalog"),
+        pytest.param(None, "gpt-5.4", id="profile-default"),
     ],
 )
-async def test_agent_model_override_policy(
+async def test_agent_model_override_with_custom_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    model: str | None, configured_model: str | None, expected_model: str | None,
+    model: str | None, expected_model: str,
 ) -> None:
+    from zeta.models import catalog
+
+    # test-contract: seam isolate published live models from other tests
+    monkeypatch.setattr(catalog, "_LIVE_MODELS", {})
+    catalog.update_live_catalog("codex", frozenset({"live-review"}))
     preset = replace(GENERAL_PRESET, model="gpt-5.4", source="user")
     call = _agent_call()
     call.arguments["background"] = False
@@ -10403,73 +10407,45 @@ async def test_agent_model_override_policy(
         call.arguments["model"] = model
     child_backend = FakeBackend([ScriptedTurn([TextContent("child done")])])
     requested = _stub_backend_factory(monkeypatch, child_backend)
-    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("child done")])])
-    backend.model = "claude-sonnet-4-6"
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("done")])])
+    backend.model = "gpt-5.6-sol"
     with ConversationStore(tmp_path) as store:
-        kwargs = {"configured_model": configured_model} if configured_model else {}
         loop = AgentLoop(
             backend, store, max_turns=1, skill_catalog=SkillCatalog.empty(),
-            agent_catalog=AgentCatalog((preset,)), freeze_live_config=True, **kwargs,
+            agent_catalog=AgentCatalog((preset,)), freeze_live_config=True,
+            configured_model="gpt-5.6-luna",
         )
         try:
             await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
             result = next(
                 message.tool_result for message in branch_messages(store) if message.tool_result
             )
-            allowed = {"gpt-5.4", "claude-sonnet-4-6"}
-            if configured_model:
-                allowed.add(configured_model)
-            if expected_model is None:
-                assert result.is_error, "unconfigured provider model must not spawn a child"
-                assert not requested
-                assert f"allowed models: {', '.join(sorted(allowed))}" in result.content
-            else:
-                assert result.content.startswith("child done")
-                assert result.structured_content["model"] == expected_model
-                assert [name for _, name in requested] == ([] if expected_model == backend.model else [expected_model])
+            assert not result.is_error, result.content
+            assert result.content.startswith("child done")
+            assert result.structured_content["model"] == expected_model
+            assert requested == [("codex", expected_model)]
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
-            assert "allOf" not in schema["parameters"]
-            rule = f"{preset.name}: model optional (default gpt-5.4), one of: {', '.join(sorted(allowed))}"
-            assert rule in schema["description"]
+            description = schema["description"]
+            assert "Any provider model may be passed" in description
+            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4." in description
+            if model is not None:
+                assert model not in description
         finally:
             await loop.close()
 
 
-@pytest.mark.parametrize(
-    ("harness", "models", "arguments", "error"),
-    [
-        (None, {}, {"model": "gemini-4-neon-high"}, "Neon models require an agy preset"),
-        (None, {"preset": "gemini-4-neon-high"}, {}, "no allowed native default model"),
-        (None, {"configured_model": "gemini-4-neon-high"}, {"model": "gemini-4-neon-high"}, "Neon models require an agy preset"),
-        (None, {"inherited_model": "gemini-4-neon-high"}, {}, "no allowed native default model"),
-        ("agy", {}, {}, "agy requires an explicit Neon model"),
-        ("agy", {}, {"model": None}, "model must be a nonempty bounded string"),
-        ("agy", {}, {"model": ""}, "model must be a nonempty bounded string"),
-        ("agy", {}, {"model": 7}, "model must be a nonempty bounded string"),
-        ("agy", {}, {"model": "gemini-4-neon-high "}, "model must be a nonempty bounded string"),
-        ("agy", {}, {"model": "gemini-4-neon-ultra"}, "model override is not allowed"),
-        ("agy", {}, {"model": "gpt-5.4"}, "model override is not allowed"),
-    ],
-)
-def test_agent_model_policy_rejects_invalid_selection(harness, models, arguments, error):
-    preset = replace(GENERAL_PRESET, harness=harness, model=models.get("preset"), source="user")
-    policy = agent_model_policy(
-        AgentCatalog((preset,)),
-        configured_model=models.get("configured_model"),
-        inherited_model=models.get("inherited_model", "gpt-5.4"),
-    )
-    admission = policy.admit(arguments)
-    assert admission.effective_model is None
-    assert error in admission.error
-    if harness is not None:
-        rule = "model required, one of: gemini-4-neon-low, gemini-4-neon-medium, gemini-4-neon-high, gemini-4-neon-xhigh"
-    elif "inherited_model" in models:
-        rule = "unavailable, no allowed model"
-    elif "preset" in models:
-        rule = "model required, one of: gpt-5.4"
-    else:
-        rule = "model optional (default gpt-5.4), one of: gpt-5.4"
-    assert policy.provider_description.endswith(f"Model rules per preset: general: {rule}.")
+@pytest.mark.parametrize("model", [None, "", 7, "gemini-4-neon-high "])
+def test_agent_model_policy_rejects_malformed_model(model):
+    preset = replace(GENERAL_PRESET, harness="agy", source="user")
+    policy = agent_model_policy(AgentCatalog((preset,)), inherited_model="gpt-5.4")
+    assert policy.admit({"model": model}).error == "model must be a nonempty bounded string"
+
+
+@pytest.mark.parametrize("models", [{"preset": "gemini-4-neon-high"}, {"inherited": "gemini-4-neon-high"}])
+def test_native_agent_model_policy_does_not_default_to_neon(models):
+    preset = replace(GENERAL_PRESET, model=models.get("preset"), source="user")
+    policy = agent_model_policy(AgentCatalog((preset,)), inherited_model=models.get("inherited", "gpt-5.4"))
+    assert policy.admit({}).error == "no allowed native default model; pass an explicit model"
 
 
 @pytest.mark.parametrize(

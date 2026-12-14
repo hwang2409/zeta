@@ -27,6 +27,7 @@ from ..core.store._async_writes import (
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
+from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
 from ..protocol.terminal_error import (
@@ -734,7 +735,14 @@ async def _run_child(
             assert exc.detail is not None
             return failure(exc.detail, code=exc.code, public_detail=True)
     else:
-        reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
+        same_model = effective_model == getattr(loop.backend, "model", None)
+        if same_model and admission.requested_model is not None:
+            # Backend resolution only skips catalog lookup when using the parent's model.
+            try:
+                provider_for_model(effective_model)
+            except ValueError as exc:
+                return failure(f"agent error: {exc}", code="state_unavailable")
+        reuses_backend = same_model and not is_owned_completion_backend(loop.backend)
         backend_error = None
         if account_context is not None:
             # Pin before the build, so the backend runs on the account the pins name.

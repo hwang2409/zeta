@@ -1075,7 +1075,6 @@ async def _agent(
 class PresetModelPolicy:
     preset: AgentPreset
     rule: Literal["native", "agy_neon", "model_forbidden"]
-    explicit_models: tuple[str, ...] | None
     implicit_model: str | None
     implicit_allowed: bool
 
@@ -1083,17 +1082,11 @@ class PresetModelPolicy:
         """State the model rule that admit() enforces, for the model-facing description."""
         if self.rule == "model_forbidden":
             return f"{self.preset.name}: do not pass model"
-        if self.explicit_models is None:
-            allowed = "any non-Neon model"
-        elif self.explicit_models:
-            allowed = "one of: " + ", ".join(self.explicit_models)
-        elif self.implicit_allowed:
-            return f"{self.preset.name}: do not pass model (default {self.implicit_model})"
-        else:
-            return f"{self.preset.name}: unavailable, no allowed model"
+        if self.rule == "agy_neon":
+            return f"{self.preset.name}: model required, one of: " + ", ".join(NEON_MODELS)
         if self.implicit_allowed:
-            return f"{self.preset.name}: model optional (default {self.implicit_model}), {allowed}"
-        return f"{self.preset.name}: model required, {allowed}"
+            return f"{self.preset.name}: model optional (default {self.implicit_model})"
+        return f"{self.preset.name}: model required"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1133,12 +1126,14 @@ class AgentModelPolicy:
             error = "model must be a nonempty bounded string"
         elif selected.rule == "model_forbidden":
             error = "this harness does not accept a model selector"
-        elif selected.rule == "native" and model in NEON_MODELS:
+        elif selected.rule == "agy_neon":
+            if model in NEON_MODELS:
+                return AgentModelAdmission(selected.preset, model, model)
+            error = "agy requires an explicit Neon model"
+        elif model in NEON_MODELS:
             error = "Neon models require an agy preset"
-        elif selected.explicit_models is None or model in selected.explicit_models:
-            return AgentModelAdmission(selected.preset, model, model)
         else:
-            error = "model override is not allowed; allowed models: " + (", ".join(selected.explicit_models) or "none")
+            return AgentModelAdmission(selected.preset, model, model)
         return AgentModelAdmission(selected.preset, error=error)
 
 
@@ -1146,17 +1141,15 @@ def agent_model_policy(
     catalog: AgentCatalog, *, configured_model: str | None = None, inherited_model: str | None = None,
 ) -> AgentModelPolicy:
     """Build the registered and provider views from the same admission rules."""
-    domain = catalog.allowed_model_names(configured_model, inherited_model)
-    native = None if domain is None else tuple(model for model in domain if model not in NEON_MODELS)
     rules = []
     for preset in catalog.agents:
         implicit = preset.model if preset.model is not None else inherited_model
         if preset.harness == "agy":
-            rule = PresetModelPolicy(preset, "agy_neon", NEON_MODELS, None, False)
+            rule = PresetModelPolicy(preset, "agy_neon", None, False)
         elif preset.harness is not None:
-            rule = PresetModelPolicy(preset, "model_forbidden", (), None, True)
+            rule = PresetModelPolicy(preset, "model_forbidden", None, True)
         else:
-            rule = PresetModelPolicy(preset, "native", native, implicit, valid_child_model(implicit) and implicit not in NEON_MODELS)
+            rule = PresetModelPolicy(preset, "native", implicit, valid_child_model(implicit) and implicit not in NEON_MODELS)
         rules.append(rule)
 
     agent_names = catalog.names()
@@ -1166,8 +1159,8 @@ def agent_model_policy(
         "Delegate multi-step exploration or research that would pollute the "
         "main context. The child has its own bounded context and may spawn "
         "one level of grandchildren, but grandchildren cannot spawn agents. "
-        "Pass model to run the child on another provider's model and "
-        "orchestrate it from here. Pass cwd to start the child in another "
+        "Any provider model may be passed for a native child, except Neon. "
+        "Pass cwd to start the child in another "
         "directory or git worktree so its bash session and relative file "
         "paths resolve there instead of your own working directory, or "
         "worktree to create a new git worktree for the child. The "
@@ -1179,6 +1172,12 @@ def agent_model_policy(
         "Built-in types: "
         f"{agent_description}"
     )
+    suggestions = tuple(dict.fromkeys(
+        model for model in (configured_model, inherited_model, *catalog.model_names())
+        if model and model not in NEON_MODELS
+    ))[:8]
+    if suggestions:
+        description += " Suggested native models: " + ", ".join(suggestions) + "."
     parameters: dict[str, object] = {
         "type": "object",
         "properties": {
