@@ -2996,7 +2996,9 @@ async def test_acp_activity_is_ordered_redacted_and_purged_with_its_source(tmp_p
         assert records[-3]["value"] == "end_turn"
         assert len(records[-2]["value"]) == 64
         assert [r["record_ordinal"] for r in records] == sorted(r["record_ordinal"] for r in records)
-        assert "permission finished" in str(records[-1])
+        scalar = {key: value for _, key, value in _v2_obj_map(records[-1]["value"])}
+        assert scalar["text"] == REDACTED_SECRET
+        assert scalar["fragments"] == ["a", [["a", [8, 23]], ["a", [9, 40]]]]
         assert "sample.txt" in str(records[4])
         assert secret not in str(records)
         assert "fixture-nested-secret" not in str(records)
