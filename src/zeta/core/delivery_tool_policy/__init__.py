@@ -1,0 +1,224 @@
+"""Delivery policy values and public authority math, independent of tool inventory.
+
+Decode untrusted wire objects with PolicyRequest.from_wire and stored objects
+with PolicyRevision.from_stored. A decoded revision alone proves neither its
+chain nor that it is current. This module does not publish or enforce policies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import Literal, Self, TypedDict
+
+_MAX_SELECTOR = 128
+_MAX_TOOLS = 256
+_MAX_POLICY = 32 * 1024
+_MAX_REVISION = 2**63 - 1
+_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_.:-]*"
+_SELECTOR = re.compile(rf"({_TOKEN})(?:\(({_TOKEN})\))?")
+_CAUSE = re.compile(r"[0-9a-f]{32}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_ROOT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+_ApprovalMode = Literal["allow", "ask", "deny"]
+_APPROVAL_RANK: dict[_ApprovalMode, int] = {"allow": 0, "ask": 1, "deny": 2}
+_ExactTools = frozenset[tuple[str, str | None]]
+
+
+class PolicyError(ValueError):
+    """Invalid policy or transition. Never includes the rejected data."""
+
+    def __init__(self) -> None:
+        super().__init__("delivery tool policy is invalid or not a narrowing")
+
+
+class PolicySummary(TypedDict):
+    active: Literal[True]
+    tools: Literal["base", "narrowed"]
+    approval_mode: _ApprovalMode
+    source: Literal["local", "root"]
+
+
+def _tools(value: object) -> _ExactTools:
+    if type(value) is not list or len(value) > _MAX_TOOLS:
+        raise PolicyError
+    pairs = set()
+    for selector in value:
+        # Every accepted character is ASCII, so the length check is byte-exact.
+        match = _SELECTOR.fullmatch(selector) if type(selector) is str and len(selector) <= _MAX_SELECTOR else None
+        if match is None:
+            raise PolicyError
+        pairs.add((match[1], match[2]))
+    return frozenset(pairs)
+
+
+def _selectors(tools: _ExactTools) -> list[str]:
+    return sorted(tool if action is None else f"{tool}({action})" for tool, action in tools)
+
+
+def _canonical_json(value: dict[str, object]) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _approval(value: object, *, stored: bool = False) -> _ApprovalMode:
+    if type(value) is not str:
+        raise PolicyError
+    if value == "ask":
+        return "ask"
+    if value == "deny":
+        return "deny"
+    if stored and value == "allow":
+        return "allow"
+    raise PolicyError
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PolicyRequest:
+    """Canonical wire patch. Omission is preserved for replay and narrowing."""
+
+    _tools: _ExactTools | None
+    _approval: _ApprovalMode | None
+
+    @classmethod
+    def from_wire(cls, value: object) -> Self:
+        if type(value) is not dict or not 1 <= len(value) <= 2 or value.keys() - {"tools", "approval_mode"}:
+            raise PolicyError
+        tools = _tools(value["tools"]) if "tools" in value else None
+        approval = _approval(value["approval_mode"]) if "approval_mode" in value else None
+        request = cls(tools, approval)
+        if len(request.canonical_bytes()) > _MAX_POLICY:
+            raise PolicyError
+        return request
+
+    def canonical_bytes(self) -> bytes:
+        wire: dict[str, object] = {}
+        if self._tools is not None:
+            wire["tools"] = _selectors(self._tools)
+        if self._approval is not None:
+            wire["approval_mode"] = self._approval
+        return _canonical_json(wire)
+
+    def digest(self) -> str:
+        """Digest of the policy patch only, not the full delivery request."""
+        return hashlib.sha256(self.canonical_bytes()).hexdigest()
+
+    def admit_send(self) -> PolicyOverlay:
+        """Start below public top; never consult private policy."""
+        return _TOP.narrow(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PolicyOverlay:
+    """Cumulative public overlay, not a grant of private authority."""
+
+    _tools: _ExactTools | None
+    approval_mode: _ApprovalMode
+
+    def contains(self, tool: str, action: str | None = None) -> bool:
+        """Check an already resolved, exact capability (not an alias)."""
+        return self._tools is None or (tool, action) in self._tools
+
+    def narrow(self, request: PolicyRequest) -> Self:
+        """Apply a strict patch to this already bound overlay."""
+        tools = self._tools if request._tools is None else request._tools
+        approval = self.approval_mode if request._approval is None else request._approval
+        narrowed = type(self)(tools, approval)
+        narrowed._require_narrower_than(self)
+        return narrowed
+
+    def _require_narrower_than(self, previous: PolicyOverlay) -> None:
+        if (
+            (previous._tools is not None and (self._tools is None or not self._tools <= previous._tools))
+            or _APPROVAL_RANK[self.approval_mode] < _APPROVAL_RANK[previous.approval_mode]
+            or self == previous
+        ):
+            raise PolicyError
+
+    def summary(self, *, inherited: bool) -> PolicySummary:
+        return {
+            "active": True,
+            "tools": "base" if self._tools is None else "narrowed",
+            "approval_mode": self.approval_mode,
+            "source": "root" if inherited else "local",
+        }
+
+
+_TOP = PolicyOverlay(None, "allow")
+_REVISION_KEYS = frozenset({
+    "version", "causal_policy_id", "root_session_id", "revision", "previous_revision",
+    "tools", "approval_mode", "policy_request_digest",
+})
+
+
+def _id(value: object, grammar: re.Pattern[str]) -> str:
+    if type(value) is not str or len(value) > 128 or not grammar.fullmatch(value):
+        raise PolicyError
+    return value
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PolicyRevision:
+    """A normalized, cumulative v1 snapshot for a single root revision."""
+
+    causal_policy_id: str
+    root_session_id: str
+    revision: int
+    previous_revision: int
+    overlay: PolicyOverlay
+    policy_request_digest: str
+
+    @classmethod
+    def from_stored(cls, value: object) -> Self:
+        if type(value) is not dict or value.keys() != _REVISION_KEYS:
+            raise PolicyError
+        version, revision, previous = value["version"], value["revision"], value["previous_revision"]
+        if (
+            type(version) is not int or version != 1
+            or type(revision) is not int or not 1 <= revision <= _MAX_REVISION
+            or type(previous) is not int or previous != revision - 1
+        ):
+            raise PolicyError
+        cause = _id(value["causal_policy_id"], _CAUSE)
+        root = _id(value["root_session_id"], _ROOT)
+        digest = _id(value["policy_request_digest"], _DIGEST)
+        raw_tools = value["tools"]
+        tools = None if raw_tools is None else _tools(raw_tools)
+        # A cumulative snapshot may combine axes from separate wire patches.
+        # Its finite set must still fit in one valid tools-only patch.
+        if tools is not None and (
+            raw_tools != _selectors(tools) or len(_canonical_json({"tools": raw_tools})) > _MAX_POLICY
+        ):
+            raise PolicyError
+        overlay = PolicyOverlay(tools, _approval(value["approval_mode"], stored=True))
+        overlay._require_narrower_than(_TOP)
+        return cls(cause, root, revision, previous, overlay, digest)
+
+    def to_stored(self) -> dict[str, object]:
+        tools = self.overlay._tools
+        return {
+            "version": 1,
+            "causal_policy_id": self.causal_policy_id,
+            "root_session_id": self.root_session_id,
+            "revision": self.revision,
+            "previous_revision": self.previous_revision,
+            "tools": None if tools is None else _selectors(tools),
+            "approval_mode": self.overlay.approval_mode,
+            "policy_request_digest": self.policy_request_digest,
+        }
+
+    def require_successor_of(self, previous: PolicyRevision | None) -> None:
+        """Prove one chain link; the first send is revision 1 after sentinel 0."""
+        if previous is None:
+            if self.previous_revision != 0:
+                raise PolicyError
+        else:
+            if (
+                self.previous_revision != previous.revision
+                or self.root_session_id != previous.root_session_id
+                or self.causal_policy_id != previous.causal_policy_id
+            ):
+                raise PolicyError
+            self.overlay._require_narrower_than(previous.overlay)

@@ -33,6 +33,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.config.settings", "_validated_approval", "settings"),
     ("zeta.config.settings", "_validated_voice", "settings"),
     ("zeta.core.checkpoints.workspace", "_prune_stale_entries", "in-memory value"),
+    ("zeta.core.delivery_tool_policy.__init__", "from_wire", "rpc params"),
     ("zeta.core.session_files", "copy_session_tree", "in-memory value"),
     ("zeta.core.transcript_recovery.__init__", "reconcile_pending", "in-memory value"),
     ("zeta.memory.entry_history", "set_memory_profile", "in-memory value"),
