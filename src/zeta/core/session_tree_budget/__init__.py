@@ -17,6 +17,7 @@ from typing import Any, Literal, get_args
 
 from ...protocol.usage import PERSISTED_USAGE_KEYS, TOKEN_USAGE_KEYS
 from ...storage_format import StorageFeature, feature_enabled, open_writer
+from ..session_execution import SessionExecutionLease
 from ..session_files import (
     SessionError,
     atomic_publish_file,
@@ -34,6 +35,7 @@ _MAX_LIMIT = 2**63 - 1
 _MAX_ATTEMPT_TOKENS = len(TOKEN_USAGE_KEYS) * _MAX_LIMIT
 _WARNING_PERCENT = 80
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_SOURCE_ID = re.compile(r"[A-Za-z0-9_:-]{1,128}")
 _UUID = re.compile(r"[0-9a-f]{32}")
 
 BudgetMetric = Literal["requests", "tokens", "provider_turns"]
@@ -56,9 +58,24 @@ class BudgetConflict(BudgetError):
 
 class BudgetRefusal(BudgetError):
     def __init__(self, reason: Literal["exhausted", "in_flight"], snapshot: BudgetSnapshot):
-        super().__init__(f"session tree budget admission refused: {reason}")
+        super().__init__(
+            "session tree usage budget exhausted" if reason == "exhausted"
+            else "session tree budget admission refused: in_flight"
+        )
+        self.code = (
+            "session_tree_budget_exhausted" if reason == "exhausted"
+            else "session_tree_budget_in_flight"
+        )
+        self.provider_error = False
         self.reason = reason
         self.snapshot = snapshot
+
+
+class ExternalHarnessBudgetRefusal(BudgetError):
+    code = "session_tree_budget_external_harness"
+
+    def __init__(self) -> None:
+        super().__init__("external harness child refused: session tree usage budget is configured")
 
 
 class BudgetUsageError(BudgetError):
@@ -100,7 +117,7 @@ class BudgetSource:
     kind: BudgetPurpose
 
     def __post_init__(self) -> None:
-        if (not _matches(self.session_id, _ID) or type(self.kind) is not str
+        if (not _matches(self.session_id, _SOURCE_ID) or type(self.kind) is not str
                 or self.kind not in get_args(BudgetPurpose)):
             raise BudgetError("invalid session tree budget source")
 
@@ -137,6 +154,9 @@ class TurnLease:
     source: BudgetSource
     update: BudgetUpdate
 
+    async def admit_attempt(self) -> AttemptLease:
+        return await self._owner.admit_attempt(self)
+
 
 @dataclass(frozen=True, slots=True)
 class AttemptLease:
@@ -144,6 +164,9 @@ class AttemptLease:
     _id: str | None
     source: BudgetSource
     update: BudgetUpdate
+
+    async def settle(self, usage: Mapping[str, Any] | None) -> BudgetUpdate:
+        return await self._owner.settle_attempt(self, usage)
 
 
 def _invalid() -> BudgetError:
@@ -436,6 +459,32 @@ class SessionTreeBudget:
 
         return await run_must_complete_thread_call(lambda: self._transact(settle))
 
+    async def recover(self, execution: SessionExecutionLease) -> BudgetSnapshot | None:
+        """Recover under the exclusive root execution lease, before dispatch.
+
+        Only the current root lease epoch can own live work. Children use that
+        epoch, not their individual child-store epochs.
+        """
+        def recover(fd: int, ledger: _Ledger | None) -> BudgetSnapshot | None:
+            execution.assert_owned(self._incarnation)
+            if ledger is None:
+                return None
+            return self._retire(fd, ledger, self._foreign_incarnations(ledger))
+
+        return await run_must_complete_thread_call(lambda: self._transact(recover))
+
+    def _foreign_incarnations(self, ledger: _Ledger) -> frozenset[str]:
+        return frozenset(m["owner_incarnation"] for m in ledger.markers
+                         if m["owner_incarnation"] != self._incarnation)
+
+    def _retire(self, fd: int, ledger: _Ledger, dead: frozenset[str]) -> BudgetSnapshot:
+        live = [m for m in ledger.markers if m["owner_incarnation"] not in dead]
+        if len(live) != len(ledger.markers):
+            ledger.markers = live
+            ledger.tick()
+            self._publish(fd, ledger)
+        return ledger.snapshot()
+
     async def retire_stale(self, dead_incarnations: frozenset[str]) -> BudgetSnapshot | None:
         """Remove only markers proven dead by the caller's recovery authority."""
         if self._incarnation in dead_incarnations or not all(
@@ -446,11 +495,6 @@ class SessionTreeBudget:
         def retire(fd: int, ledger: _Ledger | None) -> BudgetSnapshot | None:
             if ledger is None:
                 return None
-            live = [m for m in ledger.markers if m["owner_incarnation"] not in dead_incarnations]
-            if len(live) != len(ledger.markers):
-                ledger.markers = live
-                ledger.tick()
-                self._publish(fd, ledger)
-            return ledger.snapshot()
+            return self._retire(fd, ledger, dead_incarnations)
 
         return await run_must_complete_thread_call(lambda: self._transact(retire))

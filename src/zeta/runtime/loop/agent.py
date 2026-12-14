@@ -50,6 +50,7 @@ from ...core.context import BudgetExceeded, ContextAssembler
 from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
+from ...core.session_tree_budget import ExternalHarnessBudgetRefusal, SessionTreeBudget
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
 from ...core.tool_dispatch import (
@@ -181,6 +182,8 @@ class AgentLoop(
         root_project_id: str | None = None,
         parent_session_id: str | None = None,
         root_session_dir: Any = None,
+        session_tree_budget: SessionTreeBudget | None = None,
+        budget_home: Path | None = None,
         project_registry: Any = None,
         child_lineage_publisher: ChildLineagePublisher | None = None,
         background_owner: BackgroundAgentOwner | None = None,
@@ -330,6 +333,10 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
+        self._budget_home = budget_home
+        self._budget_startup = asyncio.Lock() if budget_home is not None else None
+        self.context_assembler.request_admission.source_session_id = self.conversation_id
+        self.context_assembler.request_admission.tree_budget = session_tree_budget
         self.context_assembler.telemetry = self.telemetry
         self.context_assembler.notification_lifecycle = lambda full: self._background_owner.pending_for_view(self.store, full)
         self._initialize_step_delivery(store)
@@ -618,10 +625,28 @@ class AgentLoop(
                 tui_presented=item.tui_presented,
             )
         )
+    async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
+        admission = self.context_assembler.request_admission
+        if self._budget_home is not None:
+            assert self._budget_startup is not None
+            async with self._budget_startup:
+                if self._budget_home is not None:
+                    execution = self.store.execution_lease
+                    owner = SessionTreeBudget(self._budget_home, self.store.session_id, execution.epoch)
+                    if await owner.recover(execution) is not None:
+                        admission.tree_budget = owner
+                    self._budget_home = None
+        return admission.tree_budget
+
+    async def check_external_child_budget(self) -> None:
+        if await self.prepare_session_tree_budget() is not None:
+            raise ExternalHarnessBudgetRefusal()
+
     async def activate(self) -> None:
         """Run frontend startup hooks after the frontend installs its sinks."""
         if self._activated:
             return
+        await self.prepare_session_tree_budget()
         self.store.bind_owner_thread()
         self._activated = True
         from ...attention_replies import AttentionReplies
@@ -794,6 +819,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
         cause = step_delivery.wake_turn_cause() if notification_turn else None
@@ -1082,9 +1108,11 @@ class AgentLoop(
                         conversation_id=self.conversation_id,
                     ))
                     attempt_credentials = getattr(self.backend, "token_store", None)
-                    completion = self.context_assembler.dispatch_admitted_request(
+                    completion = await self.context_assembler.dispatch_admitted_request(
                         self.backend,
                         admitted_request,
+                        purpose=("notification" if notification_turn else
+                                 "background" if self.agent_background else "foreground"),
                         control=CompletionControl(
                             abort=turn_abort_signal,
                             reset=(

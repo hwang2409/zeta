@@ -19,6 +19,7 @@ from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.session_files import SessionFileIntegrityError
+from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
@@ -537,6 +538,7 @@ async def _build_child_loop(
             agent_instance_id=child_instance_id,
             root_project_id=loop.root_project_id,
             root_session_dir=loop.root_session_dir,
+            session_tree_budget=await loop.prepare_session_tree_budget(),
             project_registry=loop.project_registry,
             child_lineage_publisher=loop._child_lineage_publisher,
             background_owner=loop._background_owner,
@@ -686,6 +688,17 @@ async def _run_child(
     preset = admission.preset
     effective_model = admission.effective_model
     assert preset is not None and effective_model is not None
+    if preset.harness is not None:
+        try:
+            await loop.check_external_child_budget()
+        except ExternalHarnessBudgetRefusal as exc:
+            if external:
+                raise ChildControlError(exc.code, detail=str(exc)) from exc
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+                "structuredContent": {"error_code": exc.code},
+            }
     if (
         loop.plan_mode
         and preset.source == "packaged"
