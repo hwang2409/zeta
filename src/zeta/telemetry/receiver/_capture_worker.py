@@ -20,6 +20,9 @@ from ..spool import CapacityRefused
 from ._capture_ipc import BadIPC, receive, send
 from .paths import MAX_BYTES
 
+# The child must exec, import, and set up its sandbox before sending ready.
+_STARTUP_READY_TIMEOUT = 30
+
 _META_ARGS = {1: range(1, 7), 2: range(1, 6), 3: (0,), 4: (0, 1), 5: (1, 2), 6: (0,)}
 _ENCRYPTED_WIDTH = {"stage": CIPHERTEXT_RECORD_BYTES, "tx": _TX_RECORD_BYTES, "parser": PARSER_RECORD_BYTES}
 _FAILURES = frozenset({'cancelled', 'connection_lost', 'content_invalid', 'body_changed',
@@ -53,7 +56,7 @@ class CaptureWorker:
 
     def start(self):
         self.channel, endpoint = socket.socketpair()
-        self.channel.settimeout(5)
+        self.channel.settimeout(_STARTUP_READY_TIMEOUT)
         try:
             with endpoint:
                 # Exec rather than fork-in-Python: no SQLite handles, cached
