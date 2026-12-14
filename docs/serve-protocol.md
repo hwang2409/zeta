@@ -3654,6 +3654,9 @@ Error descriptors are:
 | `invalid_request` | `-32600` | none | invalid JSON-RPC request or duplicate handshake |
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
+| `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |
+| `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
+| `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |
 | `internal_error` | `-32000` | none | unexpected server or storage failure |
 | `connection_capacity` | `-32001` | none | the server connection limit or the requested controller or observer role is at capacity |
 | `unattached_idle_timeout` | `-32001` | `unattached_idle_timeout` | the connection never claimed a session, role, or subscription and was idle past the deadline |
@@ -3814,6 +3817,7 @@ Event routing is:
 | `turn_end` | none | `read` | session | no | none |
 | `served_turn_end` | none | `read` | session | no | none |
 | `agent_end` | none | `read` | session | no | none |
+| `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none |
 | `error` | none | `read` | session | no | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none |
@@ -4532,6 +4536,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `mcp_action_revision_v1` | none | none | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
 | `otel` | none | none | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
 | `session_cwd` | none | none | `new_session` accepts `cwd` |
+| `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
@@ -4605,6 +4610,71 @@ session. It contains a bounded, control-stripped, single-line preview of the
 first user message. It does not change the persisted session name. Older clients
 ignore it; newer clients fall back when an older server omits it. Provider-mode
 filtering and response-size limits apply before the response is sent.
+
+### Session-tree budgets (`session_tree_budget_v1`)
+
+**External harness limitation:** A budgeted tree cannot spawn or recover an
+external-harness child (agy or ACP). The exact reason is
+`session_tree_budget_external_harness`: `external harness child refused: session tree usage budget is configured`.
+Spawn returns the reason in the tool result or as `-32004` with that `data.code`
+on `child_run_spawn`. Recovery records it on the child
+without stopping root or native recovery. Unlimited trees are unchanged.
+
+Offer `session_tree_budget_v1` in `hello` and require it in the echoed features
+before passing `session_tree_budget` to `new_session` or `resume`:
+
+```json
+{"session_tree_budget":{"request_limit":1000,"token_limit":5000000,"provider_turn_limit":500}}
+```
+
+All three fields are required, with no extra keys. Each accepts only a JSON
+integer from 1 through 9223372036854775807; booleans, floats, nulls, strings,
+missing or unknown fields, and use without negotiation return `-32602` without
+attaching or writing a budget. A budget is cumulative and immutable for the
+root tree (including native child, background, notification, model-compaction,
+and memory calls). Exact resume is idempotent. A different configuration returns
+`-32005`, `data.code: "session_tree_budget_conflict"`, and the current
+`request_limit`, `token_limit`, and `provider_turn_limit` in `error.data`.
+An existing unlimited tree can start at zero only when quiescent, with no live
+or suspended external child; unsafe attachment returns `-32004` with
+`data.code: "session_tree_budget_enable_busy"`. Create a new root for a new
+allowance. History is not backfilled. Forks do not inherit budgets.
+
+For a budgeted tree, negotiated `new_session`, `resume`, and `status` results
+contain `session_tree_budget` with `root_session_id`, `state` (`active`,
+`warning`, or `exhausted`), `warning_percent` (80), `limits`, `used`, `remaining`,
+`in_flight`, `exhausted`, and `updated_at` (RFC3339 UTC). The three counter maps
+have exactly `requests`, `tokens`, and `provider_turns`; `remaining` is clamped
+at zero. `exhausted` lists metrics at or above their limit in that same order.
+
+Requests (physical native transport attempts) and provider turns (logical
+native completions) are charged before their respective calls and cannot
+overshoot. Tokens are observed normalized input plus output usage (cache input
+once, no double counting of reasoning). After observed tokens reach the limit,
+no new calls are admitted. Overshoot is bounded by the observed usage of calls
+in flight at the crossing, at most one per concurrently running native session.
+`in_flight` is the integer count of admitted attempts not yet settled, not a
+reservation. Already admitted calls finish and count; tools and completed results
+are not canceled or discarded by a crossing.
+
+Live `session_tree_budget_changed` events are routed to the root (`session_id`).
+`data` contains `transition` (`warning` or `exhausted`), `metric`,
+`source_session_id`, `source_kind` (`foreground`, `background`, `notification`,
+`compaction`, or `memory`), and `session_tree_budget` (the exact snapshot above).
+Each metric emits one warning at 80% and one exhaustion at 100%, in metric order
+and warning before exhaustion for a simultaneous crossing. Use `status` as the
+baseline on reconnect: these events are not replayed. A refused call emits the
+ordinary terminal `error` with code `session_tree_budget_exhausted` and message
+`session tree usage budget exhausted`; negotiated clients also receive the
+snapshot in `data.session_tree_budget`. No budget event or error snapshot carries
+provider, account, prompt, or retry data.
+
+A restart retains limits and charges, retiring stale in-flight markers without
+inventing usage. Reconnecting without the feature omits budget projections and
+events but cannot reset or bypass enforcement; the terminal error stays bounded.
+Unbudgeted sessions and old-client projections are unchanged. There is no stored
+format change beyond the slice-1 development epoch 16; final port epoch collapse
+is not part of this protocol slice.
 
 ## read-only observers
 

@@ -2416,6 +2416,20 @@ def test_scrollback_stream_events_render() -> None:
             StreamEventType.AGENT_NOTIFICATION,
             data=_notification_payloads()["agent_completion"],
         ),
+        StreamEventType.SESSION_TREE_BUDGET_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+            data={
+                "transition": "warning", "metric": "tokens",
+                "source_session_id": "root", "source_kind": "foreground",
+                "session_tree_budget": {
+                    "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+            },
+        ),
         StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
             StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
         ),

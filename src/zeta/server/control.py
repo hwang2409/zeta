@@ -1153,6 +1153,8 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
+        if await event_contract.publish_budget_event(event, session_id, state.session_id if state else None, self._notify):
+            return
         if kind is StreamEventType.CONFIG_CHANGED:
             await self._publish_config_changed(event, session_id)
             return

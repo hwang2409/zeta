@@ -1388,6 +1388,20 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, budgeted):
     config('recover-load')
     journal = tmp_path / 'wire.jsonl'
     if budgeted:
+        probe = replay_server(tmp_path, "unix", lambda *_: (fake, "offline"))
+        async with AsyncExitStack() as cleanup:
+            await probe.start()
+            cleanup.push_async_callback(probe.close)
+            client = await connect_replay(probe, "unix")
+            cleanup.push_async_callback(client.close)
+            await negotiate(client, extra=[*_FEATURES, "session_tree_budget_v1"], protocol_version="1.2")
+            refused = await client.request(2, "resume", {**scope, "session_tree_budget": {
+                "request_limit": 5, "token_limit": 500, "provider_turn_limit": 5,
+            }})
+            assert refused["error"]["code"] == -32004
+            assert refused["error"]["data"] == {"code": "session_tree_budget_enable_busy"}
+            assert log.read_bytes() == source
+            assert not (folder.parent.parent / "session_tree_budget.json").exists()
         # Direct sidecar construction intentionally bypasses future enable rules.
         owner = SessionTreeBudget(tmp_path, sid, "a" * 32)
         await owner.create(BudgetLimits(5, 500, 5))

@@ -337,7 +337,11 @@ _ACCOUNT = _object({
 })
 _ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
 _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
+_BUDGET_RESULT = _object({"session": _ref("SessionMetadata")}, {
+    "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+})
 _SESSION_START = _object(optional={
+    "session_tree_budget": _ref("SessionTreeBudgetLimits"),
     "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
 })
 _DECISION = {"accepted": BOOLEAN, "request_id": STRING}
@@ -370,11 +374,11 @@ _SESSION = {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
             "approval_mode": _nullable(_TEXT),
         }},
-        _SESSION_RESULT,
+        _BUDGET_RESULT,
     ),
     "resume": ({**_SESSION_START, "required": ["session_id"], "properties": {
         **_SESSION_START["properties"], **_SESSION_ID,
-    }}, _SESSION_RESULT),
+    }}, _BUDGET_RESULT),
     "rename_session": (_object({**_SESSION_ID, "name": STRING}), _SESSION_RESULT),
     "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(STRING)})),
     "repair_transcript": (
@@ -394,7 +398,7 @@ _SESSION = {
                 "compaction_markers": INTEGER,
             },
             {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
-             "telemetry": _object(_TELEMETRY_LIVE)},
+             "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget")},
         ),
     ),
     "send": (

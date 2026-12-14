@@ -260,6 +260,10 @@ class AutoMemoryReconciler:
         return self.state.scanner_failure
 
     @property
+    def reconciling(self) -> bool:
+        return self._busy
+
+    @property
     def automatic_memory_status(self) -> str:
         broken = self.state.broken
         if broken is not None:

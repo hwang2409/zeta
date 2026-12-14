@@ -537,6 +537,11 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     is labeled as the parent's.
     """
     child = app._agent_navigation.child_metadata()
+    budget = getattr(app.loop, "session_tree_budget_snapshot", None)
+    budget_label = ""
+    if budget is not None:
+        prefix = "root budget" if child is not None else "budget"
+        budget_label = f"{prefix} exhausted" if budget.state == "exhausted" else f"{prefix} {budget.percent}%"
     if child is None:
         usage = dict(app._usage)
         assembler = app.loop.context_assembler
@@ -548,6 +553,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
             assembler.cache_creation_input_tokens_this_session,
         )
         return {
+            "budget_label": budget_label,
             "provider": app.provider,
             "model": app.model,
             "loop_state": app._root_loop_state(),
@@ -589,6 +595,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         "loop_state": "approval" if own_approvals else str(child.get("state") or "running"),
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
+        "budget_label": budget_label,
         "parent_state": parent_state,
         "cwd": cwd if type(cwd) is str and cwd else None,
     }

@@ -1045,6 +1045,154 @@
       ],
       "type": "object"
     },
+    "SessionTreeBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "exhausted": {
+          "items": {
+            "enum": [
+              "requests",
+              "tokens",
+              "provider_turns"
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "in_flight": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requests": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "tokens": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "remaining": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requests": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tokens": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "root_session_id": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "active",
+            "warning",
+            "exhausted"
+          ]
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "used": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requests": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tokens": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "warning_percent": {
+          "const": 80
+        }
+      },
+      "required": [
+        "exhausted",
+        "in_flight",
+        "limits",
+        "remaining",
+        "root_session_id",
+        "state",
+        "updated_at",
+        "used",
+        "warning_percent"
+      ],
+      "type": "object"
+    },
+    "SessionTreeBudgetLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "provider_turn_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "request_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "token_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "provider_turn_limit",
+        "request_limit",
+        "token_limit"
+      ],
+      "type": "object"
+    },
     "StatusPendingApproval": {
       "$ref": "#/$defs/Approval"
     },
@@ -2399,6 +2547,72 @@
       },
       "data_code": "session_out_of_scope",
       "meaning": "the session belongs to a project outside this connection's read scope"
+    },
+    "session_tree_budget_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_conflict"
+          },
+          "provider_turn_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "request_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "token_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "provider_turn_limit",
+          "request_limit",
+          "token_limit"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_conflict",
+      "meaning": "session tree budget limits are immutable"
+    },
+    "session_tree_budget_enable_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_enable_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_enable_busy",
+      "meaning": "session tree is not idle"
+    },
+    "session_tree_budget_external_harness": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_external_harness"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_external_harness",
+      "meaning": "external harness child refused: session tree usage budget is configured"
     },
     "settings_busy": {
       "code": -32009,
@@ -3968,6 +4182,11 @@
         ],
         "properties": {
           "data": {
+            "properties": {
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              }
+            },
             "type": "object"
           },
           "error": {
@@ -4608,6 +4827,74 @@
           },
           "event": {
             "const": "session_settings_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "session_tree_budget_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "session_tree_budget_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "metric": {
+                "enum": [
+                  "requests",
+                  "tokens",
+                  "provider_turns"
+                ]
+              },
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              },
+              "source_kind": {
+                "enum": [
+                  "foreground",
+                  "background",
+                  "notification",
+                  "compaction",
+                  "memory"
+                ]
+              },
+              "source_session_id": {
+                "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                "type": "string"
+              },
+              "transition": {
+                "enum": [
+                  "warning",
+                  "exhausted"
+                ]
+              }
+            },
+            "required": [
+              "metric",
+              "session_tree_budget",
+              "source_kind",
+              "source_session_id",
+              "transition"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_tree_budget_changed"
           }
         },
         "required": [
@@ -5973,6 +6260,10 @@
       "requires": []
     },
     "session_retention": {
+      "implies": [],
+      "requires": []
+    },
+    "session_tree_budget_v1": {
       "implies": [],
       "requires": []
     },
@@ -8897,6 +9188,9 @@
                 "type": "null"
               }
             ]
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudgetLimits"
           }
         },
         "type": "object"
@@ -8908,6 +9202,9 @@
           },
           "session": {
             "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           }
         },
         "required": [
@@ -9594,6 +9891,9 @@
           "session_id": {
             "minLength": 1,
             "type": "string"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudgetLimits"
           }
         },
         "required": [
@@ -9608,6 +9908,9 @@
           },
           "session": {
             "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           }
         },
         "required": [
@@ -11896,6 +12199,9 @@
                 "type": "null"
               }
             ]
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           },
           "state": {
             "type": "string"

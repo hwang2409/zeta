@@ -4,24 +4,77 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 
 from ...agent import recovery_lease
-from ...core.session_tree_budget import ExternalHarnessBudgetRefusal, SessionTreeBudget
+from ...core.session_tree_budget import (
+    BudgetEnableBusy,
+    BudgetLimits,
+    BudgetUpdate,
+    ExternalHarnessBudgetRefusal,
+    SessionTreeBudget,
+)
+from ...protocol.types import StreamEvent, StreamEventType
 
 
 class SessionStartupMixin:
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
+        return await self.configure_session_tree_budget()
+
+    async def configure_session_tree_budget(
+        self, limits: BudgetLimits | None = None, *, busy: Callable[[], bool] | None = None,
+    ) -> SessionTreeBudget | None:
         admission = self.context_assembler.request_admission
-        if self._budget_home is not None:
-            assert self._budget_startup is not None
-            async with self._budget_startup:
-                if self._budget_home is not None:
-                    execution = self.store.execution_lease
-                    owner = SessionTreeBudget(self._budget_home, self.store.session_id, execution.epoch)
-                    if await owner.recover(execution) is not None:
-                        admission.tree_budget = owner
-                    self._budget_home = None
-        return admission.tree_budget
+        if self._budget_startup is None:
+            if limits is not None:
+                raise BudgetEnableBusy("session tree is not an idle root")
+            return admission.tree_budget
+        async with self._budget_startup:
+            owner = admission.tree_budget
+            if owner is None and (self._budget_home is not None or limits is not None):
+                execution = self.store.execution_lease
+                candidate = SessionTreeBudget(
+                    self.store.session_dir.parent.parent, self.store.session_id, execution.epoch,
+                )
+                if limits is not None:
+                    current = await candidate.snapshot()
+                    if current is None and (
+                        (busy is not None and busy()) or self.store.agent_children()
+                        or self.has_running_work or self.notification_turn_state != "idle"
+                        or (self.memory_reconciler is not None and self.memory_reconciler.reconciling)
+                    ):
+                        raise BudgetEnableBusy("session tree is not idle")
+                    # The startup lock also gates memory dispatch. Install the durable
+                    # owner even if publication completes as the RPC is canceled.
+                    try:
+                        await candidate.create(limits)
+                    finally:
+                        if (snapshot := await candidate.snapshot()) is not None:
+                            self.session_tree_budget_snapshot = snapshot
+                            candidate.on_update = self._publish_budget_update
+                            admission.tree_budget = candidate
+                if (snapshot := await candidate.recover(execution)) is not None:
+                    self.session_tree_budget_snapshot = snapshot
+                    candidate.on_update = self._publish_budget_update
+                    admission.tree_budget = candidate
+                self._budget_home = None
+            elif limits is not None:
+                await owner.create(limits)
+            return admission.tree_budget
+
+    def _publish_budget_update(self, update: BudgetUpdate) -> None:
+        if update.snapshot is None:
+            return
+        self.session_tree_budget_snapshot = update.snapshot
+        for crossing in update.crossings:
+            self._publish_background_event(StreamEvent(
+                StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+                data={
+                    "transition": crossing.transition, "metric": crossing.metric,
+                    "source_session_id": crossing.source.session_id, "source_kind": crossing.source.kind,
+                    "session_tree_budget": update.snapshot.to_wire(),
+                },
+            ))
 
     async def check_external_child_budget(self) -> None:
         if await self.prepare_session_tree_budget() is not None:

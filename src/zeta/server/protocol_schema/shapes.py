@@ -27,12 +27,14 @@ def _enum(*values: str | int) -> dict[str, object]:
     return {"enum": list(values)}
 
 
-def _object(required: dict[str, object] | None = None, optional: dict[str, object] | None = None) -> dict[str, object]:
+def _object(required: dict[str, object] | None = None, optional: dict[str, object] | None = None, *, closed: bool = False) -> dict[str, object]:
     schema: dict[str, object] = {"type": "object"}
     if required:
         schema["required"] = sorted(required)
     if required or optional:
         schema["properties"] = {**(required or {}), **(optional or {})}
+    if closed:
+        schema["additionalProperties"] = False
     return schema
 
 
@@ -42,7 +44,23 @@ RELAY_AUTHORITY = {
     "description": 'authority of relay messages delivered to this session; "information" by default',
 }
 
+_NONNEGATIVE = {"type": "integer", "minimum": 0}
+_BUDGET_LIMIT = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+_BUDGET_METRICS = ("requests", "tokens", "provider_turns")
+_BUDGET_SOURCE = {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
+
 DEFS: dict[str, dict[str, object]] = {
+    "SessionTreeBudgetLimits": _object(dict.fromkeys(
+        ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
+    ), closed=True),
+    "SessionTreeBudget": _object({
+        "root_session_id": _BUDGET_SOURCE, "state": _enum("active", "warning", "exhausted"),
+        "warning_percent": {"const": 80}, "limits": _object(dict.fromkeys(_BUDGET_METRICS, _BUDGET_LIMIT), closed=True),
+        "used": _object(dict.fromkeys(_BUDGET_METRICS, _NONNEGATIVE), closed=True),
+        "remaining": _object(dict.fromkeys(_BUDGET_METRICS, _NONNEGATIVE), closed=True),
+        "in_flight": _NONNEGATIVE, "exhausted": {"type": "array", "items": _enum(*_BUDGET_METRICS), "uniqueItems": True},
+        "updated_at": {"type": "string", "format": "date-time"},
+    }, closed=True),
     "ToolCall": _object(
         {"id": STRING, "name": STRING, "arguments": OBJECT},
         # arguments_truncated with session_history_fidelity; approval_origin with tool_approval_origin
@@ -250,7 +268,15 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     ),
     "agent_end": (_DATA, {}),
     # the frame-size fallback drops data
-    "error": ({"error": _object({"code": STRING, "message": STRING})}, _DATA),
+    "error": ({"error": _object({"code": STRING, "message": STRING})}, {
+        "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget")}),
+    }),
+    "session_tree_budget_changed": ({"data": _object({
+        "transition": _enum("warning", "exhausted"), "metric": _enum(*_BUDGET_METRICS),
+        "source_session_id": _BUDGET_SOURCE,
+        "source_kind": _enum("foreground", "background", "notification", "compaction", "memory"),
+        "session_tree_budget": _ref("SessionTreeBudget"),
+    }, closed=True)}, {}),
     "delivery_status": (
         {
             "id": STRING, "role": {"const": "system"}, "delivery_id": STRING, "method": {"const": "steer"},
@@ -328,6 +354,9 @@ EVENT_PARAMS: dict[str, dict[str, object]] = {
 # error data fields beyond ``code``, keyed by ErrorDescriptor name: (always sent, sometimes sent)
 _RETRYABLE: tuple[dict[str, object], dict[str, object]] = ({}, {"retryable": BOOLEAN})
 ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "SESSION_TREE_BUDGET_CONFLICT": (dict.fromkeys(
+        ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
+    ), {}),
     "PROTOCOL_MISMATCH": ({}, {"requested": True, "supported": STRINGS}),
     "OPERATION_BUSY": ({}, {
         "reason": STRING, "parked": STRINGS, "session_id": STRING,
