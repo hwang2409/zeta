@@ -113,7 +113,7 @@ from ._completion import (
     subscription_limit_failure,
     task_is_cancelling,
 )
-from ._session_telemetry import SessionTelemetryMixin
+from ._context_services import ContextServicesMixin
 from ._store_writes import StoreWriteMixin
 from .backend_owners import BackendOwnerMixin
 from .empty_turn import (
@@ -145,7 +145,7 @@ TaskResult = TypeVar("TaskResult")
 
 class AgentLoop(
     BackendOwnerMixin,
-    SessionTelemetryMixin,
+    ContextServicesMixin,
     TurnPersistenceMixin,
     ChildResultPayloadMixin,
     PlanModeRuntimeMixin,
@@ -332,10 +332,7 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
-        self._configure_session_telemetry(telemetry, capture_recorder)
-        self.context_assembler.notification_lifecycle = lambda full: self._background_owner.pending_for_view(
-            self.store, full
-        )
+        self._configure_context_services(telemetry, capture_recorder)
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
