@@ -951,7 +951,7 @@ threading.Event().wait()
         short_ctx.cleanup()
 
 
-def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
+def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if scenario == "crash-subprocess-and-restart-cleanup":
         _run_crash_subprocess_scenario(tmp_path)
         return
@@ -1291,6 +1291,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
         raw = b'{"safe":"dup-before-commit","api_key":"SECRET-DUP1"}'
         entered = threading.Event()
         release = threading.Event()
+        coalesced = threading.Event()
 
         def hook(cut: str, info: dict[str, object]) -> None:
             if cut == "pass1_chunk" and not entered.is_set():
@@ -1298,12 +1299,24 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 assert release.wait(timeout=hang_guard(20))
 
         with _capture_env(tmp_path, fault_hook=hook) as env:
+            # test-contract: seam exact duplicates have no interim protocol reply
+            reply_to_duplicate = env.server._reply_to_duplicate
+
+            def observe_duplicate(conn, owner, record, facts_json):
+                coalesced.set()
+                return reply_to_duplicate(conn, owner, record, facts_json)
+
+            # test-contract: seam observe coalescing before delegating to the real reply
+            monkeypatch.setattr(env.server, "_reply_to_duplicate", observe_duplicate)
             lease1 = BytesBodyRef(raw)
             lease2 = BytesBodyRef(raw)
             h1 = env.recorder.begin_final_body(env.owner, "dup-att", lease1, _facts(len(raw)), socket_path=env.socket_path)
-            assert entered.wait(timeout=hang_guard(20))
-            h2 = env.recorder.begin_final_body(env.owner, "dup-att", lease2, _facts(len(raw)), socket_path=env.socket_path)
-            release.set()
+            try:
+                assert entered.wait(timeout=hang_guard(20))
+                h2 = env.recorder.begin_final_body(env.owner, "dup-att", lease2, _facts(len(raw)), socket_path=env.socket_path)
+                assert coalesced.wait(timeout=hang_guard(20)), "receiver did not coalesce duplicate HELLO"
+            finally:
+                release.set()
             o1 = h1.wait(timeout=hang_guard(20))
             o2 = h2.wait(timeout=hang_guard(20))
             assert o1.status == "available" and o2.status == "available"
@@ -1493,13 +1506,15 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
 
 
 @pytest.mark.parametrize(("case_id", "payload"), _PUBLIC_TABLE, ids=[row[0] for row in _PUBLIC_TABLE])
-def test_public_capture_v2_matrix(tmp_path: Path, case_id: str, payload: object) -> None:
+def test_public_capture_v2_matrix(
+    tmp_path: Path, case_id: str, payload: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One public table-driven test across ObservationRecorder.begin_final_body, real socket, sole writer, and reader."""
     if isinstance(payload, _BodyCase):
         _run_body_case(tmp_path, payload)
     else:
         assert isinstance(payload, str)
-        _run_lifecycle_scenario(tmp_path, payload)
+        _run_lifecycle_scenario(tmp_path, payload, monkeypatch)
 
 
 # -- Focused crypto, filesystem, RSS, and architecture gates ---------------------------
@@ -2791,16 +2806,17 @@ def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(t
 
 @pytest.mark.parametrize("terminal", ("success", "transport_error", "cancelled", "generator_closed", "compaction", "reconciliation", "retry"))
 @pytest.mark.platform
-async def test_ollama_terminal_retains_accepted_output(tmp_path: Path, terminal: str) -> None:
+async def test_ollama_terminal_retains_accepted_output(
+    tmp_path: Path, terminal: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from zeta.compaction import CompactionPolicy, SummaryCompletionError
     from zeta.memory.provider import complete_reconciliation
     from zeta.providers.completion import CompletionRetryBudget
     from zeta.telemetry.owner import ProjectOwner
 
-    recorded = threading.Event()
     owner_failure = terminal in {"compaction", "reconciliation"}
     paused = asyncio.Event()
-    attempts = set()
+    attempts: list[str] = []
     requests = 0
     expect_attempts = 2 if terminal == "retry" else 1
 
@@ -2817,15 +2833,13 @@ async def test_ollama_terminal_retains_accepted_output(tmp_path: Path, terminal:
                 await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
             yield b'{"message":{"content":""},"done":true}\n'
 
-    def fault(event: str, facts: dict[str, object]) -> None:
-        if event != "after_commit_before_ack" or "-o" not in facts["attempt_id"]:
-            return
-        attempt, _ = facts["attempt_id"].rsplit("-o", 1)
-        state = reader.attempt_output_state(env.home, owner, attempt)
-        if state.status == "available" and state.content["terminal"] is not None:
-            attempts.add(attempt)
-            if len(attempts) == expect_attempts:
-                recorded.set()
+    begin_attempt_output = ObservationRecorder.begin_attempt_output
+
+    def observe_attempt(recorder, attempt, facts, **kwargs):
+        attempts.append(attempt)
+        return begin_attempt_output(recorder, attempt, facts, **kwargs)
+
+    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
 
     async def pull(backend, env):
         with logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path):
@@ -2855,7 +2869,7 @@ async def test_ollama_terminal_retains_accepted_output(tmp_path: Path, terminal:
         requests += 1
         return httpx.Response(200, stream=ProviderStream())
 
-    with _capture_env(tmp_path, fault_hook=fault) as env:
+    with _capture_env(tmp_path) as env:
         owner = ProjectOwner.for_project("fixture") if terminal in {"reconciliation", "retry"} else env.owner
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
             backend = ollama.OllamaBackend(client=client)
@@ -2882,11 +2896,25 @@ async def test_ollama_terminal_retains_accepted_output(tmp_path: Path, terminal:
                 assert response.text == "accepted prefix"
             else:
                 await pull(backend, env)
-        assert await asyncio.to_thread(recorded.wait, hang_guard())
-        assert len(attempts) == expect_attempts
+        assert len(attempts) == len(set(attempts)) == expect_attempts
+        pending = set(attempts)
+        states = {}
+        poll_interval = 0.01  # Bound read traffic; only a durable terminal row advances the wait.
+        try:
+            async with asyncio.timeout(hang_guard()):
+                while pending:
+                    for attempt in tuple(pending):
+                        result = await asyncio.to_thread(reader.attempt_output_state, env.home, owner, attempt)
+                        if result.status == "available" and result.content["terminal"] is not None:
+                            states[attempt] = result.content
+                            pending.remove(attempt)
+                    if pending:
+                        await asyncio.sleep(poll_interval)
+        except TimeoutError:
+            pytest.fail(f"missing durable terminal output for {sorted(pending)}; got {states}")
+
         records_by_terminal = {}
-        for attempt in attempts:
-            state = reader.attempt_output_state(env.home, owner, attempt).content
+        for attempt, state in states.items():
             records = []
             for index in range(state["batches"]):
                 batch = reader.observation_content(env.home, owner, attempt, "attempt_output", index)
