@@ -342,7 +342,7 @@ async def test_cancellation_during_io_finishes_transaction_off_loop(ledger, monk
     loop_thread = threading.get_ident()
     entered = asyncio.Event()
     release = threading.Event()
-    orig_publish = budget_module.write_session_file
+    orig_publish = budget_module.atomic_publish_file
 
     def block_publish(*args, **kwargs):
         assert threading.get_ident() != loop_thread
@@ -350,7 +350,7 @@ async def test_cancellation_during_io_finishes_transaction_off_loop(ledger, monk
         assert release.wait(hang_guard())
         orig_publish(*args, **kwargs)
 
-    monkeypatch.setattr(budget_module, "write_session_file", block_publish)
+    monkeypatch.setattr(budget_module, "atomic_publish_file", block_publish)
     call = owner.settle_attempt(attempt, _USAGE) if operation == "settlement" else owner.admit_attempt(turn)
     task = asyncio.create_task(call)
     try:

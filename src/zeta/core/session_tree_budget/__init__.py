@@ -19,10 +19,10 @@ from ...protocol.usage import PERSISTED_USAGE_KEYS, TOKEN_USAGE_KEYS
 from ...storage_format import StorageFeature, feature_enabled, open_writer
 from ..session_files import (
     SessionError,
+    atomic_publish_file,
     open_session_file,
     read_session_file,
     session_directory,
-    write_session_file,
 )
 from ..thread_call import run_must_complete_thread_call
 
@@ -335,7 +335,7 @@ class SessionTreeBudget:
 
     @staticmethod
     def _publish(fd: int, ledger: _Ledger) -> None:
-        write_session_file(fd, _SIDECAR, ledger.encode())
+        atomic_publish_file(fd, _SIDECAR, ledger.encode())
 
     async def create(self, limits: BudgetLimits) -> BudgetSnapshot:
         def create(fd: int, ledger: _Ledger | None) -> BudgetSnapshot:
