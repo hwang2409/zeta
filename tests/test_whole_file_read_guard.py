@@ -28,7 +28,6 @@ ALLOWED = {
     ("project_inbox.py", "_spilled_body"): "the descriptor branch validates or returns a truncated prefix",
     ("session_retention/pin.py", "is_retention_pinned"): "a replaced pin must be treated as unsafe, not as a snapshot",
     ("session_retention/pin.py", "_safe_sidecar"): "pin mutation requires validating a still-linked sidecar",
-    ("tools/agent/__init__.py", "_read_agent_transcript"): "looks up a cache key before reading and rechecks it on the same fd after",
     ("tui/_attachments.py", "_read_attachment"): "sniffs a prefix before deciding whether the file can be read in full",
     ("tui/agent_view_state.py", "_read_bounded_messages"): "seeks into the transcript and streams its tail",
 }

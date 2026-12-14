@@ -62,12 +62,17 @@ def quota_reset(config: ACPAgentConfig, cwd: str, model: str | None) -> float | 
 
 
 def exhausted_until(output: bytes, model: str | None) -> float | None:
-    """Parse ``command.data.groups[].buckets[]``; a gemini model reads only ``gemini-*`` buckets."""
+    """Parse ``command.data.groups[].buckets[]``, scoped to ``gemini-*``, ``3p-*``, or all for ``None``."""
     try:
         groups = json.loads(output)["command"]["data"]["groups"]
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         return None
-    prefix = "gemini-" if model is not None and model.startswith("gemini") else ""
+    if model is None:
+        prefix = ""
+    elif model.startswith("gemini"):
+        prefix = "gemini-"
+    else:
+        prefix = "3p-"
     resets: list[float] = []
     for group in groups if isinstance(groups, list) else ():
         buckets = group.get("buckets") if isinstance(group, dict) else None

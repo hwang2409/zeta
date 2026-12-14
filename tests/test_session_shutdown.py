@@ -30,7 +30,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.server.runtime import ServerRuntime
 from zeta.skills import SkillCatalog
-from zeta.tui import composer, paste_runtime
+from zeta.tui import paste_runtime
 from zeta.tui.app import TUIApp, create_app
 
 
@@ -441,10 +441,13 @@ def test_recovery_and_send_release_borrowed_child_stores(
 ) -> None:
     from tests.support.fake_backend import FakeBackend
     from zeta.agent.background_lifecycle import recover_agent_children
-    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.agent.pending_delivery import (
+        FollowUpQueued,
+        StepDeliveryFlow,
+        send_to_run,
+    )
     from zeta.protocol.types import ToolCall
     from zeta.storage_format import WRITER_EPOCH
-    from zeta.tools.agent_send import FollowUpQueued, send_to_run
 
     manager = SessionManager(tmp_path / "home")
     opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
@@ -637,7 +640,6 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
         return staged
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
-    monkeypatch.setattr(composer, "paste_image", stage)
     app._paste_from_keybinding(SimpleNamespace(current_buffer=session.default_buffer))
     async with asyncio.timeout(10):
         while not entered.is_set():

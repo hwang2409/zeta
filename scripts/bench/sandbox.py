@@ -34,7 +34,6 @@ from urllib.parse import urlsplit
 PERF = Path.home() / ".zeta/scratch/perf"
 STUB_PROVIDER = "ollama"
 STUB_MODEL = "bench-stub"
-LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CREDENTIAL_MARKERS = ("ANTHROPIC", "OPENAI", "CLAUDE", "CODEX")
 CREDENTIAL_SUFFIXES = ("API_KEY", "_TOKEN", "_SECRET", "PASSWORD")
 REPLAY_MIN_FREE = 20 * 1024**3

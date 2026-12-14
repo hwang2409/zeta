@@ -26,6 +26,7 @@ from tests.test_agent import (
 )
 from tests.test_server import _connect, _frames_until_event, _request
 from tests.test_steering import SteerToolBackend
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.commands.slash_registry import SlashLock
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
@@ -50,7 +51,6 @@ from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.empty_turn import build_nudge_message
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog, discover_session_skills
-from zeta.tools.agent_send import FollowUpQueued, send_to_run
 from zeta.tui._attachments import build_user_message
 from zeta.tui.app import TUIApp
 from zeta.tui.slash_handlers import SlashHandlerMixin
@@ -308,43 +308,12 @@ _MODEL_INPUT_AUDIT = (
 )
 
 
-class _AuditSlashSession(SlashHandlerMixin):
-    active = False
-    pending_approvals: tuple[object, ...] = ()
-
-    def __init__(self, *, plan_mode: bool = False) -> None:
-        self.loop = self
-        self.plan_mode = plan_mode
-
-    def set_plan_mode(self, enabled: bool) -> None:
-        self.plan_mode = enabled
-
-    def _invalidate_prompt(self) -> None:
-        pass
-
-    async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
-        return f"resolved {name} {arguments['topic']}"
-
-
 def _write_audit_skill(tmp_path: Path) -> None:
     skill = tmp_path / ".zeta" / "skills" / "review.md"
     skill.parent.mkdir(parents=True, exist_ok=True)
     skill.write_text(
         "---\nname: review\ndescription: Review code\n---\nReview carefully.",
         encoding="utf-8",
-    )
-
-
-def _envelope_row(envelope: ModelInputEnvelope) -> dict[str, object]:
-    return _message_row(
-        Message(
-            MessageRole.USER,
-            [TextContent(envelope.text)],
-            metadata={
-                MESSAGE_ORIGIN_METADATA: envelope.origin.value,
-                "zeta.user_display_text": envelope.display_text,
-            },
-        )
     )
 
 

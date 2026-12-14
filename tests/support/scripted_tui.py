@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from zeta.cli.main import main as cli_main
 from zeta.tui import app as tui_app
 
 from .tui_backend import FakeInteractiveBackend
@@ -18,7 +19,7 @@ def _build_backend(provider: str, model: str | None, **_kwargs: object):
 
 def main() -> int:
     tui_app.build_backend = _build_backend
-    return tui_app.main()
+    return cli_main()
 
 
 if __name__ == "__main__":

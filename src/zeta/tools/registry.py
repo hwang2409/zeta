@@ -267,8 +267,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             else tuple(dict.fromkeys(required_tool_names))
         )
         self.enforce_approvals = enforce_approvals
-        # Deliberately shared by session clones so child denials reach the run record.
-        self.denied_tools: list[str] = []
         self.cwd = Path(os.path.abspath(os.fspath(Path(cwd).expanduser())))
         self.project_id = project_id
         # Concrete capability captured at composition time; tools must never
@@ -353,7 +351,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self._closed = False
         self._close_task: asyncio.Task[tuple[str, ...]] | None = None
         self.web_clients = SessionWebClients()
-        self._cleanup_callbacks: list[Callable[[], Awaitable[None]]] = []
         self.skill_catalog = skill_catalog
         self._live_config_refresher: Callable[[bool], Awaitable[None]] | None = None
         if agent_catalog is None:
@@ -766,7 +763,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         else:
             clone._cwd_fd = os.dup(self._cwd_fd)
             clone._cwd_finalizer = weakref.finalize(clone, os.close, clone._cwd_fd)
-        clone._cleanup_callbacks = []
         # a child's cwd notice belongs in the child's transcript, not the parent's
         clone._cwd_recovery_notices = []
         clone.web_clients = SessionWebClients()
@@ -922,16 +918,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         return killed
 
     async def _close(self, background_task_cause: str) -> tuple[str, ...]:
-        callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+        if self._owns_approval_policy and self.approval_policy is not None:
+            self.approval_policy.close_authorizations()
         try:
-            await asyncio.gather(*(callback() for callback in callbacks))
+            await self.web_clients.close()
         finally:
-            if self._owns_approval_policy and self.approval_policy is not None:
-                self.approval_policy.close_authorizations()
-            try:
-                await self.web_clients.close()
-            finally:
-                killed = await self._close_background_resources(background_task_cause)
+            killed = await self._close_background_resources(background_task_cause)
         return killed
 
     async def _close_background_resources(self, cause: str) -> tuple[str, ...]:
@@ -955,15 +947,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             self._mcp_owned.clear()
             self._mcp_hidden.clear()
         return killed
-
-    def add_cleanup(self, callback: Callable[[], Awaitable[None]]) -> Callable[[], None]:
-        if self._closed:
-            raise RuntimeError("tool registry is closed")
-        self._cleanup_callbacks.append(callback)
-        def remove() -> None:
-            if callback in self._cleanup_callbacks:
-                self._cleanup_callbacks.remove(callback)
-        return remove
 
     def set_pre_execute_hook(self, hook: ToolHook | None) -> None:
         self.pre_execute_hook = hook
@@ -1295,11 +1278,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                     execution_token
                 )
             if gate_result is not None:
-                if (
-                    self.enforce_approvals
-                    and gate_result.content.startswith("tool execution denied")
-                ):
-                    self.denied_tools.append(tool_call.name)
                 return await finalize(_legacy_result(gate_result))
         finally:
             if cleanup_binding is not None:

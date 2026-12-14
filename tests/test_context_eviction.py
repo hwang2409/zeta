@@ -1781,17 +1781,6 @@ def _full_recount_eviction_reference(
 
     for index, (seq, _) in enumerate(records):
         message = messages[index]
-        if not eligibility.allows(seq) or not eviction_module._is_notification_message(
-            message
-        ):
-            continue
-        messages[index] = eviction_module._notification_receipt(message, seq)
-        changed.add(index)
-        if total() <= target_tokens:
-            return complete(True)
-
-    for index, (seq, _) in enumerate(records):
-        message = messages[index]
         result = message.tool_result
         call = calls.get(result.tool_call_id) if result is not None else None
         if (
@@ -2093,7 +2082,6 @@ def test_eviction_matches_independent_full_recount_reference(tmp_path: Path) -> 
         "assistant_text": 0,
         "successful_results": 0,
         "failed_results": 0,
-        "notifications": 0,
         "call_receipts": 0,
         "agent_output": 0,
         "orchestration_receipts": 0,
@@ -2113,8 +2101,6 @@ def test_eviction_matches_independent_full_recount_reference(tmp_path: Path) -> 
                 counters["failed_results"] += 1
             else:
                 counters["successful_results"] += 1
-        if "notification receipt" in rendered:
-            counters["notifications"] += 1
         if replacement.metadata.get("eviction_receipt") == "tool_call":
             counters["call_receipts"] += 1
         if "orchestration result receipt" in rendered:
@@ -2467,7 +2453,11 @@ async def test_stale_reuse_and_fallback_outcomes_always_revalidated(
         nonlocal calls
         planner_threads.append(threading.get_ident())
         plan = real_plan(**kwargs)
-        assert plan.outcome == outcome
+        if plan.outcome == "fresh-notifications" and calls >= len(writes):
+            return plan
+        assert plan.outcome == outcome or (
+            outcome == "none-fallback" and plan.outcome == "fresh-notifications"
+        )
         if calls < len(writes):
             store.append_message(with_message_origin(text(MessageRole.USER, writes[calls]), MessageOrigin.USER))
         calls += 1
@@ -2890,117 +2880,6 @@ async def test_old_turn_content_still_evicted(tmp_path: Path) -> None:
     assert "OLD_PROMPT_NEEDLE" not in str(calls["old-agent"].arguments)
 
 
-def test_notification_receipt_preserves_finish_head_sha_and_verdict() -> None:
-    import zeta.context_eviction as eviction_module
-
-    head_sha = "abcdef0123456789"
-    message = Message(
-        MessageRole.SYSTEM,
-        [TextContent("durable notifications:\n" + "large finish report " * 2_000)],
-        metadata={
-            "zeta_event": "agent_notifications",
-            "notifications": [
-                {
-                    "notification_id": "finish-1",
-                    "kind": "agent_completion",
-                    "child_instance_id": "root:1",
-                    "status": "completed",
-                    "report_status": "done",
-                    "head_sha": head_sha,
-                    "verdict": "pass",
-                    "summary": "large finish report " * 2_000,
-                }
-            ],
-        },
-    )
-
-    receipt = eviction_module._notification_receipt(message, 42)
-    fields = receipt.metadata["eviction_receipt_fields"]["payload"]
-    preserved = fields["notifications"][0]
-    assert preserved["head_sha"] == head_sha
-    assert preserved["verdict"] == "pass"
-    assert preserved["report_status"] == "done"
-    assert preserved["summary_sha256"]
-    assert "summary" not in preserved
-    assert "sha256" in receipt.content[0].text
-    assert "recall_history seq_start=42, seq_end=42" in receipt.content[0].text
-
-
-@pytest.mark.asyncio
-async def test_evict_digests_old_completion_notifications_and_recall_restores(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path)
-    notification = Message(
-        MessageRole.SYSTEM,
-        [TextContent("durable notifications:\n" + "completion payload " * 2000)],
-        metadata={
-            "zeta_event": "agent_notifications",
-            "notifications": [
-                {
-                    "notification_id": "notification-1",
-                    "kind": "agent_completion",
-                    "child_instance_id": "child-1",
-                    "status": "completed",
-                    "description": "review worker",
-                    "text": "exact completion needle " * 1000,
-                },
-                {
-                    "notification_id": "notification-2",
-                    "kind": "task_exited",
-                    "task_id": "task-1",
-                    "exit_code": 7,
-                    "description": "test command",
-                    "output_tail": "exact task needle " * 1000,
-                },
-            ],
-        },
-    )
-    source = store.append_message(notification)
-    store.append_message(text(MessageRole.ASSISTANT, "Old notification consumed."))
-    for index in range(3):
-        store.append_message(
-            Message(
-                MessageRole.SYSTEM,
-                [TextContent(f"recent notification {index}")],
-                metadata={
-                    "zeta_event": "agent_notifications",
-                    "notifications": [{"kind": "status", "status": str(index)}],
-                },
-            )
-        )
-    store.append_message(with_message_origin(text(MessageRole.USER, "latest request"), MessageOrigin.USER))
-
-    context = await ContextAssembler(
-        store, token_budget=2500, retained_tail=1
-    ).assemble_context()
-
-    receipt = rendered_text(context.messages)
-    assert "notification receipt" in receipt
-    assert "agent_completion" in receipt
-    assert "child-1" in receipt
-    assert "completed" in receipt
-    assert "review worker" in receipt
-    assert "task_exited" in receipt
-    assert "task-1" in receipt
-    assert '"exit_code":7' in receipt
-    assert f"seq_start={source.seq}, seq_end={source.seq}" in receipt
-    assert "exact completion needle" not in receipt
-    assert "notifications" not in next(
-        message.metadata
-        for message in context.messages
-        if "notification receipt" in rendered_text([message])
-    )
-
-    by_range = recalled_range(store, source.seq, source.seq)
-    by_search = recall_history(store, query="exact completion needle")
-    expected = json.dumps(
-        notification.to_dict(), sort_keys=True, separators=(",", ":")
-    )
-    assert by_range == f"seq {source.seq}: {expected}"
-    assert f"seq {source.seq}:" in by_search
-
-
 def test_evict_digests_old_agent_prompts_valid_tool_calls_all_providers(
     tmp_path: Path,
 ) -> None:
@@ -3203,15 +3082,7 @@ def test_receipt_json_escapes_hostile_field_values() -> None:
     assert result_payload["status"] == hostile
     assert result_payload["description"] == hostile
     assert result_payload["handle"] == hostile
-    notification_text = rendered_text([evicted.messages[2]])
-    notification_payload = receipt_payload(notification_text, "notification receipt")
-    summaries = notification_payload["notifications"]
-    assert isinstance(summaries, list)
-    assert summaries[0] == {
-        "description": hostile,
-        "kind": hostile,
-        "status": hostile,
-    }
+    assert evicted.messages[2] == notifications[0]
 
 
 def test_evict_replaces_edit_write_arguments_with_call_receipts(tmp_path: Path) -> None:
@@ -3422,24 +3293,9 @@ async def test_latest_user_message_never_evicted(tmp_path: Path) -> None:
 async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> None:
     sessions = tmp_path / "new-rules"
     store = ConversationStore(sessions, session_id="evict")
-    store.append_message(
-        Message(
-            MessageRole.SYSTEM,
-            [TextContent("durable notifications " + "notification body " * 2000)],
-            metadata={
-                "zeta_event": "agent_notifications",
-                "notifications": [
-                    {
-                        "kind": "agent_completion",
-                        "child_instance_id": "child-1",
-                        "status": "completed",
-                        "description": "implementation worker",
-                        "text": "notification result " * 2000,
-                    }
-                ],
-            },
-        )
-    )
+    from tests.test_notification_lanes import deliver
+
+    await deliver(store, "agent_completion", "child-1", text="notification result " * 400)
     for index in range(3):
         store.append_message(
             Message(
@@ -3489,11 +3345,10 @@ async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> N
 
     first = await assembler.assemble_context()
     repeated = await assembler.assemble_context()
-    reopened = await ContextAssembler(
-        ConversationStore(sessions, session_id="evict"),
-        token_budget=5_000,
-        retained_tail=1,
-    ).assemble_context()
+    with ConversationStore(sessions, session_id="evict") as reopened_store:
+        reopened = await ContextAssembler(
+            reopened_store, token_budget=5_000, retained_tail=1,
+        ).assemble_context()
 
     assert [message.to_dict() for message in first.messages] == [
         message.to_dict() for message in repeated.messages
@@ -3502,7 +3357,7 @@ async def test_eviction_replay_deterministic_with_new_rules(tmp_path: Path) -> N
         message.to_dict() for message in reopened.messages
     ]
     output = rendered_text(first.messages)
-    assert "notification receipt" in output
+    assert "[notification lane child-1]" in output
     assert "orchestration result receipt" in output
     calls = _tool_calls_for_test(first.messages)
     call_receipts = [

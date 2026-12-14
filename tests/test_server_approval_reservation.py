@@ -305,49 +305,6 @@ async def _wait_thread_gate(gate: _StoreGate) -> None:
     assert await asyncio.to_thread(gate.entered.wait, TIMEOUT)
 
 
-def _reservation_gate(
-    server: ZetaServer, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
-    entered = asyncio.Event()
-    reserve = getattr(server.controllers.attached().control, "_reserve", None)
-    if reserve is not None:
-
-        def gated_reserve(*args: object, **kwargs: object) -> bool:
-            result = reserve(*args, **kwargs)
-            entered.set()
-            return result
-
-        # test-contract: seam patches the attached pair's private hook
-        monkeypatch.setattr(server.controllers.attached().control, "_reserve", gated_reserve)
-    else:
-        terminate = server.controllers.attached().control._terminate_pending_approvals
-
-        async def gated_terminate(*args: object, **kwargs: object) -> None:
-            entered.set()
-            await terminate(*args, **kwargs)
-
-        # test-contract: seam patches the attached pair's private hook
-        monkeypatch.setattr(
-            server.controllers.attached().control, "_terminate_pending_approvals", gated_terminate
-        )
-    return entered
-
-
-def _terminal_gate(
-    server: ZetaServer, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
-    entered = asyncio.Event()
-    original = server.controllers.attached().control._end_approval
-
-    async def finish(*args: object, **kwargs: object) -> None:
-        await original(*args, **kwargs)
-        entered.set()
-
-    # test-contract: seam patches the attached pair's private hook
-    monkeypatch.setattr(server.controllers.attached().control, "_end_approval", finish)
-    return entered
-
-
 async def _approval_server(
     tmp_path: Path,
     approval_count: int = 1,
@@ -388,14 +345,6 @@ async def _approval_server(
 
 def _start_event(call: ToolCall) -> StreamEvent:
     return StreamEvent(StreamEventType.TOOL_APPROVAL_START, tool_call=call)
-
-
-def _end_event(call: ToolCall, decision: str = "abort") -> StreamEvent:
-    return StreamEvent(
-        StreamEventType.TOOL_APPROVAL_END,
-        tool_call=call,
-        data={"decision": decision},
-    )
 
 
 @pytest.mark.asyncio

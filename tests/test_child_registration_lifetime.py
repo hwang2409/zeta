@@ -8,7 +8,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
-from zeta.agent import resume_child, runner
+from zeta.agent import resume_child, run_consumer, runner
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.provider_failover import ChildFailover
 from zeta.core.store import ConversationStore
@@ -384,7 +384,7 @@ async def _suspended_child(tmp_path, monkeypatch) -> tuple[str, str]:
         await await_or_fail(release.wait(), what="original child runs until shutdown")
 
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store, monkeypatch.context() as first:
-        first.setattr(runner, "consume_run", park)
+        first.setattr(run_consumer, "consume_run", park)
         first.setattr(runner, "consume_child", park)
         loop = _root(store)
         try:

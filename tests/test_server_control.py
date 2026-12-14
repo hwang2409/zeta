@@ -854,7 +854,7 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
     tmp_path: Path,
     child_instance_id: str,
 ) -> None:
-    backend = FakeBackend([])
+    backend = FakeBackend([ScriptedTurn([TextContent("checked")])])
     server = ZetaServer(
         home=tmp_path,
         socket_path=_socket_path(tmp_path),
@@ -970,6 +970,17 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             assert stored["text"] == "child is idle"
             assert stored["display_only"] is True
             assert backend.calls == []
+            sent = (await _request(reader, writer, 4, "send", {"text": "check progress"}))[-1]
+            assert "result" in sent
+            await read_until(reader, _is_turn_end(session_id), what="digest turn_end")
+            (request,) = backend.request_bytes
+            assert b"Ordinary child updates" in request
+            assert notice_id not in root_loop.store.delivery_fold.active_notifications
+            after = (await _request(
+                reader, writer, 5, "session_history", {"session_id": session_id},
+            ))[-1]
+            assert [row["notification"] for row in after["result"]["messages"] if row.get("id") == notice_id] == [stored]
+            assert "Ordinary child updates" not in json.dumps(after["result"]["messages"])
         finally:
             run.cancel()
             await asyncio.wait_for(

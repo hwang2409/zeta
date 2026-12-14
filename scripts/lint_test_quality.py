@@ -111,7 +111,6 @@ SYNC_DEADLINE_ERROR = (
     "(tests/support/owned.py)"
 )
 AWAIT_DEADLINE_CODE = "TQ004"
-RATCHET_PATH = Path("tests/test_quality_ratchet.txt")
 POLLING_SPIN_RATCHET_PATH = Path("tests/test_polling_spin_ratchet.txt")
 GLOBAL_BOOTSTRAP_ALLOWLIST = {
     "ZETA_TEST_PARENT_PID",  # harness identity for child-process ownership checks
@@ -1584,11 +1583,6 @@ def _function_at_line(tree: ast.AST, line: int) -> str:
     ).name
 
 
-def finding_ratchet_key(root: Path, finding: Finding) -> str:
-    tree = ast.parse((root / finding.path).read_text(encoding="utf-8"))
-    return f"{finding.path}::{_function_at_line(tree, finding.line)}"
-
-
 def _scan_deadline_findings(
     root: Path,
 ) -> tuple[list[Finding], list[Finding], dict[Path, ast.AST]]:
@@ -1624,10 +1618,6 @@ def _read_allowlist(root: Path, path: Path) -> set[str]:
     }
 
 
-def _read_ratchet(root: Path) -> set[str]:
-    return _read_allowlist(root, RATCHET_PATH)
-
-
 def _polling_spin_slots(
     findings: list[Finding], trees: dict[Path, ast.AST]
 ) -> dict[str, Finding]:
@@ -1648,50 +1638,6 @@ def _polling_spin_slots(
         counts[identity] += 1
         slots[f"{identity}::{counts[identity]}"] = finding
     return slots
-
-
-def lint_all(root: Path | None = None, *, use_ratchet: bool = True) -> list[Finding]:
-    root = Path.cwd() if root is None else root
-    findings, polling_spins, trees = _scan_deadline_findings(root)
-    for source_path in sorted((root / "src" / "zeta").rglob("*.py")):
-        path = source_path.relative_to(root)
-        source = source_path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        trees[path] = tree
-        findings.extend(
-            _async_blocking_findings(
-                path,
-                tree,
-                source.splitlines(),
-                set(range(1, len(source.splitlines()) + 1)),
-            )
-        )
-    if not use_ratchet:
-        return findings
-    ratchet = _read_ratchet(root)
-    visible = {
-        finding
-        for finding in findings
-        if f"{finding.path}::{_function_at_line(trees[finding.path], finding.line)}"
-        not in ratchet
-    }
-    current_slots = _polling_spin_slots(polling_spins, trees)
-    allowed_slots = _read_allowlist(root, POLLING_SPIN_RATCHET_PATH)
-    visible.update(
-        finding for slot, finding in current_slots.items() if slot not in allowed_slots
-    )
-    for stale_slot in sorted(allowed_slots - current_slots.keys()):
-        path_text = stale_slot.split("::", 1)[0]
-        visible.add(
-            Finding(
-                Path(path_text),
-                1,
-                1,
-                AWAIT_DEADLINE_CODE,
-                f"stale polling-spin allowlist entry {stale_slot}; delete it",
-            )
-        )
-    return sorted(visible, key=lambda item: (str(item.path), item.line, item.column))
 
 
 def lint_polling_spins(root: Path | None = None) -> list[Finding]:
@@ -1715,14 +1661,6 @@ def lint_polling_spins(root: Path | None = None) -> list[Finding]:
     return sorted(findings, key=lambda item: (str(item.path), item.line, item.column))
 
 
-def write_ratchet(root: Path | None = None) -> tuple[int, int]:
-    root = Path.cwd() if root is None else root
-    findings, _, _ = _scan_deadline_findings(root)
-    keys = sorted({finding_ratchet_key(root, finding) for finding in findings})
-    (root / RATCHET_PATH).write_text("".join(f"{key}\n" for key in keys))
-    return len(findings), len(keys)
-
-
 def select_base(event_name: str, base_ref: str = "") -> str:
     if event_name in {"pull_request", "workflow_dispatch"}:
         if event_name == "pull_request" and not base_ref:
@@ -1743,13 +1681,7 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["--base"] and len(arguments) in {2, 3}:
         print(select_base(arguments[1], arguments[2] if len(arguments) == 3 else ""))
         return 0
-    if arguments == ["--write-ratchet"]:
-        raw_count, key_count = write_ratchet()
-        print(f"wrote {key_count} keys from {raw_count} findings to {RATCHET_PATH}")
-        return 0
-    if arguments == ["--all"]:
-        findings = lint_all()
-    elif arguments == ["--polling-spins"]:
+    if arguments == ["--polling-spins"]:
         findings = lint_polling_spins()
     elif len(arguments) == 1:
         diff = (
@@ -1760,8 +1692,8 @@ def main(argv: list[str] | None = None) -> int:
         findings = lint_diff(diff)
     else:
         print(
-            "usage: lint_test_quality.py <unified-diff-path|-> | --all | "
-            "--polling-spins | --write-ratchet | "
+            "usage: lint_test_quality.py <unified-diff-path|-> | "
+            "--polling-spins | "
             "--base <pull_request|push|workflow_dispatch> "
             "[base-ref]",
             file=sys.stderr,

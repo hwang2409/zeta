@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from zeta.core.store import ConversationStore
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
@@ -77,7 +78,7 @@ async def test_restart_reconstructs_root_tree_usage(
         root = _registry(store)
         child = root.clone_for_session(child_store)
         try:
-            written = await child.spills.awrite_bytes("tool", "call", 0, b"new")
+            written = await child.spills.awrite_parts("tool", "call", 0, [b"new"])
 
             assert written.read_bytes() == b"new"
             assert not oldest.exists(), "restart left the root tree over its cap"
@@ -114,13 +115,13 @@ async def test_clones_share_one_reconstruction(
         second = root.clone_for_session(second_store)
         first.bind_session_store(first_store)
         try:
-            await asyncio.wait_for(
+            await await_or_fail(
                 asyncio.gather(
-                    first.spills.awrite_bytes("tool", "a", 0, b"a"),
-                    second.spills.awrite_bytes("tool", "b", 0, b"b"),
-                    root.spills.awrite_bytes("tool", "c", 0, b"c"),
+                    first.spills.awrite_parts("tool", "a", 0, [b"a"]),
+                    second.spills.awrite_parts("tool", "b", 0, [b"b"]),
+                    root.spills.awrite_parts("tool", "c", 0, [b"c"]),
                 ),
-                10,
+                what="concurrent spill writes after restart",
             )
 
             budget = root._spill_byte_budget
@@ -153,7 +154,7 @@ async def test_cancelled_write_joins_reconstruction(
     with _root_store(tmp_path) as store:
         _leftover(store.session_dir / "spill", "old.txt", 10, 1_000)
         root = _registry(store)
-        write = asyncio.create_task(root.spills.awrite_bytes("tool", "a", 0, b"a"))
+        write = asyncio.create_task(root.spills.awrite_parts("tool", "a", 0, [b"a"]))
         try:
             assert await asyncio.to_thread(started.wait, 10)
             write.cancel()
@@ -165,7 +166,7 @@ async def test_cancelled_write_joins_reconstruction(
 
             budget = root._spill_byte_budget
             assert budget._used_bytes == 2 * MIN
-            again = await root.spills.awrite_bytes("tool", "b", 0, b"b")
+            again = await root.spills.awrite_parts("tool", "b", 0, [b"b"])
             assert again.read_bytes() == b"b"
             assert budget._used_bytes == 3 * MIN
         finally:
@@ -217,7 +218,7 @@ async def test_repeated_reconstruction_charges_each_file_once(
                 thread.join(10)
             budget.reconstruct()
             child = root.clone_for_session(child_store)
-            await child.spills.awrite_bytes("tool", "a", 0, b"a")
+            await child.spills.awrite_parts("tool", "a", 0, [b"a"])
             await child.close()
 
             assert budget._used_bytes == MIN + 2 * MIN + MIN

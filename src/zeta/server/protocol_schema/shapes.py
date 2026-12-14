@@ -129,12 +129,16 @@ DEFS: dict[str, dict[str, object]] = {
 _DATA = {"data": OBJECT}
 
 
+_ORPHANED_FROM = {"orphaned_from": {"type": "string", "minLength": 1, "maxLength": 512}}
+
+
 def _notice(kind: str, required: dict[str, object], optional: dict[str, object] | None = None) -> dict[str, object]:
     """One notification payload as the store validator for ``kind`` accepts it."""
+    routed = _ORPHANED_FROM if kind in {"child_idle", "child_hold", "child_stall", "child_question"} else {}
     # rows stored before origin existed omit it
     return {"data": _object(
         {"kind": {"const": kind}, **required},
-        {"origin": {"const": "notification"}, "harness": STRING, **(optional or {})},
+        {"origin": {"const": "notification"}, "harness": STRING, **routed, **(optional or {})},
     )}
 
 
@@ -152,6 +156,7 @@ _AGENT_COMPLETION = {"data": _object(
         "report_status": _enum("done", "blocked", "failed"), "summary": STRING,
         "head_sha": _nullable(STRING), "verdict": _nullable(_enum("pass", "fail", "inconclusive")),
         "terminal_error": OBJECT,
+        **_ORPHANED_FROM,
     },
 )}
 _RECOVERY = {**_CHILD_NOTICE, "display_only": {"const": True}, "episode": INTEGER, "logical_id": STRING}

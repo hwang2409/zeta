@@ -118,7 +118,7 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
     signal = AbortGenerationRegistry().new_generation()
     call = ToolCall("gate-call", "danger", {})
 
-    result, execution_signal = await gate.run(
+    outcome = await gate.run(
         call,
         {},
         signal,
@@ -126,8 +126,8 @@ async def test_approval_gate_is_directly_testable(tmp_path: Path) -> None:
         capability=_capability("danger", {}),
     )
 
-    assert result == ToolResult(call.id, "tool execution denied", True)
-    assert execution_signal is signal
+    assert outcome.result == ToolResult(call.id, "tool execution denied", True)
+    assert outcome.signal is signal
     assert not called
 
 

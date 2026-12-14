@@ -483,64 +483,6 @@ def _canonical_inbox_payload(payload: Mapping[str, object]) -> dict[str, object]
     return canonical
 
 
-def _notification_receipt_from_fields(
-    *,
-    role: MessageRole,
-    seq: int,
-    payload: Mapping[str, object],
-    content_digest: str,
-) -> Message:
-    canonical = _canonical_notification_payload(payload)
-    receipt = _structured_receipt(
-        "notification receipt", canonical, seq, "notification"
-    )
-    return Message(
-        role,
-        [TextContent(receipt)],
-        metadata={
-            "context_evicted": True,
-            RECEIPT_KIND_METADATA: "notification",
-            RECEIPT_FIELDS_METADATA: {"payload": canonical},
-            "source_seq": seq,
-            "eviction_content_digest": content_digest,
-        },
-    )
-
-
-def _canonical_notification_payload(
-    payload: Mapping[str, object],
-) -> dict[str, object]:
-    notifications = payload.get("notifications")
-    canonical_notifications = []
-    if isinstance(notifications, list):
-        for item in notifications:
-            if not isinstance(item, Mapping):
-                continue
-            summary: dict[str, object] = {"kind": _one_line(item.get("kind"))}
-            for key in (
-                "child_instance_id",
-                "task_id",
-                "status",
-                "description",
-                "report_status",
-                "head_sha",
-                "verdict",
-            ):
-                if value := _one_line(item.get(key)):
-                    summary[key] = value
-            for key in ("summary", "summary_sha256"):
-                if value := _one_line(item.get(key)):
-                    summary[key] = value
-            if type(exit_code := item.get("exit_code")) is int:
-                summary["exit_code"] = exit_code
-            canonical_notifications.append(summary)
-    return {
-        "notifications": canonical_notifications,
-        "original_chars": payload.get("original_chars"),
-        "sha256": _one_line(payload.get("sha256"), limit=16),
-    }
-
-
 def _structured_receipt(
     prefix: str, payload: Mapping[str, object], seq: int, exact_kind: str
 ) -> str:

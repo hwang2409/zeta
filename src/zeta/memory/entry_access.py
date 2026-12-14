@@ -21,9 +21,17 @@ _LOG = logging.getLogger(__name__)
 
 
 class EntryMemoryViewMixin:
-    def _entry_snapshot_locked(self, directory_fd: int) -> EntryMemorySnapshot:
+    def _entry_snapshot_locked(
+        self,
+        directory_fd: int,
+        *,
+        pointer: dict[str, object] | None = None,
+        known_manifests: dict[str, dict[str, object]] | None = None,
+    ) -> EntryMemorySnapshot:
         """Read a redacted view with the stored digest for compare-and-swap."""
-        snapshot = self._stored_entry_snapshot_locked(directory_fd)
+        snapshot = self._stored_entry_snapshot_locked(
+            directory_fd, pointer=pointer, known_manifests=known_manifests
+        )
         return dataclasses.replace(snapshot, state=redact_entry_state(snapshot.state))
 
     def _refresh_entry_memory_mirror(

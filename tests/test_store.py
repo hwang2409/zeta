@@ -4120,7 +4120,6 @@ def _delivery_fold_reads(store: ConversationStore) -> dict[str, object]:
 
     fold = store.delivery_fold
     last_message = fold.last_message
-    delivery_message = fold.delivery_message
     terminal = fold.last_terminal_transition
     return {
         "pending_notifications": [e.id for e in store.agent_notifications()],
@@ -4146,11 +4145,20 @@ def _delivery_fold_reads(store: ConversationStore) -> dict[str, object]:
             else None
         ),
         "last_message": last_message.to_dict() if last_message is not None else None,
-        "delivery_message": (
-            delivery_message.to_dict() if delivery_message is not None else None
-        ),
+        "staged_notification_batches": [
+            (batch.notification_ids, batch.message.to_dict())
+            for batch in fold.staged_notification_batches.newest_first
+        ],
         "terminal_transition": terminal.data if terminal is not None else None,
     }
+
+
+def _delivery_receipt(*ids: str) -> Message:
+    return Message(
+        MessageRole.SYSTEM,
+        [TextContent("staged notifications")],
+        metadata={"zeta.step_delivery": {"version": 1, "notification_ids": list(ids)}},
+    )
 
 
 def _apply_delivery_script(store: ConversationStore) -> None:
@@ -4177,7 +4185,7 @@ def _apply_delivery_script(store: ConversationStore) -> None:
         status="completed",
         text="done a",
     )
-    seed_completion(store,
+    completion_b = seed_completion(store,
         "child-b",
         child_session_path="/c/b",
         description="b1",
@@ -4230,13 +4238,7 @@ def _apply_delivery_script(store: ConversationStore) -> None:
         )
     )
     store.append_task_notification(task_id="task-7", command="sleep 1", exit_code=0)
-    store.append_message(
-        Message(
-            MessageRole.ASSISTANT,
-            [TextContent("delivered")],
-            metadata={"zeta.step_delivery": {"notification_ids": [completion_a.id]}},
-        )
-    )
+    store.append_message(_delivery_receipt(completion_b.id))
     store.append_many([("turn_end", {"turn_id": "a" * 32, "reason": "completed"})])
     assert store.pending_prompt_queue.cancel_explicit_child()
 
@@ -4294,14 +4296,8 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                     (
                         "message",
                         {
-                            "message": Message(
-                                MessageRole.ASSISTANT,
-                                [TextContent("batched-delivery")],
-                                metadata={
-                                    "zeta.step_delivery": {
-                                        "notification_ids": ["task-7-missing"]
-                                    }
-                                },
+                            "message": _delivery_receipt(
+                                *(entry.id for entry in target.agent_notifications())
                             ).to_dict()
                         },
                     ),
@@ -4334,6 +4330,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                     metadata={"zeta.pending_prompt_id": prompt.id},
                 )
             )
+            await target.append_message_async(_delivery_receipt(notification.id))
             await target.append_turn_end_async("b" * 32, "completed")
         elif route == "tail_refresh":
             reader = ConversationStore(root, session_id=session_id)
@@ -4439,6 +4436,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
                 text="external done",
             )
             race_notification_id = external_notification.id
+            writer.append_message(_delivery_receipt(race_notification_id))
             release_reload.set()
             await await_or_fail(in_flight, what="install_race in-flight command")
 
@@ -4446,6 +4444,7 @@ async def test_delivery_fold_install_routes_match_cold_reopen(
         cold = ConversationStore(root, session_id=session_id)
         cold_reads = await asyncio.to_thread(_delivery_fold_reads, cold)
         assert cold_reads == live, route
+        assert live["staged_notification_batches"], route
         if race_notification_id is not None:
             # On the fixed head the owner fold kept the external notification,
             # so acking it (its row is already durable) succeeds. On the buggy
