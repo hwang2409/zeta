@@ -59,7 +59,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver import capture, content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -2475,6 +2475,17 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
         acks.put(result)
         return result
 
+    send_frame = capture.send_json_frame
+
+    def hold_first_complete(conn, kind, payload):
+        if kind is not FrameType.COMPLETE or reached.is_set():
+            return send_frame(conn, kind, payload)
+        reached.set()
+        send_frame(conn, kind, payload)
+        # Keep the first handler in the wire send until the exact replay returns.
+        if not release.wait(hang_guard()):
+            raise TimeoutError("replay did not return after COMPLETE")
+
     def exchange_frames(output, frame):
         result = exchange(output, frame)
         if result is None and case == "duplicate":
@@ -2497,6 +2508,8 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
     monkeypatch.setattr(AttemptOutput, "_send", send_at_cut)
     monkeypatch.setattr(AttemptOutput, "_exchange", exchange_frames)  # test-contract: seam replay the exact wire frame
     monkeypatch.setattr(store.Writer, "commit_output", disconnect_before_commit)
+    if case == "duplicate":
+        monkeypatch.setattr(capture, "send_json_frame", hold_first_complete)  # test-contract: seam hold after wire ACK
 
     with _capture_env(tmp_path, fault_hook=fault, max_bytes=1 if case == "receipt-only" else MAX_BYTES) as env, ExitStack() as stack:
         stack.callback(release.set)
@@ -2583,6 +2596,7 @@ threading.Event().wait(30)
         ack()
         if case == "duplicate":
             assert exchanges.get(timeout=hang_guard()) is None
+            release.set()
         open_only()
         if case not in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"}:
             output.observe("accepted", f"one {secret}")

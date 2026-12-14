@@ -413,9 +413,10 @@ class CaptureServer:
                 raise ControlRefused(str(exc)) from None
             if self._fault_hook is not None:
                 self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-o{ordinal}"})
-            send_json_frame(conn, FrameType.COMPLETE, {})
         finally:
             self._output_admission.release()
+        # An acknowledged batch can be replayed immediately on another connection.
+        send_json_frame(conn, FrameType.COMPLETE, {})
 
     def _serve_output_receipt(self, conn: socket.socket, packet: bytes) -> None:
         if not self._output_receipts.acquire(blocking=False):
