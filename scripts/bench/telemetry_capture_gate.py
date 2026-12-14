@@ -1541,6 +1541,7 @@ def checkout():
 
 
 def qualification(summary, raw, log, run, deadline, stopped, host):
+    require(int(os.environ.get(PROVIDER_CONTEXT_ENV, "0")) > 0, "qualification requires a positive Ollama context")
     valid = []
     pending = []
     attempts = reruns = 0
@@ -1578,8 +1579,6 @@ def qualification(summary, raw, log, run, deadline, stopped, host):
                    latency_outcome=scores["outcome"])
     require(scores["outcome"] == "pass", f"paired latency {scores['outcome']}")
     validate_supplemental(raw, log, deadline, stopped, host, smoke=False)
-    summary["qualification"] = ("integrated-platform-pass" if os.environ.get(PROVIDER_CONTEXT_ENV)
-                                else "platform-pass")
 
 
 def validate_supplemental(raw, log, deadline, stopped, host, *, smoke):
@@ -1614,13 +1613,15 @@ def git(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ollama-num-ctx", type=int, help="run the integrated gate at this effective Ollama setting")
+    parser.add_argument("--ollama-num-ctx", type=int, help="effective Ollama context (required for qualification)")
     parser.add_argument("--head", help="required full commit SHA for qualification")
     parser.add_argument("--pairs", type=int, default=FULL_PAIRS, choices=[FULL_PAIRS])
     parser.add_argument("--block-seconds", type=int, default=BLOCK_SECONDS, choices=[BLOCK_SECONDS])
     parser.add_argument("--smoke", action="store_true", help="miniature fixtures and one two-second pair; not qualification")
     parser.add_argument("--output", type=Path, required=True, help="new raw JSONL path; also writes .summary.json and .log")
     args = parser.parse_args()
+    if args.ollama_num_ctx is None and not args.smoke:
+        parser.error("--ollama-num-ctx is required for qualification")
     if args.ollama_num_ctx is not None and args.ollama_num_ctx <= 0:
         parser.error("--ollama-num-ctx must be positive")
     if args.ollama_num_ctx is not None:
@@ -1646,15 +1647,19 @@ def main():
             try:
                 conduct(args, summary, raw, log, run, deadline, stopped)
             except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - preserve failed-run artifacts
-                summary.update(error=str(exc), passed_smoke=False, qualification="not-qualified")
+                summary["error"] = str(exc)
                 traceback.print_exc(file=log)
                 emit(raw, "error", name=type(exc).__name__, detail=str(exc))
             raw.flush()
             log.flush()
             if not all(no_canary(path) for path in (args.output, log_path)) or CANARY in json.dumps(summary).encode():
-                summary.update(error="synthetic canary found", passed_smoke=False, qualification="not-qualified")
+                summary["error"] = "synthetic canary found"
             if stopped:
-                summary.update(error=f"interrupted: {stopped}", passed_smoke=False, qualification="not-qualified")
+                summary["error"] = f"interrupted: {stopped}"
+            # Finalize only after conduct (including its end-checkout check) and the leak scan.
+            ok = "error" not in summary
+            summary.update(passed_smoke=ok and args.smoke,
+                           qualification="integrated-platform-pass" if ok and not args.smoke else "not-qualified")
             summary["valid_pairs"] = sum(item.get("verdict") == "valid" for item in summary["pairs"])
             summary["excluded_pairs"] = sum(item.get("verdict") == "external_invalid" for item in summary["pairs"])
             json.dump(summary, output, indent=2)
@@ -1664,7 +1669,6 @@ def main():
                 file.flush()
                 os.fchmod(file.fileno(), 0o444)
                 os.fsync(file.fileno())
-    ok = summary["passed_smoke"] if args.smoke else summary["qualification"] == "platform-pass"
     mode = "smoke (not qualification)" if args.smoke else "platform qualification"
     print(f"{mode} {'passed' if ok else 'failed'}; {summary_path}")
     return 0 if ok else 1
@@ -1702,7 +1706,6 @@ def conduct(args, summary, raw, log, run, deadline, stopped):
                 summary["failures"] = pair_failures(reports, True)
                 require(not summary["failures"], f"smoke block failed: {summary['failures']}")
                 validate_supplemental(raw, log, deadline, stopped, None, smoke=True)
-                summary["passed_smoke"] = True
             else:
                 host = HostValidity(raw, args.output.parent)
                 host.preflight(deadline, stopped)

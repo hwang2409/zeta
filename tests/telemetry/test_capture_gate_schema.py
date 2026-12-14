@@ -1,9 +1,11 @@
 """Check the gate's fixture and report math without running the benchmark."""
 
 import json
+import sys
 
 import pytest
 
+from scripts.bench import telemetry_capture_gate as gate
 from scripts.bench.telemetry_capture_gate import (
     CANARY,
     SIZES,
@@ -94,3 +96,52 @@ def test_integrated_gate_does_not_hide_one_route_or_memory_budget():
     on = {'peak': [108 * mib, 40 * mib, 36 * mib], 'aggregate_peak': 184 * mib}
     assert resources_ok(provider_rss(off, on), 1)
     assert not resources_ok(provider_rss(off, on | {'aggregate_peak': 184 * mib + 1}), 1)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("setting", "outage_reasons", "expected"),
+    [
+        pytest.param([], [], 2, id="missing-context"),
+        pytest.param(["--ollama-num-ctx", "0"], [], 2, id="zero-context"),
+        pytest.param(["--ollama-num-ctx", "4096"], [], 0, id="integrated-pass"),
+        pytest.param(["--ollama-num-ctx", "4096"], ["host-invalid"], 1, id="outage-invalid"),
+    ],
+)
+def test_capture_gate_qualification_cli(monkeypatch, tmp_path, setting, outage_reasons, expected):
+    import os
+
+    output = tmp_path / "evidence" / "gate.jsonl"
+    monkeypatch.setattr(sys, "argv", ["gate", "--output", str(output), *setting])
+    monkeypatch.setenv(gate.PROVIDER_CONTEXT_ENV, "2048")  # Child-process setting is not CLI input.
+    phases = []
+    contexts = []
+
+    def conduct(_args, summary, raw, log, run, deadline, stopped):
+        contexts.append(os.environ.get(gate.PROVIDER_CONTEXT_ENV))
+        gate.qualification(summary, raw, log, run, deadline, stopped, None)
+
+    def supervised(_argv, *_args, phase):
+        phases.append(phase)
+        return outage_reasons if phase == "provider:outage" else []
+
+    monkeypatch.setattr(gate, "conduct", conduct)
+    monkeypatch.setattr(gate, "run_pair", lambda *_: ({}, []))
+    monkeypatch.setattr(gate, "pair_failures", lambda *_: [])
+    monkeypatch.setattr(gate, "score_pairs", lambda _: {"outcome": "pass"})
+    monkeypatch.setattr(gate, "supervised", supervised)
+
+    try:
+        status = gate.main()
+    except SystemExit as exc:
+        status = exc.code
+
+    if expected == 2:
+        assert not contexts, "invalid Ollama context must be refused before workload"
+        assert not output.parent.exists()
+    else:
+        summary = json.loads(output.with_suffix(".summary.json").read_text())
+        assert contexts == ["4096"]
+        assert "provider:outage" in phases
+        assert summary["qualification"] == ("integrated-platform-pass" if expected == 0 else "not-qualified")
+    assert status == expected, "CLI exit must match the qualification result"
