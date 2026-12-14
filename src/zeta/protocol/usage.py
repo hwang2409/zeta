@@ -1,9 +1,26 @@
-"""Normalize provider usage details at the backend boundary."""
+"""Normalize provider usage details at the backend boundary and compute totals."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+
+INPUT_USAGE_KEYS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+TOKEN_USAGE_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+PERSISTED_USAGE_KEYS = (
+    *INPUT_USAGE_KEYS,
+    "output_tokens",
+    "reasoning_output_tokens",
+)
 
 
 def normalize_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
@@ -60,3 +77,14 @@ def normalize_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
                 input_tokens - cache_read_tokens - cache_write_tokens
             )
     return normalized
+
+
+def provider_input_tokens(usage: Mapping[str, Any]) -> int | None:
+    """Return total provider input tokens from normalized usage."""
+
+    known = [
+        value
+        for key in INPUT_USAGE_KEYS
+        if type(value := usage.get(key)) is int and value >= 0
+    ]
+    return sum(known) if known else None

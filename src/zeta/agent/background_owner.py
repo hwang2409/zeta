@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..context_eviction.notification_lanes import PendingQuestionSnapshot
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
@@ -95,6 +96,8 @@ class BackgroundAgentOwner:
         self._setup_tasks: set[asyncio.Task[Any]] = set()
         self._setup_closed = False
         self._registrations: set[asyncio.Task[Any]] = set()
+        self._lifecycle_generation = 0
+        self._ready_views: set[ConversationStore] = set()
         self._runs: dict[str, ChildRunTransitionOwner] = {}
         self._cancellation_tasks: set[asyncio.Task[Any]] = set()
         self._cancellers: dict[
@@ -359,6 +362,28 @@ class BackgroundAgentOwner:
             self._store_close_tasks.add(close_task)
             self._store_close_stores[close_task] = store
 
+    def notification_lifecycle_changed(self) -> None:
+        self.notification_store._assert_owner_thread()
+        self._lifecycle_generation += 1
+
+    def notification_recovery_ready(self, store: ConversationStore) -> None:
+        store._assert_owner_thread()
+        self._ready_views.add(store)
+
+    def pending_for_view(self, store: ConversationStore, include_pending: bool) -> PendingQuestionSnapshot:
+        store._assert_owner_thread()
+        ready = store in self._ready_views
+        if include_pending and not ready:
+            raise RuntimeError("notification recovery is not ready for context assembly")
+        pending = frozenset()
+        if include_pending:
+            target = self.conversation_channel._target_for_store(store)
+            pending = frozenset(
+                (handle, q["question_id"]) for handle, owner in self._runs.items()
+                for q in owner.pending_questions() if target in q["ancestor_target_ids"]
+            ) | self.conversation_channel.pending_legacy_for_view(store)
+        return PendingQuestionSnapshot(int(ready), self._lifecycle_generation, pending, ready)
+
     def run_transition(self, run_id: str) -> ChildRunTransitionOwner | None:
         return self._runs.get(run_id)
 
@@ -387,6 +412,7 @@ class BackgroundAgentOwner:
             active_store=store, description=description,
         )
         self._runs[instance_id] = owner
+        self.notification_lifecycle_changed()
         if self._setup_closed and owner.recoverable:
             owner.quiesce()
         return owner
@@ -437,12 +463,14 @@ class BackgroundAgentOwner:
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""
         self.conversation_channel.release(instance_id)
-        self._runs.pop(instance_id, None)
+        if self._runs.pop(instance_id, None) is not None:
+            self.notification_lifecycle_changed()
         self._cancellers.pop(instance_id, None)
         self._watchers.pop(instance_id, None)
         self._parent_stores.pop(instance_id, None)
         if (store := self._child_stores.pop(instance_id, None)) is not None:
             self.project_context_loops.pop(store.session_id, None)
+            self._ready_views.discard(store)
         self._descriptions.pop(instance_id, None)
         self._stalled.pop(instance_id, None)
         parent_id = self._parent_ids.pop(instance_id, None)

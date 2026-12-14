@@ -21,7 +21,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable
-from contextlib import aclosing, contextmanager, suppress
+from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
@@ -48,7 +48,10 @@ from tests.support.fake_backend import (
     ScriptedTurn,
 )
 from tests.support.notification_fixtures import (
+    ORPHAN_NOTICE_KINDS,
+    bind_notice_owner,
     notification_payloads,
+    publish_child_notice,
     seed_child_idle,
     seed_completion,
     seed_completion_once,
@@ -8271,6 +8274,38 @@ async def test_recovery_storage_and_error_codes_respect_wire_version(tmp_path, v
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.0", "1.1"])
+async def test_local_context_failure_reaches_serve_as_harness_error(tmp_path, monkeypatch, version):
+    from zeta.core.context import ContextAssembler
+
+    detail = "local context assembly failed"
+
+    async def fail_context(*args, **kwargs):
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_context)
+    backend = FakeBackend([])
+    server = ZetaServer(
+        home=tmp_path,
+        port=0,
+        provider="claude",
+        model="claude-sonnet-4-6",
+        backend_factory=lambda provider, model, home: (backend, model),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": version})
+        await _request(reader, writer, 2, "new_session")
+        await _request(reader, writer, 3, "send", {"text": "start"})
+        failure = (await _event(reader, "error"))["error"]
+        assert failure == {"code": "harness_error", "message": detail}
+        await _event(reader, "agent_end")
+        assert not backend.calls
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_return_to_fallback_does_not_restore_itself(tmp_path):
     from zeta.codex import CodexHTTPError
 
@@ -14067,3 +14102,90 @@ async def test_session_history_returns_broken_sent_ledger_activation_notice(
             await close_serve(server)
         else:
             await close_serve(server, writer)
+
+
+@pytest.mark.parametrize("surface", ["live", "history"])
+@pytest.mark.asyncio
+async def test_orphaned_notice_field_in_live_event_and_history(
+    tmp_path: Path, surface: str,
+) -> None:
+    server = ZetaServer(home=tmp_path, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        hello = (
+            await _request(
+                reader,
+                writer,
+                1,
+                "hello",
+                {"protocol_version": "1.2", "features": ["child_runs"]},
+            )
+        )[-1]["result"]
+        assert hello["protocol_version"] == "1.2"
+        await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        runtime = server.controllers.attached().runtime
+        session_id = runtime.session_id
+        dead_lead = f"{session_id}:1"
+        orphan_child = f"{session_id}:1:1"
+        runtime.loop.set_background_wake_callback(None)
+        runtime.loop.set_background_event_sink(None)
+        owner = runtime.loop._background_owner
+        channel = owner.conversation_channel
+        store = runtime.opened.store
+        with (
+            closing(await asyncio.to_thread(ConversationStore, tmp_path / "lead")) as lead_store,
+            closing(await asyncio.to_thread(ConversationStore, tmp_path / "worker")) as worker_store,
+        ):
+            watcher = asyncio.create_task(asyncio.sleep(0))
+            await await_or_fail(watcher, what="fixture watcher")
+            owner.register(dead_lead, lambda: None, watcher, parent_store=store)
+            owner.register(
+                orphan_child, lambda: None, watcher,
+                parent_store=lead_store, parent_instance_id=dead_lead,
+            )
+            bind_notice_owner(owner, worker_store, orphan_child)
+            owner.adopt(orphan_child, store)
+            owner.unregister(dead_lead)
+            try:
+                for kind in ORPHAN_NOTICE_KINDS:
+                    await publish_child_notice(channel, kind, orphan_child, str(worker_store.session_dir))
+            finally:
+                owner.unregister(orphan_child)
+        entries = store.agent_notifications()
+        assert [entry.data["kind"] for entry in entries] == list(ORPHAN_NOTICE_KINDS)
+
+        if surface == "live":
+            for entry in entries:
+                await server.controllers.attached().control._event(
+                    StreamEvent(
+                        StreamEventType.AGENT_NOTIFICATION,
+                        data={**entry.data, "notification_id": entry.id},
+                    ),
+                    session_id=session_id,
+                )
+            notifications = [(await _read(reader))["params"] for _ in entries]
+            assert [item["event"] for item in notifications] == [
+                NOTIFICATION_WIRE_EVENTS[kind] for kind in ORPHAN_NOTICE_KINDS
+            ]
+            for item in notifications:
+                assert item["data"].get("orphaned_from") == dead_lead
+        else:
+            history = (
+                await _request(reader, writer, 3, "session_history", {"session_id": session_id})
+            )[-1]["result"]["messages"]
+            by_id = {row["id"]: row["notification"] for row in history if "notification" in row}
+            for entry in entries:
+                assert by_id[entry.id].get("orphaned_from") == dead_lead
+
+        schema = json.loads(
+            (Path(__file__).parents[1] / "docs" / "serve-protocol.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )["events"]
+        for event_name in ("child_idle", "child_question", "child_hold", "child_stall"):
+            props = schema[event_name]["params"]["properties"]["data"]["properties"]
+            assert "orphaned_from" in props
+        receipt_variants = schema["sub_agent_receipt"]["params"]["properties"]["data"]["anyOf"]
+        assert "orphaned_from" in receipt_variants[0]["properties"]
+    finally:
+        await close_serve(server, writer)

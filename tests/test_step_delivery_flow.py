@@ -98,3 +98,272 @@ async def test_delivery_registry_routes_same_and_cross_loop() -> None:
         thread.join(2)
     with pytest.raises(LookupError):
         await channel.produce_to("remote", item)
+
+
+@pytest.mark.asyncio
+async def test_digest_staging_priority_budget_and_resume(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent._delivery_notifications import _select_notification_delivery
+    from zeta.core.store import ConversationStore
+
+    payloads = notification_payloads()
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        ordinary_data = {**payloads["child_idle"], "display_only": True, "text": "old shape"}
+        ordinary = store._append_row("notification", ordinary_data)
+        flow = StepDeliveryFlow(store)
+        priority = []
+        for kind in ("child_idle", "child_question", "child_hold", "child_stall"):
+            data = {**payloads[kind], "text": f"urgent {kind}"}
+            result = await flow.produce(NotificationInput(kind, data, dedupe_key=data.get("question_id")))
+            priority.extend(result.entries)
+        assert flow.has_pending_edge
+
+        first = await store.stage_delivery_request(
+            1, lambda messages: 1 + ("Ordinary child updates" in messages[0].content[0].text),
+            _select_notification_delivery, None, include_update_digest=True,
+        )
+        assert first.notification_ids == tuple(entry.id for entry in priority)
+        assert not first.more_notifications
+        assert store.delivery_fold.last_digest_at is None
+        assert ordinary.id in store.delivery_fold.active_notifications
+
+        prepared = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        text = prepared.messages[-1].content[0].text
+        assert prepared.notification_ids == (*first.notification_ids, ordinary.id)
+        assert text.index("urgent child_stall") < text.index("Ordinary child updates") < text.index("old shape")
+        later = store._append_row("notification", {**ordinary_data, "text": "after staging"})
+        retried = await flow.prepare_request("retry", [])
+        assert retried == prepared
+        assert set(store.delivery_fold.active_notifications) == {*prepared.notification_ids, later.id}
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        retried = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert retried == prepared
+        urgent = await flow.produce(NotificationInput(
+            "child_idle", {**payloads["child_idle"], "text": "priority arrived during request"},
+        ))
+        assert flow.has_pending_edge
+        await flow.acknowledge_active()
+        following = await flow.prepare_request("after_tools", [])
+        assert following.notification_ids == (urgent.entries[0].id,)
+        assert "Ordinary child updates" not in following.messages[-1].content[0].text
+        await flow.acknowledge_active()
+        assert not flow.has_pending_edge
+        assert set(store.delivery_fold.active_notifications) == {later.id}
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        assert store.delivery_fold.last_digest_at is not None
+        assert not (await flow.prepare_request("after_tools", [], include_update_digest=True)).notification_ids
+        assert set(store.delivery_fold.active_notifications) == {later.id}
+
+
+@pytest.mark.asyncio
+async def test_staged_digest_survives_intervening_priority_across_reopen(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    idle = notification_payloads()["child_idle"]
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        ordinary = store._append_row("notification", {**idle, "display_only": True})
+        flow = StepDeliveryFlow(store)
+        staged = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert staged.notification_ids == (ordinary.id,)
+        digest_text = staged.messages[-1].content[0].text
+        assert "Ordinary child updates" in digest_text
+        assert idle["text"] in digest_text
+        # Close before provider-start acknowledgement.
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        priority = await flow.produce(NotificationInput("child_idle", {**idle, "text": "urgent"}))
+        intervening = await flow.prepare_request("after_tools", [])
+        assert intervening.notification_ids == (priority.entries[0].id,)
+        assert "urgent" in intervening.messages[-1].content[0].text
+        assert "Ordinary child updates" not in intervening.messages[-1].content[0].text
+        await flow.acknowledge_active()
+        assert not flow.has_pending_edge
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        assert set(store.delivery_fold.active_notifications) == {ordinary.id}
+        assert store.delivery_fold.last_digest_at is not None
+        flow = StepDeliveryFlow(store)
+        before_resume = store.active_branch_head_sequence()
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert resumed.notification_ids == staged.notification_ids
+        assert store.active_branch_head_sequence() == before_resume
+        assert resumed.messages[-1].content[0].text == digest_text
+        assert resumed.messages[-1] == staged.messages[-1]
+        await flow.acknowledge_active()
+        assert not store.delivery_fold.active_notifications
+
+
+@pytest.mark.asyncio
+async def test_duplicate_cleanup_receipt_survives_reopen_without_digest(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    idle = notification_payloads()["child_idle"]
+    ordinary = {**idle, "display_only": True}
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        store._append_row("notification", ordinary)
+        flow = StepDeliveryFlow(store)
+        await flow.prepare_request("after_tools", [], include_update_digest=True)
+        await flow.acknowledge_active()
+        cadence = store.delivery_fold.last_digest_at
+        duplicate = store._append_row("notification", ordinary)
+        priority = await flow.produce(NotificationInput("child_idle", {**idle, "text": "urgent"}))
+        staged = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert staged.notification_ids == (priority.entries[0].id, duplicate.id)
+        assert "Ordinary child updates" not in staged.messages[-1].content[0].text
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        # Another meaningful update must not replace the original cleanup receipt.
+        newer = store._append_row("notification", {**ordinary, "text": "changed after staging"})
+        flow = StepDeliveryFlow(store)
+        before_resume = store.active_branch_head_sequence()
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert resumed.notification_ids == staged.notification_ids
+        assert store.active_branch_head_sequence() == before_resume
+        assert resumed.messages[-1].metadata["zeta.step_delivery"]["notification_ids"] == list(staged.notification_ids)
+        assert resumed.messages[-1] == staged.messages[-1]
+        await flow.acknowledge_active()
+        assert set(store.delivery_fold.active_notifications) == {newer.id}
+        assert store.delivery_fold.last_digest_at == cadence
+
+
+@pytest.mark.asyncio
+async def test_combined_digest_recovers_only_ordinary_after_priority_ack(tmp_path, monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent import _delivery_notifications
+    from zeta.core.store import ConversationStore
+
+    prepared_at = datetime(2026, 12, 11, 12, tzinfo=UTC)
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
+    monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: prepared_at)
+    idle = notification_payloads()["child_idle"]
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        flow = StepDeliveryFlow(store)
+        priority = (await flow.produce(NotificationInput(
+            "child_idle", {**idle, "text": "urgent boundary payload"},
+        ))).entries[0]
+        ordinary = (await flow.produce(NotificationInput(
+            "child_idle", {**idle, "display_only": True, "text": "ordinary boundary payload"},
+        ))).entries[0]
+        staged = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert staged.notification_ids == (priority.id, ordinary.id)
+        assert "ordinary boundary payload" in staged.messages[-1].content[0].text
+        assert "urgent boundary payload" in staged.messages[-1].content[0].text
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        flow = StepDeliveryFlow(store)
+        priority_only = await flow.prepare_request("idle_start", [])
+        assert priority_only.notification_ids == (priority.id,)
+        notice = priority_only.messages[-1]
+        assert notice.metadata["zeta.step_delivery"]["notification_ids"] == [priority.id]
+        assert "urgent boundary payload" in notice.content[0].text
+        assert "ordinary boundary payload" not in notice.content[0].text
+        await flow.acknowledge_active()
+
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
+    monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: prepared_at + timedelta(minutes=1))
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        assert set(store.delivery_fold.active_notifications) == {ordinary.id}
+        before = store.active_branch_head_sequence()
+        flow = StepDeliveryFlow(store)
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert resumed.notification_ids == (ordinary.id,)
+        assert store.active_branch_head_sequence() == before
+        notice = resumed.messages[-1]
+        assert notice.metadata["zeta.step_delivery"]["notification_ids"] == [ordinary.id]
+        assert notice.metadata["notifications"] == []
+        text = notice.content[0].text
+        assert priority.id not in text
+        assert "urgent boundary payload" not in text
+        assert "Ordinary child updates (prepared 2026-12-11T12:00:00.000Z):" in text
+        assert "ordinary boundary payload" in text
+        await flow.acknowledge_active()
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        assert not store.delivery_fold.active_notifications
+        assert store.delivery_fold.last_digest_at == prepared_at
+        assert store.delivery_fold.last_digested_update_by_child[idle["child_instance_id"]] == "ordinary boundary payload"
+        assert not (await StepDeliveryFlow(store).prepare_request(
+            "after_tools", [], include_update_digest=True,
+        )).messages
+
+
+@pytest.mark.asyncio
+async def test_partial_ordinary_digest_renders_newest_unacknowledged_owned_update(tmp_path, monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent import _delivery_notifications, pending_delivery
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import TextContent
+
+    # test-contract: durability fix the clock to prove recovery inside the original cadence window.
+    monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: datetime(2026, 12, 11, 12, tzinfo=UTC))
+    idle = notification_payloads()["child_idle"]
+    with ConversationStore(tmp_path) as store:
+        session_id = store.session_id
+        flow = StepDeliveryFlow(store)
+        updates = []
+        for text in ("older owned update", "newest surviving update", "consumed newest update"):
+            result = await flow.produce(NotificationInput(
+                "child_idle", {**idle, "display_only": True, "text": text},
+            ))
+            updates.extend(result.entries)
+        older, surviving, consumed = updates
+        original = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert original.notification_ids == (older.id, surviving.id, consumed.id)
+        assert "consumed newest update" in original.messages[-1].content[0].text
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        # Seed an overlapping receipt via the stage seam. Only the selector for
+        # this fixture request is substituted; staging and provider-start ack are real.
+        def select_overlap(*_args):
+            from dataclasses import replace
+
+            source = original.messages[-1]
+            ids = [consumed.id]
+            receipt = {
+                "version": 1,
+                "batch_id": _delivery_notifications.notification_batch_id([], ids),
+                "notification_ids": ids,
+            }
+            return [consumed], replace(
+                source,
+                content=[TextContent(source.content[0].text.split("\nOrdinary child updates", 1)[0])],
+                metadata={**source.metadata, "zeta.step_delivery": receipt},
+            ), False
+
+        with monkeypatch.context() as patch:
+            # test-contract: seam seed only the overlapping subset; real stage and ack remain in use.
+            patch.setattr(pending_delivery, "_select_notification_delivery", select_overlap)
+            flow = StepDeliveryFlow(store)
+            overlap = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        assert overlap.notification_ids == (consumed.id,)
+        await flow.acknowledge_active()
+
+    with ConversationStore(tmp_path, session_id=session_id) as store:
+        assert set(store.delivery_fold.active_notifications) == {older.id, surviving.id}
+        before = store.active_branch_head_sequence()
+        flow = StepDeliveryFlow(store)
+        resumed = await flow.prepare_request("after_tools", [], include_update_digest=True)
+        text = "\n".join(block.text for message in resumed.messages for block in message.content)
+        assert "newest surviving update" in text
+        assert "consumed newest update" not in text
+        assert "older owned update" not in text
+        assert resumed.notification_ids == (older.id, surviving.id)
+        assert resumed.messages[-1].metadata["zeta.step_delivery"]["notification_ids"] == [older.id, surviving.id]
+        assert store.active_branch_head_sequence() == before
+        await flow.acknowledge_active()
+        assert not store.delivery_fold.active_notifications

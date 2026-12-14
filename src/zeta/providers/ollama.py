@@ -25,6 +25,7 @@ from ..protocol.types import (
     ToolSchema,
     ToolUseContent,
 )
+from ..protocol.usage import normalize_usage
 from ..telemetry.final_body import observe_final_body
 from .completion import (
     MAX_STALL_RETRIES,
@@ -46,7 +47,6 @@ from .transport import (
     close_transport_resources,
     retry_after_seconds,
 )
-from .usage import normalize_usage
 
 OLLAMA_API_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b"

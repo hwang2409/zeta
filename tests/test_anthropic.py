@@ -29,10 +29,11 @@ from tests.support.credentials import anthropic_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.runtime.loop import AgentLoop
 from zeta.core.store import ConversationStore
+from zeta.oauth import error_body_excerpt
 from zeta.prompts import load_identity
+from zeta.providers.anthropic_payload import ANTHROPIC_MAX_BASE64_CHARACTERS
 from zeta.providers.factory import credential_store
 from zeta.providers.anthropic import (
-    ANTHROPIC_MAX_BASE64_CHARACTERS,
     AnthropicApiKeyCredential,
     AnthropicAuthError,
     AnthropicBackend,
@@ -2321,7 +2322,7 @@ def test_anthropic_http_error_includes_safe_truncated_body() -> None:
 
     assert "unsupported request" in str(error)
     assert "anthropic-secret" not in str(error)
-    assert len(anthropic_module.error_body_excerpt(body)) == 300
+    assert len(error_body_excerpt(body)) == 300
 
 
 def test_anthropic_http_error_redacts_markers_in_valid_json_values() -> None:

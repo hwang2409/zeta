@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...accounts.session import SessionAccountContext
+from ...agent._delivery_notifications import status_update_digest
 from ...core.agent_state import _parse_agent_state
 from ...core.checkpoints import load_session_json
 from ...core.child_runs import child_can_suspend, read_child_run_metadata
@@ -21,6 +22,7 @@ from ...protocol.types import StructuredContentValue, ToolCall
 
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
+    from ...core.store._delivery_fold import DeliveryFold
 
 
 def _caller_handle(store: ConversationStore) -> str:
@@ -255,7 +257,7 @@ class _StatusObservation:
 def _observe_status_child(
     path: Path,
 ) -> tuple[_Snapshot | Exception | None, _StatusObservation]:
-    from . import _sanitize_status_reason, _validate_observed_transcript
+    from . import _observed_transcript_messages, _sanitize_status_reason
 
     try:
         with session_root(path) as directory_fd:
@@ -266,7 +268,8 @@ def _observe_status_child(
                     store = _open_snapshot(path, observation=observation)
                 except (OSError, ValueError) as exc:
                     try:
-                        _validate_observed_transcript(path, observation)
+                        if not observation.store_validated:
+                            _observed_transcript_messages(path, observation)
                     except (OSError, ValueError):
                         return None, _StatusObservation("could not read child transcript", False)
                     except Exception as transcript_error:  # noqa: BLE001 - isolate the leaf
@@ -289,6 +292,85 @@ def _observe_status_child(
                 os.close(fd)
     except (OSError, ValueError):
         return None, _StatusObservation("could not read child transcript", False)
+
+
+@dataclass(frozen=True)
+class _OutputObservation:
+    identity: tuple[int, int, int]
+    output: str
+    cacheable: bool
+    error: str | None = None
+
+
+def _observe_output_child(
+    path: Path,
+    cached: tuple[tuple[int, int, int], str] | None = None,
+) -> tuple[_Snapshot | Exception | None, _OutputObservation]:
+    from . import _observed_transcript_messages, _serialize_agent_transcript
+
+    try:
+        with session_root(path) as directory_fd:
+            fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
+            try:
+                before = os.fstat(fd)
+                before_key = (before.st_ino, before.st_size, before.st_mtime_ns)
+                if cached is not None and cached[0] == before_key:
+                    return (
+                        _Snapshot(
+                            started=(),
+                            calls={},
+                            receipts=(),
+                            children=(),
+                            parent_marker=_read_parent_marker_fd(directory_fd, path),
+                            follow_ups=(),
+                        ),
+                        _OutputObservation(before_key, cached[1], True),
+                    )
+                observation = TranscriptObservation(fd, directory_fd)
+                try:
+                    store = _open_snapshot(path, observation=observation)
+                except (OSError, ValueError):
+                    try:
+                        messages = _observed_transcript_messages(path, observation)
+                        output = _serialize_agent_transcript(messages)
+                        after = os.fstat(fd)
+                        after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
+                    except (OSError, ValueError):
+                        return None, _OutputObservation(
+                            (0, 0, 0), "", False, "could not read child transcript"
+                        )
+                    return None, _OutputObservation(
+                        after_key, output, after_key == before_key
+                    )
+                try:
+                    try:
+                        snapshot = _read_snapshot(store)
+                    except (HistoryIndexError, OSError, ValueError) as exc:
+                        snapshot = exc.with_traceback(None)
+                    if isinstance(snapshot, Exception):
+                        return snapshot, _OutputObservation(
+                            (0, 0, 0), "", False, "could not read child transcript"
+                        )
+                    messages = [
+                        observation.messages[ref.seq + 1]
+                        for ref in store.branch_refs()
+                        if ref.type == "message"
+                    ]
+                    output = _serialize_agent_transcript(messages)
+                    after = os.fstat(fd)
+                    after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
+                    return snapshot, _OutputObservation(
+                        after_key, output, after_key == before_key
+                    )
+                finally:
+                    store._transcript_observation = None
+                    store.close()
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        return None, _OutputObservation(
+            (0, 0, 0), "", False, "could not read child transcript"
+        )
 
 
 def _ancestors(handle: str) -> Iterator[str]:
@@ -362,14 +444,24 @@ def _finished_tree(store: ConversationStore) -> _FinishedTree | None:
     return _FinishedTree(finished, frozenset(open_ancestors), rows)
 
 
+def _read_parent_marker_fd(directory_fd: int, path: Path) -> object:
+    try:
+        value = load_session_json(read_session_file(directory_fd, "session_state.json"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if type(value) is not dict:
+        return None
+    try:
+        return _parse_agent_state(value, path / "session_state.json")["agent_parent"]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _read_parent_marker(path: Path) -> object:
     """The child's ``agent_parent`` marker, read without opening its transcript."""
     try:
         with session_root(path) as directory_fd:
-            value = load_session_json(read_session_file(directory_fd, "session_state.json"))
-        if type(value) is not dict:
-            return None
-        return _parse_agent_state(value, path / "session_state.json")["agent_parent"]
+            return _read_parent_marker_fd(directory_fd, path)
     except (OSError, ValueError, TypeError):
         return None
 
@@ -379,11 +471,15 @@ class _SubtreeDiscovery:
         self, store: ConversationStore, requested_handle: str | None,
         observations: dict[Path, _StatusObservation] | None,
         tree: _FinishedTree | None = None,
+        output_observations: dict[Path, _OutputObservation] | None = None,
+        cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
     ) -> None:
         self.store = store
         self.requested_handle = requested_handle
         self.observations = observations
         self.tree = tree
+        self.output_observations = output_observations
+        self.cached_outputs = cached_outputs
         self.caller = _caller_handle(store)
         self.root_id = self.caller.split(":", 1)[0]
         self.root_path = _root_path(store, self.caller)
@@ -441,6 +537,10 @@ class _SubtreeDiscovery:
             return None
         if self.observations is not None:
             snapshot, self.observations[path] = _observe_status_child(path)
+            return snapshot
+        if self.output_observations is not None and handle == self.requested_handle:
+            cached = self.cached_outputs.get(path) if self.cached_outputs else None
+            snapshot, self.output_observations[path] = _observe_output_child(path, cached)
             return snapshot
         try:
             store = _open_snapshot(path)
@@ -547,15 +647,59 @@ def _discover(
     store: ConversationStore, requested_handle: str | None, *,
     observations: dict[Path, _StatusObservation] | None = None,
     tree: _FinishedTree | None = None,
+    output_observations: dict[Path, _OutputObservation] | None = None,
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
 ) -> dict[str, Path]:
-    return _SubtreeDiscovery(store, requested_handle, observations, tree).discover()
+    return _SubtreeDiscovery(
+        store,
+        requested_handle,
+        observations,
+        tree,
+        output_observations=output_observations,
+        cached_outputs=cached_outputs,
+    ).discover()
+
+
+def read_output_result(
+    store: ConversationStore,
+    *,
+    requested_handle: str,
+    offset: int,
+    limit: int | None,
+    max_bytes: int,
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
+) -> tuple[Path, tuple[int, int, int], str, bool, dict[str, object]]:
+    from . import _agent_output_page
+
+    output_observations: dict[Path, _OutputObservation] = {}
+    child_path = _discover(
+        store,
+        requested_handle,
+        output_observations=output_observations,
+        cached_outputs=cached_outputs,
+    )[requested_handle]
+    if child_path not in output_observations:
+        cached = cached_outputs.get(child_path) if cached_outputs else None
+        _, output_observations[child_path] = _observe_output_child(child_path, cached)
+    observed = output_observations[child_path]
+    if observed.error is not None:
+        raise ValueError(observed.error)
+    result = _agent_output_page(
+        observed.output,
+        handle=requested_handle,
+        offset=offset,
+        limit=limit,
+        max_bytes=max_bytes,
+    )
+    if result is None:
+        raise ValueError("transcript page exceeds response limit")
+    return child_path, observed.identity, observed.output, observed.cacheable, result
 
 
 def read_status_result(
     store: ConversationStore,
     *,
-    report_statuses: Mapping[str, str],
-    latest_updates: Mapping[str, str],
+    delivery_fold: DeliveryFold,
     requested_handle: str | None,
     offset: int,
     limit: int | None,
@@ -626,8 +770,8 @@ def read_status_result(
                     lifecycle,
                     handle,
                     child_path,
-                    report_status=report_statuses.get(handle),
-                    latest_update=latest_updates.get(handle),
+                    report_status=delivery_fold.report_status_by_child.get(handle),
+                    latest_update=delivery_fold.latest_update_by_child.get(handle),
                     requested_handle=requested_handle,
                 )
                 if (
@@ -730,6 +874,12 @@ def read_status_result(
     while page:
         result = response(page, recent_terminal)
         if result is not None:
+            digest = status_update_digest(delivery_fold, {str(row["handle"]) for row in page})
+            if digest:
+                content = [text_block(result["content"][0]["text"] + digest)]
+                projected = {**result, "content": content}
+                if len(encode_json(projected)) <= max_bytes:
+                    return projected
             return result
         page.pop()
     if offset < total:

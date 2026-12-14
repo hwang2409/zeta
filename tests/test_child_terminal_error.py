@@ -12,7 +12,7 @@ from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, open_serve_tcp, request
-from zeta.agent import runner
+from zeta.agent import run_consumer
 from zeta.core.store import ConversationStore
 from zeta.protocol.terminal_error import read_terminal_error
 from zeta.protocol.types import (
@@ -31,7 +31,7 @@ from zeta.tui.render import render_event
 
 
 @pytest.mark.asyncio
-async def test_terminal_error_wins_over_earlier_segment_reports(tmp_path, monkeypatch):
+async def test_terminal_error_wins_over_earlier_segment_reports(tmp_path):
     async def consume(_loop, _prompt, *, record_report, **kwargs):
         record_report("old progress 1")
         record_report("old progress 2")
@@ -40,13 +40,13 @@ async def test_terminal_error_wins_over_earlier_segment_reports(tmp_path, monkey
             "isError": True,
         }
 
-    # test-contract: seam inject segment reports at the child consumer boundary.
-    monkeypatch.setattr(runner, "consume_child", consume)
     with ConversationStore(tmp_path, session_id="run") as store:
         loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty())
         try:
             result = await await_or_fail(
-                runner.consume_run(loop, "work", child_store=store, receipt_components={}),
+                run_consumer.consume_run(
+                    consume, loop, "work", child_store=store, receipt_components={}
+                ),
                 what="child terminal receipt",
             )
             assert result["isError"] is True

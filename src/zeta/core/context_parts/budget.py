@@ -8,6 +8,7 @@ from typing import Any
 
 from ...context_calibration import ContextCalibration
 from ...protocol.types import Message, MessageRole, TextContent
+from ...protocol.usage import provider_input_tokens
 from ..store._rows import ContextCalibrationRecord
 
 
@@ -128,7 +129,7 @@ class ContextRequestBudget:
         usage: Mapping[str, Any],
         fallback_estimate: int | None,
     ) -> None:
-        provider_tokens = self.calibration.provider_input_tokens(usage)
+        provider_tokens = provider_input_tokens(usage)
         estimate = (
             fallback_estimate
             if self.provider_attempt_estimate is None

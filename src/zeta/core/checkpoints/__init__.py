@@ -27,6 +27,7 @@ class ConversationIntegrityError(ValueError):
 
 
 MAX_SESSION_JSON_DEPTH = 64
+_OPENER_PREFILTER_MAX_BYTES = 2048
 CONVERSATION_ENTRY_TYPES = frozenset(CONVERSATION_ENTRY_SPECS)
 
 
@@ -42,6 +43,16 @@ def load_session_json(source: Path | bytes) -> Any:
             ):
                 source = read_session_file(directory_fd, path.name)
         value = json.loads(source)
+        # Depth cannot exceed total container openers in the JSON bytes (in
+        # every UTF-8/16/32 encoding json.loads accepts, '[' and '{' still
+        # contain bytes 0x5B / 0x7B). Cap by byte length so large shallow
+        # rows skip scanning megabytes of string text and take the cheap walk.
+        if (
+            type(source) is bytes
+            and len(source) <= _OPENER_PREFILTER_MAX_BYTES
+            and source.count(b"[") + source.count(b"{") <= MAX_SESSION_JSON_DEPTH
+        ):
+            return value
         # One level of containers at a time: json.loads makes only exact
         # dicts and lists, and scalars never add depth, so only containers
         # are visited.

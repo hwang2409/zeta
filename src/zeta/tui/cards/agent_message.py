@@ -579,7 +579,11 @@ def _unavailable_notification() -> Text:
 
 
 def _notice_header(event: StreamEvent, verb: str, identity: AgentIdentity, state: str) -> Text:
-    return agent_header(verb, "←", identity, state=state, harness=bounded_child_harness(event.data.get("harness")))
+    header = agent_header(verb, "←", identity, state=state, harness=bounded_child_harness(event.data.get("harness")))
+    orphaned_from = event.data.get("orphaned_from")
+    if isinstance(orphaned_from, str) and orphaned_from:
+        header.append(f" · orphaned from {short_agent_handle(orphaned_from)}", style=theme.NOTICE)
+    return header
 
 
 def _render_child_question(

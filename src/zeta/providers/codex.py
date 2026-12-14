@@ -63,7 +63,7 @@ from .transport import (
     retry_after_seconds,
     sse_lines,
 )
-from .usage import normalize_usage
+from ..protocol.usage import normalize_usage
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,
@@ -155,7 +155,7 @@ class _ItemState:
     name: str = ""
     call_id: str = ""
     text: str = ""
-    arguments: str = ""
+    argument_parts: list[str] = field(default_factory=list)
     summary_text: str = ""
     raw_text: str = ""
     encrypted_content: str | None = None
@@ -766,7 +766,7 @@ def _translate_delta(
         delta = payload.get("delta")
         if type(delta) is not str:
             raise CodexStreamError("Codex tool delta is invalid")
-        item.arguments += delta
+        item.argument_parts.append(delta)
         return StreamEvent(
             StreamEventType.MESSAGE_UPDATE,
             tool_call=ToolCall(item.call_id, item.name, {}),
@@ -917,11 +917,12 @@ def _finish_block(
             _reconcile_completed_text(block, complete_text, reassembly)
         complete_args = payload.get("arguments")
         if type(complete_args) is str and block.kind == "tool_call":
-            if item.arguments and complete_args != item.arguments:
+            streamed_args = "".join(item.argument_parts)
+            if streamed_args and complete_args != streamed_args:
                 raise _stream_inconsistent(
                     "Codex completed arguments do not match deltas"
                 )
-            item.arguments = complete_args
+            item.argument_parts = [complete_args]
     if event_type == "response.reasoning_summary_text.done":
         if block.text_done:
             raise CodexStreamError("Codex reasoning text stop is duplicated")
@@ -1229,10 +1230,10 @@ def _merge_completed_item(
             raise CodexStreamError("Codex completed tool arguments are invalid")
         _require_tool_match(
             arguments,
-            item.arguments,
+            "".join(item.argument_parts),
             "Codex completed tool does not match its deltas",
         )
-        item.arguments = arguments
+        item.argument_parts = [arguments]
     item.completed_item = dict(complete)
 
 
@@ -1243,6 +1244,6 @@ def _complete_item(item: _ItemState) -> list[ContentBlock]:
         if not item.summary_text and not item.encrypted_content and not item.raw_text:
             return []
         return [ThinkingContent(item.summary_text, item.encrypted_content)]
-    arguments = _parse_complete_object(item.arguments)
+    arguments = _parse_complete_object("".join(item.argument_parts))
     return [ToolUseContent(ToolCall(item.call_id, item.name, arguments))]
 

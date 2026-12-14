@@ -183,14 +183,6 @@ class SpillByteBudget:
                 self._used_bytes -= artifact.charged_size
             self._condition.notify_all()
 
-    def retained_names(self, directory: _SpillDirectory) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(
-                artifact.name
-                for artifact in self._retained.values()
-                if artifact.directory == directory
-            )
-
     def _reserve_or_select_oldest(
         self, byte_count: int, *, directory: _SpillDirectory | None
     ) -> _RetainedArtifact | None:
@@ -332,13 +324,6 @@ class SpillStore:
         return await _join_write_worker(
             partial(self.write_text_group, tool, call_id, named_strings)
         )
-
-    async def awrite_bytes(
-        self, tool: str, call_id: str, index: int, data: bytes
-    ) -> Path:
-        """Persist complete bytes without blocking the calling event loop."""
-
-        return await self.awrite_parts(tool, call_id, index, [data])
 
     async def awrite_parts(
         self,
@@ -620,15 +605,6 @@ class SpillStore:
         with self._transient_lock:
             self._byte_budget.release(self._transient_bytes)
             self._transient_bytes = 0
-
-    def retained_paths(self) -> tuple[Path, ...]:
-        """List retained artifacts from the shared root ledger."""
-
-        with self._lock:
-            if self._directory_identity is None:
-                return ()
-            names = self._byte_budget.retained_names(self._directory_identity)
-            return tuple(self.root / name for name in names)
 
     def _ensure_directory(self) -> int:
         if self._closed:
