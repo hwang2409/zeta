@@ -721,18 +721,23 @@ class AnthropicBackend(CompletionBackend):
         except BaseException as exc:
             primary_exception = exc
         finally:
-            primary_exception = await cleanup_transport(
-                stream_context=stream_context,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=AnthropicHTTPError,
-                diagnostics_path=self.diagnostics_path,
-                provider="claude",
-            )
-            if observation is not None:
-                observation.finish_provider(primary_exception, completed=completed)
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream_context,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=AnthropicHTTPError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="claude",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                if observation is not None:
+                    observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 if status is not None and isinstance(primary_exception, Exception):
                     facts = response_from_error(primary_exception)

@@ -290,13 +290,19 @@ class AttemptOutput:
 
     def _exchange(self, frame: bytes) -> bool:
         target = self._socket_path or (self._home / "telemetry" / CAPTURE_SOCKET_NAME)
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, capture_address(target) as address:
-                conn.settimeout(5)
-                conn.connect(address)
-                conn.sendall(frame)
-                kind, result = recv_frame(conn)
-        except (OSError, EOFError):
+        # A local disconnect can happen after commit but before the receipt.
+        # Repeat exactly the same frame; the receiver checks the ordinal and hash.
+        for _ in range(2):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, capture_address(target) as address:
+                    conn.settimeout(5)
+                    conn.connect(address)
+                    conn.sendall(frame)
+                    kind, result = recv_frame(conn)
+                break
+            except (OSError, EOFError):
+                continue
+        else:
             sender_for(self._home).count("receiver_unavailable")
             return False
         if kind is not FrameType.COMPLETE:

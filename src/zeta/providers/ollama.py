@@ -544,18 +544,23 @@ class OllamaBackend(CompletionBackend):
         except BaseException as exc:  # noqa: BLE001 - cleanup preserves control
             primary_exception = exc
         finally:
-            primary_exception = await cleanup_transport(
-                stream_context=stream,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=OllamaError,
-                diagnostics_path=self.diagnostics_path,
-                provider="ollama",
-            )
-            if observation is not None:
-                observation.finish_provider(primary_exception, completed=completed)
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=OllamaError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="ollama",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                if observation is not None:
+                    observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 raise primary_exception
 

@@ -2671,3 +2671,65 @@ def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(t
         ):
             assert reader.attempt_output_link(env.home, env.owner, "accepted", lambda _, wrong=wrong: wrong) == ("hash_mismatch", None)
         assert reader.observation_content(env.home, env.owner, "accepted", "attempt_output", 0).status == "available"
+
+
+@pytest.mark.parametrize("terminal", ("success", "transport_error", "cancelled", "generator_closed"))
+@pytest.mark.platform
+async def test_ollama_terminal_retains_accepted_output(tmp_path: Path, terminal: str) -> None:
+    recorded = threading.Event()
+    paused = asyncio.Event()
+    attempts = set()
+
+    class ProviderStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":{"content":"accepted prefix"}}\n'
+            if terminal == "transport_error":
+                raise httpx.ReadError("fixture disconnect")
+            if terminal == "cancelled":
+                paused.set()
+                await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
+            yield b'{"message":{"content":""},"done":true}\n'
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event != "after_commit_before_ack" or "-o" not in facts["attempt_id"]:
+            return
+        attempt, _ = facts["attempt_id"].rsplit("-o", 1)
+        state = reader.attempt_output_state(env.home, env.owner, attempt)
+        if state.status == "available" and state.content["terminal"] is not None:
+            attempts.add(attempt)
+            recorded.set()
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=ProviderStream()))) as client:
+            backend = ollama.OllamaBackend(client=client)
+            with logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path):
+                stream = backend._complete_once((), ())
+                try:
+                    await anext(stream)
+                    assert (await anext(stream)).delta == "accepted prefix"
+                    if terminal == "transport_error":
+                        with pytest.raises(ollama.OllamaError, match="fixture disconnect"):
+                            await anext(stream)
+                    elif terminal == "cancelled":
+                        task = asyncio.create_task(anext(stream))
+                        try:
+                            await asyncio.wait_for(paused.wait(), hang_guard())
+                        finally:
+                            task.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await asyncio.wait_for(task, hang_guard())
+                    elif terminal == "success":
+                        async for _ in stream:
+                            pass
+                finally:
+                    await stream.aclose()
+        assert await asyncio.to_thread(recorded.wait, hang_guard())
+        [attempt] = attempts
+        state = reader.attempt_output_state(env.home, env.owner, attempt).content
+        assert state["terminal"] == terminal
+        records = []
+        for index in range(state["batches"]):
+            batch = reader.observation_content(env.home, env.owner, attempt, "attempt_output", index)
+            records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+        [scalar] = [record for record in records if record.get("disposition") == "scalar"]
+        assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "accepted prefix"

@@ -385,18 +385,23 @@ class CodexBackend(CompletionBackend):
                     getattr(primary_exception, "diagnostic_context", {}),
                     1,
                 )
-            primary_exception = await cleanup_transport(
-                stream_context=stream_context,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=CodexHTTPError,
-                diagnostics_path=self.diagnostics_path,
-                provider="codex",
-            )
-            if observation is not None:
-                observation.finish_provider(primary_exception, completed=completed)
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream_context,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=CodexHTTPError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="codex",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                if observation is not None:
+                    observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 raise primary_exception
 
