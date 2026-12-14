@@ -2916,20 +2916,24 @@ async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, me
 
 
 @pytest.fixture
-def output_terminal_acks(monkeypatch: pytest.MonkeyPatch) -> Queue[str]:
-    """Fence provider tests on the publisher's actual exchange, not a reader poll."""
-    acks = Queue()
-    send = AttemptOutput._send
+def output_attempt_ids(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    attempts: list[str] = []
+    begin_attempt_output = ObservationRecorder.begin_attempt_output
 
-    def track_ack(output, rows, terminal):
-        result = send(output, rows, terminal)
-        if terminal is not None and result is None:
-            acks.put(output.attempt_id)
-        return result
+    def observe_attempt(recorder, attempt, facts, **kwargs):
+        output = begin_attempt_output(recorder, attempt, facts, **kwargs)
+        attempts.append(output.attempt_id)
+        return output
 
-    # test-contract: seam observe acknowledgement at the real publisher's send.
-    monkeypatch.setattr(AttemptOutput, "_send", track_ack)
-    return acks
+    # test-contract: seam capture the exact ID of each recorder-owned output.
+    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
+    return attempts
+
+
+async def _fence_output_writer() -> None:
+    # After finish, the single FIFO worker has all publication work ahead of this fence.
+    fence = _WRITER.submit(lambda: None)
+    await asyncio.to_thread(fence.result, timeout=hang_guard())
 
 
 @pytest.mark.parametrize(("provider", "reason"), (
@@ -2938,7 +2942,7 @@ def output_terminal_acks(monkeypatch: pytest.MonkeyPatch) -> Queue[str]:
     ("raw", None), ("raw", "undecodable"),
 ))
 async def test_malformed_provider_output_retains_only_redacted_record(
-    tmp_path: Path, provider: str, reason: str | None, output_terminal_acks: Queue[str],
+    tmp_path: Path, provider: str, reason: str | None, output_attempt_ids: list[str],
 ) -> None:
     secret = "sk-" + "A" * 32
     payload = f"invalid with {secret}".encode()
@@ -2989,9 +2993,10 @@ async def test_malformed_provider_output_retains_only_redacted_record(
                         pytest.fail("malformed records must not publish product events")
             finally:
                 output.finish("frame_rejected")
-        attempt = await asyncio.to_thread(output_terminal_acks.get, timeout=hang_guard())
+        [attempt] = output_attempt_ids
+        await _fence_output_writer()
         result = await asyncio.to_thread(reader.completed_attempt_output, env.home, env.owner, attempt)
-        assert result.status == "available"
+        assert result.status == "available", result
         assert result.content.terminal == ("transport_error" if provider == "ollama" else "frame_rejected")
         records = [{k: v for _, k, v in _v2_obj_map(record)} for record in result.content.records]
         [rejected] = [record for record in records if record.get("disposition") == "rejected"]
@@ -3050,7 +3055,7 @@ def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(t
 @pytest.mark.parametrize("terminal", ("success", "transport_error", "cancelled", "generator_closed", "compaction", "reconciliation", "retry"))
 @pytest.mark.platform
 async def test_ollama_terminal_retains_accepted_output(
-    tmp_path: Path, terminal: str, monkeypatch: pytest.MonkeyPatch, output_terminal_acks: Queue[str],
+    tmp_path: Path, terminal: str, output_attempt_ids: list[str],
 ) -> None:
     from zeta.compaction import CompactionPolicy, SummaryCompletionError
     from zeta.memory.provider import complete_reconciliation
@@ -3059,7 +3064,6 @@ async def test_ollama_terminal_retains_accepted_output(
 
     owner_failure = terminal in {"compaction", "reconciliation"}
     paused = asyncio.Event()
-    attempts: list[str] = []
     requests = 0
     expect_attempts = 2 if terminal == "retry" else 1
 
@@ -3075,14 +3079,6 @@ async def test_ollama_terminal_retains_accepted_output(
                 paused.set()
                 await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
             yield b'{"message":{"content":""},"done":true}\n'
-
-    begin_attempt_output = ObservationRecorder.begin_attempt_output
-
-    def observe_attempt(recorder, attempt, facts, **kwargs):
-        attempts.append(attempt)
-        return begin_attempt_output(recorder, attempt, facts, **kwargs)
-
-    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
 
     async def pull(backend, env):
         with logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path):
@@ -3139,14 +3135,13 @@ async def test_ollama_terminal_retains_accepted_output(
                 assert response.text == "accepted prefix"
             else:
                 await pull(backend, env)
-        assert len(attempts) == len(set(attempts)) == expect_attempts
-        acks = [await asyncio.to_thread(output_terminal_acks.get, timeout=hang_guard()) for _ in attempts]
-        assert set(acks) == set(attempts)
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == expect_attempts
+        await _fence_output_writer()
 
         records_by_terminal = {}
-        for attempt in attempts:
+        for attempt in output_attempt_ids:
             result = await asyncio.to_thread(reader.completed_attempt_output, env.home, owner, attempt)
-            assert result.status == "available"
+            assert result.status == "available", result
             records = [{k: v for _, k, v in _v2_obj_map(record)} for record in result.content.records]
             [scalar] = [record for record in records if record.get("disposition") == "scalar"]
             assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "accepted prefix"

@@ -641,6 +641,19 @@ def commit(connection: sqlite3.Connection, home: Path, item: Observation | Outpu
         insert_output_link(connection, home, item)
 
 
+def _decode_output_batch(connection: sqlite3.Connection, batch: sqlite3.Row | None, ordinal: int) -> list[object]:
+    if batch is None or batch[0] != ordinal or batch[1] is None:
+        raise _MissingBlobPayload("missing advertised output batch")
+    _, digest, codec, version, size, compressed = batch
+    if (not isinstance(digest, str) or codec != "zlib" or version != 2
+            or type(size) is not int or type(compressed) is not int or min(size, compressed) <= 0):
+        raise ValueError("invalid output blob metadata")
+    value = validate_canonical_v2_bytes(_read_v2_blob(connection, digest, size, compressed))
+    if not isinstance(value, list) or len(value) != 2 or value[0] != "a" or not isinstance(value[1], list):
+        raise ValueError("output batch is not an array")
+    return value[1]
+
+
 def _read_completed_output(connection: sqlite3.Connection, owner: CaptureOwner, attempt: str) -> Result:
     key = (*owner_storage_key(owner), attempt)
     row = connection.execute(
@@ -664,17 +677,7 @@ def _read_completed_output(connection: sqlite3.Connection, owner: CaptureOwner, 
         )
         records: list[object] = []
         for ordinal in range(count):
-            batch = rows.fetchone()
-            if batch is None or batch[0] != ordinal or batch[1] is None:
-                raise _MissingBlobPayload("missing advertised output batch")
-            _, digest, codec, version, size, compressed = batch
-            if (not isinstance(digest, str) or codec != "zlib" or version != 2
-                    or type(size) is not int or type(compressed) is not int or min(size, compressed) <= 0):
-                raise ValueError("invalid output blob metadata")
-            value = validate_canonical_v2_bytes(_read_v2_blob(connection, digest, size, compressed))
-            if not isinstance(value, list) or len(value) != 2 or value[0] != "a" or not isinstance(value[1], list):
-                raise ValueError("output batch is not an array")
-            records.extend(value[1])
+            records.extend(_decode_output_batch(connection, rows.fetchone(), ordinal))
         return Result("available", CompletedAttemptOutput(terminal, tuple(records), incomplete_reason))
     except _MissingBlobPayload:
         return Result("terminal_failure", CompletedAttemptOutputFailure("advertised_content_missing"))
