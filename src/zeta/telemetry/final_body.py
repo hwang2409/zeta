@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from .capture_client import BytesBodyRef, CaptureFacts, CaptureHandle
+from .capture_client import BytesBodyRef, CaptureFacts
 from .recorder import ObservationRecorder
 
 _PROCESS_GENERATION = secrets.token_hex(16)
@@ -18,10 +18,6 @@ _PROCESS_GENERATION = secrets.token_hex(16)
 def process_generation() -> str:
     """Return this process's random 128-bit lowercase hex generation."""
     return _PROCESS_GENERATION
-
-
-def new_call_id(prefix: str = "call") -> str:
-    return f"{prefix}_{secrets.token_hex(12)}"
 
 
 class LogicalCallContext:
@@ -50,7 +46,7 @@ class LogicalCallContext:
     ) -> None:
         self.recorder = recorder
         self.logical_owner_class = logical_owner_class
-        self.group_id = group_id or new_call_id()
+        self.group_id = group_id or f"call_{secrets.token_hex(12)}"
         self.socket_path = socket_path
         self._lock = threading.Lock()
         self._next_ordinal = 0
@@ -113,93 +109,48 @@ def logical_call_scope(
     socket_path: Path | None = None,
 ) -> Iterator[LogicalCallContext | None]:
     """Enter one logical-call provenance scope for all provider attempts inside it."""
-    if recorder is None:
-        yield None
-        return
-    call = LogicalCallContext(
-        recorder,
-        logical_owner_class,
-        group_id=group_id,
-        socket_path=socket_path,
+    call = (
+        LogicalCallContext(recorder, logical_owner_class, group_id=group_id, socket_path=socket_path)
+        if recorder is not None
+        else None
     )
-    token = _CURRENT_CALL.set(call)
-    try:
+    with use_logical_call(call):
         yield call
-    finally:
-        _CURRENT_CALL.reset(token)
 
 
 def observe_final_body(
     body: bytes,
     *,
-    method: str = "POST",
     endpoint_class: str,
-    media_type: str = "application/json",
     serializer_version: str,
-    logical_owner_class: str | None = None,
-    kind: str = "provider_attempt",
-    call: LogicalCallContext | None = None,
-    recorder: ObservationRecorder | None = None,
-    group_id: str | None = None,
-    socket_path: Path | None = None,
-) -> CaptureHandle | None:
-    """Offer the exact frozen transport ``bytes`` to capture without copying or waiting.
-
-    Telemetry failure, queueing, transform, or terminal commit never blocks or
-    alters the provider request.
-    """
-    if type(body) is not bytes:
-        raise TypeError("final body capture requires exact immutable bytes")
-    active = call if call is not None else _CURRENT_CALL.get()
-    target_recorder = recorder if recorder is not None else (
-        None if active is None else active.recorder
-    )
-    if target_recorder is None:
-        return None
-    owner_class = (
-        logical_owner_class
-        if logical_owner_class is not None
-        else (active.logical_owner_class if active is not None else "session")
-    )
-    if (
-        active is not None
-        and recorder is None
-        and (group_id is None or group_id == active.group_id)
-    ):
-        attempt_id, attempt_ordinal = active.next_attempt()
-        resolved_group_id = active.group_id
-    else:
-        resolved_group_id = group_id or new_call_id()
-        attempt_ordinal = 0
-        attempt_id = f"{resolved_group_id[:80]}-a0-{secrets.token_hex(6)}"
-    target_socket = (
-        socket_path
-        if socket_path is not None
-        else (active.socket_path if active is not None else None)
-    )
-    lease = BytesBodyRef(body)
+) -> None:
+    """Offer the existing transport bytes without waiting for capture or commit."""
+    active = current_logical_call()
+    if active is None:
+        return
     try:
-        facts = CaptureFacts(
-            method=method,
-            endpoint_class=endpoint_class,
-            media_type=media_type,
-            serializer_version=serializer_version,
-            wire_bytes=len(body),
-            logical_owner_class=owner_class,
-            attempt_ordinal=attempt_ordinal,
-            group_id=resolved_group_id,
-            kind=kind,
-        )
-        return target_recorder.begin_final_body(
-            target_recorder.owner,
-            attempt_id,
-            lease,
-            facts,
-            socket_path=target_socket,
-        )
-    except Exception:  # noqa: BLE001 - telemetry capture must never block or alter provider sends
-        lease.release()
-        return None
+        lease = BytesBodyRef(body)
+        try:
+            attempt_id, ordinal = active.next_attempt()
+            facts = CaptureFacts(
+                method="POST",
+                endpoint_class=endpoint_class,
+                media_type="application/json",
+                serializer_version=serializer_version,
+                wire_bytes=len(body),
+                logical_owner_class=active.logical_owner_class,
+                attempt_ordinal=ordinal,
+                group_id=active.group_id,
+            )
+            active.recorder.begin_final_body(
+                active.recorder.owner, attempt_id, lease, facts,
+                socket_path=active.socket_path,
+            )
+        except Exception:
+            lease.release()
+            raise
+    except Exception:  # noqa: BLE001 - capture must not alter provider sends
+        return
 
 
 __all__ = [
@@ -208,7 +159,6 @@ __all__ = [
     "current_capture_home",
     "current_logical_call",
     "logical_call_scope",
-    "new_call_id",
     "observe_final_body",
     "process_generation",
     "use_logical_call",

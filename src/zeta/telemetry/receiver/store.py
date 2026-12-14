@@ -1419,12 +1419,16 @@ class Writer:
         """Delete one chunk from the oldest family with rows past its age."""
         # fingerprints dedup ingest; they live as long as raw spans, and ingest refuses spans older than that
         raw_cutoff = now_ns - RAW_DAYS * DAY_NS
-        expired_content, freed_blobs = content.delete_expired_non_session_chunk(self._connection, raw_cutoff)
+        expired_content = 0
+        if not self._reclaim_pending_blobs:
+            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(
+                self._connection, raw_cutoff,
+            )
+        if self._reclaim_pending_blobs:
+            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
+                self._connection, self._reclaim_pending_blobs,
+            )
         if expired_content:
-            while freed_blobs:
-                removed, freed_blobs = content.purge_orphan_blobs(self._connection, freed_blobs)
-                if not removed:
-                    break
             return "raw", expired_content
         cutoffs = {"raw": raw_cutoff, "fingerprints": raw_cutoff, "rollups": (now_ns - ROLLUP_DAYS * DAY_NS) // HOUR_NS * HOUR_NS}
         for family, table, column, order in _RETENTION_ORDER:

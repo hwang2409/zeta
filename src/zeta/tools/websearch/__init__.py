@@ -277,7 +277,7 @@ async def _websearch(
             else {}
         )
         with logical_call_scope(
-            recorder=getattr(registry, "capture_recorder", None),
+            recorder=registry.capture_recorder,
             logical_owner_class="model_tool",
         ):
             hosted = await codex.search(

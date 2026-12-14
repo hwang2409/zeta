@@ -668,11 +668,8 @@ class AnthropicBackend(CompletionBackend):
             stream_started_at = time.monotonic()
             observe_final_body(
                 body,
-                method="POST",
                 endpoint_class="probe" if probe else "messages",
-                media_type="application/json",
                 serializer_version="anthropic-messages-v1",
-                logical_owner_class="probe" if probe else None,
             )
             stream_context = client.stream(
                 "POST",

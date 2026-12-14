@@ -435,7 +435,6 @@ class CaptureHandle:
         *,
         attempt_id: str,
         body_ref: FinalBodyLease,
-        immediate: CaptureOutcome | None = None,
         on_finish: Callable[[CaptureOutcome], None] | None = None,
     ) -> None:
         self._attempt_id = attempt_id
@@ -447,8 +446,6 @@ class CaptureHandle:
         self._outcome: CaptureOutcome | None = None
         self._on_finish = on_finish
         self._thread: threading.Thread | None = None
-        if immediate is not None:
-            self._finish(immediate)
 
     @property
     def done(self) -> bool:
@@ -602,29 +599,29 @@ def start_capture(
         except ControlRefused:
             sender.count("content_invalid")
 
-    state = owner_liveness(owner, home)
-    handle = CaptureHandle(
-        attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal,
-        immediate=None if state == "live" else CaptureOutcome(status=state, attempt_id=attempt_id),
-    )
-    if handle.done:
-        return handle
+    handle = CaptureHandle(attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal)
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
         sock: socket.socket | None = None
-        wake_r, wake_w = os.pipe()
-        os.set_blocking(wake_r, False)
-        os.set_blocking(wake_w, False)
-        handle._attach_wake(wake_w)
+        wake_r = -1
         receiver_gen: str | None = None
-        slot = sender.raw_slots.acquire(blocking=False)
+        slot = False
         try:
             if handle._cancelled.is_set():
                 raise _ClientCancelled()
+            state = owner_liveness(owner, home)
+            if state != "live":
+                handle._finish(CaptureOutcome(status=state, attempt_id=attempt_id))
+                return
+            slot = sender.raw_slots.acquire(blocking=False)
             if not slot:
                 handle._finish(CaptureOutcome(status="capacity_refused", attempt_id=attempt_id))
                 return
+            wake_r, wake_w = os.pipe()
+            handle._attach_wake(wake_w)
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
             while True:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(min(connect_timeout, 1))

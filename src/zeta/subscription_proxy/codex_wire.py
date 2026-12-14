@@ -19,8 +19,6 @@ from ..providers.transport import (
     HTTPClientLease,
 )
 from ..telemetry.final_body import (
-    current_capture_home,
-    current_logical_call,
     logical_call_scope,
     process_generation,
 )
@@ -99,34 +97,18 @@ class CodexWire:
                         await writer.drain()
 
         req_id = request_id or f"req_{uuid4().hex}"
-        recorder: ObservationRecorder | None = None
-        sock = self._capture_socket_path
-        if self._capture_home is not None:
-            recorder = ObservationRecorder.for_owner(
-                self._capture_home, ProxyOwner(process_generation(), req_id)
-            )
-        elif (bound := current_capture_home()) is not None:
-            home, bound_sock = bound
-            sock = sock or bound_sock
-            recorder = ObservationRecorder.for_owner(
-                home, ProxyOwner(process_generation(), req_id)
-            )
-        elif (active := current_logical_call()) is not None:
-            sock = sock or active.socket_path
-            if isinstance(active.recorder.owner, ProxyOwner) and request_id is None:
-                recorder = active.recorder
-                req_id = active.group_id
-            else:
-                recorder = ObservationRecorder.for_owner(
-                    active.recorder.home, ProxyOwner(process_generation(), req_id)
-                )
+        recorder = (
+            ObservationRecorder.for_owner(self._capture_home, ProxyOwner(process_generation(), req_id))
+            if self._capture_home is not None
+            else None
+        )
 
         try:
             with logical_call_scope(
                 recorder=recorder,
                 logical_owner_class="proxy_raw",
                 group_id=req_id,
-                socket_path=sock,
+                socket_path=self._capture_socket_path,
             ):
                 async with self._lease.borrow("codex response") as client:
                     status = await CodexResponsesTransport.passthrough(

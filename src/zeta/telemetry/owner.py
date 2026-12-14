@@ -88,10 +88,6 @@ def owner_scope(owner: CaptureOwner) -> str:
     raise TypeError(f"unsupported capture owner: {type(owner).__name__}")
 
 
-def is_session_owner(owner: CaptureOwner) -> bool:
-    return isinstance(owner, SessionOwner)
-
-
 def owner_storage_key(owner: CaptureOwner) -> tuple[str, str]:
     """Return the collision-free storage/tag pair for ``owner``.
 
@@ -170,7 +166,6 @@ __all__ = [
     "ProjectOwner",
     "ProxyOwner",
     "SessionOwner",
-    "is_session_owner",
     "owner_from_storage_key",
     "owner_from_wire",
     "owner_liveness",

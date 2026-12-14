@@ -20,11 +20,7 @@ from ..providers.completion import (
     CompletionRetryBudget,
     ResetPolicy,
 )
-from ..telemetry.final_body import (
-    current_capture_home,
-    current_logical_call,
-    logical_call_scope,
-)
+from ..telemetry.final_body import logical_call_scope
 from ..telemetry.owner import ProjectOwner
 from ..telemetry.recorder import ObservationRecorder
 from .reconciler import ReconciliationResponse
@@ -70,7 +66,6 @@ async def complete_reconciliation(
     *,
     project_id: str | None = None,
     capture_home: Path | None = None,
-    capture_recorder: ObservationRecorder | None = None,
     capture_socket_path: Path | None = None,
 ) -> ReconciliationResponse:
     """Return one accepted response under an explicit shared retry budget."""
@@ -82,31 +77,15 @@ async def complete_reconciliation(
     response_limit = _RESPONSE_BYTE_LIMIT.get()
     hold_listener = _HOLD_LISTENER.get()
     held = False
-    recorder = capture_recorder
-    sock = capture_socket_path
-    if recorder is None:
-        if capture_home is not None:
-            recorder = ObservationRecorder.for_owner(
-                capture_home, ProjectOwner.for_project(project_id or "default")
-            )
-        elif (bound := current_capture_home()) is not None:
-            home, bound_sock = bound
-            sock = sock or bound_sock
-            recorder = ObservationRecorder.for_owner(
-                home, ProjectOwner.for_project(project_id or "default")
-            )
-        elif (active := current_logical_call()) is not None:
-            sock = sock or active.socket_path
-            if isinstance(active.recorder.owner, ProjectOwner) and project_id is None:
-                recorder = active.recorder
-            else:
-                recorder = ObservationRecorder.for_owner(
-                    active.recorder.home, ProjectOwner.for_project(project_id or "default")
-                )
+    recorder = (
+        ObservationRecorder.for_owner(capture_home, ProjectOwner.for_project(project_id))
+        if capture_home is not None and project_id is not None
+        else None
+    )
     with logical_call_scope(
         recorder=recorder,
         logical_owner_class="memory",
-        socket_path=sock,
+        socket_path=capture_socket_path,
     ):
         completion = backend.complete(
             request,

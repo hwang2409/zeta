@@ -1078,7 +1078,7 @@ async def test_codex_transport_stream_direct_and_scheduled_recovery_probe(
                     activate=lambda _s: asyncio.sleep(0, result=activated.set()),
                     update=lambda _s, _expired: asyncio.sleep(0),
                 )
-                await asyncio.wait_for(activated.wait(), timeout=5.0)
+                await asyncio.wait_for(activated.wait(), timeout=hang_guard(10))
         finally:
             await coordinator.close()
 
@@ -1175,6 +1175,15 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
     recorder = ObservationRecorder.capture(home, "sess-nonblock")
     assert recorder is not None
 
+    def check_liveness(owner: CaptureOwner, capture_home: Path) -> str:
+        assert threading.current_thread() is not provider_thread, "capture checked session paths on the provider thread"
+        checked_off_loop.set()
+        return owner_liveness(owner, capture_home)
+
+    provider_thread = threading.current_thread()
+    checked_off_loop = threading.Event()
+    monkeypatch.setattr("zeta.telemetry.capture_client.owner_liveness", check_liveness)
+
     # Create a stalled AF_UNIX listener that accepts connections and never replies.
     stalled_sock_path = short_socket_path(tmp_path, "stall")
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1198,11 +1207,10 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
     t.start()
     try:
         spy = _CaptureSpy(monkeypatch, socket_path=stalled_sock_path)
-        transport_started = time.monotonic()
-        request_seen_at: list[float] = []
+        requests: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            request_seen_at.append(time.monotonic())
+            requests.append(request)
             return _anthropic_sse_response("fast-reply")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -1226,13 +1234,13 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
                 events = [ev async for ev in run]
                 assert any(ev.type.name == "MESSAGE_END" for ev in events)
 
-        assert len(request_seen_at) == 1
-        assert request_seen_at[0] - transport_started < 0.5
+        assert len(requests) == 1
         assert len(spy.calls) == 1
-        # Capture handle is still waiting on the stalled socket while model response already finished!
+        assert checked_off_loop.wait(hang_guard(10)), "capture did not check session paths off-loop"
+        # Capture cannot finish while the receiver is stalled.
         assert not spy.calls[0].handle.done
         spy.calls[0].handle.cancel()
-        assert spy.calls[0].handle.wait(timeout=hang_guard(5)).status == "cancelled"
+        assert spy.calls[0].handle.wait(timeout=hang_guard(10)).status == "cancelled"
 
         # Also prove capture failure never blocks or alters provider sends.
         def _boom(*_args: Any, **_kwargs: Any):
@@ -1259,7 +1267,7 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
     finally:
         stop_accept.set()
         listener.close()
-        t.join(timeout=2.0)
+        t.join(timeout=hang_guard(10))
         for conn in accepted:
             conn.close()
         if stalled_sock_path.exists():

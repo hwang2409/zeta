@@ -322,7 +322,6 @@ class CodexBackend(CompletionBackend):
                 body,
                 endpoint_class="probe" if probe else "responses",
                 serializer_version="codex-responses-v1",
-                logical_owner_class="probe" if probe else None,
             )
             response = await stream_context.__aenter__()
             entered = True

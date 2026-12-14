@@ -761,12 +761,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             return False
         self._rate_limit_hold = False
         self._attempt_salvaged = False
-        if self._logical_call is not None:
-            with use_logical_call(self._logical_call):
-                self._attempt = self._adapter.create_attempt(
-                    self._messages, self._tool_schemas, self._token
-                )
-        else:
+        with use_logical_call(self._logical_call):
             self._attempt = self._adapter.create_attempt(
                 self._messages, self._tool_schemas, self._token
             )
@@ -803,24 +798,15 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 else self._transport_idle
             )
             deadline_error = ProviderStallError(kind, seconds)
-        if self._logical_call is not None:
-            with use_logical_call(self._logical_call):
-                return await self._await_step(
-                    attempt.__anext__(),
-                    deadline=deadline,
-                    deadline_error=deadline_error,
-                    deadline_wins_tie=(
-                        task_deadline is not None and task_deadline == deadline
-                    ),
-                )
-        return await self._await_step(
-            attempt.__anext__(),
-            deadline=deadline,
-            deadline_error=deadline_error,
-            deadline_wins_tie=(
-                task_deadline is not None and task_deadline == deadline
-            ),
-        )
+        with use_logical_call(self._logical_call):
+            return await self._await_step(
+                attempt.__anext__(),
+                deadline=deadline,
+                deadline_error=deadline_error,
+                deadline_wins_tie=(
+                    task_deadline is not None and task_deadline == deadline
+                ),
+            )
 
     def _observe(self, event: StreamEvent) -> None:
         public_output = (

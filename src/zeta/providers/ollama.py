@@ -357,11 +357,8 @@ class OllamaBackend(CompletionBackend):
         try:
             observe_final_body(
                 body,
-                method="POST",
                 endpoint_class="probe" if probe else "chat",
-                media_type="application/json",
                 serializer_version="ollama-chat-v1",
-                logical_owner_class="probe" if probe else None,
             )
             stream = client.stream(
                 "POST",

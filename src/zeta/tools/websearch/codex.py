@@ -235,12 +235,8 @@ async def _search_with_account(
             ).encode("utf-8")
             observe_final_body(
                 body,
-                method="POST",
                 endpoint_class="websearch",
-                media_type="application/json",
                 serializer_version="codex-websearch-v1",
-                logical_owner_class="model_tool",
-                kind="provider_attempt",
             )
             async with web_clients.codex(timeout) as client, client.stream(
                 "POST", CODEX_API_URL, headers=headers, content=body
