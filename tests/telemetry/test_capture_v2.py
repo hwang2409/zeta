@@ -2657,14 +2657,25 @@ async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, me
         assert observed_peak - parser_peak <= 1024 * 1024
 
 
-@pytest.mark.parametrize(("provider", "ambiguous"), (
-    ("anthropic", False), ("anthropic", True), ("codex", False), ("ollama", False), ("raw", False),
+@pytest.mark.parametrize(("provider", "reason"), (
+    ("anthropic", None), ("anthropic", "decode_ambiguity"), ("anthropic", "eof_ambiguity"),
+    ("codex", None), ("ollama", None), ("ollama", "product_record_limit"),
+    ("raw", None), ("raw", "undecodable"),
 ))
 async def test_malformed_provider_output_retains_only_redacted_record(
-    tmp_path: Path, provider: str, ambiguous: bool,
+    tmp_path: Path, provider: str, reason: str | None,
 ) -> None:
-    payload = ('invalid with sk-' + 'A' * 32 + (' \ufffd' if ambiguous else '')).encode()
+    secret = "sk-" + "A" * 32
+    payload = f"invalid with {secret}".encode()
+    if reason == "decode_ambiguity":
+        payload += " \ufffd".encode()
+    elif reason == "undecodable":
+        payload += b" \xff"
+    elif reason == "product_record_limit":
+        payload = payload.ljust(ollama.OLLAMA_MAX_STREAM_LINE_BYTES, b"x") + b" beyond-limit"
     wire = payload + b"\n" if provider == "ollama" else b"data: " + payload + b"\n\n"
+    if reason == "eof_ambiguity":
+        wire = wire.removesuffix(b"\n\n")  # no line or event delimiter before EOF
     raw_created = b'data: {"type":"response.created"}\n\n'
     if provider == "raw":
         wire = raw_created + wire
@@ -2691,7 +2702,10 @@ async def test_malformed_provider_output_retains_only_redacted_record(
                 backend = ollama.OllamaBackend(client=client)
                 with (
                     logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path),
-                    pytest.raises(ollama.OllamaError, match="malformed JSON"),
+                    pytest.raises(
+                        ollama.OllamaError,
+                        match="stream line exceeded" if reason == "product_record_limit" else "malformed JSON",
+                    ),
                 ):
                     async for _ in backend._complete_once((), ()):
                         pytest.fail("malformed records must not publish product events")
@@ -2719,6 +2733,7 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         records = []
         [attempt] = found
         state = reader.attempt_output_state(env.home, env.owner, attempt).content
+        assert state["terminal"] == ("transport_error" if provider == "ollama" else "frame_rejected")
         for index in range(state["batches"]):
             batch = reader.observation_content(env.home, env.owner, attempt, "attempt_output", index)
             records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
@@ -2726,11 +2741,14 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         if provider == "raw":
             [accepted] = [record for record in records if record.get("disposition") == "raw"]
             assert accepted["record_ordinal"] < rejected["record_ordinal"]
-        assert REDACTED_SECRET in rejected["value"]
-        assert 'A' * 32 not in rejected["value"]
-        assert rejected.get("content_incomplete", False) is ambiguous
-        if ambiguous:
-            assert rejected["incomplete_reason"] == "decode_ambiguity"
+        value = rejected["value"]
+        assert REDACTED_SECRET in value
+        assert secret[3:] not in value
+        assert len(value.encode()) <= 64 * 1024
+        if reason == "product_record_limit":
+            assert "beyond-limit" not in value
+        assert rejected.get("content_incomplete", False) is (reason is not None)
+        assert rejected.get("incomplete_reason") == reason
 
 
 def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(tmp_path: Path) -> None:
