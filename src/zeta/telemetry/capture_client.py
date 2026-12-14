@@ -33,6 +33,12 @@ _ALLOWED_ENDPOINTS = frozenset({"messages", "responses", "chat", "websearch", "p
 _ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_normalized", "proxy_raw", "probe", "model_tool"})
 
 
+ATTEMPT_TERMINALS = frozenset({
+    "success", "transport_error", "cancelled", "generator_closed", "frame_rejected",
+    "upstream_status", "header_rejected", "auth_replay", "transient_replay",
+    "connect_replay", "client_disconnected", "closing", "process_lost",
+})
+
 class FrameType(IntEnum):
     HELLO = 1
     ADMIT = 2
@@ -59,6 +65,7 @@ class FrameType(IntEnum):
     CLIENT_CLOSE_ACK = 23
     PROGRESS = 24
     START = 25
+    OUTPUT_BATCH = 26
 
 
 class ProtocolFrameError(RuntimeError):
@@ -235,6 +242,8 @@ class CaptureOutcome:
 
 
 def _frame_limit(frame_type: FrameType) -> int:
+    if frame_type == FrameType.OUTPUT_BATCH:
+        return 2 * MAX_CHUNK_BYTES + 4096
     return CONTROL_FRAME_BYTES if frame_type == FrameType.CONTROL_BATCH else _MAX_FRAME_PAYLOAD
 
 

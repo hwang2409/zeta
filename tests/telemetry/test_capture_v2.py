@@ -2397,3 +2397,112 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
             assert db.execute("SELECT incarnation,sequence FROM capture_commits").fetchall() == [
                 (incarnation, (1).to_bytes(8)),
             ]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_attempt_output_closes_scalar_before_redaction(tmp_path: Path, overflow: bool) -> None:
+    opened = threading.Event()
+    sealed = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack":
+            if facts["attempt_id"] == "attempt-o0":
+                opened.set()
+            if facts["attempt_id"] == "attempt-o1":
+                sealed.set()
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        attempt = env.recorder.begin_attempt_output("attempt", _facts(0), socket_path=env.socket_path)
+        assert attempt is not None
+        try:
+            assert opened.wait(hang_guard())
+            attempt.scalar_delta(("text",), "sk-")
+            attempt.scalar_delta(("text",), "A" * (70_000 if overflow else 32))
+            assert reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1).status == "unavailable"
+        finally:
+            attempt.finish("cancelled")
+        attempt.finish("success")
+        assert sealed.wait(hang_guard())
+        row = reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1)
+        assert row.status == "available"
+        tag, records = row.content
+        assert tag == "a"
+        [record] = records
+        scalar = {key: value for _, key, value in _v2_obj_map(record)}
+        value = {key: value for _, key, value in _v2_obj_map(scalar["value"])}
+        if overflow:
+            assert scalar["incomplete_reason"] == "telemetry_record_budget"
+            assert "text" not in value
+        else:
+            assert value["text"] == REDACTED_SECRET
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT terminal,next_ordinal FROM output_attempts").fetchall() == [("cancelled", 2)]
+
+
+def test_attempt_output_progress_does_not_take_input_admission(tmp_path: Path) -> None:
+    held = threading.Event()
+    release = threading.Event()
+    output_committed = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_finalize_before_commit" and facts["attempt_id"] == "first":
+            held.set()
+            if not release.wait(hang_guard()):
+                raise TimeoutError("input gate was not released")
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "first-o0":
+            output_committed.set()
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        body = b'{"input":"safe"}'
+        first = env.recorder.begin_final_body(
+            env.owner, "first", BytesBodyRef(body), _facts(len(body)), socket_path=env.socket_path,
+        )
+        output = env.recorder.begin_attempt_output("first", _facts(len(body)), socket_path=env.socket_path)
+        assert output is not None
+        try:
+            assert held.wait(hang_guard())
+            second = env.recorder.begin_final_body(
+                env.owner, "replay", BytesBodyRef(body), _facts(len(body), attempt_ordinal=1),
+                socket_path=env.socket_path,
+            )
+            assert output_committed.wait(hang_guard()), "output must commit while input transform is held"
+        finally:
+            output.finish("transport_error")
+            release.set()
+        assert first.wait(timeout=hang_guard()).status == "available"
+        assert second.wait(timeout=hang_guard()).status == "available"
+
+
+def test_attempt_output_process_loss_keeps_only_durable_progress(tmp_path: Path) -> None:
+    opened = threading.Event()
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "lost-o0":
+            opened.set()
+
+    child_code = """
+import sys, threading
+from pathlib import Path
+from zeta.telemetry.capture_client import CaptureFacts
+from zeta.telemetry.recorder import ObservationRecorder
+recorder = ObservationRecorder.capture(Path(sys.argv[1]), 'session')
+facts = CaptureFacts('POST', 'messages', 'application/json', 'v2', 0, 'session', 0, 'call')
+output = recorder.begin_attempt_output('lost', facts, socket_path=Path(sys.argv[2]))
+output.scalar_delta(('text',), 'password=UNRESOLVED')
+threading.Event().wait(30)
+"""
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        child = subprocess.Popen([sys.executable, "-c", child_code, str(env.home), str(env.socket_path)])
+        try:
+            assert opened.wait(hang_guard())
+            assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
+                "batches": 1, "terminal": None,
+            }
+        finally:
+            child.kill()
+            child.wait(timeout=hang_guard())
+        assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
+            "batches": 1, "terminal": "process_lost", "content_incomplete": True,
+            "incomplete_reason": "process_lost",
+        }
+        assert reader.observation_content(env.home, env.owner, "lost", "attempt_output", 1).status == "unavailable"

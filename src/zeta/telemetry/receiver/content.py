@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from ...tools._shared._external_identity import identity
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..owner import (
     CaptureOwner,
@@ -22,7 +23,12 @@ from ..owner import (
     owner_liveness,
     owner_storage_key,
 )
-from ..redaction import REPRESENTATION_VERSION, ContentInvalidError, canonicalize
+from ..redaction import (
+    REPRESENTATION_VERSION,
+    CanonicalContent,
+    ContentInvalidError,
+    canonicalize,
+)
 from ..spool import read_exact
 from ..transform import validate_canonical_v2_bytes
 
@@ -87,6 +93,21 @@ MIGRATION_7 = (
     ) WITHOUT ROWID""",
     "CREATE INDEX content_attempt_blobs ON content_attempts(blob_hash)",
 )
+
+ATTEMPT_OUTPUT_SCHEMA = """CREATE TABLE output_attempts (
+    source_session_id TEXT NOT NULL,
+    source_incarnation_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'attempt_output' CHECK(kind='attempt_output'),
+    first_ordinal INTEGER NOT NULL DEFAULT 0 CHECK(first_ordinal=0),
+    next_ordinal INTEGER NOT NULL CHECK(next_ordinal>0),
+    terminal TEXT,
+    pid INTEGER NOT NULL,
+    birth TEXT NOT NULL,
+    PRIMARY KEY(source_session_id, source_incarnation_id, group_id),
+    FOREIGN KEY(source_session_id, source_incarnation_id, group_id, kind, first_ordinal)
+        REFERENCES content_observations ON DELETE CASCADE
+) WITHOUT ROWID"""
 
 _OWNER = "source_session_id,source_incarnation_id"
 _KEY = f"{_OWNER},group_id,kind,ordinal"
@@ -425,6 +446,88 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
         state = owner_liveness(owner, home)
         if state != "live":
             raise ContentRefused(state)
+
+
+@dataclass(frozen=True, slots=True)
+class OutputBatch:
+    owner: CaptureOwner
+    attempt: str
+    ordinal: int
+    terminal: str | None
+    pid: int
+    birth: tuple[int, ...]
+    canonical: CanonicalContent
+    compressed: bytes
+
+
+def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch, now_ns: int) -> None:
+    """Extend the durable series only if this is the next batch or an exact replay."""
+    state = owner_liveness(item.owner, home)
+    if state != "live":
+        raise ContentRefused(state)
+    key = (*owner_storage_key(item.owner), item.attempt)
+    observation = (*key, "attempt_output", item.ordinal)
+    digest = _V2_BLOB_PREFIX + item.canonical.hash
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        series = connection.execute(
+            f"SELECT next_ordinal,terminal,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+        ).fetchone()
+        actor = (item.pid, json.dumps(item.birth))
+        if series is not None and series[2:] != actor:
+            raise RedactedConflictError()
+        if series is not None and item.ordinal < series[0]:
+            existing = connection.execute(f"SELECT blob_hash FROM content_refs WHERE {_MATCH}", observation).fetchone()
+            old_terminal = series[1] if item.ordinal == series[0] - 1 else None
+            if existing != (digest,) or item.terminal != old_terminal:
+                raise RedactedConflictError()
+            return
+        if series is None and item.ordinal != 0 or series is not None and series[:2] != (item.ordinal, None):
+            raise RedactedConflictError()
+        chunks = (item.compressed[i:i + _DECOMPRESS_CHUNK] for i in range(0, len(item.compressed), _DECOMPRESS_CHUNK))
+        blob_key = _publish_v2_blob(connection, item.canonical.hash, len(item.canonical.data), len(item.compressed), chunks)
+        connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*observation, now_ns))
+        connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*observation, blob_key))
+        if series is None:
+            connection.execute(
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth) VALUES(?,?,?,1,?,?,?)",
+                (*key, item.terminal, *actor),
+            )
+        else:
+            connection.execute(
+                f"UPDATE output_attempts SET next_ordinal=next_ordinal+1,terminal=? WHERE ({_OWNER},group_id)=(?,?,?)",
+                (item.terminal, *key),
+            )
+        state = owner_liveness(item.owner, home)
+        if state != "live":
+            raise ContentRefused(state)
+
+
+def read_output_state(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, attempt: str) -> Result:
+    """Classify an open attempt without exposing any unresolved scalar."""
+    if owner_liveness(owner, home) != "live":
+        return Result("deleted")
+    row = connection.execute(
+        f"SELECT next_ordinal,terminal,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)",
+        (*owner_storage_key(owner), attempt),
+    ).fetchone()
+    if row is None:
+        return Result("unavailable")
+    count, terminal, pid, birth_json = row
+    birth = tuple(json.loads(birth_json))
+    if terminal is None and birth:
+        try:
+            actor = identity(pid)
+            if actor is None or actor.zombie or actor.birth != birth:
+                terminal = "process_lost"
+        except OSError:
+            pass  # Identity unavailable does not prove process death.
+    if owner_liveness(owner, home) != "live":
+        return Result("deleted")
+    state = {"batches": count, "terminal": terminal}
+    if terminal == "process_lost":
+        state.update(content_incomplete=True, incomplete_reason="process_lost")
+    return Result("available", state)
 
 
 def insert_finalized(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import select
 import selectors
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ..capture_client import (
+    ATTEMPT_TERMINALS,
     MAX_CHUNK_BYTES,
     CaptureFacts,
     FrameType,
@@ -29,7 +31,7 @@ from ..capture_client import (
     decode_json_payload,
     send_json_frame,
 )
-from ..capture_control import ControlRefused
+from ..capture_control import ControlRefused, fields, integer
 from ..capture_path import capture_address
 from ..encrypted_stage import (
     CaptureCancelledError,
@@ -38,6 +40,7 @@ from ..encrypted_stage import (
 )
 from ..health import CapacityState, CaptureMode, CaptureState, _capture_health
 from ..owner import CaptureOwner, owner_from_wire, owner_liveness, owner_storage_key
+from ..redaction import ContentInvalidError, canonicalize
 from ..spool import (
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
@@ -123,6 +126,7 @@ class CaptureServer:
         self._worker = CaptureWorker(self._generation_bytes)
         self._worker_death_counted = False
         self._restart_at = 0.0
+        self._output_admission = threading.BoundedSemaphore(1)
         self._raw_credits = 0
         self._raw_credits_high_water = 0
         self._reserved_bytes = 0
@@ -351,12 +355,52 @@ class CaptureServer:
             },
         )
 
-    def _recv_hello(self, conn: socket.socket) -> tuple[CaptureOwner, str, CaptureFacts, str] | None:
-        if self._stopping.is_set():
-            self._send_error(conn, "stopping", frame_type=FrameType.REFUSE)
-            return None
-        generation = self.generation
-        hello = decode_json_payload(recover(conn, generation, self._writer.capture_control, self._fault_hook))
+    def _serve_output(self, conn: socket.socket, packet: bytes) -> None:
+        if not self._output_admission.acquire(blocking=False):
+            raise ControlRefused("capacity_refused")
+        try:
+            header, sep, body = packet.partition(b"\n")
+            if not sep or len(header) > 4096 or not 0 < len(body) <= 2 * MAX_CHUNK_BYTES + 256:
+                raise ControlRefused("content_invalid")
+            try:
+                raw = fields(decode_json_payload(header), "owner_scope", "source_session_id", "source_incarnation_id",
+                             "attempt_id", "ordinal", "terminal", "pid", "birth")
+                owner = owner_from_wire(raw)
+                attempt, terminal = raw["attempt_id"], raw["terminal"]
+                if not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
+                    raise ValueError("invalid attempt")
+                if terminal is not None and terminal not in ATTEMPT_TERMINALS:
+                    raise ValueError("invalid terminal")
+                ordinal = integer(raw["ordinal"], 2**63 - 2)
+                pid = integer(raw["pid"], 2**31 - 1, 1)
+                birth = raw["birth"]
+                if not isinstance(birth, list) or len(birth) > 2:
+                    raise ValueError("invalid process birth")
+                birth = tuple(integer(value, 2**63 - 1) for value in birth)
+            except (ValueError, TypeError, KeyError):
+                raise ControlRefused("content_invalid") from None
+            state = owner_liveness(owner, self._home)
+            if state != "live":
+                raise ControlRefused(state)
+            if not self._writer.capacity.admits_raw():
+                raise ControlRefused("capacity_refused")
+            try:
+                canonical = canonicalize(body, media_type="application/json")
+                self._writer.commit_output(content.OutputBatch(
+                    owner, attempt, ordinal, terminal, pid, birth, canonical, content._stream_compress_bytes(canonical.data),
+                ))
+            except ContentInvalidError:
+                raise ControlRefused("content_invalid") from None
+            except content.ContentRefused as exc:
+                raise ControlRefused(str(exc)) from None
+            if self._fault_hook is not None:
+                self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-o{ordinal}"})
+            send_json_frame(conn, FrameType.COMPLETE, {})
+        finally:
+            self._output_admission.release()
+
+    def _parse_hello(self, conn: socket.socket, packet: bytes, generation: str) -> tuple[CaptureOwner, str, CaptureFacts, str] | None:
+        hello = decode_json_payload(packet)
         if generation != self.generation:
             self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
             return None
@@ -383,7 +427,14 @@ class CaptureServer:
         return owner, attempt_id, facts, generation
 
     def _serve_one(self, conn: socket.socket) -> None:
-        admitted = self._recv_hello(conn)
+        if self._stopping.is_set():
+            raise ControlRefused("stopping")
+        generation = self.generation
+        kind, packet = recover(conn, generation, self._writer.capture_control, self._fault_hook)
+        if kind is FrameType.OUTPUT_BATCH:
+            self._serve_output(conn, packet)
+            return
+        admitted = self._parse_hello(conn, packet, generation)
         if admitted is None:
             return
         owner, attempt_id, facts, generation = admitted

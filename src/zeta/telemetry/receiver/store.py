@@ -42,7 +42,7 @@ from .capacity import (
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SCALAR_PROJECTION_VERSION = 5
 PRUNE_CHUNK = 1_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
@@ -525,6 +525,8 @@ def open_database(path: Path) -> None:
             if version < 8:
                 for statement in control.SCHEMA:
                     connection.execute(statement)
+            if version < 9:
+                connection.execute(content.ATTEMPT_OUTPUT_SCHEMA)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -591,7 +593,7 @@ class _LookupAttempt:
 
 _WAKE = object()
 type _FinalizedTask = tuple[content.FinalizedObservation, SpoolFile, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.OutputBatch
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -614,7 +616,7 @@ class _IngestQueue(queue.Queue[_Work | None]):
         request = item[0]
         if isinstance(request, control.Request):
             cost = max(1, len(request.batch.entries)) if request.batch else 1
-        elif isinstance(request, _LookupAttempt):
+        elif isinstance(request, (_LookupAttempt, content.OutputBatch)):
             cost = 1
         else:
             raise TypeError(f"unexpected control-lane payload {type(request).__name__}")
@@ -899,6 +901,26 @@ class Writer:
         if isinstance(outcome, BaseException):
             raise outcome
 
+    def commit_output(self, batch: content.OutputBatch) -> None:
+        """Commit a receiver-redacted, independently admitted output batch."""
+        if self._stopping.is_set() or not self._thread.is_alive():
+            raise control.ControlRefused("stopping")
+        done = threading.Event()
+        result: list[object] = []
+
+        def reply(value: object) -> None:
+            result.append(value)
+            done.set()
+
+        try:
+            self._queue.put_control((batch, reply, 0))
+        except queue.Full:
+            raise control.ControlRefused("queue_full") from None
+        if not done.wait(4):
+            raise TimeoutError("output commit acknowledgement timeout")
+        if isinstance(result[0], BaseException):
+            raise result[0]
+
     def capture_control(self, request: control.Request) -> dict:
         """Execute a safe control operation through the same SQLite writer mailbox."""
         if self._stopping.is_set() or not self._thread.is_alive():
@@ -1056,6 +1078,13 @@ class Writer:
                     )
                 elif isinstance(rows, control.Request):
                     outcome = self._control(rows)
+                elif isinstance(rows, content.OutputBatch):
+                    if not self._capacity.admits_raw():
+                        raise content.ContentRefused("capacity_refused")
+                    outcome = content.insert_output(self._connection, self._home, rows, self._clock_ns())
+                    self._observe_layout()
+                    self._update_sql_meta(self._clock_ns())
+                    self._capacity.sample("commit")
                 elif isinstance(rows, content.Observation):
                     if not self._capacity.admits_raw():
                         raise content.ContentRefused("capacity_refused")

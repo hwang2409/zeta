@@ -680,6 +680,13 @@ def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: st
     ))
 
 
+def attempt_output_state(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:
+    """Read the owned series lifecycle and high-water mark, including process loss."""
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    return _snapshot(home, lambda db: content.read_output_state(db, home, owner, attempt))
+
+
 def attempt_manifest(home: Path, owner: CaptureOwner, attempt_id: str) -> tuple[str, content.AttemptManifest | None]:
     """Read one owned v2 attempt manifest off-loop with exact owner liveness checks."""
     if owner_liveness(owner, home) != "live":
