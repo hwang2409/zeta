@@ -8,7 +8,6 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,10 +55,6 @@ from ...core.child_lifecycle import (
     valid_child_model,
 )
 from ...core.child_runs import progress_age, provider_switch_field, read_child_lifecycle
-from ...core.session_files import (
-    child_directory,
-    read_session_file,
-)
 from ...core.store import ConversationStore
 from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.terminal_error import TerminalError, read_terminal_error
@@ -72,12 +67,7 @@ from ...protocol.types import (
 )
 from ...skills.agent_catalog import AgentCatalog
 from ...worktrees.child import read_record as read_worktree_record
-from ..agent_send import (  # noqa: F401
-    AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    FollowUpQueued,
-    _agent_send,
-    send_to_run,
-)
+from ..agent_send import _agent_send
 from ..code import output_budget
 from ..registry import (
     AbortSignal,
@@ -320,16 +310,6 @@ def _agent_output_page(
             high = middle - 1
     result = build(output[offset:low], low)
     return result if len(encode_json(result)) <= max_bytes else None
-
-
-def _read_child_file(store: ConversationStore, child_path: Path, name: str) -> bytes:
-    with ExitStack() as cleanup:
-        directory_fd = store.directory_fd
-        for component in child_path.relative_to(store.session_dir.absolute()).parts:
-            directory_fd = cleanup.enter_context(
-                child_directory(directory_fd, component)
-            )
-        return read_session_file(directory_fd, name)
 
 
 def _read_child_lifecycle(

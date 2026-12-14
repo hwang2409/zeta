@@ -4,11 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...agent.pending_delivery import (  # noqa: F401
-    AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    FollowUpQueued,
-    send_to_run,
-)
+from ...agent import pending_delivery
 from ..registry import ToolRegistry, text_block
 
 
@@ -17,14 +13,14 @@ async def _agent_send(
     arguments: dict[str, Any],
 ) -> dict[str, object]:
     child_instance_id = arguments.get("child_instance_id")
-    sent = await send_to_run(
+    sent = await pending_delivery.send_to_run(
         registry.session_store,
         child_instance_id,
         arguments.get("message"),
         owner=registry._agent_owner,
         channel=registry._agent_owner.conversation_channel,
     )
-    if not isinstance(sent, FollowUpQueued):
+    if not isinstance(sent, pending_delivery.FollowUpQueued):
         return {
             "content": [text_block(f"agent_send error: {sent}")],
             "isError": True,

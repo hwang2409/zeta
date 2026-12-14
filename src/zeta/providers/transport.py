@@ -148,14 +148,6 @@ def retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
     return parsed if 0 <= parsed <= _MAX_RETRY_AFTER_SECONDS else None
 
 
-def format_retry_delay(delay: float) -> str:
-    return f"{delay:.1f}".rstrip("0").rstrip(".")
-
-
-
-
-
-
 class SSEEventAccumulator[ErrorT: RuntimeError]:
     """Accumulate one JSON SSE event while preserving provider error types."""
 

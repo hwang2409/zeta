@@ -441,10 +441,13 @@ def test_recovery_and_send_release_borrowed_child_stores(
 ) -> None:
     from tests.support.fake_backend import FakeBackend
     from zeta.agent.background_lifecycle import recover_agent_children
-    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.agent.pending_delivery import (
+        FollowUpQueued,
+        StepDeliveryFlow,
+        send_to_run,
+    )
     from zeta.protocol.types import ToolCall
     from zeta.storage_format import WRITER_EPOCH
-    from zeta.tools.agent_send import FollowUpQueued, send_to_run
 
     manager = SessionManager(tmp_path / "home")
     opened = manager.create(provider="codex", model="offline", cwd=tmp_path)

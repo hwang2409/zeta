@@ -3574,7 +3574,7 @@ async def test_task_input_approval_is_scoped_to_each_data_chunk(tmp_path: Path) 
         ToolCall("deny-input", "task_input", {"task_id": "unknown", "data": "unsafe"})
     )
     assert denied["isError"] is True
-    assert registry.denied_tools == ["task_input"]
+    assert "tool execution denied" in denied["content"][0]["text"]
     await registry.close()
 
 
