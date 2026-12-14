@@ -1,13 +1,43 @@
 """Exhaustive runtime-to-wire event ownership for zeta serve."""
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
 
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.session_tree_budget import BudgetError, BudgetSnapshot, parse_crossing
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
+
+
+async def publish_budget_event(
+    event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
+) -> bool:
+    """Handle budget frames here, including invalid frames that must not fall through."""
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            _, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return True
+        if root == session_id == snapshot.root_session_id:
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_CHANGED, session_id, data=dict(event.data))
+        return True
+    if event.type is not StreamEventType.ERROR or event.error is None or event.error.code != "session_tree_budget_exhausted":
+        return False
+    try:
+        snapshot = BudgetSnapshot.from_wire(event.data.get("session_tree_budget"))
+    except BudgetError:
+        return True
+    if snapshot.root_session_id == root:
+        await notify(
+            EventDescriptor.ERROR, session_id,
+            error={"code": event.error.code, "message": "session tree usage budget exhausted"},
+            feature_fields={"session_tree_budget_v1": {"data": {"session_tree_budget": snapshot.to_wire()}}},
+        )
+    return True
 
 
 def delivery_status_row(

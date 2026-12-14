@@ -519,6 +519,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
