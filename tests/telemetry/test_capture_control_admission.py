@@ -459,7 +459,7 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
     try:
         server.start()
         with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
-            client.settimeout(4)
+            client.settimeout(hang_guard())
             client.connect(str(path))
             send_json_frame(client, FrameType.INIT_LEASE_REQUEST, {})
             kind, payload = recv_frame(client)

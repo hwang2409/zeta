@@ -2935,30 +2935,35 @@ async def test_ollama_terminal_retains_accepted_output(
                 await pull(backend, env)
         assert len(attempts) == len(set(attempts)) == expect_attempts
         pending = set(attempts)
-        states = {}
-        poll_interval = 0.01  # Bound read traffic; only a durable terminal row advances the wait.
+        outputs = {}
+        poll_interval = 0.01  # Bound read traffic while terminal metadata and content settle.
         try:
             async with asyncio.timeout(hang_guard()):
                 while pending:
                     for attempt in tuple(pending):
                         result = await asyncio.to_thread(reader.attempt_output_state, env.home, owner, attempt)
-                        if result.status == "available" and result.content["terminal"] is not None:
-                            states[attempt] = result.content
+                        if result.status != "available" or result.content["terminal"] is None:
+                            continue
+                        batches = [
+                            await asyncio.to_thread(reader.observation_content, env.home, owner, attempt, "attempt_output", index)
+                            for index in range(result.content["batches"])
+                        ]
+                        if all(batch.status == "available" for batch in batches):
+                            outputs[attempt] = (result.content["terminal"], batches)
                             pending.remove(attempt)
                     if pending:
                         await asyncio.sleep(poll_interval)
         except TimeoutError:
-            pytest.fail(f"missing durable terminal output for {sorted(pending)}; got {states}")
+            pytest.fail(f"missing terminal or advertised output batches for {sorted(pending)}")
 
         records_by_terminal = {}
-        for attempt, state in states.items():
+        for attempt, (outcome, batches) in outputs.items():
             records = []
-            for index in range(state["batches"]):
-                batch = reader.observation_content(env.home, owner, attempt, "attempt_output", index)
+            for batch in batches:
                 records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
             [scalar] = [record for record in records if record.get("disposition") == "scalar"]
             assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "accepted prefix"
-            records_by_terminal[state["terminal"]] = (attempt, records)
+            records_by_terminal[outcome] = (attempt, records)
         if terminal == "retry":
             assert set(records_by_terminal) == {"success", "transport_error"}
             _, records = records_by_terminal["success"]
