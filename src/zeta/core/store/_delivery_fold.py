@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from ...protocol.types import Message, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
 
 if TYPE_CHECKING:
@@ -87,6 +88,7 @@ class DeliveryFold:
     """Resident notification/prompt/receipt relations for one active branch."""
 
     __slots__ = (
+        "_delivery_policy",
         "_inbox_delivery",
         "_validated_message",
         "active_notifications",
@@ -146,6 +148,7 @@ class DeliveryFold:
         self._inbox_delivery: ConversationEntry | None = None
         self.last_terminal_transition: ConversationEntry | None = None
         self._validated_message: Message | None = None
+        self._delivery_policy: PolicyRevision | None = None
 
     # An installed fold is immutable, so a copy is the same object. This removes
     # the per-command deep copy of the whole fold.
@@ -202,6 +205,7 @@ class DeliveryFold:
         new._inbox_delivery = self._inbox_delivery
         new.last_terminal_transition = self.last_terminal_transition
         new._validated_message = None
+        new._delivery_policy = self._delivery_policy
         return new
 
     def apply(
@@ -218,7 +222,9 @@ class DeliveryFold:
         if approvals is not None:
             approvals.record(entry)
         entry_type = entry.type
-        if entry_type == "turn_end":
+        if entry_type == "client_delivery" and "outcome" in entry.data:
+            self._apply_client_delivery_policy(entry.data)
+        elif entry_type == "turn_end":
             self._apply_turn_end(entry)
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
             self._inbox_delivery = entry
@@ -276,6 +282,26 @@ class DeliveryFold:
             self.prompt_messages.pop(prompt_id, None)
         elif entry_type == "terminal_transition":
             self.last_terminal_transition = entry
+
+    def _apply_client_delivery_policy(self, data: Mapping[str, object]) -> None:
+        previous = self._delivery_policy
+        if "delivery_tool_policy" not in data:
+            if data["method"] == "send":
+                self._delivery_policy = None
+            return
+        try:
+            policy = PolicyRevision.from_stored(data["delivery_tool_policy"])
+            if data["method"] == "send":
+                policy.require_successor_of(None)
+            elif previous is None:
+                raise PolicyError
+            elif data["policy_request_digest"] == policy.policy_request_digest:
+                policy.require_successor_of(previous)
+            elif policy != previous:
+                raise PolicyError
+        except PolicyError as exc:
+            raise ConversationIntegrityError("invalid delivery policy chain") from exc
+        self._delivery_policy = policy
 
     def apply_validated(
         self,

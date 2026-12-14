@@ -9,7 +9,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeGuard
@@ -22,6 +22,8 @@ from ...protocol.types import (
     require_new_message_origin,
 )
 from ...storage_format import reject_unknown_keys
+from ..checkpoints import ConversationIntegrityError
+from ..delivery_tool_policy import PolicyRevision
 from ._async_writes import (
     _AppendClientDeliveryCommand,
     _DeliverClientSteeringCommand,
@@ -59,6 +61,8 @@ class ClientDelivery:
     outcome: dict[str, object]
     payload_digest: str | None = None
     reason: DeliveryDropReason | None = None
+    policy_request_digest: str | None = None
+    delivery_tool_policy: PolicyRevision | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,13 +99,33 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
 
     if "outcome" in data:
         outcome = data.get("outcome")
+        expected: dict[str, object] = {"accepted": True}
+        digest = data.get("policy_request_digest")
+        if "policy_request_digest" in data and (
+            type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        ):
+            raise ValueError("invalid delivery request digest")
+        if "delivery_tool_policy" in data:
+            policy = PolicyRevision.from_stored(data["delivery_tool_policy"])
+            if (
+                digest is None
+                or policy.root_session_id != session_id
+                or (method == "send" and (policy.revision != 1 or digest != policy.policy_request_digest))
+                or (method == "steer" and "accepted_message" not in data)
+            ):
+                raise ValueError("invalid delivery policy acceptance")
+            expected["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
+            summary = outcome.get("delivery_tool_policy") if isinstance(outcome, Mapping) else None
+            if type(summary) is not dict or summary.get("active") is not True:
+                raise ValueError("invalid delivery policy summary")
         if method == "send":
+            expected["session_id"] = session_id
             reject_unknown_keys(data, "client_delivery_send_acceptance")
             if isinstance(outcome, Mapping):
                 reject_unknown_keys(outcome, "client_delivery_accepted_outcome")
             valid_acceptance = (
                 status == "delivered"
-                and outcome == {"accepted": True, "session_id": session_id}
+                and outcome == expected
             )
         else:
             if "accepted_message" in data:
@@ -112,7 +136,7 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
                 reject_unknown_keys(data, "client_delivery_steer_acceptance")
             if isinstance(outcome, Mapping):
                 reject_unknown_keys(outcome, "client_delivery_steer_accepted_outcome")
-            valid_acceptance = status == "queued" and outcome == {"accepted": True}
+            valid_acceptance = status == "queued" and outcome == expected
         if "accepted_message" in data:
             accepted_message = data["accepted_message"]
             if method != "steer" or status != "queued" or not isinstance(accepted_message, dict):
@@ -159,11 +183,14 @@ class ClientDeliveryMixin:
         self: ConversationStore, entries: Iterable[ConversationEntry]
     ) -> None:
         payload_digests: dict[str, str] = {}
+        user_message_ids: dict[int, str] = {}
         delivery_entries: list[ConversationEntry] = []
         for entry in entries:
             if entry.type == "message":
                 message = Message.from_dict(entry.data["message"])
                 marker = message.metadata.get(CLIENT_DELIVERY_METADATA)
+                if valid_client_delivery_id(marker) and message.role is MessageRole.USER:
+                    user_message_ids[entry.seq] = marker
                 digest = _message_image_payload_digest(message)
                 if valid_client_delivery_id(marker) and digest is not None:
                     payload_digests[marker] = digest
@@ -173,8 +200,14 @@ class ClientDeliveryMixin:
             data = entry.data
             delivery_id = data["delivery_id"]
             if "outcome" in data:
+                if (
+                    data["method"] == "send" and "delivery_tool_policy" in data
+                    and user_message_ids.get(entry.seq + 1) != delivery_id
+                ):
+                    raise ConversationIntegrityError("missing policy delivery user message")
                 self._client_delivery_outcomes[_delivery_digest(delivery_id)] = (
                     _OUTCOME_BYTES[data["status"]]
+                    + (entry.seq.to_bytes(8) if "policy_request_digest" in data else b"")
                 )
                 self._client_deliveries[delivery_id] = ClientDelivery(
                     delivery_id=delivery_id,
@@ -182,6 +215,11 @@ class ClientDeliveryMixin:
                     status=data["status"],
                     outcome=dict(data["outcome"]),
                     payload_digest=payload_digests.get(delivery_id),
+                    policy_request_digest=data.get("policy_request_digest"),
+                    delivery_tool_policy=(
+                        PolicyRevision.from_stored(data["delivery_tool_policy"])
+                        if "delivery_tool_policy" in data else None
+                    ),
                 )
                 self._client_deliveries.move_to_end(delivery_id)
                 while len(self._client_deliveries) > MAX_RECENT_CLIENT_DELIVERIES:
@@ -190,16 +228,13 @@ class ClientDeliveryMixin:
             digest = _delivery_digest(delivery_id)
             if digest not in self._client_delivery_outcomes:
                 continue
-            self._client_delivery_outcomes[digest] = _OUTCOME_BYTES[data["status"]]
+            self._client_delivery_outcomes[digest] = (
+                _OUTCOME_BYTES[data["status"]] + self._client_delivery_outcomes[digest][1:]
+            )
             accepted = self._client_deliveries.get(delivery_id)
             if accepted is not None:
-                self._client_deliveries[delivery_id] = ClientDelivery(
-                    delivery_id=delivery_id,
-                    method=accepted.method,
-                    status=data["status"],
-                    outcome=accepted.outcome,
-                    reason=data.get("reason"),
-                    payload_digest=accepted.payload_digest,
+                self._client_deliveries[delivery_id] = replace(
+                    accepted, status=data["status"], reason=data.get("reason")
                 )
 
     def recover_client_deliveries(self: ConversationStore) -> int:
@@ -238,13 +273,35 @@ class ClientDeliveryMixin:
 
         return self._client_deliveries.get(delivery_id)
 
+    def replay_client_delivery(self: ConversationStore, delivery_id: str) -> ClientDelivery | None:
+        """Resolve policy-aware acceptance after detail eviction from its durable row."""
+        if (recent := self.client_delivery(delivery_id)) is not None:
+            return recent
+        pointer = self._client_delivery_outcomes.get(_delivery_digest(delivery_id), b"")
+        if len(pointer) == 1 or not pointer:
+            return None
+        seq = int.from_bytes(pointer[1:])
+        ref = self._resident_rows.rows[seq - 1]
+        (entry,) = self._resident_rows.stream_rows((ref,))
+        data = entry.data
+        if entry.type != "client_delivery" or data.get("delivery_id") != delivery_id or "outcome" not in data:
+            raise ConversationIntegrityError("missing policy delivery acceptance")
+        return ClientDelivery(
+            delivery_id, data["method"], _BYTE_OUTCOMES[pointer[:1]], dict(data["outcome"]),
+            policy_request_digest=data["policy_request_digest"],
+            delivery_tool_policy=(
+                PolicyRevision.from_stored(data["delivery_tool_policy"])
+                if "delivery_tool_policy" in data else None
+            ),
+        )
+
     def client_delivery_outcome(
         self: ConversationStore, delivery_id: str
     ) -> DeliveryStatus | None:
         """Return the compact lifetime outcome without retaining the delivery ID."""
 
         value = self._client_delivery_outcomes.get(_delivery_digest(delivery_id))
-        return _BYTE_OUTCOMES.get(value) if value is not None else None
+        return _BYTE_OUTCOMES.get(value[:1]) if value is not None else None
 
     def append_client_delivery(
         self: ConversationStore,
@@ -255,9 +312,15 @@ class ClientDeliveryMixin:
         *,
         message: Message | None = None,
         accepted_message: Message | None = None,
+        policy_request_digest: str | None = None,
+        delivery_tool_policy: PolicyRevision | None = None,
     ) -> ClientDelivery:
         """Atomically append one acceptance and its optional user message."""
 
+        if delivery_tool_policy is not None and method == "send" and (
+            message is None or message.role is not MessageRole.USER
+        ):
+            raise ValueError("policy send requires its accepted user message")
         if message is not None and accepted_message is not None:
             raise ValueError("message and accepted_message are mutually exclusive")
         if accepted_message is not None and (
@@ -279,6 +342,8 @@ class ClientDeliveryMixin:
                         "method": method,
                         "status": status,
                         "outcome": dict(outcome),
+                        **({"policy_request_digest": policy_request_digest} if policy_request_digest is not None else {}),
+                        **({"delivery_tool_policy": delivery_tool_policy.to_stored()} if delivery_tool_policy is not None else {}),
                         **(
                             {"accepted_message": accepted_message.to_dict()}
                             if accepted_message is not None
@@ -312,6 +377,8 @@ class ClientDeliveryMixin:
         *,
         message: Message | None = None,
         accepted_message: Message | None = None,
+        policy_request_digest: str | None = None,
+        delivery_tool_policy: PolicyRevision | None = None,
         on_persisted: Callable[[], None] | None = None,
     ) -> ClientDelivery:
         """Append off-loop, then run the effect callback after publication."""
@@ -324,6 +391,8 @@ class ClientDeliveryMixin:
                 outcome=outcome,
                 message=message,
                 accepted_message=accepted_message,
+                policy_request_digest=policy_request_digest,
+                delivery_tool_policy=delivery_tool_policy,
                 callback=on_persisted,
             )
         )

@@ -32,6 +32,9 @@ class ErrorDescriptor(Enum):
         None,
         "params have the wrong shape, value, or negotiated capability",
     )
+    DELIVERY_TOOL_POLICY_INVALID = (
+        -32602, "delivery_tool_policy_invalid", "delivery tool policy is invalid or not a narrowing",
+    )
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
     SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
         -32004, "session_tree_budget_external_harness",
@@ -287,6 +290,7 @@ class FeatureDescriptor(StrEnum):
     ABORT_SCOPE = "abort_scope"
     TURN_CONTEXT = "turn_context"
     SEND_HOST_CONTEXT = "send_host_context"
+    DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
     DELIVERY_ID = "delivery_id"
     SERVE_OBSERVERS = "serve_observers"
     APPROVAL_HISTORY = "approval_history"

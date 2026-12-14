@@ -1941,6 +1941,22 @@
       "data_code": null,
       "meaning": "delivery ID details were evicted"
     },
+    "delivery_tool_policy_invalid": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "delivery_tool_policy_invalid"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "delivery_tool_policy_invalid",
+      "meaning": "delivery tool policy is invalid or not a narrowing"
+    },
     "frame_too_large": {
       "code": -32007,
       "data": {
@@ -6097,6 +6113,10 @@
       "implies": [],
       "requires": []
     },
+    "delivery_tool_policy_v1": {
+      "implies": [],
+      "requires": []
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
@@ -10122,6 +10142,28 @@
           "delivery_id": {
             "type": "string"
           },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny"
+                ]
+              },
+              "tools": {
+                "items": {
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]*(\\([A-Za-z0-9_][A-Za-z0-9_.:-]*\\))?$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "host_context": {
             "$ref": "#/$defs/HostContext"
           },
@@ -10142,6 +10184,37 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "const": true
+              },
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny",
+                  "base"
+                ]
+              },
+              "source": {
+                "const": "local"
+              },
+              "tools": {
+                "enum": [
+                  "base",
+                  "narrowed"
+                ]
+              }
+            },
+            "required": [
+              "active",
+              "approval_mode",
+              "source",
+              "tools"
+            ],
+            "type": "object"
           },
           "duplicate": {
             "type": "boolean"
@@ -12284,6 +12357,28 @@
           "delivery_id": {
             "type": "string"
           },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny"
+                ]
+              },
+              "tools": {
+                "items": {
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]*(\\([A-Za-z0-9_][A-Za-z0-9_.:-]*\\))?$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "session_id": {
             "type": "string"
           },
@@ -12300,6 +12395,37 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "const": true
+              },
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny",
+                  "base"
+                ]
+              },
+              "source": {
+                "const": "local"
+              },
+              "tools": {
+                "enum": [
+                  "base",
+                  "narrowed"
+                ]
+              }
+            },
+            "required": [
+              "active",
+              "approval_mode",
+              "source",
+              "tools"
+            ],
+            "type": "object"
           },
           "duplicate": {
             "type": "boolean"

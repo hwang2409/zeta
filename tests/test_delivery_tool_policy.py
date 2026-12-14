@@ -149,7 +149,7 @@ def test_stored_roundtrip_and_privacy_safe_summary(tools, approval, tool_summary
     assert snapshot.overlay.contains("inbox", "list") == (tools is None or "inbox(list)" in tools)
     assert snapshot.overlay.contains("inbox", "future") == (tools is None)
     assert snapshot.overlay.summary(inherited=True) == {
-        "active": True, "tools": tool_summary, "approval_mode": approval, "source": "root",
+        "active": True, "tools": tool_summary, "approval_mode": "base" if approval == "allow" else approval, "source": "root",
     }
     if tools is not None:
         snapshot.to_stored()["tools"].append("mutated")
