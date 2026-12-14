@@ -123,6 +123,7 @@ def observe_final_body(
     *,
     endpoint_class: str,
     serializer_version: str,
+    logical_owner_class: str | None = None,
 ) -> None:
     """Offer the existing transport bytes without waiting for capture or commit."""
     active = current_logical_call()
@@ -138,7 +139,7 @@ def observe_final_body(
                 media_type="application/json",
                 serializer_version=serializer_version,
                 wire_bytes=len(body),
-                logical_owner_class=active.logical_owner_class,
+                logical_owner_class=logical_owner_class or active.logical_owner_class,
                 attempt_ordinal=ordinal,
                 group_id=active.group_id,
             )
