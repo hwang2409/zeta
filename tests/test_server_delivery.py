@@ -28,6 +28,7 @@ from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
+from zeta.core.store._client_delivery import ClientDelivery
 from zeta.protocol.types import (
     ErrorInfo,
     Message,
@@ -1431,7 +1432,8 @@ async def test_all_history_fidelity_rows_open_and_replay_with_origin_main_reader
             "-c",
             (
                 "import zeta; from pathlib import Path; "
-                "from zeta.core.store import ConversationStore; "
+                "from zeta.core.store import ConversationStore
+from zeta.core.store._client_delivery import ClientDelivery; "
                 "print(zeta.__file__); "
                 "store = ConversationStore(Path(__import__('sys').argv[1]), "
                 "session_id=__import__('sys').argv[2]); "
@@ -1702,15 +1704,13 @@ async def test_steering_is_queued_until_dispatch_and_dropped_after_restart(
         await close_serve(resumed, writer)
 class _Store:
     def __init__(self) -> None:
-        self.rows: dict[str, SimpleNamespace] = {}
+        self.rows: dict[str, ClientDelivery] = {}
 
     async def append_client_delivery_async(
         self, delivery_id, operation, status, outcome, **kwargs
     ) -> None:
         del kwargs
-        self.rows[delivery_id] = SimpleNamespace(
-            status=status, outcome=outcome, operation=operation
-        )
+        self.rows[delivery_id] = ClientDelivery(delivery_id, operation, status, outcome)
 
     def client_delivery(self, delivery_id):
         return self.rows.get(delivery_id)
