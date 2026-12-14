@@ -14,7 +14,7 @@ import pytest
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from tests.support.processes import kill_group_if_present
-from zeta.agent import runner, turn_limit
+from zeta.agent import run_consumer, runner, turn_limit
 from zeta.agent.presets import AgentPreset
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core import agent_progress, agent_state
@@ -105,13 +105,13 @@ async def test_failed_child_suspend_still_joins_the_child_before_its_store_close
     running = asyncio.Event()
     release = asyncio.Event()
 
-    async def consume(child, prompt, **kwargs):
+    async def consume(*args, **kwargs):
         running.set()
         # Only shutdown stops this child: it outlives the close bound.
         await await_or_fail(release.wait(), timeout=60, what="child runs until shutdown")
 
     monkeypatch.setattr(runner, "consume_child", consume)
-    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr(run_consumer, "consume_run", consume)
     with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
         store.bind_owner_thread()
         loop = _loop(store)
@@ -182,7 +182,9 @@ async def test_recovery_preserves_activated_episode_across_notice_interruption(t
         await await_or_fail(keep_running.wait(), what="active child waits for shutdown")
 
     monkeypatch.setattr(runner, "consume_child", consume)
-    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr(
+        run_consumer, "consume_run", lambda _consume, child, prompt, **kw: consume(child, prompt, **kw)
+    )
     root = tmp_path / "sessions"
     with ConversationStore(root, cwd=tmp_path) as store:
         loop = _loop(store)
@@ -270,12 +272,12 @@ async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_th
 
     running = asyncio.Event()
 
-    async def consume(child, prompt, **kwargs):
+    async def consume(*args, **kwargs):
         running.set()
         await await_or_fail(asyncio.Event().wait(), timeout=60, what="child runs until shutdown")
 
     monkeypatch.setattr(runner, "consume_child", consume)
-    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr(run_consumer, "consume_run", consume)
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kwargs: (loop.backend, None))
     root = tmp_path / "sessions"
     with ConversationStore(root, cwd=tmp_path) as store:
@@ -466,7 +468,7 @@ async def test_recovered_child_finishes_after_first_turn_goes_idle(tmp_path, mon
         loop = _loop(store)
         loop.tool_registry.agent_catalog = AgentCatalog((preset,))
         loop.explicit_finish = True
-        initial.setattr(runner, "consume_run", park_child)
+        initial.setattr(run_consumer, "consume_run", park_child)
         try:
             run_id = await await_or_fail(
                 runner.spawn_child(loop, agent_type=preset.name, task="work", cwd=None), what="spawn child",
@@ -976,12 +978,12 @@ async def test_crash_after_index_reservation_leaves_an_empty_slot_nothing_lists(
 
     running = asyncio.Event()
 
-    async def consume(child, prompt, **kwargs):
+    async def consume(*args, **kwargs):
         running.set()
         await await_or_fail(asyncio.Event().wait(), timeout=60, what="child runs until shutdown")
 
     monkeypatch.setattr(runner, "consume_child", consume)
-    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr(run_consumer, "consume_run", consume)
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kwargs: (loop.backend, None))
     real_store = runner.ConversationStore
 

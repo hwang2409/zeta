@@ -34,11 +34,6 @@ load_project_context = partial(
 )
 
 
-class _UnavailableRegistry(ProjectRegistryState):
-    def __bool__(self) -> bool:
-        return False
-
-
 def _manager_with_prompt(
     home: Path,
     cwd: Path,

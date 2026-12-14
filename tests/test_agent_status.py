@@ -481,9 +481,8 @@ def _new_live_child(
 
 
 @pytest.mark.asyncio
-async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path, monkeypatch) -> None:
+async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path) -> None:
     from tests.support.notification_fixtures import notification_payloads
-    from zeta.agent.pending_delivery import StepDeliveryFlow
 
     with ConversationStore(tmp_path) as store:
         with _new_live_child(store, 1)[0] as child:
@@ -507,18 +506,10 @@ async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path, monke
                 assert (await flow.prepare_request("idle_start", [])).notification_ids == (old.id,)
                 await flow.acknowledge_active()
                 assert not flow.pending_ids()
-                reads = []
-                read_index = store.agent_latest_updates
-
-                def read_updates():
-                    reads.append(True)
-                    return read_index()
-
-                # test-contract: seam count calls to the resident index on a real status request.
-                monkeypatch.setattr(store, "agent_latest_updates", read_updates)
-                rows = (await _status(loop, handle))["structuredContent"]["children"]
-                assert rows[0]["latest_update"] == newest.data["text"]
-                assert reads == [True]
+                result = await _status(loop, handle)
+                assert result["structuredContent"]["children"][0]["latest_update"] == newest.data["text"]
+                assert result["content"][0]["text"].endswith(f"Ordinary child updates:\n{handle} · worker: latest update")
+                assert newest.id in store.delivery_fold.active_notifications
             finally:
                 await loop.close()
         session_id = store.session_id
@@ -535,7 +526,10 @@ async def test_latest_child_update_survives_ack_and_resume(tmp_path: Path, monke
             assert rows[0]["latest_update"] == newest.data["text"]
             await _collect(loop.run_turn("user turn", origin=MessageOrigin.USER))
             (request,) = backend.request_bytes
-            assert b"latest update" not in request
+            assert b"Ordinary child updates" in request and b"latest update" in request
+            result = await _status(loop, handle)
+            assert result["structuredContent"]["children"][0]["latest_update"] == newest.data["text"]
+            assert "Ordinary child updates" not in result["content"][0]["text"]
         finally:
             await loop.close()
 
@@ -2019,3 +2013,48 @@ async def test_agent_status_reports_follow_up_transport_state(
             assert listed == []
     finally:
         await rig.close()
+
+
+@pytest.mark.asyncio
+async def test_status_digest_is_bounded_to_the_viewed_page(tmp_path: Path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+
+    with ConversationStore(tmp_path) as store:
+        backend = FakeBackend([])
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        notes = {}
+        try:
+            for index in (4, 3, 2, 1):
+                child, handle = _new_live_child(store, index)
+                with child:
+                    _persist_finished_receipt(store, child, "agent", handle)
+                    exact = f"progress {index}\u2028" + "x" * 220
+                    notes[handle] = store._append_row("notification", {
+                        **notification_payloads()["child_idle"], "display_only": True,
+                        "child_instance_id": handle, "child_session_path": str(child.session_dir),
+                        "text": exact,
+                    })
+            result = await _status(loop)
+            children = result["structuredContent"]["children"]
+            assert "update_digest" not in result["structuredContent"]
+            assert {row["handle"]: row["latest_update"] for row in children} == {
+                handle: row.data["text"] for handle, row in notes.items()
+            }
+
+            def digest(result):
+                return result["content"][0]["text"].split("\nOrdinary child updates:\n", 1)[1].splitlines()
+
+            lines = digest(result)
+            assert len(lines) == 3 and all(len(line) == 200 for line in lines)
+            assert [line.split(" · ", 1)[0] for line in lines] == list(notes)[:3]
+            page = await _status(loop, offset=2, limit=2)
+            assert {line.split(" · ", 1)[0] for line in digest(page)} == {
+                row["handle"] for row in page["structuredContent"]["children"]
+            }
+            handle = f"{store.session_id}:1"
+            (line,) = digest(await _status(loop, handle))
+            assert line.startswith(f"{handle} · ")
+            assert set(store.delivery_fold.active_ordinary_updates) == {row.id for row in notes.values()}
+            assert not backend.request_bytes
+        finally:
+            await loop.close()

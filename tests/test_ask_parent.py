@@ -9,12 +9,11 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.notification_fixtures import bind_notice_owner
 from tests.support.owned import await_or_fail
 from zeta.agent.background_owner import BackgroundAgentOwner
-from zeta.agent.pending_delivery import StepDeliveryFlow
+from zeta.agent.pending_delivery import FollowUpQueued, StepDeliveryFlow, send_to_run
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.skills.catalog import SkillCatalog
-from zeta.tools.agent_send import FollowUpQueued, send_to_run
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.render import render_event
@@ -418,7 +417,8 @@ async def test_grandchild_question_wakes_direct_parent_then_routes_to_live_ances
     routed = root.agent_notifications()
     assert [entry.data["question_id"] for entry in routed] == ["adopted"]
     assert routed[0].data["agent_description"] == "background task"
-    assert "next live ancestor" in routed[0].data["routing_note"]
+    assert routed[0].data["orphaned_from"] == "root:1"
+    assert "routing_note" not in routed[0].data
     child_task.cancel()
 
 

@@ -145,49 +145,6 @@ def _anthropic_store(path: Path) -> AccountCredentials:
     return store
 
 
-# ---------------------------- transport helpers ---------------------------- #
-
-
-class _StubError(RuntimeError):
-    def __init__(self, message: str, *, is_stall: bool = False) -> None:
-        super().__init__(message)
-        self.is_stall = is_stall
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _no_sleep(sleeps: list[float]):
-    async def sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    return sleep
-
-
-async def _refresh_unreachable() -> str:
-    raise AssertionError("refresh unreachable")
-
-
-async def _unreachable_retry(_token: str) -> AsyncIterator[StreamEvent]:
-    raise AssertionError("retry unreachable")
-    yield
-
-
-def _notice_unreachable(*_args, **_kwargs) -> StreamEvent:
-    raise AssertionError("notice unreachable")
-
-
 # ------------------------ Anthropic backend integration ------------------- #
 
 

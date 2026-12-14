@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -751,13 +751,12 @@ class ProjectMemoryHistoryMixin(EntryMemoryHistoryMixin):
         versions_fd: int,
         retained: set[str],
         dropped: set[str],
+        read_manifest: Callable[[str], dict[str, object]],
     ) -> None:
-        retained_plan = reachable_version_pruning_plan(
-            retained, lambda version: self._manifest(versions_fd, version)
-        )
+        retained_plan = reachable_version_pruning_plan(retained, read_manifest)
         dropped_blobs: set[str] = set()
         for version in dropped - retained_plan.versions:
-            manifest = self._manifest(versions_fd, version)
+            manifest = read_manifest(version)
             for key in ("snapshot", "before_snapshot"):
                 payloads = manifest.get(key)
                 if isinstance(payloads, dict):

@@ -2,7 +2,8 @@
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 
 from tests.support.owned import await_or_fail
-from zeta.providers.completion import owned_completion
+from zeta.providers.completion import CompletionCleanupError, owned_completion
+from zeta.runtime.loop._completion import ObservedCompletion
 from pathlib import Path
 import asyncio
 import base64
@@ -2010,8 +2011,11 @@ async def test_summary_aclose_error_propagates_after_success() -> None:
         def complete(self, messages, tool_schemas):
             return ClosingStream()
 
-    with pytest.raises(RuntimeError, match="close failed"):
+    with pytest.raises(CompletionCleanupError, match="close failed") as failure:
         await CompactionPolicy(Backend()).summarize_chunked([text(MessageRole.USER, "source")])
+    # summary runs before the turn's own provider stream; the turn must still see a provider failure
+    info = ObservedCompletion().error_info(failure.value)
+    assert (info.code, info.provider_error) == ("backend_error", True)
 
 
 @pytest.mark.asyncio

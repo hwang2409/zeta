@@ -10,18 +10,20 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from shutil import get_terminal_size
 from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
 from ..accounts import AccountId, AccountStore, account_provider
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import ResolvedConfig, SettingsError
+from ..config.settings import ResolvedConfig, SettingsError, load_settings
 from ..config.settings import resolve as resolve_settings
 from ..core.project_context import (
     PromptArgumentError,
     associate_project_discovery,
     discover_project,
+    load_project_context,
     project_context_projection_for_discovery,
     resolve_project_context_from_projects,
     resolve_prompt_argument,
@@ -269,8 +271,8 @@ def _create_app_with_root(
     account_warnings: Sequence[str] = (),
     account_homes: AccountHomes | None = None,
 ) -> TUIApp:
-    # Resolve monkey-patch surface at call time so tests that patch
-    # ``zeta.tui.app.<name>`` continue to intercept these lookups.
+    # Resolve TUIApp and build_backend lazily to avoid a circular import with
+    # ``zeta.tui.app`` (and preserve ``zeta.tui.app.build_backend`` patches).
     from . import app as _app
 
     ephemeral = ephemeral_root is not None
@@ -309,7 +311,7 @@ def _create_app_with_root(
             previews = manager.list_session_previews(limit=RECENT_SESSION_LIMIT)
             if not previews:
                 raise SessionError("no prior zeta session found")
-            width = content_width(_app.get_terminal_size(fallback=(80, 24)).columns)
+            width = content_width(get_terminal_size(fallback=(80, 24)).columns)
             print(resume_picker_line("recent zeta sessions:", width))
             for index, preview in enumerate(previews, start=1):
                 print(resume_picker_line(format_picker_row(index, preview), width))
@@ -342,7 +344,7 @@ def _create_app_with_root(
     project_dir = settings_root / ".zeta"
     cli_yolo = getattr(args, "yolo", None)
     try:
-        loaded_settings = _app.load_settings(home=home, project_dir=project_dir)
+        loaded_settings = load_settings(home=home, project_dir=project_dir)
         config: ResolvedConfig = resolve_settings(
             loaded_settings.settings,
             cli_provider=getattr(args, "provider", None),
@@ -438,7 +440,7 @@ def _create_app_with_root(
             cwd_project=cwd_project,
             system_override=system_prompt_override,
             system_append=system_prompt_append,
-            context_loader=_app.load_project_context,
+            context_loader=load_project_context,
             project_features_enabled=registry is not None,
             registry=manager.project_registry_state,
             project_projection=projection,
@@ -457,7 +459,7 @@ def _create_app_with_root(
             registry,
             session_project.project_id if session_project is not None else None,
             projection,
-            lambda current_projection: _app.load_project_context(
+            lambda current_projection: load_project_context(
                 cwd=effective_cwd,
                 repo_root=repo_root,
                 zeta_home=home,

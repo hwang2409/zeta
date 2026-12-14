@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
 from functools import wraps
 from io import StringIO
@@ -44,7 +44,9 @@ from tests.support.fake_backend import (
     ScriptedTurn,
 )
 from tests.support.notification_fixtures import (
+    ORPHAN_NOTICE_KINDS,
     bind_notice_owner,
+    publish_child_notice,
     seed_child_idle,
     seed_child_question,
     seed_completion,
@@ -68,6 +70,7 @@ from zeta.agent.finish_gate import (
     FinishGateResult,
     FinishGateState,
 )
+from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.agent.presets import (
     AGENT_PRESETS,
     GENERAL_PRESET,
@@ -109,7 +112,6 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import OllamaBackend
 from zeta.providers.transport import cleanup_transport
 from zeta.runtime.loop import AgentLoop
-from zeta.runtime.loop._completion import observed_completion
 from zeta.runtime.loop.empty_turn import empty_turn_tool_error
 from zeta.runtime.loop.tool_schema import canonical_tool_schemas
 from zeta.runtime.prompt import RuntimePrompt
@@ -121,9 +123,7 @@ from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 from zeta.tools.agent import (
     ChildApprovalPolicy,
-    FollowUpQueued,
     agent_model_policy,
-    send_to_run,
 )
 from zeta.tools.ask_parent import register_ask_parent
 from zeta.tools.registry import _register_discovered_tools
@@ -132,6 +132,7 @@ from zeta.tui.app import TUIApp
 from zeta.tui.render import (
     project_agent_notification,
     render_approval_card,
+    render_error_card,
     render_event,
 )
 from zeta.tui.session_prompt_history import SessionPromptHistory
@@ -157,6 +158,8 @@ async def _bounded_event_wait(event: asyncio.Event) -> None:
 async def test_observed_completion_does_not_leave_a_producer_task(
     tmp_path: Path, close: bool
 ) -> None:
+    from zeta.runtime.loop._completion import ObservedCompletion
+
     store = ConversationStore(tmp_path)
     store.queue_client_steering(
         with_message_origin(
@@ -175,7 +178,7 @@ async def test_observed_completion_does_not_leave_a_producer_task(
             completion_closed.set()
 
     before = set(asyncio.all_tasks())
-    stream = observed_completion(completion(), lambda: store.deliver_client_steering(steering))
+    stream = ObservedCompletion().events(completion(), lambda: store.deliver_client_steering(steering))
     event = await await_or_fail(anext(stream), what="first observed completion event")
     if close:
         await await_or_fail(stream.aclose(), what="observed completion close")
@@ -1917,6 +1920,7 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
     def __init__(self, *, background_child: bool = False) -> None:
         self.background_child = background_child
         self.child_nested = False
+        self.notification_tool: ToolCall | None = None
         self.grandchild_started = asyncio.Event()
         self.release_grandchild = asyncio.Event()
         self.child_notification_started = asyncio.Event()
@@ -1959,12 +1963,14 @@ class ForegroundNestedBackgroundBackend(OfflineBackend):
             blocks = [ToolUseContent(grandchild)]
         elif last_user == "grandchild prompt":
             self.grandchild_started.set()
-            await self.release_grandchild.wait()
+            await await_or_fail(self.release_grandchild.wait(), what="release grandchild")
             blocks = [TextContent("grandchild complete")]
-        elif self.background_child and notification:
+        elif self.background_child and notification and (
+            self.notification_tool is None or not self.child_notification_started.is_set()
+        ):
             self.child_notification_started.set()
-            await self.release_child_notification.wait()
-            blocks = [TextContent("child complete")]
+            await await_or_fail(self.release_child_notification.wait(), what="release child notification")
+            blocks = [ToolUseContent(self.notification_tool)] if self.notification_tool else [TextContent("child complete")]
         else:
             blocks = [TextContent("child complete")]
         yield StreamEvent(StreamEventType.MESSAGE_START)
@@ -4297,6 +4303,7 @@ async def test_child_finish_gate_explicit_handoff_adopts_grandchild(
     notification = store.agent_notifications(pending_only=False)[-1]
     assert notification.data["status"] == "completed"
     assert notification.data["text"].startswith("evidence ready")
+    assert notification.data["orphaned_from"] == f"{store.session_id}:1"
     await loop.close()
 
 
@@ -8822,6 +8829,226 @@ async def test_background_grandchild_keeps_its_own_notification(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_native_child_reuses_settled_notification_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = ForegroundNestedBackgroundBackend(background_child=True)
+    backend.notification_tool = ToolCall("inspect-nested", "agent_status", {})
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    prepare_context = ContextAssembler.prepare_context
+    receipts: list[Message] = []
+
+    async def evict_after_notification(assembler, **kwargs):
+        if (
+            assembler.store.session_dir == store.session_dir / "agents" / "1"
+            and backend.child_notification_started.is_set() and not receipts
+        ):
+            # Force real eviction instead of filling the token window. The regular
+            # assembly immediately after this preparation must reuse the marker.
+            context = await assembler.assemble_context(force=True)
+            receipts.extend(m for m in context.messages if m.metadata.get("zeta.notification_bundle"))
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", evict_after_notification)
+    try:
+        await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+        await await_or_fail(backend.grandchild_started.wait(), what="grandchild begins")
+        backend.release_grandchild.set()
+        await await_or_fail(backend.child_notification_started.wait(), what="child receives completion")
+        backend.release_child_notification.set()
+        await wait_background_owner(loop)
+        (receipt,) = receipts
+        assert receipt.metadata["zeta.notification_unresolved_count"] == 0
+        with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+            final = branch_messages(child)[-1]
+            assert FAILED_TURN_ERROR not in final.metadata, final.metadata.get(FAILED_TURN_ERROR)
+            assert final.content == [TextContent("child complete")]
+    finally:
+        backend.release_child_notification.set()
+        backend.release_grandchild.set()
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_child_context_runtime_error_keeps_harness_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = FakeBackend([ScriptedTurn(tool_calls=[_agent_call()])])
+    prepare_context = ContextAssembler.prepare_context
+    detail = "local context assembly failed"
+
+    async def fail_child_context(assembler, **kwargs):
+        if assembler.store.session_id == "1":
+            raise RuntimeError(detail)
+        return await prepare_context(assembler, **kwargs)
+
+    monkeypatch.setattr(ContextAssembler, "prepare_context", fail_child_context)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            with ConversationStore(store.session_dir / "agents", session_id="1", _read_only=True) as child:
+                failure = branch_messages(child)[-1].metadata[FAILED_TURN_ERROR]
+            assert failure == {"code": "harness_error", "message": detail}
+            result = next(m.tool_result for m in branch_messages(store) if m.tool_result)
+            assert result.is_error and detail in result.content
+            assert "stream error" not in result.content
+            assert len(backend.calls) == 1
+            card = _rendered_text(render_error_card(
+                StreamEvent(StreamEventType.ERROR, error=ErrorInfo.from_dict(failure)),
+            ))
+            assert "error · harness_error" in card and detail in card
+            assert "provider failure" not in card and "retry: ctrl+y" not in card
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_notification_lanes import deliver
+    from zeta.agent import resume_child
+    from zeta.context_eviction.notification_lanes import is_notification_receipt
+
+    class ActiveTreeBackend(OfflineBackend):
+        provider, model = "codex", "gpt-5.6-sol"
+
+        def __init__(self) -> None:
+            self.descendant_running = asyncio.Event()
+            self.lead_waiting = asyncio.Event()
+            self.release = asyncio.Event()
+            self.lead_spawned = False
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            prompt = next(m.content[0].text for m in reversed(messages) if m.role is MessageRole.USER)
+            if prompt == "start":
+                call = _background_agent_call("lead")
+                call.arguments["prompt"] = "lead work"
+            elif prompt == "lead work" and not self.lead_spawned:
+                self.lead_spawned = True
+                call = _background_agent_call("descendant")
+                call.arguments["prompt"] = "descendant work"
+            else:
+                waiting = self.descendant_running if prompt == "descendant work" else self.lead_waiting
+                waiting.set()
+                await await_or_fail(self.release.wait(), what="release original child tree")
+                return
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [ToolUseContent(call)],
+            ))
+
+    backend = ActiveTreeBackend()
+    monkeypatch.setattr(agent_runner_module, "resolve_child_backend", lambda *a, **kw: (backend, None))
+    sessions = tmp_path / "sessions"
+    with ConversationStore(sessions, cwd=tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            await await_or_fail(backend.descendant_running.wait(), what="grandchild runs before restart")
+            await await_or_fail(backend.lead_waiting.wait(), what="lead resumes after spawning grandchild")
+            (lead_id, lead_marker), = store.agent_children().items()
+            lead_path = Path(lead_marker["child_session_path"])
+            sid = store.session_id
+        finally:
+            try:
+                await loop.close()
+            finally:
+                backend.release.set()
+
+    # Create a genuine eviction marker from an earlier completed sibling's
+    # receipt on the suspended lead's store, before acquiring the recovery lease.
+    with ConversationStore(lead_path.parent, session_id=lead_path.name) as lead:
+        (descendant_id,) = lead.agent_children()
+        await deliver(lead, "agent_completion", f"{lead_id}:99")
+        context = await ContextAssembler(lead, token_budget=24_000).assemble_context(force=True)
+        (bundle,) = [m for m in context.messages if is_notification_receipt(m)]
+
+    class ResumedBackend(OfflineBackend):
+        provider, model = backend.provider, backend.model
+
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.calls: list[list[Message]] = []
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            self.calls.append(list(messages))
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent(self.reply)],
+            ))
+
+    lead_backend = ResumedBackend("lead resumed")
+    descendant_backend = ResumedBackend("descendant resumed")
+
+    def resolve(parent, *args, **kwargs):
+        return (lead_backend if parent.agent_instance_id is None else descendant_backend), None
+
+    monkeypatch.setattr(resume_child, "resolve_child_backend", resolve)
+    with ConversationStore(sessions, session_id=sid, cwd=tmp_path) as reopened:
+        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty())
+        tree = loop._background_owner
+        reconcile = ChildRunTransitionOwner.reconcile_questions
+        recovery_order: list[tuple[str, bool, bool]] = []
+
+        async def observe_reconcile(owner):
+            lead = tree._child_stores[lead_id]
+            before = tree.pending_for_view(lead, False).recovery_ready
+            await reconcile(owner)
+            recovery_order.append((owner.run_id, before, tree.pending_for_view(lead, False).recovery_ready))
+
+        # test-contract: observe the real reconciliation calls before their activation gates.
+        monkeypatch.setattr(ChildRunTransitionOwner, "reconcile_questions", observe_reconcile)
+        try:
+            await await_or_fail(loop.activate(), what="recover the native child tree")
+            await wait_background_owner(loop)
+            assert recovery_order[:2] == [(descendant_id, False, False), (lead_id, False, False)]
+            assert descendant_backend.calls, "the descendant did not resume"
+            with ConversationStore(lead_path.parent, session_id=lead_path.name, _read_only=True) as lead:
+                final = branch_messages(lead)[-1]
+                assert FAILED_TURN_ERROR not in final.metadata, final.metadata.get(FAILED_TURN_ERROR)
+                assert final.content == [TextContent("lead resumed")]
+            assert bundle in lead_backend.calls[0]
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_runtime_error_after_output_keeps_provider_classification(tmp_path: Path) -> None:
+    class RetryableFailure(RuntimeError):
+        retryable = True
+
+    class BrokenStream(OfflineBackend):
+        calls = 0
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            self.calls += 1
+            yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta="partial response")
+            raise RetryableFailure("provider iterator failed")
+
+    backend = BrokenStream()
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        try:
+            events = await _collect(loop.run_turn(
+                "start", origin=MessageOrigin.USER, allow_assistant_reset=False,
+            ))
+            (failure,) = [event.error for event in events if event.type is StreamEventType.ERROR]
+            assert failure == ErrorInfo("backend_error", "provider iterator failed", provider_error=True)
+            assert not any(event.type in {StreamEventType.RETRY, StreamEventType.ASSISTANT_RESET} for event in events)
+            assert backend.calls == 1  # no redispatch after visible output without reset support
+            final = branch_messages(store)[-1]
+            assert final.content == [TextContent("partial response")]
+            assert final.metadata[FAILED_TURN_ERROR] == failure.to_dict()
+        finally:
+            await loop.close()
+
+
+@pytest.mark.asyncio
 async def test_abort_propagates_through_two_nested_levels(tmp_path: Path) -> None:
     backend = NestedBlockingBackend()
     store = ConversationStore(tmp_path)
@@ -11315,8 +11542,6 @@ async def test_consume_run_after_finish_gate_terminal(
     set. The import-time ``TERMINAL_DISPOSITION`` check covers the rest.
     """
 
-    from zeta.agent import runner as agent_runner
-
     outcome = _TERMINAL_EDGE_OUTCOME[kind]
     child_store = ConversationStore(tmp_path, session_id="run")
     gate_state = FinishGateState()
@@ -11343,8 +11568,6 @@ async def test_consume_run_after_finish_gate_terminal(
             "structuredContent": {"status": "completed"},
         }
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
@@ -11352,7 +11575,8 @@ async def test_consume_run_after_finish_gate_terminal(
     )
     try:
         result = await await_or_fail(
-            agent_runner.consume_run(
+            run_consumer_module.consume_run(
+                fake_consume_child,
                 child_loop,
                 "initial",
                 child_store=child_store,
@@ -11406,7 +11630,7 @@ async def test_terminal_reroute_moves_running_grandchild_idle_to_effective_paren
     ``drain_terminal`` runs at finalize. On main it moves only questions,
     so a running grandchild's idle (kept durable by settle_terminal) would reach
     no model once its direct parent ends. The fix also moves idle and hold to the
-    effective parent, with the payload unchanged, and acks them in the dead store.
+    effective parent and acks them in the dead store.
     """
 
     root_store = ConversationStore(tmp_path / "root", session_id="root")
@@ -11552,6 +11776,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         # agent_notifications() excludes display-only rows.
         assert len(root_completions) == 1
         assert root_completions[0].data.get("display_only") is not True
+        assert root_completions[0].data["orphaned_from"] == "child"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"
@@ -11562,6 +11787,60 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
     finally:
         root_store.close()
         child_store.close()
+
+
+@pytest.mark.parametrize("kind", ORPHAN_NOTICE_KINDS)
+@pytest.mark.asyncio
+async def test_orphan_notices_route_to_nearest_live_ancestor(tmp_path: Path, kind: str) -> None:
+    ancestor, ended, lead, worker, cousin = (
+        "root:1", "root:1:2", "root:1:2:3", "root:1:2:3:4", "root:1:5",
+    )
+    with ExitStack() as stack:
+        stores = {}
+        for handle in (None, ancestor, ended, lead, worker, cousin):
+            store = ConversationStore(tmp_path / (handle or "root"))
+            stack.callback(store.close)
+            stores[handle] = store
+        owner = BackgroundAgentOwner(stores[None])
+        channel = owner.conversation_channel
+        for handle in (None, ancestor, ended, lead, cousin):
+            channel.register_delivery_flow(
+                handle, pending_delivery_module.StepDeliveryFlow(stores[handle])
+            )
+        watcher = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(watcher, what="fixture watcher")
+        for handle, parent in ((ancestor, None), (ended, ancestor), (lead, ended),
+                               (worker, lead), (cousin, ancestor)):
+            owner.register(
+                handle, lambda: None, watcher, parent_store=stores[parent], parent_instance_id=parent,
+            )
+        for handle in (ancestor, lead, cousin):
+            channel.register_loop(handle)
+        bind_notice_owner(owner, stores[worker], worker)
+        args = channel, kind, worker, str(stores[worker].session_dir)
+        if kind in {"agent_completion", "child_question"}:
+            # A notice accepted just before the direct lead seals must move, too.
+            await publish_child_notice(*args)
+            original, = stores[lead].agent_notifications()
+            assert "orphaned_from" not in original.data
+            assert await channel.drain_terminal(stores[lead]) == 1
+            assert await channel.drain_terminal(stores[lead]) == 0
+        else:
+            await channel.drain_terminal(stores[lead])
+            await publish_child_notice(*args)
+
+        accepted, = stores[ancestor].agent_notifications()
+        assert accepted.data["kind"] == kind
+        assert accepted.data.get("orphaned_from") == lead
+        for handle in (None, ended, lead, cousin):
+            assert not stores[handle].agent_notifications()
+        mirrors = stores[None].agent_notifications(pending_only=False)
+        if kind == "agent_completion":
+            mirror, = mirrors
+            assert mirror.data["display_only"] is True
+            assert "orphaned_from" not in mirror.data
+        else:
+            assert not mirrors
 
 
 @pytest.mark.parametrize("kind", ["completion", "idle", "hold", "question"])
@@ -13230,8 +13509,6 @@ async def test_consume_run_keeps_pending_entry_when_delivery_fails(
 ) -> None:
     """A failed follow-up delivery must leave the queue intact for recovery."""
 
-    from zeta.agent import runner as agent_runner
-
     child_store = ConversationStore(tmp_path, session_id="run")
     await asyncio.to_thread(child_store.append_pending_prompt, "follow up")
 
@@ -13244,14 +13521,13 @@ async def test_consume_run_keeps_pending_entry_when_delivery_fails(
             return {"content": [], "isError": False, "structuredContent": None}
         return {"content": [], "isError": True, "structuredContent": None}
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
         skill_catalog=SkillCatalog.empty(),
     )
-    result = await agent_runner.consume_run(
+    result = await run_consumer_module.consume_run(
+        fake_consume_child,
         child_loop,
         "initial",
         child_store=child_store,
@@ -13278,8 +13554,6 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zeta.agent import runner as agent_runner
-
     child_store = ConversationStore(tmp_path, session_id="run")
     child_store.start_agent_lifecycle(
         model="offline", handle="parent:run",
@@ -13331,14 +13605,13 @@ async def test_restart_keeps_run_lifecycle_open_for_an_in_flight_prompt(
         child_store.finish_agent_lifecycle(state, final_result=text)
         return {}
 
-    monkeypatch.setattr(agent_runner, "consume_child", fake_consume_child)
-
     child_loop = AgentLoop(
         FakeBackend([]),
         child_store,
         skill_catalog=SkillCatalog.empty(),
     )
-    result = await agent_runner.consume_run(
+    result = await run_consumer_module.consume_run(
+        fake_consume_child,
         child_loop,
         "initial",
         child_store=child_store,
@@ -13545,8 +13818,6 @@ async def test_agent_send_starts_new_episode_after_previous_turn_closed(
     tmp_path: Path,
 ) -> None:
     """A closed turn does not make its still-resident run unreachable."""
-
-    from zeta.tools.agent import send_to_run
 
     backend = RunBackend()
     store = ConversationStore(tmp_path)
@@ -18002,9 +18273,9 @@ async def _run_until_idle_wait(
         await asyncio.wait_for(asyncio.Event().wait(), 10)
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18297,10 +18568,10 @@ async def test_child_that_finishes_after_reminder_never_notifies_parent_idle(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     try:
         await await_or_fail(
-            agent_runner_module.consume_run(
+            run_consumer_module.consume_run(
+                consume,
                 loop,
                 "work",
                 child_store=child,
@@ -18383,9 +18654,9 @@ async def test_follow_up_commit_suppresses_racing_stalled_admission(
     # test-contract: seam force input commit to overlap stalled admission
     monkeypatch.setattr(child, "commit_delivery_input", blocked_commit)
     monkeypatch.setattr(channel, "publish_idle", observed_idle)
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18527,9 +18798,9 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
         await wake()
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18656,9 +18927,9 @@ async def test_question_answer_then_later_stall_starts_new_notice_episode(
         await await_or_fail(wake(), what="idle notice wake")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=child,
@@ -18777,9 +19048,9 @@ async def test_real_input_wins_over_immediate_reminder(
             "structuredContent": {"status": "done" if len(calls) == 2 else "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
-    await asyncio.wait_for(
-        agent_runner_module.consume_run(loop, "work", child_store=store), 10
+    await await_or_fail(
+        run_consumer_module.consume_run(consume, loop, "work", child_store=store),
+        what="consume run with real input",
     )
     assert calls == ["work", "real input"]
     assert run_consumer_module._IMMEDIATE_FINISH_REMINDER not in calls
@@ -18833,10 +19104,9 @@ async def test_no_immediate_reminder_while_child_owns_running_task_or_live_child
         await await_or_fail(asyncio.Event().wait(), what="idle wait")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(idle_waiting.wait(), 10)
@@ -18874,20 +19144,19 @@ async def test_reminder_not_repeated_when_child_ends_again_without_finish(
 
     async def wait_idle(_wake, _timeout):
         idle_waiting.set()
-        await release_idle.wait()
+        await await_or_fail(release_idle.wait(), what="release idle wait")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(idle_waiting.wait(), 2)
     assert prompts == ["work", run_consumer_module._IMMEDIATE_FINISH_REMINDER]
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await run
+        await await_or_fail(run, what="cancelled reminder run")
     await registry.close()
     store.close()
 
@@ -18927,8 +19196,9 @@ async def test_reminded_child_that_calls_finish_completes_with_report(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
-    result = await agent_runner_module.consume_run(loop, "work", child_store=store)
+    result = await run_consumer_module.consume_run(
+        consume, loop, "work", child_store=store
+    )
     expected = {
         "status": "done",
         "summary": "finished",
@@ -18979,10 +19249,9 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
         }
 
     loop._child_run_owner.reserve_idle_nudge = reserve
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await await_or_fail(admission_reached.wait(), what="idle nudge admission")
@@ -19045,10 +19314,9 @@ async def test_immediate_reminder_counts_toward_nudge_limit(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
-            loop, "work", child_store=store, idle_wait=wait_idle
+        run_consumer_module.consume_run(
+            consume, loop, "work", child_store=store, idle_wait=wait_idle
         )
     )
     await asyncio.wait_for(limit_reached.wait(), 2)
@@ -19106,10 +19374,9 @@ async def test_non_explicit_finish_child_gets_no_reminder(
             "structuredContent": {"status": "done"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     monkeypatch.setattr(ConversationStore, "admit_step_delivery_terminal", gated_admit)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(loop, "work", child_store=store)
+        run_consumer_module.consume_run(consume, loop, "work", child_store=store)
     )
     try:
         await await_or_fail(
@@ -19174,9 +19441,9 @@ async def test_explicit_finish_child_ending_with_text_gets_one_immediate_reminde
         await await_or_fail(asyncio.Event().wait(), what="park idle child")
         return True
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     task = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,
@@ -19256,9 +19523,9 @@ async def test_idle_child_is_running_during_wake_turn(
             "structuredContent": {"status": "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     task = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=child_store,
@@ -19377,7 +19644,8 @@ async def test_account_lock_exhaustion_keeps_child_alive_for_follow_up(
         notification_pending=lambda: flow.has_pending_edge,
     )
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            agent_runner_module.consume_child,
             loop,
             "start",
             child_store=store,
@@ -19525,9 +19793,9 @@ async def test_idle_child_wakes_for_task_and_child_completion_only(
             "structuredContent": {"status": "done"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,
@@ -19641,7 +19909,6 @@ async def test_idle_task_safety_timer_restarts_after_tasks_drain(
         await asyncio.wait_for(drained.wait(), timeout=10)
         returned.set()
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", consume)
     monkeypatch.setattr(
         run_consumer_module,
         "asyncio",
@@ -19655,7 +19922,8 @@ async def test_idle_task_safety_timer_restarts_after_tasks_drain(
         run_consumer_module, "kill_tasks_after_deadline", controlled_task_deadline
     )
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            consume,
             loop,
             "work",
             child_store=store,
@@ -19762,9 +20030,9 @@ async def _idle_nudge_run(
             "structuredContent": {"status": "done" if done else "running"},
         }
 
-    monkeypatch.setattr(agent_runner_module, "consume_child", fake_consume)
     run = asyncio.create_task(
-        agent_runner_module.consume_run(
+        run_consumer_module.consume_run(
+            fake_consume,
             loop,
             "work",
             child_store=store,
@@ -21948,7 +22216,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
             and entry.data.get("kind") == "child_question"
         ]
         assert len(questions) == 1
-        assert questions[0].data.get("routing_note") is None
+        assert "orphaned_from" not in questions[0].data
         question_data = questions[0].data
         assert isinstance(await send_to_run(
             lead_store, worker_handle, f"Re {question_data['question_id']}: continue",
@@ -24191,6 +24459,97 @@ async def test_adoption_moves_live_mutation_control_to_current_owner(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_rehomed_child_tools_stay_with_nearest_ancestor(tmp_path: Path) -> None:
+    async with AsyncExitStack() as stack:
+        root = ConversationStore(tmp_path, session_id="root")
+        stack.callback(root.close)
+
+        def child(parent, number, handle):
+            store = ConversationStore(parent.session_dir / "agents", session_id=number)
+            stack.callback(store.close)
+            store.start_agent_lifecycle(
+                handle=handle, started_at="2026-12-12T19:00:00Z", depth=handle.count(":"),
+                agent_type="general", description=handle, model="test-model",
+            )
+            call = ToolCall(handle, "agent", {"prompt": "work"})
+            parent.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            parent.register_agent_child(
+                call,
+                child_session_path=str(store.session_dir), description=handle,
+                background=True, accepts_follow_ups=True, child_instance_id=handle,
+            )
+            return store
+
+        ancestor = child(root, "1", "root:1")
+        lead = child(ancestor, "1", "root:1:1")
+        sibling_lead = child(ancestor, "2", "root:1:2")
+        cousin = child(sibling_lead, "1", "root:1:2:1")
+        unrelated = child(root, "2", "root:2")
+        handle = "root:1:1:1"
+        worker = child(lead, "1", handle)
+        owner = BackgroundAgentOwner(root)
+        channel = owner.conversation_channel
+        # test-contract: placeholder watcher stays live until the tool cancels it
+        watcher = asyncio.create_task(asyncio.wait_for(asyncio.Event().wait(), timeout=hang_guard()))
+
+        async def stop_watcher():
+            watcher.cancel()
+            await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="watcher cleanup")
+
+        stack.push_async_callback(stop_watcher)
+        owner.register("root:1", lambda: None, watcher, parent_store=root)
+        owner.register(
+            "root:1:1", lambda: None, watcher, parent_store=ancestor, parent_instance_id="root:1",
+        )
+        owner.register(
+            handle, watcher.cancel, watcher, parent_store=lead, parent_instance_id="root:1:1",
+            active_store=worker,
+        )
+        for address, store in (("root:1", ancestor), (handle, worker)):
+            channel.register_loop(address)
+            channel.register_delivery_flow(address, pending_delivery_module.StepDeliveryFlow(store))
+        bind_notice_owner(owner, worker, handle)
+
+        def registry(store):
+            tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+            tools._agent_owner = owner
+            stack.push_async_callback(tools.close)
+            return tools
+
+        async def invoke(tools, name):
+            args = {"handle": handle} if name != "agent_send" else {
+                "child_instance_id": handle, "message": "Re q-orphan: Continue.",
+            }
+            return await tools.execute(ToolCall(name, name, args))
+
+        ancestor_tools = registry(ancestor)
+        assert (await invoke(ancestor_tools, "agent_send"))["isError"] is True
+        assert (await invoke(ancestor_tools, "agent_cancel"))["isError"] is True
+        transferred = await lead.finalize_background_agent(
+            parent_store=ancestor, terminal_state="failed", final_result="lead failed",
+            turns_used=1, killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
+        )
+        assert transferred == (handle,)
+        for child_id in transferred:
+            owner.adopt(child_id, ancestor, "root:1")
+        owner.unregister("root:1:1")
+        await publish_child_notice(channel, "child_question", handle, str(worker.session_dir))
+        question, = ancestor.agent_notifications()
+        assert question.data["orphaned_from"] == "root:1:1"
+        assert channel.has_pending_question(handle)
+
+        for outsider in (registry(cousin), registry(unrelated)):
+            for tool in ("agent_status", "agent_output", "agent_send", "agent_cancel"):
+                assert (await invoke(outsider, tool))["isError"] is True, tool
+        for tool in ("agent_status", "agent_output", "agent_send", "agent_cancel"):
+            result = await invoke(ancestor_tools, tool)
+            assert result["isError"] is False, (tool, result)
+        prompt, = await asyncio.to_thread(worker.pending_prompts)
+        assert prompt.data["text"] == "Re q-orphan: Continue."
+        assert watcher.cancelling()
+
+
+@pytest.mark.asyncio
 async def test_agent_cancel_preserves_already_finished_for_direct_terminal_child(
     tmp_path: Path,
 ) -> None:
@@ -24515,3 +24874,84 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
             release_setup.set()
             release_cancel.set()
             await await_or_fail(tree.wait(), what="join setup and cancellation")
+
+
+@pytest.mark.asyncio
+async def test_child_update_digest_follows_user_boundaries(tmp_path: Path, monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.agent import _delivery_notifications
+    from zeta.agent.conversation_channel import child_note_prefix
+    from zeta.providers.codex_payload import build_responses_payload
+
+    now = datetime(2026, 12, 11, 18, 30, tzinfo=UTC)
+    # test-contract: seam inject the staging clock without sleeping.
+    monkeypatch.setattr(_delivery_notifications, "_update_digest_now", lambda: now)
+    def serialize(messages, tools):
+        payload = build_responses_payload(messages, tools, model="offline")
+        return json.dumps(payload["input"], ensure_ascii=False).encode()
+
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("status-during-turn", "agent_status", {})]),
+        *[ScriptedTurn([TextContent("ok")]) for _ in range(4)],
+    ], request_serializer=serialize)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+        try:
+            flow = await loop._ensure_step_delivery()
+
+            async def note(handle, text):
+                result = await flow.produce(pending_delivery_module.NotificationInput("child_idle", {
+                    **notification_payloads()["child_idle"], "display_only": True,
+                    "child_instance_id": handle, "description": "worker",
+                    "text": child_note_prefix(handle, "note") + text,
+                }))
+                return result.entries[0].id
+
+            old = await note("root:2:1", "superseded")
+            second = await note("root:1", "second")
+            third = await note("root:3", "third")
+            fourth = await note("root:4", "fourth")
+            long_text = "newest\u2028" + "界" * 220 + "\r\nexact tail"
+            newest = await note("root:2:1", long_text)
+            assert not flow.has_pending_edge
+            assert not loop.schedule_notification_turn()
+            assert not backend.request_bytes
+
+            await _collect(loop.run_turn("check in", origin=MessageOrigin.USER))
+            request, tool_followup = backend.request_bytes
+            assert b"Ordinary child updates" not in tool_followup
+            for expected in ("root:2:1 · worker: newest", "root:1 · worker: second", "root:3 · worker: third"):
+                assert expected in request.decode()
+            assert request.index(b"root:2:1 \xc2\xb7") < request.index(b"root:1 \xc2\xb7") < request.index(b"root:3 \xc2\xb7")
+            assert b"exact tail" not in request and b"superseded" not in request and b"fourth" not in request
+            assert set(store.delivery_fold.active_ordinary_updates) == {fourth}
+            assert {old, second, third, newest}.isdisjoint(store.delivery_fold.active_notifications)
+            digest_text = next(
+                block["text"]
+                for item in json.loads(request)
+                for block in item["content"]
+                if "Ordinary child updates" in block.get("text", "")
+            )
+            header, *lines = digest_text[digest_text.index("Ordinary child updates"):].splitlines()
+            assert header == "Ordinary child updates (prepared 2026-12-11T18:30:00.000Z):"
+            assert len(lines) == 3 and len(lines[0]) == 200
+            assert all(len(line.splitlines()) == 1 for line in lines)
+
+            duplicate = await note("root:2:1", long_text)
+            now += timedelta(minutes=10) - timedelta(milliseconds=1)
+            await _collect(loop.run_turn("direct child send", origin=MessageOrigin.AGENT_SEND))
+            assert duplicate in store.delivery_fold.active_notifications
+            await _collect(loop.run_turn("before deadline", origin=MessageOrigin.USER))
+            assert len(backend.request_bytes) == 4
+            assert all(b"Ordinary child updates" not in request for request in backend.request_bytes[1:])
+            assert set(store.delivery_fold.active_ordinary_updates) == {fourth}
+            now += timedelta(milliseconds=1)
+            await _collect(loop.run_turn("at deadline", origin=MessageOrigin.USER))
+            assert len(backend.request_bytes) == 5
+            assert b"root:4 \xc2\xb7 worker: fourth" in backend.request_bytes[-1]
+            assert b"worker: newest" not in backend.request_bytes[-1]
+            assert not store.delivery_fold.active_notifications
+        finally:
+            await loop.close()

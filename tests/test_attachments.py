@@ -30,14 +30,14 @@ from zeta.providers.anthropic_payload import build_messages_payload
 from zeta.providers.codex_payload import build_responses_payload
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.tui import _attachments, composer, paste_runtime
-from zeta.tui.app import TUIApp
-from zeta.tui.composer import (
+from zeta.tui import _attachments, paste_runtime
+from zeta.tui._attachments import (
     ATTACHMENT_MAX_TEXT_BYTES,
     attachment_refs,
-    build_key_bindings,
     build_user_message,
 )
+from zeta.tui.app import TUIApp
+from zeta.tui.composer import build_key_bindings
 
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -325,9 +325,9 @@ def test_provider_payloads_preserve_interleaved_image_labels() -> None:
 def test_paste_image_queues_a_session_attachment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "/usr/bin/pngpaste")
-    real_run = composer.subprocess.run
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "/usr/bin/pngpaste")
+    real_run = _attachments.subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
         if command[0] != "/usr/bin/pngpaste":
@@ -335,8 +335,8 @@ def test_paste_image_queues_a_session_attachment(
         Path(command[1]).write_bytes(PNG)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", fake_run)
-    path = composer.paste_image(tmp_path)
+    monkeypatch.setattr(_attachments.subprocess, "run", fake_run)
+    path = _attachments.paste_image(tmp_path)
 
     assert path.parent == tmp_path
     assert path.read_bytes() == PNG
@@ -348,9 +348,9 @@ async def test_ctrl_v_queues_one_image_and_preserves_composer_text(
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "/usr/bin/pngpaste")
-    real_run = composer.subprocess.run
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "/usr/bin/pngpaste")
+    real_run = _attachments.subprocess.run
     loop_thread = threading.get_ident()
     helper_threads: list[int] = []
 
@@ -361,7 +361,7 @@ async def test_ctrl_v_queues_one_image_and_preserves_composer_text(
         Path(command[1]).write_bytes(PNG)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", fake_run)
+    monkeypatch.setattr(_attachments.subprocess, "run", fake_run)
     app = TUIApp(
         AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
         provider="codex",
@@ -442,7 +442,6 @@ async def test_concurrent_pastes_insert_in_invocation_order(
         return path
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
-    monkeypatch.setattr(composer, "paste_image", stage)
     event = SimpleNamespace(current_buffer=buffer)
     app._paste_from_keybinding(event)
     app._paste_from_keybinding(event)
@@ -638,7 +637,6 @@ async def test_session_switch_drops_staged_paste(
         return staged
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
-    monkeypatch.setattr(composer, "paste_image", stage)
     app._paste_from_keybinding(SimpleNamespace(current_buffer=old_session.default_buffer))
     while not entered.is_set():
         await asyncio.sleep(0)
@@ -686,7 +684,6 @@ async def test_close_cancels_and_awaits_staging_paste(
         return staged
 
     monkeypatch.setattr(paste_runtime, "paste_image", stage)
-    monkeypatch.setattr(composer, "paste_image", stage)
     app._paste_from_keybinding(SimpleNamespace(current_buffer=session.default_buffer))
     while not entered.is_set():
         await asyncio.sleep(0)
@@ -708,9 +705,9 @@ async def test_ctrl_v_numbers_multiple_images_without_renumbering(
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "/usr/bin/pngpaste")
-    real_run = composer.subprocess.run
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "/usr/bin/pngpaste")
+    real_run = _attachments.subprocess.run
 
     def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
         if command[0] != "/usr/bin/pngpaste":
@@ -718,7 +715,7 @@ async def test_ctrl_v_numbers_multiple_images_without_renumbering(
         Path(command[1]).write_bytes(PNG)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", fake_run)
+    monkeypatch.setattr(_attachments.subprocess, "run", fake_run)
     app = TUIApp(
         AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
         provider="codex",
@@ -739,9 +736,9 @@ async def test_slash_paste_inserts_the_same_token_without_notice(
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "/usr/bin/pngpaste")
-    real_run = composer.subprocess.run
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "/usr/bin/pngpaste")
+    real_run = _attachments.subprocess.run
     loop_thread = threading.get_ident()
     helper_threads: list[int] = []
 
@@ -752,7 +749,7 @@ async def test_slash_paste_inserts_the_same_token_without_notice(
         Path(command[1]).write_bytes(PNG)
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(composer.subprocess, "run", fake_run)
+    monkeypatch.setattr(_attachments.subprocess, "run", fake_run)
     app = TUIApp(
         AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
         provider="codex",
@@ -966,10 +963,10 @@ async def test_ctrl_v_empty_clipboard_preserves_input_without_queueing(
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(composer.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(composer.shutil, "which", lambda _: "/usr/bin/pngpaste")
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(_attachments.shutil, "which", lambda _: "/usr/bin/pngpaste")
     monkeypatch.setattr(
-        composer.subprocess,
+        _attachments.subprocess,
         "run",
         lambda _command, **_: SimpleNamespace(returncode=1),
     )
@@ -995,7 +992,7 @@ async def test_ctrl_v_non_macos_uses_paste_notice(
 ) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("COLORTERM", "truecolor")
-    monkeypatch.setattr(composer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(_attachments.platform, "system", lambda: "Linux")
     app = TUIApp(
         AgentLoop(FakeBackend([]), ConversationStore(tmp_path / "sessions"), skill_catalog=SkillCatalog.empty()),
         provider="codex",
