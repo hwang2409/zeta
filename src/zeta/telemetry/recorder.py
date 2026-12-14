@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
 
 from ..session_incarnation import current_owner
 from .attempt_output import AttemptOutput
@@ -66,7 +68,17 @@ class ObservationRecorder:
         on_unavailable: Callable[[], None] | None = None,
     ) -> AttemptOutput:
         """Open an ordered output series owned by this recorder's exact source."""
-        return AttemptOutput(self._home, self._owner, attempt, facts, socket_path, on_unavailable)
+        return AttemptOutput(self._home, self._owner, attempt, {
+            "group_id": facts.group_id, "attempt_ordinal": facts.attempt_ordinal,
+        }, socket_path, on_unavailable)
+
+    def begin_activity(
+        self, kind: Literal["native_tool", "acp_prompt", "acp_process"], identity: object,
+    ) -> AttemptOutput:
+        """Open a bounded series on the output lane, independent of input capture slots."""
+        return AttemptOutput(self._home, self._owner, uuid4().hex, {
+            "activity": kind, "identity": identity,
+        }, None, None, activity=True)
 
     def begin_final_body(
         self,

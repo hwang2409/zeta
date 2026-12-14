@@ -42,6 +42,8 @@ from ..core.process.shell import ToolProcess, create_tool_subprocess_exec
 from ..core.process_env import external_subprocess_env
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
+from ..telemetry.attempt_output import AttemptOutput, observe_record
+from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared.tool_process_record import (
     ExternalLaunch,
     ExternalProcessRecord,
@@ -77,8 +79,15 @@ type _RequestApproval = Callable[[dict[str, object], AbortSignal], Awaitable[App
 
 
 class ACPSession:
-    def __init__(self, directory: Path, request_approval: _RequestApproval | None = None) -> None:
+    def __init__(
+        self, directory: Path, request_approval: _RequestApproval | None = None, *,
+        recorder: ObservationRecorder | None = None,
+    ) -> None:
         self.directory = directory
+        self._recorder = recorder
+        self._process_activity: AttemptOutput | None = None
+        self._identity: dict[str, object] = {}
+        self._process_id: str | None = None
         self._request_approval = request_approval
         self._permission_work: dict[asyncio.Task, AbortSignal] = {}
         self.question: str | None = None
@@ -98,6 +107,11 @@ class ACPSession:
         commit: Callable[[ExternalProcessRecord], Awaitable[None]], *, session_id: str | None = None,
         selected_model: str | None = None,
     ) -> None:
+        self._identity = {"child_run_id": run_id, "harness": harness}
+        if self._recorder is not None:
+            self._process_activity = self._recorder.begin_activity("acp_process", self._identity)
+            self._process_id = self._process_activity.attempt_id
+        terminal = "failed"
         try:
             async with asyncio.timeout(client.STARTUP_SECONDS):
                 await self._spawn(config, cwd, run_id, harness, commit)
@@ -110,10 +124,18 @@ class ACPSession:
                               asyncio.create_task(self._watch_exit(process))]
                 self.connection = acp.connect_to_agent(cast(acp.Client, self), self.transport)
                 await self._exchange(self._start(cwd, session_id, selected_model))
+            terminal = None
         except TimeoutError:
+            terminal = "timeout"
             raise ACPError("acp_timeout") from None
+        except asyncio.CancelledError:
+            terminal = "cancelled"
+            raise
         except (acp.RequestError, ValidationError):
             raise ACPError("acp_protocol", "session setup failed") from None
+        finally:
+            if terminal is not None:
+                self._finish_process(terminal)
 
     async def _spawn(
         self, config: ACPAgentConfig, cwd: str, run_id: str, harness: str,
@@ -143,10 +165,18 @@ class ACPSession:
             if cancellation.cancelled:
                 raise asyncio.CancelledError
 
-    async def prompt(self, text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None]) -> str:
+    async def prompt(
+        self, text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None], *, sequence: int = 1,
+    ) -> str:
         """Run one prompt; ``on_tool`` gets each vendor operation's title once and ``on_text`` each kept text chunk, live."""
         assert self.connection is not None
+        activity = self._recorder.begin_activity("acp_prompt", {
+            **self._identity, "process_activity": self._process_id, "prompt_sequence": sequence,
+        }) if self._recorder is not None else None
         if not 1 <= len(text) <= 100_000:
+            observe_record(activity, "error_kind", "acp_limit")
+            if activity is not None:
+                activity.finish("failed")
             raise ACPError("acp_limit", "invalid prompt size")
         self.question = None
         self._mixed_output = False
@@ -155,41 +185,77 @@ class ACPSession:
         self.transport.prompting = True
         self._on_tool = on_tool
         self._on_text = on_text
+        self.transport.activity = activity
+        terminal = "failed"
         try:
+            if activity is not None:
+                activity.digest("session_id_hash", self.transport.session_id or "")
             async with asyncio.timeout(client.PROMPT_SECONDS):
                 response = await self._exchange(self.connection.prompt(
                     session_id=self.transport.session_id, prompt=[TextContentBlock(type="text", text=text)],
                 ))
+                observe_record(activity, "stop_reason", response.stop_reason)
                 if response.stop_reason in {"cancelled", "refusal"}:
+                    terminal = "cancelled" if response.stop_reason == "cancelled" else "refused"
                     raise ACPError("acp_canceled" if response.stop_reason == "cancelled" else "acp_protocol")
             result = "".join(self.text)
             if response.stop_reason == "end_turn" and not self._mixed_output:
                 self.question = _final_question(result)
+            terminal = "success"
             return result
         except TimeoutError:
+            terminal = "timeout"
             raise ACPError("acp_timeout") from None
+        except asyncio.CancelledError:
+            terminal = "cancelled"
+            raise
+        except GeneratorExit:
+            terminal = "generator_closed"
+            raise
+        except ACPError as exc:
+            observe_record(activity, "error_kind", exc.kind)
+            if exc.reason == "agent exited":
+                terminal = "process_exit"
+            raise
         except acp.RequestError as exc:
             if exc.code in {-32000, -32800}:
+                terminal = "refused" if exc.code == -32000 else "cancelled"
                 raise ACPError("acp_auth_required" if exc.code == -32000 else "acp_canceled") from None
             # Any other error is the agent's own turn failure (quota, model); keep why, bounded.
             raise ACPError("acp_agent_error", _error_text(exc)) from None
         finally:
             self.transport.prompting = False
+            if activity is not None:
+                activity.digest("final_text_hash", "".join(self.text))
             self.text.clear()
             self.tools.clear()
             self._on_tool = None
             self._on_text = None
-            if self._permission_work:
-                cleanup = asyncio.create_task(self._settle_permissions())
-                if await _complete_despite_cancellation(cleanup):
-                    raise asyncio.CancelledError
+            try:
+                if self._permission_work:
+                    cleanup = asyncio.create_task(self._settle_permissions())
+                    if await _complete_despite_cancellation(cleanup):
+                        terminal = "cancelled"
+                        raise asyncio.CancelledError
+            finally:
+                self.transport.activity = None
+                if activity is not None:
+                    activity.finish(terminal)
 
     async def wait_for_idle_wake(self, wake: Callable[[], Awaitable[None]], timeout: float | None) -> bool:
         return await self._exchange(_wait_for_idle_wake(wake, timeout))
 
     async def _watch_exit(self, process: ToolProcess) -> None:
         await process.wait_leader_exit()
+        observe_record(self.transport.activity, "process_exit", process.returncode)
+        self._finish_process("process_exit")
         self.transport.disconnected()
+
+    def _finish_process(self, terminal: str) -> None:
+        activity, self._process_activity = self._process_activity, None
+        if activity is not None:
+            activity.observe("process_exit", self.process.returncode if self.process is not None else None)
+            activity.finish(terminal)
 
     async def _drain_stderr(self, reader: asyncio.StreamReader) -> None:
         remaining = client.STDERR_BYTES
@@ -223,6 +289,11 @@ class ACPSession:
             ),
             client_info=Implementation(name="zeta", version="1"),
         )
+        if self._process_activity is not None:
+            self._process_activity.observe("initialize", {
+                "protocol_version": hello.protocol_version,
+                "agent_version": hello.agent_info.version if hello.agent_info is not None else None,
+            })
         if hello.protocol_version != 1:
             raise ACPError("acp_protocol", "unsupported protocol version")
         if session_id is None:
@@ -313,6 +384,8 @@ class ACPSession:
             return
         if isinstance(update, AgentMessageChunk):
             if not isinstance(update.content, TextContentBlock):
+                if (activity := self.transport.activity) is not None:
+                    activity.observe("agent_message_chunk", None, incomplete="unsupported_content_block")
                 self._mixed_output = True
                 return
             raw = update.content.text
@@ -321,6 +394,8 @@ class ACPSession:
             if size > self.remaining:
                 self.transport.fail("acp_limit", "normalized output")
                 return
+            if (activity := self.transport.activity) is not None:
+                activity.scalar_delta(("agent_message_chunk",), raw)
             self._mixed_output |= text != raw
             if text:
                 self.text.append(text)
@@ -420,6 +495,10 @@ class ACPSession:
                     await process.stop(_STOP_GRACE_SECONDS)
             finally:
                 process.close_pipes()
+                activity, self._process_activity = self._process_activity, None
+                if activity is not None:
+                    activity.observe("process_exit", process.returncode)
+                    activity.finish("closing")
             await await_joined_offload(clear_external_record, self.directory)
 
 

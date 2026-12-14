@@ -299,9 +299,13 @@ def run():
             options = [options[0], options[3]]
         elif scenario == "unknown":
             options[2]["kind"] = "future_kind"
-        if scenario == "announced":
+        if scenario in {"announced", "telemetry"}:
             update("tool_call", content=[], toolCallId="one", title="Inspect workspace", status="pending")
-        if scenario == "command":
+        if scenario == "telemetry":
+            permission(options, call={"toolCallId": "one", "title": "Inspect workspace",
+                                      "locations": [{"path": "sample.txt"}],
+                                      "rawInput": {"token": "fixture-nested-secret"}})
+        elif scenario == "command":
             # The observed agy shape: the command line is rawInput.CommandLine and the title.
             line = Path("command-line").read_text()
             permission(options, call={"toolCallId": "one", "title": line, "kind": "execute",
@@ -331,7 +335,13 @@ def run():
             return
         if Path("hold-step").exists():
             wait_release("release-step")
-        update(text="permission finished")
+        if scenario == "telemetry":
+            update("tool_call_update", content=[], toolCallId="one", rawOutput={"lines": ["one", "two"]})
+            update("tool_call_update", content=[], toolCallId="one", rawOutput={"oversized": "x" * 70_000})
+            update(text="permission finished sk-")
+            update(text="C" * 40)
+        else:
+            update(text="permission finished")
         send(id=prompt["id"], result={"stopReason": "end_turn"})
         while receive() is not None:
             pass

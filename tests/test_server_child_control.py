@@ -471,9 +471,9 @@ async def test_external_agent_prompt_progress_matches_serve_and_tui(tmp_path, mo
     dispatch = asyncio.Event()
     prompt = ACPSession.prompt
 
-    async def observe_prompt(session, text, on_tool, on_text):
+    async def observe_prompt(session, text, on_tool, on_text, *, sequence):
         dispatch.set()
-        return await prompt(session, text, on_tool, on_text)
+        return await prompt(session, text, on_tool, on_text, sequence=sequence)
 
     # test-contract: seam synchronize on the production ACP dispatch boundary; the peer holds its reply
     monkeypatch.setattr(ACPSession, "prompt", observe_prompt)
@@ -1491,3 +1491,40 @@ def test_absent_child_model_opens_and_replays_as_harness_default(tmp_path):
         Console(file=output).print(render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=notice.data)))
         assert 'default' in output.getvalue() and 'Offline result' in output.getvalue()
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_external_child_authoritative_rows_match_without_capture(tmp_path):
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    fixture = Path(__file__).parent / "fixtures" / "acp_agent.py"
+    snapshots = []
+    for capture in (False, True):
+        home = tmp_path / str(capture)
+        (home / "agents").mkdir(parents=True)
+        (home / "agents" / "agy-fixture.md").write_text(
+            "---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
+        )
+        (home / "acp.json").write_text(json.dumps({"agents": {
+            "agy": {"command": sys.executable, "args": [str(fixture), "ordinary"]},
+        }}))
+        async with _session(home, FakeBackend([])) as (server, client, session_id):
+            loop = server.controllers.attached().runtime.loop
+            # test-contract: seam enable capture at the existing runtime ownership interface
+            loop.capture_recorder = ObservationRecorder.capture(home, session_id) if capture else None
+            assert not capture or loop.capture_recorder is not None
+            scope = {"session_id": session_id}
+            assert "result" in await client.request(3, "session_history_and_subscribe", scope)
+            spawned = await client.request(4, "child_run_spawn", {
+                **scope, "agent_type": "agy-fixture", "model": "gemini-4-neon-high", "task": "inspect",
+                "cwd": str(home),
+            })
+            run_id = spawned["result"]["data"]["run_id"]
+            await client.event("child_ended", {"run_id": run_id})
+            [transcript] = list((loop.store.session_dir / "agents").glob("*/conversation.jsonl"))
+            rows = [json.loads(line) for line in transcript.read_text().splitlines()]
+            # Compare the full row envelope and body shape, not clock- or run-specific values.
+            snapshots.append([(row["type"], set(row), set(row["data"])) for row in rows])
+            assert any(row["type"] == "message" for row in rows)
+    assert snapshots[0] == snapshots[1]

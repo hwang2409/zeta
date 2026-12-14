@@ -2931,3 +2931,141 @@ async def test_ollama_terminal_retains_accepted_output(
             }
         else:
             assert set(records_by_terminal) == {"transport_error" if owner_failure else terminal}
+
+
+def _activity_rows(env, expected):
+    # Discover opaque groups through the persisted series, then read through the guarded interface.
+
+    deadline = time.monotonic() + hang_guard()
+    while True:
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            groups = db.execute("SELECT group_id,next_ordinal,terminal FROM output_attempts").fetchall()
+        if len(groups) >= expected and all(terminal for _, _, terminal in groups):
+            break
+        assert time.monotonic() < deadline, groups  # test-contract: latency bounded receiver commit wait
+        threading.Event().wait(0.02)  # test-contract: latency receiver commits asynchronously
+    result = {}
+    for group, count, terminal in groups:
+        records = []
+        for ordinal in range(count):
+            tag, batch = reader.observation_content(env.home, env.owner, group, "attempt_output", ordinal).content
+            assert tag == "a"
+            records.extend({key: value for _, key, value in _v2_obj_map(item)} for item in batch)
+        if records:
+            opening = {key: value for _, key, value in _v2_obj_map(records[0]["value"])}
+            result[group] = (opening["activity"], terminal, records)
+    return result
+
+
+@pytest.mark.asyncio
+async def test_acp_activity_is_ordered_redacted_and_purged_with_its_source(tmp_path):
+    from zeta.acp.config import ACPAgentConfig
+    from zeta.acp.session import ACPSession
+    from zeta.core.approval import ApprovalDecision
+
+    fixture = Path(__file__).parents[1] / "fixtures" / "acp_agent.py"
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        child = (env.home / "sessions" / "session" / "agents" / "1").resolve()
+        child.mkdir(parents=True)
+        config = ACPAgentConfig(sys.executable, (str(fixture), "controls-telemetry"))
+        secret = "sk-" + "B" * 40
+
+        async def approve(_operation, _signal):
+            return ApprovalDecision.ALLOW
+
+        async def commit(_record):
+            pass
+
+        session = ACPSession(child, approve, recorder=env.recorder)
+        try:
+            await session.start(config, str(child), "session:1", "agy", commit)
+            result_secret = "sk-" + "C" * 40
+            assert await session.prompt(f"inspect {secret}", lambda _: None, lambda _: None) == (
+                "permission finished " + result_secret
+            )
+        finally:
+            await session.close()
+        activities = await asyncio.to_thread(_activity_rows, env, 2)
+        group, terminal, records = next((group, terminal, records) for group, (kind, terminal, records)
+                                        in activities.items() if kind == "acp_prompt")
+        assert terminal == "success"
+        assert [r["disposition"] for r in records] == [
+            "open", "session_id_hash", "prompt", "tool_call", "permission_request", "permission_decision",
+            "tool_call_update", "tool_call_update", "stop_reason", "final_text_hash", "scalar",
+        ]
+        assert records[-3]["value"] == "end_turn"
+        assert len(records[-2]["value"]) == 64
+        assert [r["record_ordinal"] for r in records] == sorted(r["record_ordinal"] for r in records)
+        assert "permission finished" in str(records[-1])
+        assert "sample.txt" in str(records[4])
+        assert secret not in str(records)
+        assert "fixture-nested-secret" not in str(records)
+        assert result_secret not in str(records)
+        assert REDACTED_SECRET in str(records)
+        assert "lines" in str(records[6]) and "two" in str(records[6])
+        assert records[7]["content_incomplete"] and records[7]["value"] is None
+        _inspect_no_secret_leak(env.telemetry_dir, None, (secret.encode(), result_secret.encode(), b"fixture-nested-secret"))
+
+        replacement = _delete_owner(env.home, replace=True)
+        assert reader.observation_content(env.home, env.owner, group, "attempt_output", 0).status == "deleted"
+        assert reader.observation_content(env.home, replacement, group, "attempt_output", 0).status == "unavailable"
+        env.writer.request_owner_purge()
+        deadline = time.monotonic() + hang_guard()
+        while True:
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                counts = tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                               for table in ("output_attempts", "output_refs", "content_blobs"))
+            if counts == (0, 0, 0):
+                break
+            assert time.monotonic() < deadline, counts  # test-contract: latency bounded maintenance wait
+            await asyncio.sleep(0.02)  # test-contract: latency bounded maintenance runs asynchronously
+
+
+@pytest.mark.asyncio
+async def test_native_tool_activity_keeps_parallel_results_and_cancellation_separate(tmp_path):
+    from types import SimpleNamespace
+
+    from tests.support.owned import await_or_fail
+    from zeta.core.tool_dispatch import execute_owned_tool
+    from zeta.protocol.types import ToolCall, ToolResult
+    from zeta.telemetry import Telemetry
+
+    ready = asyncio.Event()
+    blocker = asyncio.Event()
+
+    class Registry:
+        def is_mcp_tool(self, _name):
+            return False
+
+        async def execute(self, call, **_options):
+            if call.id == "cancel":
+                ready.set()
+                await await_or_fail(blocker.wait(), what="cancelled handler")
+            return {"content": [{"type": "text", "text": "exact result"}],
+                    "structuredContent": {"password": "fixture-result-secret"}}
+
+    def validate(value, call_id):
+        return ToolResult(call_id, value["content"][0]["text"])
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        loop = SimpleNamespace(tool_registry=Registry(), telemetry=Telemetry.disabled(), capture_recorder=env.recorder,
+                               conversation_id="session:1", agent_profile="fixture")
+        task = asyncio.create_task(execute_owned_tool(loop, ToolCall("cancel", "example", {"count": 1}), validate))
+        try:
+            await await_or_fail(ready.wait(), what="first tool started")
+            result = await execute_owned_tool(loop, ToolCall("ok", "example", {
+                "count": 2, "credential": "fixture-argument-secret",
+            }), validate)
+            assert result.content == "exact result"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what="cancelled handler exits")
+        activities = await asyncio.to_thread(_activity_rows, env, 2)
+        done = {terminal: records for kind, terminal, records in activities.values() if kind == "native_tool"}
+        assert set(done) == {"success", "cancelled"}
+        assert [r["disposition"] for r in done["cancelled"]] == ["open", "arguments"]
+        assert [r["disposition"] for r in done["success"]] == ["open", "arguments", "result"]
+        assert "exact result" in str(done["success"][-1]["value"])
+        assert "fixture-argument-secret" not in str(done)
+        assert "fixture-result-secret" not in str(done)

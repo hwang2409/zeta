@@ -19,6 +19,7 @@ from ..protocol.types import (
     ToolResult,
 )
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.attempt_output import finish_provider_output, observe_record
 from ..telemetry.final_body import tool_recorder_scope
 from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
@@ -244,8 +245,21 @@ async def _traced_execute(
         agent_name=loop.agent_profile,
         conversation_id=loop.conversation_id,
     ) as span:
-        with tool_recorder_scope(loop.capture_recorder):
-            result = await registry.execute(tool_call, _span=span, **options)
+        recorder = loop.capture_recorder
+        activity = recorder.begin_activity("native_tool", {
+            "call_id": tool_call.id, "name": name, "conversation_id": loop.conversation_id,
+        }) if recorder is not None and tool_type != "mcp" else None
+        observe_record(activity, "arguments", tool_call.arguments)
+        try:
+            with tool_recorder_scope(recorder):
+                result = await registry.execute(tool_call, _span=span, **options)
+        except BaseException as exc:
+            finish_provider_output(activity, exc, completed=False)
+            raise
+        else:
+            observe_record(activity, "result", result)
+            if activity is not None:
+                activity.finish("cancelled" if result.get("isCanceled") else "failed" if result.get("isError") else "success")
         if result.get("isError"):
             span.fail(None, code="tool_error")
         if loop.telemetry.enabled():
