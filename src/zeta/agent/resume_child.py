@@ -13,6 +13,7 @@ from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store._async_writes import (
     _CheckpointExternalChildCommand,
     _ChildActivityCommand,
@@ -255,9 +256,9 @@ async def _resume_external_child(
     def build_result(text: str, error: bool, status: str) -> dict[str, object]:
         return {"content": [{"type": "text", "text": text}], "isError": error}
 
-    async def fail(reason: str) -> None:
+    async def fail(reason: str, *, code: str = "state_unavailable") -> None:
         async def settle() -> dict[str, object]:
-            return build_result(f"state_unavailable: {reason}", True, "error")
+            return build_result(f"{code}: {reason}", True, "error")
 
         async def close_child(_: str) -> tuple[str, ...]:
             return ()
@@ -287,6 +288,14 @@ async def _resume_external_child(
     activation = asyncio.Event()
     installed = False
     try:
+        try:
+            await parent.check_external_child_budget()
+        except ExternalHarnessBudgetRefusal as exc:
+            # The durable failure drains child delivery but never attaches a harness.
+            await flow.initialize()
+            tree.conversation_channel.register_delivery_flow(run_id, flow)
+            await fail(str(exc), code=exc.code)
+            return
         try:
             if lifecycle is None or lifecycle.get("handle") != run_id:
                 raise ValueError("missing child lifecycle identity")

@@ -15,6 +15,7 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
 )
 from ..core.session import env_home, login_home
+from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.slash import effective_budget_for_model
 from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
@@ -46,6 +47,21 @@ from .presets import AgentPreset, compose_system_prompt
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+
+
+async def external_spawn_refusal(loop: AgentLoop, *, controller: bool) -> dict[str, object] | None:
+    """Refuse a harness before selecting it, using the caller's error shape."""
+    try:
+        await loop.check_external_child_budget()
+    except ExternalHarnessBudgetRefusal as exc:
+        if controller:
+            raise ChildControlError(exc.code, detail=str(exc)) from exc
+        return {
+            "content": [{"type": "text", "text": str(exc)}],
+            "isError": True,
+            "structuredContent": {"error_code": exc.code},
+        }
+    return None
 
 
 def resolve_child_backend(

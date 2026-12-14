@@ -76,6 +76,7 @@ from .child_context import (
     _child_model_and_budget,
     _compose_child_project_context,
     _prepare_child_project_context,
+    external_spawn_refusal,
     refuse_held_child_backend,
     resolve_child_backend,
     snapshot_child_accounts,
@@ -537,6 +538,7 @@ async def _build_child_loop(
             agent_instance_id=child_instance_id,
             root_project_id=loop.root_project_id,
             root_session_dir=loop.root_session_dir,
+            session_tree_budget=await loop.prepare_session_tree_budget(),
             project_registry=loop.project_registry,
             child_lineage_publisher=loop._child_lineage_publisher,
             background_owner=loop._background_owner,
@@ -686,6 +688,8 @@ async def _run_child(
     preset = admission.preset
     effective_model = admission.effective_model
     assert preset is not None and effective_model is not None
+    if preset.harness and (refusal := await external_spawn_refusal(loop, controller=external)) is not None:
+        return refusal
     if (
         loop.plan_mode
         and preset.source == "packaged"
@@ -724,9 +728,7 @@ async def _run_child(
         return failure(
             nesting_error, code="operation_busy",
         )
-    child_backend = None
-    external_child = None
-    child_account_pins = None
+    child_backend = external_child = child_account_pins = None
     account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:

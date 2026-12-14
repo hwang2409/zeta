@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -18,7 +17,6 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
-from ...agent import recovery_lease
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
@@ -50,6 +48,7 @@ from ...core.context import BudgetExceeded, ContextAssembler
 from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
+from ...core.session_tree_budget import SessionTreeBudget
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
 from ...core.tool_dispatch import (
@@ -135,6 +134,7 @@ from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
 from .relay import RelayMixin
 from .resource_notice import ResourceNotice
+from .session_startup import SessionStartupMixin
 from .tool_schema import canonical_tool_schemas
 from .turn_persistence import TurnPersistenceMixin
 
@@ -153,6 +153,7 @@ class AgentLoop(
     RelayMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
+    SessionStartupMixin,
 ):
     def __init__(
         self,
@@ -181,6 +182,8 @@ class AgentLoop(
         root_project_id: str | None = None,
         parent_session_id: str | None = None,
         root_session_dir: Any = None,
+        session_tree_budget: SessionTreeBudget | None = None,
+        budget_home: Path | None = None,
         project_registry: Any = None,
         child_lineage_publisher: ChildLineagePublisher | None = None,
         background_owner: BackgroundAgentOwner | None = None,
@@ -330,6 +333,10 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
+        self._budget_home = budget_home
+        self._budget_startup = asyncio.Lock() if budget_home is not None else None
+        self.context_assembler.request_admission.source_session_id = self.conversation_id
+        self.context_assembler.request_admission.tree_budget = session_tree_budget
         self.context_assembler.telemetry = self.telemetry
         self.context_assembler.notification_lifecycle = lambda full: self._background_owner.pending_for_view(self.store, full)
         self._initialize_step_delivery(store)
@@ -618,44 +625,7 @@ class AgentLoop(
                 tui_presented=item.tui_presented,
             )
         )
-    async def activate(self) -> None:
-        """Run frontend startup hooks after the frontend installs its sinks."""
-        if self._activated:
-            return
-        self.store.bind_owner_thread()
-        self._activated = True
-        from ...attention_replies import AttentionReplies
 
-        def recover_attention():
-            try:
-                os.stat("attention", dir_fd=self.store.directory_fd)
-            except FileNotFoundError:
-                return
-            return AttentionReplies(
-                self.store.session_dir.parent.parent, self.store.session_id,
-                registry_state=self.tool_registry.project_registry_state,
-                on_inbox_visible=self.notify_project_inbox_publication,
-            ).recover()
-
-        await asyncio.to_thread(recover_attention)
-        await self._ensure_step_delivery()
-        for item in self._pending_task_recovery:
-            await self.tool_registry.background_tasks.deliver_recovered_exit(item)
-        self._pending_task_recovery = ()
-        await self._recover_nested_approvals()
-        await recovery_lease.activate_agent_children(self)
-        self._background_owner.notification_recovery_ready(self.store)
-        self.session_start()
-        account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
-        if account_runtime is not None:
-            account_runtime.start_usage_refresh()
-        if self.memory_reconciler is not None:
-            self.memory_reconciler.activity()
-        await self._activate_project_inbox()
-        await self._activate_relay()
-        # Render now; MCP-dependent operations await the background connection.
-        if not self._mcp_mount_attempted and self._mcp_mount_task is None:
-            self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())
     def _nested_approval_ids(self) -> dict[str, str]:
         return branch_nested_approval_anchors(self.store)
 
@@ -794,6 +764,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
         cause = step_delivery.wake_turn_cause() if notification_turn else None
@@ -1082,9 +1053,11 @@ class AgentLoop(
                         conversation_id=self.conversation_id,
                     ))
                     attempt_credentials = getattr(self.backend, "token_store", None)
-                    completion = self.context_assembler.dispatch_admitted_request(
+                    completion = await self.context_assembler.dispatch_admitted_request(
                         self.backend,
                         admitted_request,
+                        purpose=("notification" if notification_turn else
+                                 "background" if self.agent_background else "foreground"),
                         control=CompletionControl(
                             abort=turn_abort_signal,
                             reset=(
