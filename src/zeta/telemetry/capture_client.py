@@ -16,10 +16,10 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Protocol
 
-from ..session_incarnation import SessionOwner
 from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
 from .capture_path import capture_address
 from .capture_sender import sender_for
+from .owner import CaptureOwner, owner_liveness, owner_storage_key, owner_to_wire
 from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
 
@@ -30,7 +30,7 @@ _MAX_FRAME_PAYLOAD = MAX_CHUNK_BYTES + 4096
 
 _ALLOWED_METHODS = frozenset({"POST", "GET", "PUT", "PATCH", "DELETE"})
 _ALLOWED_ENDPOINTS = frozenset({"messages", "responses", "chat", "websearch", "probe", "raw_proxy", "tool"})
-_ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_normalized", "proxy_raw", "probe"})
+_ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_normalized", "proxy_raw", "probe", "model_tool"})
 
 
 class FrameType(IntEnum):
@@ -435,7 +435,6 @@ class CaptureHandle:
         *,
         attempt_id: str,
         body_ref: FinalBodyLease,
-        immediate: CaptureOutcome | None = None,
         on_finish: Callable[[CaptureOutcome], None] | None = None,
     ) -> None:
         self._attempt_id = attempt_id
@@ -447,8 +446,6 @@ class CaptureHandle:
         self._outcome: CaptureOutcome | None = None
         self._on_finish = on_finish
         self._thread: threading.Thread | None = None
-        if immediate is not None:
-            self._finish(immediate)
 
     @property
     def done(self) -> bool:
@@ -572,7 +569,7 @@ def _error_outcome(attempt_id: str, msg: dict[str, object], receiver_gen: str | 
 def start_capture(
     *,
     home: Path,
-    owner: SessionOwner,
+    owner: CaptureOwner,
     attempt_id: str,
     body_ref: FinalBodyLease,
     facts: CaptureFacts,
@@ -586,6 +583,8 @@ def start_capture(
     if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
         body_ref.release()
         raise ValueError("invalid attempt_id")
+    owner_id, owner_incarnation = owner_storage_key(owner)
+    wire_owner = owner_to_wire(owner)
     sender = sender_for(home)
 
     def submit_terminal(outcome: CaptureOutcome) -> None:
@@ -595,34 +594,34 @@ def start_capture(
             sender.count(outcome.status)
             return
         try:
-            sender.record(Terminal.parse(Terminal(owner.source_session_id, owner.source_incarnation_id,
+            sender.record(Terminal.parse(Terminal(owner_id, owner_incarnation,
                                                  attempt_id, outcome.status).wire()))
         except ControlRefused:
             sender.count("content_invalid")
 
-    state = owner.liveness(home)
-    handle = CaptureHandle(
-        attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal,
-        immediate=None if state == "live" else CaptureOutcome(status=state, attempt_id=attempt_id),
-    )
-    if handle.done:
-        return handle
+    handle = CaptureHandle(attempt_id=attempt_id, body_ref=body_ref, on_finish=submit_terminal)
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
         sock: socket.socket | None = None
-        wake_r, wake_w = os.pipe()
-        os.set_blocking(wake_r, False)
-        os.set_blocking(wake_w, False)
-        handle._attach_wake(wake_w)
+        wake_r = -1
         receiver_gen: str | None = None
-        slot = sender.raw_slots.acquire(blocking=False)
+        slot = False
         try:
             if handle._cancelled.is_set():
                 raise _ClientCancelled()
+            state = owner_liveness(owner, home)
+            if state != "live":
+                handle._finish(CaptureOutcome(status=state, attempt_id=attempt_id))
+                return
+            slot = sender.raw_slots.acquire(blocking=False)
             if not slot:
                 handle._finish(CaptureOutcome(status="capacity_refused", attempt_id=attempt_id))
                 return
+            wake_r, wake_w = os.pipe()
+            handle._attach_wake(wake_w)
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
             while True:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(min(connect_timeout, 1))
@@ -651,8 +650,7 @@ def start_capture(
             stream.send_json(
                 FrameType.HELLO,
                 {
-                    "source_session_id": owner.source_session_id,
-                    "source_incarnation_id": owner.source_incarnation_id,
+                    **wire_owner,
                     "attempt_id": attempt_id,
                     "facts": facts.to_safe_dict(),
                 },

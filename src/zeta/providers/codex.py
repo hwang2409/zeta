@@ -311,9 +311,17 @@ class CodexBackend(CompletionBackend):
             if not self.model.startswith("gpt-5.6-"):
                 payload["prompt_cache_key"] = cache_key
             headers = self.token_store.auth_headers(access_token)
+            body = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
             stream_context = CodexResponsesTransport.stream(
-                client, self.base_url, headers, cache_key,
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"),
+                client,
+                self.base_url,
+                headers,
+                cache_key,
+                body,
+                endpoint_class="probe" if probe else "responses",
+                serializer_version="codex-responses-v1",
             )
             response = await stream_context.__aenter__()
             entered = True

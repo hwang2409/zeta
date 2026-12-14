@@ -84,6 +84,7 @@ def test_raw_hello_cannot_bypass_control_drain(tmp_path, cut):
         )
         with closing(connect()) as client:
             send_json_frame(client, FrameType.HELLO, {
+                "owner_scope": "session",
                 "source_session_id": owner.source_session_id,
                 "source_incarnation_id": owner.source_incarnation_id,
                 "attempt_id": "test-attempt",
@@ -473,6 +474,7 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
             assert recv_frame(client)[0] is FrameType.CONTROL_DRAIN_ACK
             facts = CaptureFacts("POST", "messages", "application/json", "v2", 2, "session", 0, "test-call")
             send_json_frame(client, FrameType.HELLO, {
+                "owner_scope": "session",
                 "source_session_id": owner.source_session_id, "source_incarnation_id": owner.source_incarnation_id,
                 "attempt_id": "test-attempt", "facts": facts.to_safe_dict(),
             })

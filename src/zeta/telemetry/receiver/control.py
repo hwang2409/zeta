@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...session_incarnation import SessionOwner
 from ..capture_control import (
     CONTROL_COUNTER_MAX,
     DAY_NS,
@@ -18,6 +17,7 @@ from ..capture_control import (
     Batch,
     ControlRefused,
 )
+from ..owner import owner_from_storage_key, owner_liveness
 
 SCHEMA = (
     "CREATE TABLE capture_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), high_water INTEGER NOT NULL)",
@@ -73,7 +73,8 @@ def _retire(db: sqlite3.Connection, now: int) -> None:
 
 def _apply(db: sqlite3.Connection, home: Path, batch: Batch, now: int) -> None:
     for entry in batch.entries:
-        if SessionOwner(entry.session, entry.owner).liveness(home) == "live":
+        owner = owner_from_storage_key(entry.session, entry.owner)
+        if owner_liveness(owner, home) == "live":
             key = (entry.session, entry.owner, entry.attempt)
             committed = db.execute(
                 "SELECT 1 FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",

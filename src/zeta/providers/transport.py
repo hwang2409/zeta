@@ -36,6 +36,7 @@ from ..runtime._async_close import (
 from ..runtime._async_close import (
     retain_background_closes as _retain_background_closes,
 )
+from ..telemetry.final_body import observe_final_body
 from .completion import report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
 from .stream_diagnostics import StreamDiagnostics
@@ -483,9 +484,16 @@ class CodexResponsesTransport:
     async def stream(
         client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes,
         *, header_timeout: float | None = None,
+        endpoint_class: str = "responses",
+        serializer_version: str = "codex-responses-v1",
     ) -> AsyncIterator[httpx.Response]:
         # Build the request directly: client defaults, cookies and auth are not part of Responses.
         request = httpx.Request("POST", url, headers={**headers, "session-id": session_id}, content=payload)
+        observe_final_body(
+            payload,
+            endpoint_class=endpoint_class,
+            serializer_version=serializer_version,
+        )
         async with asyncio.timeout(header_timeout):
             response = await client.send(request, auth=None, stream=True, follow_redirects=False)
         try:
@@ -513,6 +521,8 @@ class CodexResponsesTransport:
                     async with CodexResponsesTransport.stream(
                         client, CODEX_API_URL, credentials.auth_headers(attempt.token), session, payload,
                         header_timeout=30,
+                        endpoint_class="raw_proxy",
+                        serializer_version="codex-raw-proxy-v1",
                     ) as response:
                         status = response.status_code
                         if not _codex_response_headers_valid(response):

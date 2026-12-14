@@ -23,6 +23,7 @@ from ...codex import (
 )
 from ...core.abort import AbortSignal
 from ...core.session import account_home
+from ...telemetry.final_body import observe_final_body
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -210,7 +211,7 @@ async def _search_with_account(
                     token = await store.access_token(
                         client, lock_timeout=credential_wait_timeout_seconds()
                     )
-            headers = store.auth_headers(token)
+            headers = {**store.auth_headers(token), "content-type": "application/json"}
             payload = {
                 "model": CODEX_SEARCH_MODEL,
                 "store": False,
@@ -229,8 +230,17 @@ async def _search_with_account(
                 "reasoning": {"summary": "auto"},
                 "include": CODEX_SEARCH_INCLUDE,
             }
+            body = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            observe_final_body(
+                body,
+                endpoint_class="websearch",
+                serializer_version="codex-websearch-v1",
+                logical_owner_class="model_tool",
+            )
             async with web_clients.codex(timeout) as client, client.stream(
-                "POST", CODEX_API_URL, headers=headers, json=payload
+                "POST", CODEX_API_URL, headers=headers, content=body
             ) as response:
                 if response.status_code >= 400:
                     raise CodexHTTPError(

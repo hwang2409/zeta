@@ -20,7 +20,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ...session_incarnation import SessionOwner
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..health import (
     STORAGE_NUMBERS,
@@ -31,6 +30,7 @@ from ..health import (
     Outcome,
     Reason,
 )
+from ..owner import CaptureOwner, owner_storage_key
 from ..spool import CapacityRefused, SpoolFile, SpoolLedger
 from . import content, control
 from .capacity import (
@@ -584,7 +584,7 @@ _SWEEP_KEY = {"traces": "trace_id", "sessions": "root_session_id"}
 
 @dataclass(frozen=True, slots=True)
 class _LookupAttempt:
-    owner: SessionOwner
+    owner: CaptureOwner
     attempt_id: str
     facts_json: str
 
@@ -826,7 +826,7 @@ class Writer:
 
     def lookup_committed_attempt(
         self,
-        owner: SessionOwner,
+        owner: CaptureOwner,
         attempt_id: str,
         facts_json: str,
         *,
@@ -1075,7 +1075,7 @@ class Writer:
     def _dispatch_finalized(self, task: _FinalizedTask, reply: Callable[[object], None]) -> None:
         finalized, spool, fault_hook, check_active = task
         ledger = self._capture_ledger
-        owner_tag = (finalized.owner.source_session_id, finalized.owner.source_incarnation_id)
+        owner_tag = owner_storage_key(finalized.owner)
         if fault_hook is not None:
             try:
                 fault_hook("before_writer_admission_cut", {"attempt_id": finalized.attempt_id})
@@ -1419,6 +1419,17 @@ class Writer:
         """Delete one chunk from the oldest family with rows past its age."""
         # fingerprints dedup ingest; they live as long as raw spans, and ingest refuses spans older than that
         raw_cutoff = now_ns - RAW_DAYS * DAY_NS
+        expired_content = 0
+        if not self._reclaim_pending_blobs:
+            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(
+                self._connection, raw_cutoff,
+            )
+        if self._reclaim_pending_blobs:
+            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
+                self._connection, self._reclaim_pending_blobs,
+            )
+        if expired_content:
+            return "raw", expired_content
         cutoffs = {"raw": raw_cutoff, "fingerprints": raw_cutoff, "rollups": (now_ns - ROLLUP_DAYS * DAY_NS) // HOUR_NS * HOUR_NS}
         for family, table, column, order in _RETENTION_ORDER:
             if rows := self._delete_chunk(table, f"{column} < ?", (cutoffs[family],), order):

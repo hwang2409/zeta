@@ -101,7 +101,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from .core.context_parts.admission import RequestBudgetExceeded
+from .core.context_parts.admission import (
+    RequestBudgetExceeded,
+    SessionRequestAdmission,
+)
 from .protocol.types import (
     CompletionBackend,
     ContentBlock,
@@ -114,6 +117,8 @@ from .protocol.types import (
     ToolUseContent,
     flatten_tool_content,
 )
+from .telemetry.final_body import current_logical_call, logical_call_scope
+from .telemetry.recorder import ObservationRecorder
 
 SUMMARY_SOURCE_TOKEN_LIMIT = 64_000
 SUMMARY_RETRIES = 2
@@ -216,9 +221,11 @@ class CompactionPolicy:
             "Summarize the conversation range below. Preserve decisions, facts, "
             "open work, and tool results. Return only the summary."
         ),
+        capture_recorder: ObservationRecorder | None = None,
     ) -> None:
         self.backend = backend
         self.summary_prompt = summary_prompt
+        self.capture_recorder = capture_recorder
 
     async def summarize_chunked(
         self,
@@ -632,60 +639,73 @@ class CompactionPolicy:
         completion = None
         try:
             try:
-                completion = completion_backend.complete(
-                    summary_messages,
-                    [],
-                    control=CompletionControl(
-                        abort=None,
-                        reset=ResetPolicy.NO_RESET,
-                        budget=CompletionRetryBudget(),
-                        task_deadline=None,
-                    ),
-                )
-                async for event in completion:
-                    if event.type is StreamEventType.ASSISTANT_RESET:
-                        partial.clear()
-                        completed = None
-                    if event.type is StreamEventType.RETRY and on_retry is not None:
-                        on_retry()
-                    event_model = event.data.get("model")
-                    if type(event_model) is str and event_model:
-                        model = event_model
-                    usage = event.data.get("usage")
-                    if isinstance(usage, Mapping):
-                        for key in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cache_read_input_tokens",
-                            "cache_creation_input_tokens",
-                            "total_tokens",
-                        ):
-                            value = usage.get(key)
-                            if type(value) is int and value >= 0:
-                                summary_usage[key] = summary_usage.get(key, 0) + value
-                    if event.type is StreamEventType.ERROR:
-                        info = (
-                            event.error
-                            if isinstance(event.error, ErrorInfo)
-                            else ErrorInfo(
-                                "backend_error",
-                                "provider emitted an invalid error event",
+                is_admitted = isinstance(completion_backend, SessionRequestAdmission)
+                recorder = None
+                socket_path = None
+                if not is_admitted:
+                    recorder = self.capture_recorder
+                    if recorder is None and (active := current_logical_call()) is not None:
+                        recorder = active.recorder
+                        socket_path = active.socket_path
+                with logical_call_scope(
+                    recorder=recorder,
+                    logical_owner_class="compaction",
+                    socket_path=socket_path,
+                ):
+                    completion = completion_backend.complete(
+                        summary_messages,
+                        [],
+                        control=CompletionControl(
+                            abort=None,
+                            reset=ResetPolicy.NO_RESET,
+                            budget=CompletionRetryBudget(),
+                            task_deadline=None,
+                        ),
+                    )
+                    async for event in completion:
+                        if event.type is StreamEventType.ASSISTANT_RESET:
+                            partial.clear()
+                            completed = None
+                        if event.type is StreamEventType.RETRY and on_retry is not None:
+                            on_retry()
+                        event_model = event.data.get("model")
+                        if type(event_model) is str and event_model:
+                            model = event_model
+                        usage = event.data.get("usage")
+                        if isinstance(usage, Mapping):
+                            for key in (
+                                "input_tokens",
+                                "output_tokens",
+                                "cache_read_input_tokens",
+                                "cache_creation_input_tokens",
+                                "total_tokens",
+                            ):
+                                value = usage.get(key)
+                                if type(value) is int and value >= 0:
+                                    summary_usage[key] = summary_usage.get(key, 0) + value
+                        if event.type is StreamEventType.ERROR:
+                            info = (
+                                event.error
+                                if isinstance(event.error, ErrorInfo)
+                                else ErrorInfo(
+                                    "backend_error",
+                                    "provider emitted an invalid error event",
+                                )
                             )
-                        )
-                        failure = SummaryCompletionError(info.message)
-                        failure.code = info.code
-                        failure.status_code = info.status_code
-                        raise failure
-                    if event.type is StreamEventType.MESSAGE_UPDATE:
-                        if event.content is not None:
-                            partial.append(event.content)
-                        if event.delta is not None:
-                            partial.append(TextContent(event.delta))
-                    if (
-                        event.type is StreamEventType.MESSAGE_END
-                        and event.message is not None
-                    ):
-                        completed = event.message
+                            failure = SummaryCompletionError(info.message)
+                            failure.code = info.code
+                            failure.status_code = info.status_code
+                            raise failure
+                        if event.type is StreamEventType.MESSAGE_UPDATE:
+                            if event.content is not None:
+                                partial.append(event.content)
+                            if event.delta is not None:
+                                partial.append(TextContent(event.delta))
+                        if (
+                            event.type is StreamEventType.MESSAGE_END
+                            and event.message is not None
+                        ):
+                            completed = event.message
             except Exception as exc:
                 if isinstance(
                     exc,

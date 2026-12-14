@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
-from ...session_incarnation import SessionOwner
 from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
+from ..owner import CaptureOwner, owner_liveness
 from ..runtime import _SESSION_ID
 from ..spool import UnsafeSpoolError
 from . import content
@@ -669,20 +669,20 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     }
 
 
-def observation_content(home: Path, owner: SessionOwner, group_id: str, kind: str, ordinal: int,
+def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: str, ordinal: int,
                         *, load: Callable[[content.TranscriptRef], content.SourceValue | None] | None = None
                         ) -> content.Result:
     """Read one owned observation off-loop, with no stale preview/hash fallback."""
-    if owner.liveness(home) != "live":
+    if owner_liveness(owner, home) != "live":
         return content.Result("deleted")
     return _snapshot(home, lambda connection: content.read(
         connection, home, owner, group_id, kind, ordinal, load,
     ))
 
 
-def attempt_manifest(home: Path, owner: SessionOwner, attempt_id: str) -> tuple[str, content.AttemptManifest | None]:
+def attempt_manifest(home: Path, owner: CaptureOwner, attempt_id: str) -> tuple[str, content.AttemptManifest | None]:
     """Read one owned v2 attempt manifest off-loop with exact owner liveness checks."""
-    if owner.liveness(home) != "live":
+    if owner_liveness(owner, home) != "live":
         return "deleted", None
     return _snapshot(home, lambda connection: content.read_attempt_manifest(
         connection, home, owner, attempt_id,

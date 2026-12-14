@@ -7,6 +7,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from .owner import SessionOwner, owner_from_storage_key
+
 CONTROL_COUNTER_MAX = 2**63 - 1
 CONTROL_SEQUENCE_MAX = 2**64 - 1
 CONTROL_BANK_SIZE = 4096
@@ -65,9 +67,19 @@ class Terminal:
     @classmethod
     def parse(cls, raw: object) -> Terminal:
         row = fields(raw, "session", "owner", "attempt", "status")
-        if (not all(isinstance(value, str) and _SAFE_ID.fullmatch(value) for value in row.values())
-                or row["status"] not in TERMINALS or not _IDENTITY.fullmatch(row["owner"])
-                or len(canonical(row)) > CONTROL_ENTRY_BYTES):
+        if (
+            not all(isinstance(value, str) for value in row.values())
+            or not _SAFE_ID.fullmatch(row["attempt"])
+            or row["status"] not in TERMINALS
+            or not _IDENTITY.fullmatch(row["owner"])
+            or len(canonical(row)) > CONTROL_ENTRY_BYTES
+        ):
+            raise ControlRefused("control_invalid")
+        try:
+            owner = owner_from_storage_key(row["session"], row["owner"])
+        except ValueError:
+            raise ControlRefused("control_invalid") from None
+        if isinstance(owner, SessionOwner) and not _SAFE_ID.fullmatch(row["session"]):
             raise ControlRefused("control_invalid")
         return cls(row["session"], row["owner"], row["attempt"], row["status"])
 

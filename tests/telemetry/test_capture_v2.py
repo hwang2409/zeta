@@ -2312,6 +2312,7 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
 
         def hello(peer, attempt):
             send_json_frame(peer, FrameType.HELLO, {
+                "owner_scope": "session",
                 "source_session_id": env.owner.source_session_id,
                 "source_incarnation_id": env.owner.source_incarnation_id,
                 "attempt_id": attempt, "facts": facts.to_safe_dict(),

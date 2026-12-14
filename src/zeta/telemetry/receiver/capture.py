@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ...session_incarnation import SessionOwner
 from ..capture_client import (
     MAX_CHUNK_BYTES,
     CaptureFacts,
@@ -38,6 +37,7 @@ from ..encrypted_stage import (
     TransformIntegrityError,
 )
 from ..health import CapacityState, CaptureMode, CaptureState, _capture_health
+from ..owner import CaptureOwner, owner_from_wire, owner_liveness, owner_storage_key
 from ..spool import (
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
@@ -67,7 +67,7 @@ STAGING_FACTOR = 2
 @dataclass(slots=True)
 class _AttemptRecord:
     facts_json: str
-    owner: SessionOwner
+    owner: CaptureOwner
     connection: socket.socket
     cancelling: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
@@ -276,7 +276,7 @@ class CaptureServer:
         with self._lock:
             items = list(self._attempts.items())
         for (session, inc, attempt_id, _gen), record in items:
-            if not record.done.is_set() and record.owner.liveness(self._home) != "live":
+            if not record.done.is_set() and owner_liveness(record.owner, self._home) != "live":
                 if admitted is not None and ((session, inc), attempt_id) == (admitted.owner_tag, admitted.attempt_id):
                     self._writer.request_owner_purge()
                     continue
@@ -351,7 +351,7 @@ class CaptureServer:
             },
         )
 
-    def _recv_hello(self, conn: socket.socket) -> tuple[SessionOwner, str, CaptureFacts, str] | None:
+    def _recv_hello(self, conn: socket.socket) -> tuple[CaptureOwner, str, CaptureFacts, str] | None:
         if self._stopping.is_set():
             self._send_error(conn, "stopping", frame_type=FrameType.REFUSE)
             return None
@@ -361,19 +361,19 @@ class CaptureServer:
             self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
             return None
         try:
-            if hello.keys() != {"source_session_id", "source_incarnation_id", "attempt_id", "facts"}:
+            if hello.keys() != {"owner_scope", "source_session_id", "source_incarnation_id", "attempt_id", "facts"}:
                 raise ValueError("invalid capture hello")
-            session, incarnation, attempt_id = (hello[k] for k in ("source_session_id", "source_incarnation_id", "attempt_id"))
-            if not all(isinstance(value, str) for value in (session, incarnation, attempt_id)):
-                raise ValueError("invalid capture identity")
-            owner = SessionOwner(session, incarnation)
+            attempt_id = hello["attempt_id"]
+            if not isinstance(attempt_id, str):
+                raise TypeError("invalid capture identity")
+            owner = owner_from_wire(hello)
             if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
                 raise ValueError("invalid attempt_id")
             facts = CaptureFacts.from_safe_dict(hello["facts"])
         except (KeyError, TypeError, ValueError):
             self._send_error(conn, "content_invalid", frame_type=FrameType.REFUSE)
             return None
-        state = owner.liveness(self._home)
+        state = owner_liveness(owner, self._home)
         if state != "live":
             self._send_error(conn, state, frame_type=FrameType.REFUSE)
             return None
@@ -388,7 +388,8 @@ class CaptureServer:
             return
         owner, attempt_id, facts, generation = admitted
         facts_json = facts.to_safe_json()
-        key = (owner.source_session_id, owner.source_incarnation_id, attempt_id, generation)
+        owner_id, owner_incarnation = owner_storage_key(owner)
+        key = (owner_id, owner_incarnation, attempt_id, generation)
         with self._lock:
             existing = self._attempts.get(key)
             if existing is None:
@@ -545,14 +546,14 @@ class CaptureServer:
                 self._fault_hook("worker_replaced", {"generation": self.generation})
 
     def _reply_to_duplicate(
-        self, conn: socket.socket, owner: SessionOwner, record: _AttemptRecord, facts_json: str,
+        self, conn: socket.socket, owner: CaptureOwner, record: _AttemptRecord, facts_json: str,
     ) -> None:
         if record.facts_json != facts_json:
             self._send_error(conn, "redacted_conflict", frame_type=FrameType.REFUSE)
             return
         if not record.done.wait(timeout=30.0):
             return  # no terminal result to replay on this socket
-        state = owner.liveness(self._home)
+        state = owner_liveness(owner, self._home)
         if state != "live":
             self._send_error(conn, state)
         elif record.status == "available" and record.redacted_hash is not None and record.canonical_bytes is not None:
@@ -564,13 +565,13 @@ class CaptureServer:
         record = job.record
         conn, owner = record.connection, record.owner
         attempt_id, facts = job.attempt_id, job.facts
-        owner_tag = (owner.source_session_id, owner.source_incarnation_id)
+        owner_tag = owner_storage_key(owner)
         terminal_status = "connection_lost"
 
         def check_base_active() -> None:
             if self._stopping.is_set() or record.cancelling.is_set():
                 raise CaptureCancelledError("cancelled")
-            state = owner.liveness(self._home)
+            state = owner_liveness(owner, self._home)
             if state != "live":
                 raise CaptureCancelledError(state)
 

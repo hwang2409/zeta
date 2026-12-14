@@ -91,6 +91,7 @@ from ...runtime.tool_setup import select_tool_registry
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
+from ...telemetry.recorder import ObservationRecorder
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
 from ...tools.agent import AgentModelPolicy, agent_model_policy
@@ -112,6 +113,7 @@ from ._completion import (
     subscription_limit_failure,
     task_is_cancelling,
 )
+from ._session_telemetry import SessionTelemetryMixin
 from ._store_writes import StoreWriteMixin
 from .backend_owners import BackendOwnerMixin
 from .empty_turn import (
@@ -143,6 +145,7 @@ TaskResult = TypeVar("TaskResult")
 
 class AgentLoop(
     BackendOwnerMixin,
+    SessionTelemetryMixin,
     TurnPersistenceMixin,
     ChildResultPayloadMixin,
     PlanModeRuntimeMixin,
@@ -191,6 +194,7 @@ class AgentLoop(
         configured_model: str | None = None,
         child_turn_control: ChildTurnControl | None = None,
         telemetry: Telemetry | None = None,
+        capture_recorder: ObservationRecorder | None = None,
         pre_dispatch_clock: DeadlineClock | None = None,
     ) -> None:
         if type(max_agent_depth) is not int or not (
@@ -208,8 +212,6 @@ class AgentLoop(
         self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
         self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
         self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
-        # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
-        self.telemetry = telemetry or Telemetry.disabled()
         # span identity: the child runner sets the profile name and background flag
         self.agent_profile = "zeta"
         self.agent_background = False
@@ -331,7 +333,7 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
-        self.context_assembler.telemetry = self.telemetry
+        self._configure_session_telemetry(telemetry, capture_recorder)
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,

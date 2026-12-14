@@ -38,6 +38,7 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer
 from ..telemetry import Telemetry
+from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.code._guest import missing_runtime_notice
@@ -337,6 +338,12 @@ def compose_runtime(
             registry.unregister("request_attention")
             register_fork(registry)
         cleanup.callback(registry.background_tasks.release_directory)
+        capture_home = telemetry.capture_home() if telemetry is not None else None
+        capture_recorder = (
+            ObservationRecorder.capture(capture_home, metadata.session_id)
+            if capture_home is not None
+            else None
+        )
         loop = AgentLoop(
             backend,
             opened.store,
@@ -347,6 +354,7 @@ def compose_runtime(
             project_registry=project_registry,
             max_agent_depth=config.agents_max_depth,
             telemetry=telemetry,
+            capture_recorder=capture_recorder,
             **loop_kwargs,
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
@@ -440,7 +448,13 @@ def compose_runtime(
                                 token_budget=effective_budget,
                             )
                             loop.register_backend_owner(memory_backend)
-                return await complete_reconciliation(memory_backend, prompt, budget)
+                return await complete_reconciliation(
+                    memory_backend,
+                    prompt,
+                    budget,
+                    project_id=metadata.project_id,
+                    capture_home=capture_home,
+                )
 
             assert project_registry is not None
             memory_storage_lease = open_writer(home)
