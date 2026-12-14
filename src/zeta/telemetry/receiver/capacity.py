@@ -320,13 +320,11 @@ class CapacityMonitor:
         owner_tag: tuple[str, str],
         attempt_id: str,
     ) -> bool:
-        """Sole-writer admission cut: validate pinned descriptor, check latch, and mark in-flight atomically."""
+        """Sole-writer admission cut: validate the reserved capture descriptor and mark it in-flight."""
         with self._lock:
             if self._admitted_in_flight is not None:
                 raise RuntimeError("sole-writer admission cut already has an in-flight finalized task")
             if not ledger.validate_pinned_descriptor(spool, writer_fd):
-                return False
-            if self._state != CapacityState.AVAILABLE:
                 return False
             self._admitted_in_flight = AdmittedFinalized(
                 file_id=spool.file_id,

@@ -7,6 +7,7 @@ SQLite writer thread) after encryption keys and staging ciphertext are destroyed
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import select
@@ -15,6 +16,7 @@ import socket
 import stat
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,7 @@ from ..encrypted_stage import (
     FaultCallback,
     TransformIntegrityError,
 )
-from ..health import CaptureMode, CaptureState, _capture_health
+from ..health import CapacityState, CaptureMode, CaptureState, _capture_health
 from ..spool import (
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
@@ -51,11 +53,15 @@ from ..transform import (
 from . import content
 from ._capture_ipc import BadIPC
 from ._capture_worker import CaptureWorker
-from .capacity import AdmittedFinalized
 from .control_stream import recover
 from .store import Writer
 
-_MAX_CAPTURE_CONNECTIONS = 32
+_MAX_HANDSHAKES = 32
+_RAW_CREDIT_WINDOW = 32  # credits are MAX_CHUNK_BYTES (64 KiB) each
+_CLIENT_RAW_WINDOW = 16
+# The normal-path fixture expanded 8,388,594 wire bytes to 14,668,729 canonical
+# bytes (1.75x). This charge is a soft admission estimate, not a physical limit.
+STAGING_FACTOR = 2
 
 
 @dataclass(slots=True)
@@ -64,11 +70,20 @@ class _AttemptRecord:
     owner: SessionOwner
     connection: socket.socket
     cancelling: threading.Event = field(default_factory=threading.Event)
-    refused_by_capacity: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     status: str = "in_flight"
     redacted_hash: str | None = None
     canonical_bytes: int | None = None
+
+
+@dataclass(slots=True, eq=False)
+class _QueuedCapture:
+    record: _AttemptRecord
+    attempt_id: str
+    facts: CaptureFacts
+    generation: str
+    started: bool = False
+    finished: threading.Event = field(default_factory=threading.Event)
 
 
 class CaptureServer:
@@ -99,14 +114,19 @@ class CaptureServer:
         self._lock = threading.Lock()
         self._idle_cond = threading.Condition(self._lock)
         self._attempts: dict[tuple[str, str, str, str], _AttemptRecord] = {}
-        # A connection can submit at most one job and stays registered until
-        # that job finishes. The connection limit also bounds the executor queue.
+        # Each connection submits at most one job. Body admission is bounded
+        # separately from the pre-admission handshake limit.
         self._connections: dict[threading.Thread, socket.socket] = {}
-        self._worker_lock = threading.Lock()
+        self._ingress = threading.Condition(self._lock)
+        self._pending: deque[_QueuedCapture] = deque()
+        self._transform_thread: threading.Thread | None = None
         self._worker = CaptureWorker(self._generation_bytes)
         self._worker_death_counted = False
         self._restart_at = 0.0
-        self._raw_connections = 0
+        self._raw_credits = 0
+        self._raw_credits_high_water = 0
+        self._reserved_bytes = 0
+        self._reserved_bytes_high_water = 0
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self._listener: socket.socket | None = None
@@ -140,9 +160,13 @@ class CaptureServer:
     def _publish_health_locked(self) -> None:
         snapshot = _capture_health({
             "mode": CaptureMode.RECEIVER_CHILD,
+            "selected_mode": CaptureMode.RECEIVER_CHILD,
+            "qualification_evidence_version": "zeta501-2d-r1",
             "state": self._state,
             "receiver_generation": self._generation_hex[:8],
             "active_streams": len(self._connections),
+            "raw_credits": self._raw_credits,
+            "raw_credits_high_water": self._raw_credits_high_water,
             "crash_count": self._crash_count,
             "shutdown_count": self._shutdown_count,
             "worker_restart_count": self._worker_restart_count,
@@ -155,7 +179,7 @@ class CaptureServer:
         """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen."""
         disable_core_dumps()
         removed = self._ledger.open_and_cleanup()
-        self._writer.attach_capture_ledger(self._ledger, on_refusal_purge=self._on_refusal_purge)
+        self._writer.attach_capture_ledger(self._ledger)
         try:
             self._writer.capacity.sample("startup")
             self._worker.start()
@@ -176,6 +200,12 @@ class CaptureServer:
             name="zeta-capture-v2-accept",
             daemon=True,
         )
+        self._transform_thread = threading.Thread(
+            target=self._drain_ingress,
+            name="zeta-capture-v2-transform",
+            daemon=True,
+        )
+        self._transform_thread.start()
         self._accept_thread.start()
         self._ready.wait(timeout=5.0)
         return removed
@@ -202,7 +232,7 @@ class CaptureServer:
                 or stat.S_IMODE(after.st_mode) != 0o600
             ):
                 raise UnsafeSpoolError(f"capture socket {sock_path} mode/owner verification failed")
-            listener.listen(_MAX_CAPTURE_CONNECTIONS)
+            listener.listen(_MAX_HANDSHAKES)
             listener.setblocking(False)
         except BaseException:
             listener.close()
@@ -230,7 +260,6 @@ class CaptureServer:
                 if now >= next_sweep:
                     self._sweep_active_owners()
                     next_sweep = now + self._owner_sweep_interval
-                self._restore_worker()
                 for key, _ in selector.select(min(0.25, max(0, next_sweep - now))):
                     if key.data == "wake":
                         return
@@ -241,16 +270,6 @@ class CaptureServer:
                     self._admit_connection(conn)
         finally:
             selector.close()
-
-    def _on_refusal_purge(self, admitted: AdmittedFinalized | None) -> None:
-        with self._lock:
-            items = list(self._attempts.items())
-        for (session, inc, attempt_id, _gen), record in items:
-            if record.done.is_set():
-                continue
-            if admitted is not None and ((session, inc), attempt_id) == (admitted.owner_tag, admitted.attempt_id):
-                continue
-            record.refused_by_capacity.set()
 
     def _sweep_active_owners(self) -> None:
         admitted = self._writer.capacity.admitted_in_flight
@@ -272,7 +291,7 @@ class CaptureServer:
             if self._stopping.is_set():
                 conn.close()
                 return
-            if len(self._connections) - self._raw_connections < _MAX_CAPTURE_CONNECTIONS:
+            if len(self._connections) - self._raw_credits // _CLIENT_RAW_WINDOW < _MAX_HANDSHAKES:
                 conn.settimeout(1.0)
                 handler = threading.Thread(
                     target=self._handle_connection,
@@ -379,57 +398,115 @@ class CaptureServer:
             self._reply_to_duplicate(conn, owner, existing, facts_json)
             return
 
-        raw_slot = False
         try:
-            if not self._writer.capacity.admits_raw():
-                replay_status, replay_hash, replay_bytes = self._writer.lookup_committed_attempt(
-                    owner, attempt_id, facts_json,
-                )
-                if replay_status == "available" and replay_hash is not None and replay_bytes is not None:
-                    record.status = "available"
-                    record.redacted_hash = replay_hash
-                    record.canonical_bytes = replay_bytes
-                    record.done.set()
-                    self._send_complete(conn, replay_hash, replay_bytes)
-                    return
-                if replay_status in ("redacted_conflict", "source_absent", "source_replaced", "stopping"):
-                    record.status = replay_status
-                    record.done.set()
-                    self._send_error(conn, replay_status, frame_type=FrameType.REFUSE)
-                    return
-                record.status = "capacity_refused"
-                record.done.set()
-                self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
-                return
-            with self._lock:
-                if self._raw_connections >= _MAX_CAPTURE_CONNECTIONS or self._stopping.is_set():
-                    record.status = "capacity_refused"
-                    self._send_error(conn, "capacity_refused", frame_type=FrameType.REFUSE)
-                    return
-                self._raw_connections += 1
-                raw_slot = True
             if self._fault_hook is not None:
                 self._fault_hook("after_hello", {"attempt_id": attempt_id})
-            if not self._worker_lock.acquire(timeout=0.8):
-                record.status = "capacity_refused"
+            self._queue_capture(_QueuedCapture(record, attempt_id, facts, generation))
+            if record.status == "capacity_refused" and not record.done.is_set():
+                # A committed exact replay needs no raw reservation.
+                status, digest, size = self._writer.lookup_committed_attempt(owner, attempt_id, facts_json)
+                if status == "available" and digest is not None and size is not None:
+                    record.status = status
+                    record.redacted_hash = digest
+                    record.canonical_bytes = size
+                    record.done.set()
+                    self._send_complete(conn, digest, size)
+                    return
+                if status in ("redacted_conflict", "source_absent", "source_replaced", "stopping"):
+                    record.status = status
+                record.done.set()
                 self._send_error(conn, record.status, frame_type=FrameType.REFUSE)
-                return
-            try:
-                self._run_transform(conn, owner, attempt_id, facts, record, key[-1])
-            finally:
-                self._worker_lock.release()
         finally:
             with self._lock:
-                if raw_slot:
-                    self._raw_connections -= 1
                 if not record.done.is_set():
                     if record.status == "in_flight":
                         record.status = "connection_lost"
                     record.done.set()
                 self._attempts.pop(key, None)
 
-    def _record_worker_death_locked(self, *, restart_delay: float | None = None) -> None:
-        """Close a dead/broken worker and count its crash once; caller holds _worker_lock."""
+    def _queue_capture(self, job: _QueuedCapture) -> None:
+        record = job.record
+        conn = record.connection
+        charge = STAGING_FACTOR * job.facts.wire_bytes
+        reserved = False
+        try:
+            with self._ingress:
+                if self._stopping.is_set():
+                    record.status = "stopping"
+                elif job.generation != self.generation:
+                    record.status = "connection_lost"
+                elif record.cancelling.is_set():
+                    record.status = "cancelled"
+                else:
+                    # Linearize against one complete published sample while holding
+                    # the ingress lock. Later samples affect only new admissions.
+                    snap = self._writer.capacity.snapshot()
+                    if (
+                        snap.capacity_state != CapacityState.AVAILABLE
+                        or snap.used_bytes is None
+                        or self._raw_credits + _CLIENT_RAW_WINDOW > _RAW_CREDIT_WINDOW
+                        or charge > snap.max_bytes - snap.used_bytes - self._reserved_bytes
+                    ):
+                        record.status = "capacity_refused"
+                        return
+                    self._raw_credits += _CLIENT_RAW_WINDOW
+                    self._reserved_bytes += charge
+                    reserved = True
+                    self._raw_credits_high_water = max(self._raw_credits_high_water, self._raw_credits)
+                    self._reserved_bytes_high_water = max(self._reserved_bytes_high_water, self._reserved_bytes)
+                    self._publish_health_locked()
+                    # The small reply and insertion are ordered under this lock.
+                    # Do not let a stalled peer hold it; no raw bytes arrive until START.
+                    conn.setblocking(False)
+                    send_json_frame(conn, FrameType.ADMIT, {"receiver_generation": job.generation})
+                    conn.settimeout(2)
+                    self._pending.append(job)
+                    self._ingress.notify_all()
+                    try:
+                        while not job.started:
+                            if self._stopping.is_set() or record.cancelling.is_set() or select.select([conn], [], [], 0)[0]:
+                                record.status = "cancelled"
+                                break
+                            self._ingress.wait(timeout=0.05)
+                    finally:
+                        if not job.started:
+                            self._pending.remove(job)
+            if job.started:
+                # The transform owner borrows the socket through terminal and spool cleanup.
+                job.finished.wait()
+            elif record.status != "cancelled":
+                self._send_error(conn, record.status, frame_type=FrameType.REFUSE)
+        finally:
+            if reserved:
+                with self._ingress:
+                    self._raw_credits -= _CLIENT_RAW_WINDOW
+                    self._reserved_bytes -= charge
+                    self._publish_health_locked()
+
+    def _drain_ingress(self) -> None:
+        try:
+            while not self._stopping.is_set():
+                self._restore_worker()
+                with self._ingress:
+                    if self._stopping.is_set():
+                        return
+                    if not self._pending:
+                        self._ingress.wait(timeout=0.25)
+                        continue
+                    job = self._pending.popleft()
+                    job.started = True
+                    self._ingress.notify_all()
+                try:
+                    self._run_transform(job)
+                except Exception:  # noqa: BLE001 - isolate per-attempt failures from the FIFO owner.
+                    logging.getLogger(__name__).error("capture transform failed unexpectedly")
+                finally:
+                    job.finished.set()
+        finally:
+            self._worker.close()
+
+    def _record_worker_death(self, *, restart_delay: float | None = None) -> None:
+        """Close a dead/broken worker and count its crash once on the transform owner."""
         if self._worker_death_counted:
             return
         self._worker_death_counted = True
@@ -443,34 +520,29 @@ class CaptureServer:
             self._publish_health_locked()
 
     def _restore_worker(self) -> None:
-        if not self._worker_lock.acquire(blocking=False):
+        if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
             return
+        self._record_worker_death()
+        replacement = CaptureWorker(secrets.token_bytes(16))
         try:
-            if self._worker.alive() or self._stopping.is_set() or time.monotonic() < self._restart_at:
-                return
-            self._record_worker_death_locked()
-            replacement = CaptureWorker(secrets.token_bytes(16))
-            try:
-                replacement.start()
-            except (BadIPC, OSError, EOFError):
-                self._restart_at = time.monotonic() + 1
-                with self._lock:
-                    if not self._stopping.is_set():
-                        self._state = CaptureState.DEGRADED
-                    self._publish_health_locked()
-            else:
-                self._worker = replacement
-                self._worker_death_counted = False
+            replacement.start()
+        except (BadIPC, OSError, EOFError):
+            self._restart_at = time.monotonic() + 1
+            with self._lock:
+                if not self._stopping.is_set():
+                    self._state = CaptureState.DEGRADED
+                self._publish_health_locked()
+        else:
+            self._worker = replacement
+            self._worker_death_counted = False
+            with self._lock:
                 self._generation_hex = replacement.generation.hex()
-                with self._lock:
-                    self._worker_restart_count += 1
-                    if not self._stopping.is_set():
-                        self._state = CaptureState.READY
-                    self._publish_health_locked()
-                if self._fault_hook is not None:
-                    self._fault_hook("worker_replaced", {"generation": self.generation})
-        finally:
-            self._worker_lock.release()
+                self._worker_restart_count += 1
+                if not self._stopping.is_set():
+                    self._state = CaptureState.READY
+                self._publish_health_locked()
+            if self._fault_hook is not None:
+                self._fault_hook("worker_replaced", {"generation": self.generation})
 
     def _reply_to_duplicate(
         self, conn: socket.socket, owner: SessionOwner, record: _AttemptRecord, facts_json: str,
@@ -488,10 +560,10 @@ class CaptureServer:
         else:
             self._send_error(conn, record.status)
 
-    def _run_transform(
-        self, conn: socket.socket, owner: SessionOwner, attempt_id: str,
-        facts: CaptureFacts, record: _AttemptRecord, generation: str,
-    ) -> None:
+    def _run_transform(self, job: _QueuedCapture) -> None:
+        record = job.record
+        conn, owner = record.connection, record.owner
+        attempt_id, facts = job.attempt_id, job.facts
         owner_tag = (owner.source_session_id, owner.source_incarnation_id)
         terminal_status = "connection_lost"
 
@@ -502,11 +574,6 @@ class CaptureServer:
             if state != "live":
                 raise CaptureCancelledError(state)
 
-        def check_active() -> None:
-            check_base_active()
-            if record.refused_by_capacity.is_set() or not self._writer.capacity.admits_raw():
-                raise CapacityRefused("capacity_refused")
-
         def check_commit() -> None:
             # Past the sole-writer admission cut, a later capacity latch cannot revoke this task.
             check_base_active()
@@ -514,28 +581,25 @@ class CaptureServer:
                 raise CaptureCancelledError("cancelled")
 
         try:
-            check_active()
+            check_base_active()
             if not self._worker.alive():
-                self._record_worker_death_locked()
+                self._record_worker_death()
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
-            if generation != self.generation:
+            if job.generation != self.generation:
                 self._send_error(conn, "connection_lost", frame_type=FrameType.REFUSE)
                 return
             if select.select([conn], [], [], 0)[0]:
                 raise CaptureCancelledError("cancelled")
-            conn.settimeout(2)
-            send_json_frame(conn, FrameType.ADMIT,
-                            {"receiver_generation": generation, "chunk_size": MAX_CHUNK_BYTES, "credits": 16})
+            send_json_frame(conn, FrameType.START, {"chunk_size": MAX_CHUNK_BYTES})
             try:
                 finalized = self._worker.transform(
                     conn, self._ledger, owner_tag, attempt_id, facts,
-                    check_active, self._fault_hook, self._force_tx_spill,
-                    admits_raw=lambda: not record.refused_by_capacity.is_set() and self._writer.capacity.admits_raw(),
+                    check_base_active, self._fault_hook, self._force_tx_spill,
                 )
             except (OSError, BadIPC, EOFError):
                 # A broken child cannot keep a named file alive past cleanup.
-                self._record_worker_death_locked(restart_delay=0.1)
+                self._record_worker_death(restart_delay=0.1)
                 return
             if isinstance(finalized, str):
                 terminal_status = finalized
@@ -607,7 +671,8 @@ class CaptureServer:
                 os.write(self._wake_w, b"x")
             except OSError:
                 pass
-        with self._lock:
+        with self._ingress:
+            self._ingress.notify_all()
             handlers = list(self._connections)
             for conn in self._connections.values():
                 try:
@@ -616,8 +681,8 @@ class CaptureServer:
                     pass
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=5.0)
-        with self._worker_lock:
-            self._worker.close()
+        if self._transform_thread is not None:
+            self._transform_thread.join()
         for handler in handlers:
             handler.join(timeout=5.0)
         if self._listener is not None:

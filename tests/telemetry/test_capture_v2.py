@@ -98,6 +98,7 @@ def _capture_env(
     force_tx_spill: bool = False,
     use_default_socket: bool = False,
     seed_db: Callable[[Path], None] | None = None,
+    owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
 ):
     if use_default_socket:
         # Short /tmp home ensures default home/telemetry/capture-v2.sock fits macOS 104-byte sun_path.
@@ -129,6 +130,7 @@ def _capture_env(
         socket_path=sock_path,
         fault_hook=fault_hook,
         force_tx_spill=force_tx_spill,
+        owner_sweep_interval=owner_sweep_interval,
     )
     server.start()
     try:
@@ -737,7 +739,7 @@ _LIFECYCLE_SCENARIOS = (
     "duplicate-after-commit-before-ack",
     "duplicate-after-restart-and-conflict",
     "capacity-refused-over-cap-hello",
-    "capacity-refused-during-transform",
+    "capacity-latched-during-transform",
     "v1-readable-and-v2-only-writes",
 )
 
@@ -1392,7 +1394,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
             w2.close()
         return
 
-    if scenario in ("capacity-refused-over-cap-hello", "capacity-refused-during-transform"):
+    if scenario in ("capacity-refused-over-cap-hello", "capacity-latched-during-transform"):
         raw = b'{"safe":"' + b"E" * 70_000 + b'"}'
         probe_home = tmp_path / "probe"
         probe_home.mkdir()
@@ -1416,17 +1418,25 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                 _assert_zero_spools(env)
                 assert _row_counts(env.home) == (0, 0, 0, 0)
         else:
-            # Start below cap (headroom for SHM + control WAL), then cross cap during encrypted staging frames.
+            # The reserved body fits before admission, then staging crosses the cap.
             raw = b'{"safe":"' + b"E" * 140_000 + b'"}'
-            cap = base_db + 110_000
+            cap = 2 << 20
             env_box: list[_CaptureEnv] = []
             sampled = False
 
             def hook(cut: str, info: dict[str, object]) -> None:
                 nonlocal sampled
                 if cut == "pass2_stage_append" and info.get("frame_index") == 1 and not sampled:
-                    sampled = True
-                    env_box[0].writer.capacity.sample("timer")
+                    env = env_box[0]
+                    padding = env.telemetry_dir / "capture-stage-latched1.enc"
+                    with padding.open("wb") as file:
+                        padding.chmod(0o600)
+                        file.truncate(cap + 1)
+                    try:
+                        env.writer.capacity.sample("timer")
+                        sampled = not env.writer.capacity.admits_raw()
+                    finally:
+                        padding.unlink()
 
             with _capture_env(tmp_path, max_bytes=cap, fault_hook=hook) as env:
                 env_box.append(env)
@@ -1435,11 +1445,10 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str) -> None:
                     env.owner, "att-cap-mid", lease, _facts(len(raw)), socket_path=env.socket_path,
                 ).wait(timeout=hang_guard(20))
                 assert sampled
-                assert outcome.status == "capacity_refused"
-                assert outcome.redacted_hash is None
+                assert outcome.status == "available"
+                assert outcome.redacted_hash is not None
                 assert lease.released
                 _assert_zero_spools(env)
-                assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
     if scenario in ("bounded-compressed-publication", "bounded-incompressible-publication"):
@@ -1790,45 +1799,113 @@ def test_parser_scratch_spools_tracked_and_purged(tmp_path: Path) -> None:
         ledger.close()
 
 
-def test_distinct_captures_share_one_transform_worker(tmp_path: Path) -> None:
-    first_in_transform = threading.Event()
-    second_admitted = threading.Event()
-    transform_pids: list[int] = []
-    release_first = threading.Event()
+def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatch) -> None:
+    from zeta.telemetry import capture_client
+
+    first_hello = threading.Event()
+    first_chunk = threading.Event()
+    release = threading.Event()
+    barrier = threading.Barrier(2)
+    replies = {name: threading.Event() for name in ("first", "second", "blocker", "cancel-queued")}
+    reply_kind = {}
+    child_pids = []
+    finalized = []
+    committed = []
+    writer_effects = []
+    recv_frame = capture_client._CancellableStream.recv_frame
+    connect = sqlite3.connect
+
+    def observe_reply(stream, **kwargs):
+        kind, data = recv_frame(stream, **kwargs)
+        name = threading.current_thread().name.removeprefix("zeta-capture-")
+        if name in replies and kind in (capture_client.FrameType.ADMIT, capture_client.FrameType.REFUSE):
+            reply_kind[name] = (kind, capture_client.decode_json_payload(data))
+            replies[name].set()
+        return kind, data
+
+    def observe_writer(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+
+        def trace(sql):
+            if sql.startswith(("INSERT INTO capture_incarnations", "INSERT INTO content_attempts")):
+                writer_effects.append((threading.get_ident(), id(conn)))
+
+        conn.set_trace_callback(trace)
+        return conn
 
     def hook(point: str, data: dict[str, object]) -> None:
-        if point == "after_hello" and data.get("attempt_id") == "second":
-            second_admitted.set()
-        if point == "pass1_chunk":
-            pid = data["worker_pid"]
-            assert isinstance(pid, int) and pid != os.getpid()
-            os.kill(pid, 0)
-            transform_pids.append(pid)
-            if not first_in_transform.is_set():
-                first_in_transform.set()
-                if not release_first.wait(timeout=hang_guard(15)):
-                    raise OSError("test did not release the first transform")
+        if point == "after_hello" and data["attempt_id"] in ("first", "second"):
+            if data["attempt_id"] == "first":
+                first_hello.set()
+            barrier.wait(timeout=hang_guard())
+            if data["attempt_id"] == "second" and not first_chunk.wait(timeout=hang_guard()):
+                raise OSError("first capture did not reach the child")
+        elif point == "pass1_chunk":
+            child_pids.append(data["worker_pid"])
+            first_chunk.set()
+            if not release.wait(timeout=hang_guard(15)):
+                raise OSError("test did not release the transform")
+        elif point == "after_finalize_before_commit":
+            finalized.append(data["attempt_id"])
+        elif point == "after_commit_before_ack":
+            committed.append(data["attempt_id"])
 
+    monkeypatch.setattr(capture_client._CancellableStream, "recv_frame", observe_reply)
+    monkeypatch.setattr(sqlite3, "connect", observe_writer)
     with _capture_env(tmp_path, fault_hook=hook) as env:
-        body = b'{"safe":"independent capture"}'
+        def start(label):
+            body = json.dumps({"safe": label}).encode()
+            lease = BytesBodyRef(body)
+            handle = env.recorder.begin_final_body(
+                env.owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
+            )
+            return handle, lease
 
-        def start(label: str):
-            return env.recorder.begin_final_body(
-                env.owner, label, BytesBodyRef(body), _facts(len(body), group_id=label), socket_path=env.socket_path,
+        def assert_admitted(label):
+            assert replies[label].wait(timeout=hang_guard()), f"no admission reply for {label}"
+            assert reply_kind[label][0] is capture_client.FrameType.ADMIT, (
+                f"{label} must be admitted while the first transform is held; got {reply_kind[label]}"
             )
 
-        first = start("first")
+        first, first_lease = start("first")
         try:
-            assert first_in_transform.wait(timeout=hang_guard()), "first attempt did not start its transform"
-            second = start("second")
-            assert second_admitted.wait(timeout=hang_guard()), "socket admission stalled behind transform work"
+            assert first_hello.wait(timeout=hang_guard())
+            second, second_lease = start("second")
+            assert first_chunk.wait(timeout=hang_guard())
+            assert_admitted("first")
+            assert_admitted("second")
+            assert not first.done and not second.done
+            assert second_lease.read_calls == 0
         finally:
-            release_first.set()
+            release.set()
         assert first.wait(timeout=hang_guard()).status == "available"
         assert second.wait(timeout=hang_guard()).status == "available"
-        assert len(transform_pids) == 2
-        assert transform_pids[0] == transform_pids[1], "distinct captures must share the sole transform child"
+        assert first_lease.released and second_lease.released
+        assert finalized == committed == ["first", "second"]
+
+        release.clear()
+        first_chunk.clear()
+        blocker, _ = start("blocker")
+        try:
+            assert first_chunk.wait(timeout=hang_guard())
+            queued, queued_lease = start("cancel-queued")
+            assert_admitted("cancel-queued")
+            queued.cancel()
+            assert queued.wait(timeout=hang_guard()).status == "cancelled"
+            assert queued_lease.released and queued_lease.read_calls == 0
+        finally:
+            release.set()
+        assert blocker.wait(timeout=hang_guard()).status == "available"
+        assert finalized == committed == ["first", "second", "blocker"]
+        assert _row_counts(env.home) == (3, 3, 3, 3)
+        assert len(writer_effects) == 4 and len(set(writer_effects)) == 1
+        (child_pid,) = set(child_pids)
+        assert child_pid != os.getpid()
+        os.kill(child_pid, 0)
         _assert_zero_spools(env)
+    assert not env.socket_path.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
 
 
 @pytest.mark.platform
@@ -1899,4 +1976,423 @@ def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -
             assert capture("flush-success").status == "available"
             assert db.execute("SELECT status FROM capture_terminals WHERE attempt='flush-lost-receipt'").fetchall() == [
                 ("available",),
+            ]
+
+
+def test_final_body_uses_one_child_for_overlapping_attempts(tmp_path, monkeypatch):
+    first_chunk, second_hello, release = (threading.Event() for _ in range(3))
+    pids = []
+
+    def no_local_transform(*args, **kwargs):
+        pytest.fail("final-body capture entered the receiver's local transform")
+
+    # This class remains usable by transcript canonicalization outside this test.
+    from zeta.telemetry.transform import TwoPassTransformSession
+
+    # test-contract: seam fail if the receiver enters a local transform instead of execing the child
+    monkeypatch.setattr(TwoPassTransformSession, "__init__", no_local_transform)
+
+    def fault(point, info):
+        if point == "after_hello" and info["attempt_id"] == "second":
+            second_hello.set()
+        if point == "pass1_chunk":
+            pids.append(info["worker_pid"])
+            if not first_chunk.is_set():
+                first_chunk.set()
+                assert release.wait(hang_guard())
+            else:
+                raise OSError("abort the second transform")
+
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        first, second = BytesBodyRef(b"{}"), BytesBodyRef(b"{}")
+        try:
+            a = env.recorder.begin_final_body(env.owner, "first", first, _facts(2), socket_path=env.socket_path)
+            assert first_chunk.wait(hang_guard())
+            b = env.recorder.begin_final_body(env.owner, "second", second, _facts(2), socket_path=env.socket_path)
+            assert second_hello.wait(hang_guard())
+            a.cancel()
+            release.set()
+            assert a.wait(hang_guard()).status == "cancelled"
+            assert b.wait(hang_guard()).status == "transform_integrity_failed"
+            assert len(pids) == 2 and pids[0] == pids[1] != os.getpid()
+            assert first.released and second.released
+            assert env.server.wait_idle(timeout=hang_guard())
+            ledger = env.server.ledger.snapshot()
+            assert (ledger["file_count"], ledger["tracked_fd_count"], ledger["spool_bytes"]) == (0, 0, 0)
+            assert _row_counts(env.home)[:3] == (0, 0, 0)
+        finally:
+            release.set()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("end", ["cancel", "owner_loss", "shutdown", "timer"])
+def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    from zeta.telemetry import capture_client
+    from zeta.telemetry.capture_sender import ControlSender
+
+    cap = 16 << 20
+    hold = threading.Event()
+    held = threading.Event()
+    release = threading.Event()
+    admitted = threading.Event()
+    admission_frames = {}
+    one_reservation = threading.Event()
+    publish = CaptureServer._publish_health_locked
+
+    def observe_release(server):
+        publish(server)
+        if server.health_snapshot["raw_credits"] == 16:
+            one_reservation.set()
+        else:
+            one_reservation.clear()
+
+    recv_frame = capture_client._CancellableStream.recv_frame
+
+    def observe(stream, **kwargs):
+        kind, payload = recv_frame(stream, **kwargs)
+        if kind in (capture_client.FrameType.ADMIT, capture_client.FrameType.REFUSE):
+            label = threading.current_thread().name.removeprefix("zeta-capture-")
+            admission_frames[label] = kind
+            if (label.startswith("queued") or label == "replacement") and kind is capture_client.FrameType.ADMIT:
+                admitted.set()
+        return kind, payload
+
+    def hook(point, _info):
+        if point == "pass1_chunk" and hold.is_set() and not held.is_set():
+            held.set()
+            if not release.wait(timeout=hang_guard(15)):
+                raise OSError("test did not release capture")
+
+    monkeypatch.setattr(capture_client._CancellableStream, "recv_frame", observe)
+    # test-contract: seam subscribe to the real health publisher for release readiness.
+    monkeypatch.setattr(CaptureServer, "_publish_health_locked", observe_release)
+    with _capture_env(tmp_path, max_bytes=cap, fault_hook=hook, owner_sweep_interval=0.02) as env:
+        padding = env.telemetry_dir / "capture-stage-budget01.enc"
+        used = env.writer.capacity.snapshot().used_bytes
+        assert used is not None
+        with padding.open("wb") as file:
+            padding.chmod(0o600)
+            file.truncate(cap - used - (1 << 20))
+        env.writer.capacity.sample("timer")
+
+        def start(label, body=b'{"safe":true}', *, owner=env.owner, recorder=env.recorder):
+            lease = BytesBodyRef(body)
+            handle = recorder.begin_final_body(
+                owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
+            )
+            return handle, lease
+
+        if end == "cancel":
+            # The wire body fits in remaining space, but its doubled charge does not.
+            large, large_lease = start("large", b'"' + b'x' * (768 << 10) + b'"')
+            assert large.wait(timeout=hang_guard()).status == "capacity_refused", "2x charge must be refused before ADMIT"
+            assert admission_frames["large"] is capture_client.FrameType.REFUSE
+            assert large_lease.released and large_lease.read_calls == 0
+
+        other_owner = _make_owner(env.home, "other")
+        other = ObservationRecorder.capture(env.home, "other")
+        assert other is not None
+        def wait_for_one_reservation():
+            assert one_reservation.wait(timeout=hang_guard())
+            assert env.server.health_snapshot["raw_credits"] == 16
+
+        hold.set()
+        first_body = b'"' + b'f' * (384 << 10) + b'"' if end == "cancel" else b'{"safe":true}'
+        first, _ = start("first", first_body)
+        closer = None
+        try:
+            assert held.wait(timeout=hang_guard())
+            if end == "cancel":
+                # A spare credit window alone is not enough: each of these
+                # charges fits individually, but their sum exceeds headroom.
+                conflict, conflict_lease = start("byte-full", b'"' + b'b' * (192 << 10) + b'"')
+                assert conflict.wait(timeout=hang_guard()).status == "capacity_refused"
+                assert admission_frames["byte-full"] is capture_client.FrameType.REFUSE
+                assert conflict_lease.released and conflict_lease.read_calls == 0
+            queued, lease = start("queued", owner=other_owner, recorder=other)
+            assert admitted.wait(timeout=hang_guard()), "second small body must fit even while the child is held"
+            assert lease.read_calls == 0
+            if end == "cancel":
+                # Model a second client process without weakening either client's lease bound.
+                independent = ControlSender()
+                with monkeypatch.context() as patch:
+                    patch.setattr(capture_client, "sender_for", lambda _home: independent)
+                    full, full_lease = start("credit-full")
+                assert full.wait(timeout=hang_guard()).status == "capacity_refused", "third body must not receive ADMIT"
+                assert admission_frames["credit-full"] is capture_client.FrameType.REFUSE
+                assert full_lease.released and full_lease.read_calls == 0
+                # Leave room for the terminal-control WAL writes from the refill loop.
+                # The retained usage is still near cap; the bound for these small
+                # bodies is the raw credit window, not the control write volume.
+                with padding.open("r+b") as file:
+                    file.truncate(padding.stat().st_size - (2 << 20))
+                assert env.writer.capacity.sample("timer").used_bytes < cap
+                for index in range(4):
+                    queued.cancel()
+                    assert queued.wait(timeout=hang_guard()).status == "cancelled"
+                    assert lease.released and lease.read_calls == 0
+                    # Keep the first reservation owned and refill only the freed slot.
+                    wait_for_one_reservation()
+                    label = f"queued-{index}"
+                    admitted.clear()
+                    queued, lease = start(label, owner=other_owner, recorder=other)
+                    assert admitted.wait(timeout=hang_guard()), (label, admission_frames, env.writer.capacity.snapshot())
+            elif end == "owner_loss":
+                shutil.rmtree(env.home / "sessions" / "other")
+                assert queued.wait(timeout=hang_guard()).status == "connection_lost"
+                assert lease.released and lease.read_calls == 0
+                wait_for_one_reservation()
+                admitted.clear()
+                replacement, _ = start("replacement")
+                assert admitted.wait(timeout=hang_guard())
+            elif end == "shutdown":
+                closer = threading.Thread(target=env.server.close, daemon=True)
+                closer.start()
+                assert queued.wait(timeout=hang_guard()).status == "connection_lost"
+                assert lease.released and lease.read_calls == 0
+            else:
+                with padding.open("r+b") as file:
+                    file.truncate(cap + 1)
+                snap = env.writer.capacity.sample("timer")
+                assert snap.used_bytes is not None and snap.used_bytes > cap
+                assert not env.writer.capacity.admits_raw()
+        finally:
+            release.set()
+            if closer is not None:
+                closer.join(timeout=hang_guard())
+                assert not closer.is_alive()
+        if end != "shutdown":
+            assert first.wait(timeout=hang_guard()).status == "available"
+        if end in ("cancel", "timer"):
+            assert queued.wait(timeout=hang_guard()).status == "available", "soft-cap latch must not revoke ADMIT"
+        elif end == "owner_loss":
+            assert replacement.wait(timeout=hang_guard()).status == "available"
+        assert env.server.wait_idle(timeout=hang_guard())
+        health = env.server.health_snapshot
+        assert health["raw_credits"] == 0
+        assert health["raw_credits_high_water"] == 32
+
+
+@pytest.mark.parametrize("phase", ["pass1_chunk", "before_pass2_begin"])
+@pytest.mark.parametrize("cut", ["cancel", "disconnect", "no_progress"])
+def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase, cut):
+    import socket
+
+    from zeta.telemetry import capture_client as client
+
+    paused, release, blocked = threading.Event(), threading.Event(), threading.Event()
+    target = client.FrameType.PASS1_CHUNK if phase == "pass1_chunk" else client.FrameType.PASS2_CHUNK
+    send_frame = client._CancellableStream.send_frame
+    send = socket.socket.send
+    peer = None
+    written = 0
+
+    def send_with_small_buffer(stream, frame, data):
+        nonlocal peer
+        if frame == target and len(data) > 4096 and not release.is_set():
+            assert paused.wait(hang_guard()), "child did not halt at the pass milestone"
+            stream._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            assert stream._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < len(data)
+            peer = stream._sock
+        return send_frame(stream, frame, data)
+
+    def observe_send(sock, data, *args):
+        nonlocal written
+        try:
+            count = send(sock, data, *args)
+        except BlockingIOError:
+            if sock is peer:
+                blocked.set()
+            raise
+        if sock is peer:
+            written += count
+        return count
+
+    def fault(point, _):
+        if point == phase and not paused.is_set():
+            paused.set()
+            assert release.wait(hang_guard()), "test did not release the child broker"
+
+    monkeypatch.setattr(client._CancellableStream, "send_frame", send_with_small_buffer)
+    monkeypatch.setattr(socket.socket, "send", observe_send)
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        child = env.server._worker.process
+        assert child is not None
+        generation = env.server.generation
+        prefix = b'{"safe":"'
+        body = prefix + b"a" * (64 * 1024 - 2) + b'"}'
+        lease = BytesBodyRef(body)
+        handle = env.recorder.begin_final_body(
+            env.owner, "partial", lease, _facts(len(body)), socket_path=env.socket_path,
+            chunk_sizes=(len(prefix), 64 * 1024),
+        )
+        try:
+            assert blocked.wait(hang_guard()), "peer never blocked during its chunk write"
+            assert peer is not None and 0 < written < 64 * 1024, "no actual partial write"
+            assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
+            assert env.server.health_snapshot["raw_credits"] == 16
+            assert env.server._reserved_bytes == 2 * len(body)
+            if cut == "cancel":
+                handle.cancel()
+            elif cut == "disconnect":
+                peer.shutdown(socket.SHUT_RDWR)
+            outcome = handle.wait(timeout=hang_guard())
+            assert outcome.attempt_id == "partial"
+            assert outcome.status == ("cancelled" if cut == "cancel" else "connection_lost")
+            assert lease.released
+        finally:
+            release.set()
+        _assert_zero_spools(env)
+        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert _row_counts(env.home) == (0, 0, 0, 0)
+
+        retry = BytesBodyRef(b'{"safe":"reuse"}')
+        result = env.recorder.begin_final_body(
+            env.owner, "reuse", retry, _facts(retry.total_bytes), socket_path=env.socket_path,
+        ).wait(timeout=hang_guard())
+        assert (result.attempt_id, result.status) == ("reuse", "available")
+        _assert_zero_spools(env)
+        assert env.server.generation == generation
+        assert env.server._worker.process is child and child.poll() is None
+        assert _row_counts(env.home) == (1, 1, 1, 1)
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [("partial", outcome.status)]
+
+
+@pytest.mark.parametrize("phase", ["pass1_chunk", "pass2_scalar_staged"])
+def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, monkeypatch, phase):
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from zeta.telemetry.capture_client import (
+        FrameType,
+        decode_json_payload,
+        encode_frame,
+        pack_chunk_payload,
+        recv_frame,
+        send_json_frame,
+    )
+
+    in_pass, at_admission, control_accepted = (threading.Event() for _ in range(3))
+    resume_capture, resume_control, writer_closing = (threading.Event() for _ in range(3))
+
+    def fault(point, info):
+        if point == phase:
+            in_pass.set()
+            assert resume_capture.wait(hang_guard())
+        elif point == "after_hello" and info["attempt_id"] == "late":
+            at_admission.set()
+            assert resume_capture.wait(hang_guard())
+        elif point == "before_control_transaction" and info["action"] == "batch":
+            control_accepted.set()
+            assert resume_control.wait(hang_guard())
+
+    with _capture_env(tmp_path, fault_hook=fault) as env, ThreadPoolExecutor(1) as pool, ExitStack() as peers:
+        def read(peer, expected):
+            kind, payload = recv_frame(peer)
+            assert kind == expected
+            return decode_json_payload(payload)
+
+        def connect():
+            peer = peers.enter_context(closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)))
+            peer.settimeout(hang_guard())
+            peer.connect(str(env.socket_path))
+            send_json_frame(peer, FrameType.INIT_LEASE_REQUEST, {})
+            lease = read(peer, FrameType.INIT_LEASE)
+            send_json_frame(peer, FrameType.CLIENT_HELLO, {
+                "incarnation": lease["incarnation"], "token": lease["token"],
+                "observed_generation": None, "history_mode": "new",
+            })
+            read(peer, FrameType.CLIENT_STATE)
+            return peer, lease["incarnation"]
+
+        body = b'{"value":"safe"}'
+        facts = _facts(len(body))
+
+        def hello(peer, attempt):
+            send_json_frame(peer, FrameType.HELLO, {
+                "source_session_id": env.owner.source_session_id,
+                "source_incarnation_id": env.owner.source_incarnation_id,
+                "attempt_id": attempt, "facts": facts.to_safe_dict(),
+            })
+
+        capture, _ = connect()
+        late, _ = connect()
+        controls, incarnation = connect()
+        for peer in (capture, late):
+            send_json_frame(peer, FrameType.CONTROL_DRAIN, {"watermark": 0})
+            assert read(peer, FrameType.CONTROL_DRAIN_ACK) == {"watermark": 0}
+
+        child = env.server._worker.process
+        channel = env.server._worker.channel
+        listener = env.server._listener
+        assert child is not None and channel is not None and listener is not None
+        put = env.writer._queue.put
+
+        def observe_close(item, *args, **kwargs):
+            result = put(item, *args, **kwargs)
+            if item is None:
+                writer_closing.set()
+            return result
+
+        def shutdown():
+            env.server.close()
+            env.writer.close()
+
+        monkeypatch.setattr(env.writer._queue, "put", observe_close)
+        try:
+            hello(capture, "in-flight")
+            read(capture, FrameType.ADMIT)
+            read(capture, FrameType.START)
+            send_json_frame(capture, FrameType.PASS1_BEGIN, {"generation": 1})
+            capture.sendall(encode_frame(FrameType.PASS1_CHUNK, pack_chunk_payload(0, 0, body)))
+            if phase == "pass2_scalar_staged":
+                send_json_frame(capture, FrameType.PASS1_END, {"total_wire_bytes": len(body)})
+                read(capture, FrameType.PASS1_READY)
+                send_json_frame(capture, FrameType.PASS2_BEGIN, {"generation": 1})
+                capture.sendall(encode_frame(FrameType.PASS2_CHUNK, pack_chunk_payload(0, 0, body)))
+            # Deliberately never send the active pass's END.
+            assert in_pass.wait(hang_guard()), f"no in-flight milestone for {phase}"
+            hello(late, "late")
+            assert at_admission.wait(hang_guard())
+            send_json_frame(controls, FrameType.CONTROL_BATCH, {
+                "incarnation": incarnation, "seq": 1, "final": False,
+                "entries": [{"session": env.owner.source_session_id, "owner": env.owner.source_incarnation_id,
+                             "attempt": "accepted-control", "status": "cancelled"}],
+                "saturated_counters": {},
+            })
+            assert control_accepted.wait(hang_guard())
+            assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
+            assert env.server._reserved_bytes == 2 * len(body)
+            stopped = pool.submit(shutdown)
+            for peer in (capture, late, controls):
+                assert peer.recv(1) == b"", "shutdown must cut off peers before either gate is released"
+            assert env.server.health_snapshot["state"] == "stopping"
+            assert env.server.health_snapshot["raw_credits"] == 16
+            resume_capture.set()
+            assert writer_closing.wait(hang_guard()), "shutdown waited for capture completion"
+            assert child.poll() is not None
+            assert not env.socket_path.exists()
+            assert _row_counts(env.home) == (0, 0, 0, 0)
+        finally:
+            resume_capture.set()
+            resume_control.set()
+        stopped.result(timeout=hang_guard())
+
+        _assert_zero_spools(env)
+        assert channel.fileno() == listener.fileno() == -1
+        assert env.server._wake_r == env.server._wake_w == -1
+        assert not env.server._attempts and not env.server._pending and not env.server._connections
+        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert env.server.health_snapshot["raw_credits_high_water"] == 16
+        assert env.server.health_snapshot["active_streams"] == 0
+        assert env.server.health_snapshot["shutdown_count"] == 1
+        assert not env.writer._thread.is_alive()
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [
+                ("accepted-control", "cancelled"),
+            ]
+            assert db.execute("SELECT incarnation,sequence FROM capture_commits").fetchall() == [
+                (incarnation, (1).to_bytes(8)),
             ]

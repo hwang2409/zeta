@@ -1150,12 +1150,17 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert live_capture["shutdown_count"] == 0
         assert live_capture["worker_restart_count"] == 0
         assert live_capture["outcomes_not_durable_while_receiver_down"] is True
-        owned_numbers = {"active_streams", "crash_count", "shutdown_count", "worker_restart_count"}
+        assert live_capture["raw_credits"] == 0
+        assert live_capture["raw_credits_high_water"] == 0
+        owned_numbers = {
+            "active_streams", "crash_count", "shutdown_count", "worker_restart_count",
+            "raw_credits", "raw_credits_high_water",
+        }
         for key in CAPTURE_NUMBERS:
             if key not in owned_numbers:
                 assert live_capture[key] is None, key
-        assert live_capture["selected_mode"] is None
-        assert live_capture["qualification_evidence_version"] is None
+        assert live_capture["selected_mode"] == CaptureMode.RECEIVER_CHILD.value
+        assert live_capture["qualification_evidence_version"] == "zeta501-2d-r1"
 
         async with _serve(tmp_path) as serve:
             live_reply = await serve.request("cap-live", "telemetry_status")
@@ -1171,10 +1176,13 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         live_rendered = "\n".join("".join(text for _, text in line) for line in _status_card_lines(live_status, width=120))
         assert "otel capture health:" in live_rendered
         assert "mode: receiver_child" in live_rendered
+        assert "selected mode: receiver_child" in live_rendered
+        assert "qualification evidence version: zeta501-2d-r1" in live_rendered
         assert "state: ready" in live_rendered
         assert f"receiver generation: {capture.generation[:8]}" in live_rendered
         assert capture.generation not in live_rendered
-        assert "raw credits: unavailable" in live_rendered
+        assert "raw credits: 0" in live_rendered
+        assert "raw credits high water: 0" in live_rendered
     assert capture.health_snapshot["state"] == CaptureState.STOPPING.value
     assert capture.health_snapshot["shutdown_count"] == 1
 
