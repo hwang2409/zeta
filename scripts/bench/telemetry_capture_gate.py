@@ -23,11 +23,12 @@ import time
 import traceback
 import uuid
 from array import array
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 PROVIDER_CONTEXT_ENV = "ZETA_GATE_OLLAMA_NUM_CTX"
 PROVIDER_ROUTES = ("anthropic", "codex", "ollama", "raw", "websearch")
 VERSION = "zeta501-2d-r1"
@@ -1465,7 +1466,7 @@ def interruption():
     def requested(signum, _frame):
         stopped.append(signal.Signals(signum).name)
 
-    handlers = {sig: signal.signal(sig, requested) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    handlers = {sig: signal.signal(sig, requested) for sig in STOP_SIGNALS}
     try:
         yield stopped
     finally:
@@ -1636,13 +1637,9 @@ def main():
     if len(set(paths)) != 3 or any(os.path.lexists(p) for p in paths):
         parser.error("output paths must be distinct and must not exist")
     run = uuid.uuid4().hex[:16]
-    summary = record("summary", run=run, qualification="not-qualified", pairs=[], stages=[], passed_smoke=False)
-    with ExitStack() as stack, interruption() as stopped:
-        files = []
-        try:
-            for path in paths:
-                files.append(stack.enter_context(path.open("x")))
-            raw, output, log = files
+    summary = record("summary", run=run, pairs=[], stages=[])
+    with interruption() as stopped:
+        with args.output.open("x") as raw, log_path.open("x") as log:
             deadline = time.monotonic() + TOTAL_SECONDS
             try:
                 conduct(args, summary, raw, log, run, deadline, stopped)
@@ -1650,28 +1647,64 @@ def main():
                 summary["error"] = str(exc)
                 traceback.print_exc(file=log)
                 emit(raw, "error", name=type(exc).__name__, detail=str(exc))
-            raw.flush()
-            log.flush()
-            if not all(no_canary(path) for path in (args.output, log_path)) or CANARY in json.dumps(summary).encode():
-                summary["error"] = "synthetic canary found"
-            if stopped:
-                summary["error"] = f"interrupted: {stopped}"
-            # Finalize only after conduct (including its end-checkout check) and the leak scan.
-            ok = "error" not in summary
-            summary.update(passed_smoke=ok and args.smoke,
-                           qualification="integrated-platform-pass" if ok and not args.smoke else "not-qualified")
-            summary["valid_pairs"] = sum(item.get("verdict") == "valid" for item in summary["pairs"])
-            summary["excluded_pairs"] = sum(item.get("verdict") == "external_invalid" for item in summary["pairs"])
-            json.dump(summary, output, indent=2)
-            output.write("\n")
+            sync_artifact(raw)
+            sync_artifact(log)
+        return publish_terminal_evidence(summary_path, summary, (args.output, log_path), stopped, smoke=args.smoke)
+
+
+def sync_artifact(file):
+    file.flush()
+    os.fchmod(file.fileno(), 0o444)
+    os.fsync(file.fileno())
+
+
+def write_summary(file, summary):
+    json.dump(summary, file, indent=2)
+    file.write("\n")
+    sync_artifact(file)
+
+
+def publish_terminal_evidence(path, summary, artifacts, stopped, *, smoke):
+    """Keep the final path nonqualifying until the CLI can commit and exit."""
+    if not all(no_canary(artifact) for artifact in artifacts) or CANARY in json.dumps(summary).encode():
+        summary["error"] = "synthetic canary found"
+    if stopped:
+        summary["error"] = f"interrupted: {stopped}"
+    ok = "error" not in summary
+    summary.update(qualification="not-qualified", passed_smoke=ok and smoke,
+                   valid_pairs=sum(item.get("verdict") == "valid" for item in summary["pairs"]),
+                   excluded_pairs=sum(item.get("verdict") == "external_invalid" for item in summary["pairs"]))
+    with path.open("x") as baseline:
+        write_summary(baseline, summary)
+    # Persist the baseline name and the raw/log directory entries before staging a pass.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    print(f"{'smoke (not qualification)' if smoke else 'platform qualification'} evidence: {path}", flush=True)
+    if not ok or smoke:
+        return 0 if ok and not stopped else 1
+
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".qualification-", delete=False) as candidate:
+            staged = Path(candidate.name)
+            # Only the private candidate may say pass before the final check.
+            write_summary(candidate, summary | {"qualification": "integrated-platform-pass"})
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            if stopped or signal.sigpending() & STOP_SIGNALS:
+                return 1
+            os.replace(staged, path)
+            # The commit is terminal. Do not unblock a pending stop or run Python
+            # shutdown/cleanup after the qualifying summary becomes authoritative.
+            os._exit(0)
         finally:
-            for file in files:
-                file.flush()
-                os.fchmod(file.fileno(), 0o444)
-                os.fsync(file.fileno())
-    mode = "smoke (not qualification)" if args.smoke else "platform qualification"
-    print(f"{mode} {'passed' if ok else 'failed'}; {summary_path}")
-    return 0 if ok else 1
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def conduct(args, summary, raw, log, run, deadline, stopped):
