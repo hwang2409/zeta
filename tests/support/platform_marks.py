@@ -106,7 +106,7 @@ PRODUCT_NEUTRAL = {
             "zeta.attention_replies", "zeta.core.session", "zeta.core.session_execution",
             "zeta.core.session_execution.retention_access", "zeta.core.session_files",
             "zeta.core.session_links", "zeta.core.store._execution_owner", "zeta.core.store._observer",
-            "zeta.core.store._store", "zeta.diagnostics.tui_stalls", "zeta.mcp.management",
+            "zeta.diagnostics.tui_stalls", "zeta.mcp.management",
             "zeta.mcp.oauth_store", "zeta.mcp.stderr_log", "zeta.oauth", "zeta.relay.credential",
             "zeta.remote_sync.memory", "zeta.session_liveness", "zeta.session_retention._helpers",
             "zeta.session_retention.handshake", "zeta.storage_format", "zeta.subscription_proxy.status",
