@@ -1,0 +1,428 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+from dataclasses import asdict
+
+import pytest
+
+from tests.support.owned import await_or_fail, hang_guard
+from zeta.core import session_tree_budget as budget_module
+from zeta.core.session_tree_budget import (
+    BudgetConflict,
+    BudgetCounters,
+    BudgetError,
+    BudgetLimits,
+    BudgetRefusal,
+    BudgetSource,
+    BudgetUsageError,
+    SessionTreeBudget,
+)
+from zeta.protocol.usage import normalize_usage
+from zeta.storage_format import StorageFormatError, advance, open_writer, verify
+
+_ROOT = BudgetSource("root", "foreground")
+_CHILD = BudgetSource("native-child", "background")
+_OWNER = "a" * 32
+_OTHER = "b" * 32
+_USAGE = {"input_tokens": 3, "output_tokens": 2}
+
+
+def _root(home, epoch=16):
+    root = home / "sessions" / _ROOT.session_id
+    advance(home, expected_epoch=0, target_epoch=epoch)
+    root.mkdir(parents=True)
+    return root
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    root = _root(tmp_path)
+    return SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER), root / "session_tree_budget.json"
+
+
+@pytest.mark.parametrize("value", [None, True, 0, -1, 1.0, "1", 2**63])
+def test_configuration_rejects_invalid_integer_limits(value):
+    with pytest.raises(BudgetError):
+        BudgetLimits.from_mapping({"request_limit": value, "token_limit": 1, "provider_turn_limit": 1})
+
+
+def test_configuration_requires_exact_keys():
+    config = {"request_limit": 10, "token_limit": 2, "provider_turn_limit": 3}
+    assert BudgetLimits.from_mapping(config) == BudgetLimits(10, 2, 3)
+    for bad in ({**config, "extra": 1}, {k: v for k, v in config.items() if k != "token_limit"}):
+        with pytest.raises(BudgetError):
+            BudgetLimits.from_mapping(bad)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_create_atomic_idempotent_and_immutable(ledger, tmp_path):
+    owner, sidecar = ledger
+    other = SessionTreeBudget(tmp_path, _ROOT.session_id, _OTHER)
+    limits = BudgetLimits(4, 100, 2)
+    assert not sidecar.exists()
+    a, b = await await_or_fail(
+        asyncio.gather(owner.create(limits), other.create(limits)), what="concurrent create",
+    )
+    assert a == b == await other.snapshot()
+    assert a.used == BudgetCounters(0, 0, 0)
+    assert a.remaining == a.limits == BudgetCounters(4, 100, 2)
+    assert a.state == "active"
+    assert a.root_session_id == _ROOT.session_id
+    assert sidecar.stat().st_mode & 0o777 == 0o600
+    before = sidecar.read_bytes()
+    with pytest.raises(BudgetConflict) as exc:
+        await other.create(BudgetLimits(5, 100, 2))
+    assert exc.value.limits == limits
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_atomic_replace_failure_keeps_previous_published_state(ledger, monkeypatch):
+    owner, sidecar = ledger
+    initial = await owner.create(BudgetLimits(4, 100, 2))
+    replace = os.replace
+
+    def fail_replace(src, dst, **kwargs):
+        if dst == sidecar.name:
+            raise OSError("injected failed replacement")
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(BudgetError, match="storage unavailable"):
+            await owner.admit_turn(_ROOT)
+    assert await owner.snapshot() == initial
+    assert not list(sidecar.parent.glob(f".{sidecar.name}.*.tmp"))
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_unsafe_lock_does_not_allow_mutations(ledger):
+    owner, sidecar = ledger
+    await owner.create(BudgetLimits(4, 100, 2))
+    before = sidecar.read_bytes()
+    lock = sidecar.parent / ".session-tree-budget.lock"
+    lock.unlink()
+    lock.symlink_to(sidecar.name)
+    with pytest.raises(BudgetError, match="storage unavailable"):
+        await owner.admit_turn(_ROOT)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize("mutation", [
+    "extra", "wrong_version", "bool_version", "root_mismatch", "zero_limit", "float",
+    "negative", "request_overshoot", "turn_overshoot", "usage_without_request", "timestamp",
+    "missing_crossing", "false_crossing", "marker_count", "marker_extra", "marker_duplicate_source",
+    "marker_duplicate_id", "marker_invalid_incarnation", "marker_future", "marker_kind",
+    "duplicate_key", "truncated", "invalid_utf8", "deep", "oversized", "symlink", "directory", "fifo",
+])
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_existing_unsafe_sidecar_never_opens_as_unlimited(ledger, mutation):
+    owner, sidecar = ledger
+    await owner.create(BudgetLimits(3, 100, 2))
+    turn = await owner.admit_turn(_ROOT)
+    await owner.admit_attempt(turn)
+    data = json.loads(sidecar.read_bytes())
+    marker = data["in_flight_attempts"][0]
+    if mutation == "oversized":
+        sidecar.write_bytes(b" " * (1024 * 1024 + 1))
+    elif mutation == "deep":
+        sidecar.write_bytes(b"[" * 2000)
+    elif mutation == "truncated":
+        sidecar.write_bytes(b'{"version":1,')
+    elif mutation == "invalid_utf8":
+        sidecar.write_bytes(b"\xff")
+    elif mutation == "duplicate_key":
+        sidecar.write_text('{"version":1,' + json.dumps(data)[1:])
+    elif mutation in {"symlink", "directory", "fifo"}:
+        sidecar.unlink()
+        if mutation == "symlink":
+            # Even a dangling symlink is not a missing sidecar.
+            sidecar.symlink_to("missing.json")
+        elif mutation == "directory":
+            sidecar.mkdir()
+        else:
+            os.mkfifo(sidecar)
+    else:
+        match mutation:
+            case "extra":
+                data["extra"] = 0
+            case "wrong_version" | "bool_version":
+                data["version"] = 2 if mutation == "wrong_version" else True
+            case "root_mismatch":
+                data["root_session_id"] = "other-root"
+            case "zero_limit":
+                data["limits"]["tokens"] = 0
+            case "float" | "negative":
+                data["used"]["tokens"] = 0.0 if mutation == "float" else -1
+            case "request_overshoot":
+                data["used"]["requests"] = 4
+            case "turn_overshoot":
+                data["used"]["provider_turns"] = 3
+            case "usage_without_request":
+                data["used"]["tokens"] = 1  # The sole request is still in flight.
+            case "timestamp":
+                data["updated_at"] = "2026-12-01T00:00:00.000000+00:00"
+            case "missing_crossing":
+                del data["crossed"]["warning"]
+            case "false_crossing":
+                data["crossed"]["warning"] = ["tokens"]
+            case "marker_count":
+                data["used"]["requests"] = 0
+            case "marker_extra":
+                marker["extra"] = "value"
+            case "marker_duplicate_source" | "marker_duplicate_id":
+                data["used"]["requests"] = 2
+                duplicate = ({**marker, "id": "f" * 32} if mutation == "marker_duplicate_source"
+                             else {**marker, "source_session_id": _CHILD.session_id})
+                data["in_flight_attempts"].append(duplicate)
+            case "marker_invalid_incarnation":
+                marker["owner_incarnation"] = "1234"
+            case "marker_future":
+                marker["created_at"] = "9999-12-31T23:59:59.000000Z"
+            case "marker_kind":
+                marker["source_kind"] = "bad-kind"
+            case _:
+                pytest.fail(mutation)
+        sidecar.write_text(json.dumps(data))
+    for operation in (owner.snapshot, lambda: owner.create(BudgetLimits(3, 100, 2)),
+                      lambda: owner.admit_attempt(turn)):
+        with pytest.raises(BudgetError):
+            await operation()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_exact_limits_under_concurrent_admission_and_no_refund(ledger):
+    owner, _ = ledger
+    await owner.create(BudgetLimits(2, 100, 3))
+    sources = [BudgetSource(f"native-{i}", "background") for i in range(12)]
+    turns = await await_or_fail(
+        asyncio.gather(*(owner.admit_turn(s) for s in sources), return_exceptions=True),
+        what="concurrent turn admission",
+    )
+    admitted = [turn for turn in turns if not isinstance(turn, Exception)]
+    assert len(admitted) == 3
+    assert all(isinstance(t, BudgetRefusal) for t in turns if isinstance(t, Exception))
+    attempts = await await_or_fail(
+        asyncio.gather(*(owner.admit_attempt(t) for t in admitted), return_exceptions=True),
+        what="concurrent attempt admission",
+    )
+    leases = [attempt for attempt in attempts if not isinstance(attempt, Exception)]
+    assert len(leases) == 2
+    assert all(isinstance(a, BudgetRefusal) for a in attempts if isinstance(a, Exception))
+    for lease in leases:
+        await owner.settle_attempt(lease, None)
+    snapshot = await owner.snapshot()
+    assert snapshot.used == BudgetCounters(2, 0, 3)
+    assert snapshot.in_flight == 0
+    assert snapshot.exhausted == ("requests", "provider_turns")
+    with pytest.raises(BudgetRefusal):
+        await owner.admit_attempt(admitted[0])
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_distinct_sessions_settle_overshoot_exactly_once(ledger, tmp_path):
+    owner, sidecar = ledger
+    other = SessionTreeBudget(tmp_path, _ROOT.session_id, _OTHER)
+    await owner.create(BudgetLimits(10, 10, 10))
+    left, right = await await_or_fail(
+        asyncio.gather(owner.admit_turn(_ROOT), other.admit_turn(_CHILD)), what="admit sibling turns",
+    )
+    one, two = await await_or_fail(
+        asyncio.gather(owner.admit_attempt(left), other.admit_attempt(right)), what="admit sibling attempts",
+    )
+    same_session = await other.admit_turn(BudgetSource(_ROOT.session_id, "memory"))
+    with pytest.raises(BudgetRefusal) as exc:
+        await other.admit_attempt(same_session)
+    assert exc.value.reason == "in_flight"
+    assert exc.value.snapshot.in_flight == 2
+    usage = normalize_usage({
+        "input_tokens": 8, "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 2},
+        "output_tokens": 5, "reasoning_output_tokens": 3,
+    })
+    a, b = await await_or_fail(
+        asyncio.gather(owner.settle_attempt(one, usage), owner.settle_attempt(one, usage)),
+        what="duplicate concurrent settlement",
+    )
+    assert sorted(len(update.crossings) for update in (a, b)) == [0, 2]
+    assert a.snapshot.used.tokens == b.snapshot.used.tokens == 13
+    assert a.snapshot.in_flight == 1
+    with pytest.raises(BudgetRefusal, match="exhausted"):
+        await owner.admit_turn(_ROOT)
+    with pytest.raises(BudgetRefusal, match="exhausted"):
+        await owner.admit_attempt(left)
+    finished = await other.settle_attempt(two, _USAGE)
+    assert not finished.crossings
+    assert finished.snapshot.used == BudgetCounters(2, 18, 3)
+    assert finished.snapshot.remaining.tokens == 0
+    assert finished.snapshot.in_flight == 0
+    assert json.loads(sidecar.read_bytes())["crossed"] == {"warning": ["tokens"], "exhausted": ["tokens"]}
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_observed_total_can_exceed_maximum_configurable_limit(ledger):
+    owner, _ = ledger
+    maximum = 2**63 - 1
+    await owner.create(BudgetLimits(4, maximum, 4))
+    lease = await owner.admit_attempt(await owner.admit_turn(_ROOT))
+    await owner.settle_attempt(lease, {"input_tokens": maximum, "output_tokens": maximum})
+    snapshot = await owner.snapshot()
+    assert snapshot.used.tokens == maximum * 2
+    assert snapshot.remaining.tokens == 0
+    assert snapshot.exhausted == ("tokens",)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_crossings_and_stable_snapshot_order(ledger):
+    owner, sidecar = ledger
+    await owner.create(BudgetLimits(5, 5, 5))
+    for i in range(5):
+        turn = await owner.admit_turn(_ROOT)
+        attempt = await owner.admit_attempt(turn)
+        settled = await owner.settle_attempt(attempt, {"input_tokens": 1, "output_tokens": 0})
+        for update, metric in ((turn.update, "provider_turns"), (attempt.update, "requests"),
+                               (settled, "tokens")):
+            expected = [(metric, "warning", _ROOT)] if i == 3 else (
+                [(metric, "exhausted", _ROOT)] if i == 4 else []
+            )
+            assert [(c.metric, c.transition, c.source) for c in update.crossings] == expected
+    assert (await owner.snapshot()).exhausted == ("requests", "tokens", "provider_turns")
+    assert settled.snapshot.state == "exhausted"
+    assert settled.snapshot.warning_percent == 80
+    assert asdict(settled.snapshot)["remaining"] == {"requests": 0, "tokens": 0, "provider_turns": 0}
+    flags = ["requests", "tokens", "provider_turns"]
+    assert json.loads(sidecar.read_bytes())["crossed"] == {"warning": flags, "exhausted": flags}
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"input_tokens": 1}, {"input_tokens": True, "output_tokens": 1},
+                                   {"input_tokens": 1, "output_tokens": -1}])
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_failed_attempt_clears_marker_without_fabricating_usage(ledger, usage):
+    owner, _ = ledger
+    await owner.create(BudgetLimits(3, 100, 2))
+    turn = await owner.admit_turn(_ROOT)
+    first = await owner.admit_attempt(turn)
+    if usage is None:
+        await owner.settle_attempt(first, usage)
+    else:
+        with pytest.raises(BudgetUsageError):
+            await owner.settle_attempt(first, usage)
+    assert (await owner.snapshot()).in_flight == 0
+    second = await owner.admit_attempt(turn)
+    await owner.settle_attempt(first, _USAGE)  # An old lease cannot clear the new marker.
+    snapshot = await owner.snapshot()
+    assert snapshot.in_flight == 1
+    assert snapshot.used == BudgetCounters(2, 0, 1)
+    await owner.settle_attempt(second, None)
+
+
+@pytest.mark.parametrize("operation", ["admission", "settlement"])
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cancellation_during_io_finishes_transaction_off_loop(ledger, monkeypatch, operation):
+    owner, _ = ledger
+    await owner.create(BudgetLimits(3, 100, 2))
+    turn = await owner.admit_turn(_ROOT)
+    if operation == "settlement":
+        attempt = await owner.admit_attempt(turn)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    orig_publish = budget_module.atomic_publish_file
+
+    def block_publish(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(hang_guard())
+        orig_publish(*args, **kwargs)
+
+    monkeypatch.setattr(budget_module, "atomic_publish_file", block_publish)
+    call = owner.settle_attempt(attempt, _USAGE) if operation == "settlement" else owner.admit_attempt(turn)
+    task = asyncio.create_task(call)
+    try:
+        await asyncio.wait_for(entered.wait(), hang_guard())
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, hang_guard())
+    snapshot = await owner.snapshot()
+    assert snapshot.in_flight == 0
+    assert snapshot.used == BudgetCounters(1, 5 if operation == "settlement" else 0, 1)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_retire_only_dead_incarnation_markers(ledger, tmp_path):
+    owner, _ = ledger
+    await owner.create(BudgetLimits(10, 100, 10))
+    live = await owner.admit_attempt(await owner.admit_turn(_ROOT))
+    # Abrupt process death leaves the exact request charged and no observed usage.
+    code = """
+import asyncio, os, sys
+from pathlib import Path
+from zeta.core.session_tree_budget import BudgetSource, SessionTreeBudget
+
+async def run():
+    owner = SessionTreeBudget(Path(sys.argv[1]), 'root', sys.argv[2])
+    turn = await owner.admit_turn(BudgetSource('native-child', 'background'))
+    lease = await owner.admit_attempt(turn)
+    await owner.settle_attempt(lease, {'input_tokens': 2, 'output_tokens': 3})
+    await owner.admit_attempt(turn)
+    os._exit(0)
+
+asyncio.run(run())
+"""
+    await asyncio.to_thread(subprocess.run, (sys.executable, "-c", code, str(tmp_path), _OTHER),
+                            check=True, timeout=hang_guard())
+    before = await owner.snapshot()
+    assert before.in_flight == 2
+    assert before.used == BudgetCounters(3, 5, 2)
+    after = await owner.retire_stale(frozenset({_OTHER}))
+    assert after.in_flight == 1
+    assert after.used == before.used
+    assert await owner.retire_stale(frozenset({_OTHER})) == after
+    await owner.settle_attempt(live, _USAGE)
+    retry = await owner.admit_attempt(await owner.admit_turn(_CHILD))
+    assert retry.update.snapshot.used == BudgetCounters(4, 10, 3)
+    await owner.settle_attempt(retry, None)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_feature_home_refuses_epoch_15_and_old_root_stays_unlimited(tmp_path):
+    root = _root(tmp_path, epoch=15)
+    owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER)
+    assert await owner.snapshot() is None
+    turn = await owner.admit_turn(_ROOT)
+    assert (await owner.admit_attempt(turn)).update.snapshot is None
+    with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
+        await owner.create(BudgetLimits(2, 1, 3))
+    assert not list(root.iterdir())
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=15, target_epoch=16)
+    assert await owner.snapshot() is None  # No historical counters are inferred.
+    await owner.create(BudgetLimits(2, 1, 3))
+    with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
+        verify(tmp_path, capability=15)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=15)
+    assert verify(tmp_path).writer_epoch == 16
+    assert (await owner.snapshot()).used == BudgetCounters(0, 0, 0)
+    with pytest.raises(BudgetError, match="changed after turn admission"):
+        await owner.admit_attempt(turn)

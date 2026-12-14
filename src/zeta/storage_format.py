@@ -26,7 +26,8 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 15
+# Additive development epoch on feature/serve-multichannel. Collapse at the main port.
+WRITER_EPOCH: Final = 16
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -47,6 +48,7 @@ class StorageFeature(StrEnum):
     CHILD_RECOVERY = "child_recovery"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
+    SESSION_TREE_BUDGET = "session_tree_budget"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -63,6 +65,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.CHILD_RECOVERY: 13,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
+    StorageFeature.SESSION_TREE_BUDGET: 16,
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
