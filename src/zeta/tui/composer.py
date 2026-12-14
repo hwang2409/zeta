@@ -5,9 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import platform  # noqa: F401 - tests patch the module for paste behavior
-import shutil  # noqa: F401 - tests patch the module for paste behavior
-import subprocess  # noqa: F401 - tests patch the module for paste behavior
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
@@ -43,15 +40,9 @@ from ..protocol.types import (
 from ..submission.notification_retry import NotificationFailure, NotificationOutcome
 from . import theme
 from ._attachments import (
-    ATTACHMENT_MAX_TEXT_BYTES,  # noqa: F401 - preserve the composer import
     ATTACHMENT_TOKEN_RE,
-    AttachmentRef,  # noqa: F401 - preserve the composer import
     _attachment_path,
-    _image_media_type,  # noqa: F401 - preserve the composer import
-    _read_attachment,  # noqa: F401 - preserve the composer import
-    attachment_refs,  # noqa: F401 - preserve the composer import
     build_user_message,
-    paste_image,  # noqa: F401 - preserve the composer import
     prepare_attachments,
 )
 from .checkpoints import StoredRowEcho

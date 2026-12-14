@@ -537,25 +537,6 @@ def test_non_merge_is_clean(tmp_path: Path):
     assert "not a two-parent merge" in run(r).stdout
 
 
-def make_merge(
-    r: Path, *, into: str, from_branch: str, restore: str | None = None
-) -> tuple[str, str, str]:
-    subprocess.run(["git", "checkout", "-q", into], cwd=r, check=True)
-    subprocess.run(
-        ["git", "merge", "--no-ff", "--no-commit", from_branch], cwd=r, check=True
-    )
-    if restore is not None:
-        subprocess.run(["git", "checkout", into, "--", restore], cwd=r, check=True)
-    commit(r, "merge")
-    merge = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=r, text=True
-    ).strip()
-    parents = subprocess.check_output(
-        ["git", "rev-list", "--parents", "-n", "1", merge], cwd=r, text=True
-    ).split()
-    return merge, parents[1], parents[2]
-
-
 def _make_conflict_merge(r: Path) -> str:
     (r / "src").mkdir()
     (r / "src/a.py").write_text("def kept(): pass\n")

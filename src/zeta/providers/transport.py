@@ -22,7 +22,6 @@ from ..core.http_privacy import UpstreamResponse
 from ..runtime._async_close import (
     CloseFailureReporter,
     CloseOutcome,  # noqa: F401 - preserve the provider transport import
-    close_resource,  # noqa: F401 - anthropic imports it from transport
     close_transport_resources,
     is_control_exception,
     merge_exception,
@@ -148,14 +147,6 @@ def retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
         except (TypeError, ValueError, OverflowError):
             return None
     return parsed if 0 <= parsed <= _MAX_RETRY_AFTER_SECONDS else None
-
-
-def format_retry_delay(delay: float) -> str:
-    return f"{delay:.1f}".rstrip("0").rstrip(".")
-
-
-
-
 
 
 class SSEEventAccumulator[ErrorT: RuntimeError]:

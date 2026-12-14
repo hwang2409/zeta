@@ -179,10 +179,6 @@ class ShapeCase:
     required: frozenset[str]
 
 
-def _assert_valid(result: object) -> None:
-    assert result is not False
-
-
 def _assert_invalid(
     validator: Validator, payload: dict[str, object], context: str
 ) -> None:

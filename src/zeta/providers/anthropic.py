@@ -19,10 +19,8 @@ import httpx
 
 from ..accounts.store import AccountCredentials
 from ..core.http_privacy import UpstreamResponse, response_from_error
-from ..oauth import OAuthTokens, _display_metadata, error_body_excerpt
+from ..oauth import OAuthTokens, _display_metadata
 from .anthropic_payload import (
-    ANTHROPIC_MAX_BASE64_CHARACTERS,
-    ANTHROPIC_MAX_IMAGE_DIMENSION,
     _validate_thinking_parameters,
     build_messages_payload as _build_messages_payload,
 )
@@ -63,15 +61,15 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
-    close_resource,
     close_transport_resources,
     is_control_exception,
     request_error,
     sse_lines,
 )
-from .usage import normalize_usage
+from ..protocol.usage import normalize_usage
 from ..protocol.types import (
     CompletionBackend,
+    ContentBlock,
     Message,
     MessageRole,
     RedactedThinkingContent,
@@ -459,11 +457,11 @@ def _tokens_from_response(value: Any, fallback_refresh: str | None) -> OAuthToke
 @dataclass(slots=True)
 class _BlockState:
     kind: str
-    text: str = ""
-    signature: str = ""
+    text_parts: list[str] = field(default_factory=list)
+    signature_parts: list[str] = field(default_factory=list)
     call_id: str = ""
     name: str = ""
-    input_json: str = ""
+    input_json_parts: list[str] = field(default_factory=list)
     initial_input: dict[str, Any] | None = None
     redacted_data: str = ""
 
@@ -1074,7 +1072,7 @@ def _translate_event(
             if block.kind != "text":
                 raise AnthropicStreamError("Anthropic text delta has the wrong block type")
             text = _required_string(delta, "text")
-            block.text += text
+            block.text_parts.append(text)
             if messages_events:
                 return MessagesEvent(StreamEventType.MESSAGE_UPDATE, delta=text, frame={
                     "type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text},
@@ -1086,7 +1084,7 @@ def _translate_event(
                     "Anthropic thinking delta has the wrong block type"
                 )
             text = _required_string(delta, "thinking")
-            block.text += text
+            block.text_parts.append(text)
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
                 content=ThinkingContent(text),
@@ -1096,7 +1094,7 @@ def _translate_event(
             if block.kind != "thinking":
                 raise AnthropicStreamError("Anthropic signature is outside thinking")
             signature = _required_string(delta, "signature")
-            block.signature += signature
+            block.signature_parts.append(signature)
             return StreamEvent(
                 StreamEventType.MESSAGE_UPDATE,
                 data={"thinking_signature_delta": signature, "index": index},
@@ -1107,7 +1105,7 @@ def _translate_event(
                     "Anthropic tool delta has the wrong block type"
                 )
             partial = _required_string(delta, "partial_json")
-            block.input_json += partial
+            block.input_json_parts.append(partial)
             call = ToolCall(block.call_id, block.name, {})
             if messages_events:
                 return MessagesEvent(
@@ -1191,28 +1189,32 @@ def _finish_message(
     for index in sorted(blocks):
         block = blocks[index]
         if block.kind == "text":
-            if index in open_blocks and not block.text:
+            text = "".join(block.text_parts)
+            if index in open_blocks and not text:
                 continue
-            content.append(TextContent(block.text))
+            content.append(TextContent(text))
         elif block.kind == "thinking":
+            text = "".join(block.text_parts)
             if index in open_blocks:
-                content.append(ThinkingContent(block.text))
-            elif not block.signature:
-                raise AnthropicStreamError(
-                    "Anthropic thinking block is missing its signature"
-                )
+                content.append(ThinkingContent(text))
             else:
-                content.append(ThinkingContent(block.text, block.signature))
+                signature = "".join(block.signature_parts)
+                if not signature:
+                    raise AnthropicStreamError(
+                        "Anthropic thinking block is missing its signature"
+                    )
+                content.append(ThinkingContent(text, signature))
         elif block.kind == "redacted_thinking":
             content.append(RedactedThinkingContent(block.redacted_data))
         else:
+            input_json = "".join(block.input_json_parts)
             if index in open_blocks:
-                if not block.input_json or not _is_complete_object(block.input_json):
+                if not input_json or not _is_complete_object(input_json):
                     dropped_tool_calls += 1
                     continue
-                arguments = _parse_complete_object(block.input_json)
-            elif block.input_json:
-                arguments = _parse_complete_object(block.input_json)
+                arguments = _parse_complete_object(input_json)
+            elif input_json:
+                arguments = _parse_complete_object(input_json)
             else:
                 arguments = block.initial_input or {}
             if not block.call_id or not block.name:

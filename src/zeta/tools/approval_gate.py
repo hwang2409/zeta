@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
 from ..core.abort import AbortSignal
@@ -36,10 +36,6 @@ class ApprovalGateResult:
     result: ToolResult | None
     signal: AbortSignal
     origin: ApprovalOrigin
-
-    def __iter__(self) -> Iterator[object]:
-        yield self.result
-        yield self.signal
 
 
 @dataclass(slots=True)

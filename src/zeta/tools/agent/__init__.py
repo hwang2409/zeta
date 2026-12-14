@@ -8,7 +8,6 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,7 +47,6 @@ from ...core.agent_state import (
 from ...core.checkpoints import (
     ConversationEntry,
     ConversationIntegrityError,
-    load_session_json,
 )
 from ...core.child_lifecycle import (
     NEON_MODELS,
@@ -57,12 +55,6 @@ from ...core.child_lifecycle import (
     valid_child_model,
 )
 from ...core.child_runs import progress_age, provider_switch_field, read_child_lifecycle
-from ...core.session_files import (
-    child_directory,
-    open_session_file,
-    read_session_file,
-    session_root,
-)
 from ...core.store import ConversationStore
 from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.terminal_error import TerminalError, read_terminal_error
@@ -75,12 +67,7 @@ from ...protocol.types import (
 )
 from ...skills.agent_catalog import AgentCatalog
 from ...worktrees.child import read_record as read_worktree_record
-from ..agent_send import (  # noqa: F401
-    AGENT_SEND_COMMIT_TIMEOUT_SECONDS,
-    FollowUpQueued,
-    _agent_send,
-    send_to_run,
-)
+from ..agent_send import _agent_send
 from ..code import output_budget
 from ..registry import (
     AbortSignal,
@@ -325,16 +312,6 @@ def _agent_output_page(
     return result if len(encode_json(result)) <= max_bytes else None
 
 
-def _read_child_file(store: ConversationStore, child_path: Path, name: str) -> bytes:
-    with ExitStack() as cleanup:
-        directory_fd = store.directory_fd
-        for component in child_path.relative_to(store.session_dir.absolute()).parts:
-            directory_fd = cleanup.enter_context(
-                child_directory(directory_fd, component)
-            )
-        return read_session_file(directory_fd, name)
-
-
 def _read_child_lifecycle(
     store: ConversationStore, child_path: Path, *, recovery: Callable[[], bool] | None = None
 ) -> tuple[object, str | None]:
@@ -387,72 +364,27 @@ def _transcript_messages(entries: list[ConversationEntry]) -> Iterable[Conversat
     return (entry for entry in reversed(branch) if entry.type == "message")
 
 
-def _validate_observed_transcript(child_path: Path, observation: TranscriptObservation) -> None:
-    if observation.store_validated:
-        return
-    # Discovery rejects some transcripts status can still display (e.g. a torn tail).
+def _observed_transcript_messages(
+    child_path: Path, observation: TranscriptObservation
+) -> list[Message]:
+    # Discovery rejects some transcripts status/output can still display (e.g. a torn tail).
     entries = _transcript_entries(
         ((row.data, row.final, lambda row=row: observation.decode(row),
           observation.entries.get(row.row_number)) for row in observation.rows()),
         child_path,
     )
-    validated = {id(observation.entries[number]) for number in observation.messages}
-    for entry in _transcript_messages(entries):
-        if id(entry) not in validated:
-            Message.from_dict(entry.data["message"])
+    validated = {
+        id(observation.entries[number]): message
+        for number, message in observation.messages.items()
+    }
+    messages = [
+        validated[id(entry)]
+        if id(entry) in validated
+        else Message.from_dict(entry.data["message"])
+        for entry in _transcript_messages(entries)
+    ]
     observation.finish_digest()
-
-
-def _read_agent_transcript(
-    child_path: Path,
-    cached: tuple[tuple[int, int, int], str] | None,
-) -> tuple[tuple[int, int, int], str, bool]:
-    try:
-        with session_root(child_path) as directory_fd:
-            fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
-            with os.fdopen(fd, "rb") as handle:
-                before = os.fstat(handle.fileno())
-                key = (before.st_ino, before.st_size, before.st_mtime_ns)
-                if cached is not None and cached[0] == key:
-                    return (*cached, True)
-                raw = handle.read()
-                after = os.fstat(handle.fileno())
-            after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
-        rows = raw.splitlines(keepends=True)
-        entries = _transcript_entries(
-            ((line, index == len(rows) - 1, lambda line=line: load_session_json(line), None)
-             for index, line in enumerate(rows)),
-            child_path,
-        )
-        messages = [
-            Message.from_dict(entry.data["message"]) for entry in _transcript_messages(entries)
-        ]
-        output = _serialize_agent_transcript(messages)
-        return after_key, output, after_key == key
-    except (OSError, ValueError, ConversationIntegrityError) as exc:
-        raise ValueError("could not read child transcript") from exc
-
-
-def _read_agent_output(
-    child_path: Path,
-    *,
-    requested_handle: str,
-    offset: int,
-    limit: int | None,
-    max_bytes: int,
-    cached: tuple[tuple[int, int, int], str] | None = None,
-) -> tuple[tuple[int, int, int], str, bool, dict[str, object]]:
-    identity, output, cacheable = _read_agent_transcript(child_path, cached)
-    result = _agent_output_page(
-        output,
-        handle=requested_handle,
-        offset=offset,
-        limit=limit,
-        max_bytes=max_bytes,
-    )
-    if result is None:
-        raise ValueError("transcript page exceeds response limit")
-    return identity, output, cacheable, result
+    return messages
 
 
 def _unreadable_agent_status(
@@ -993,8 +925,7 @@ async def _agent_status(
             registry.session_store,
             # Read on the owner thread: an O(1) reference to the installed
             # fold's immutable index, not a reopen of this transcript.
-            report_statuses=registry.session_store.agent_report_statuses(),
-            latest_updates=registry.session_store.agent_latest_updates(),
+            delivery_fold=registry.session_store.delivery_fold,
             requested_handle=requested,
             offset=offset,
             limit=limit,
@@ -1025,20 +956,16 @@ async def _agent_output(
     if limit is not None and (type(limit) is not int or limit < 1):
         return _agent_error("limit must be a positive integer", max_bytes)
     try:
-        from .subtree import _discover
+        from .subtree import read_output_result
 
-        child_path = (
-            await asyncio.to_thread(_discover, registry.session_store, handle)
-        )[handle]
-        cached = registry._agent_output_cache.get(child_path)
-        identity, output, cacheable, result = await asyncio.to_thread(
-            _read_agent_output,
-            child_path,
+        child_path, identity, output, cacheable, result = await asyncio.to_thread(
+            read_output_result,
+            registry.session_store,
             requested_handle=handle,
             offset=offset,
             limit=limit,
             max_bytes=max_bytes,
-            cached=cached,
+            cached_outputs=dict(registry._agent_output_cache),
         )
         previous = registry._agent_output_cache.pop(child_path, None)
         if previous is not None:

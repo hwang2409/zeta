@@ -8,7 +8,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
-from zeta.agent import runner
+from zeta.agent import run_consumer, runner
 from zeta.agent.presets import GENERAL_PRESET
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -83,7 +83,9 @@ async def test_child_recovery_respects_spawn_tool_policy(
     # test-contract: use an offline backend and hold the running child at dispatch.
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, model, **kw: (loop.backend, None))
     monkeypatch.setattr(runner, "consume_child", consume)
-    monkeypatch.setattr(runner, "consume_run", consume)
+    monkeypatch.setattr(
+        run_consumer, "consume_run", lambda _consume, child, prompt, **kw: consume(child, prompt, **kw)
+    )
     root = tmp_path / "sessions"
     try:
         with ConversationStore(root, cwd=tmp_path) as store:

@@ -1007,7 +1007,7 @@ def format_status(
     del partial, retained_tail
     context_tokens = token_count
     if context_tokens is None:
-        context_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+        context_tokens = usage.get("input_tokens")
     context_tokens = context_tokens or 0
     window = model_window or 200_000
     percent = round((context_tokens / window) * 100) if window else 0

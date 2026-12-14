@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
 from threading import Lock
 from time import perf_counter
+from types import MappingProxyType
 from typing import Protocol
 
 from ...context_accounting import cooperative_call
+from ...context_eviction.notification_lanes import RawNotificationSource
 from ...protocol.types import Message
+from ..checkpoints import ConversationIntegrityError
 from ..store import ConversationEntry, ConversationStore
+from ..store._rows import MessageFacts, NotificationEvidence, TranscriptRows
 from .types import _AssemblyPreparation
 
 PreparationKey = tuple[str | None, bool, int, str, int]
@@ -72,7 +76,8 @@ class PrepareAssembly(Protocol):
         self,
         branch: Sequence[ConversationEntry],
         *,
-        active_source_seqs: set[int],
+        active_source_seqs: frozenset[int],
+        pinned_source_seqs: Mapping[str, int | None],
         force: bool,
         assembly_budget: int,
         system_append: str,
@@ -154,6 +159,8 @@ class ContextPreparation:
         try:
             while True:
                 assembly_budget = self.budget(reserved_estimator_tokens)
+                branch_id = self._store.active_branch_head_id()
+                prompt_generation, system_prompt = self._prompt_state()
                 refs = (
                     self._store.branch_refs()
                     if force
@@ -164,11 +171,20 @@ class ContextPreparation:
                     "load rows",
                     partial(self._load_rows, refs, self._loaded),
                 )
+                if self._store.active_branch_head_id() != branch_id:
+                    continue
+                source_seqs = self._store.context_source_seqs()
+                markers = tuple(row for row in branch if row.type == "compaction")
+                active_source_seqs = frozenset(
+                    seq for marker in markers for item in marker.data.get("view", ())
+                    if isinstance(item, Mapping) and type(seq := item.get("seq")) is int and seq in source_seqs
+                )
+                pinned_source_seqs = MappingProxyType({
+                    marker.id: self._store.pinned_source_seq(marker)
+                    for marker in markers if marker.data.get("pinned_message") is not None
+                })
                 if not force:  # a forced load reads the whole branch; keep context rows only
                     self._loaded = loaded
-                active_source_seqs = self._store.context_source_seqs()
-                branch_id = self._store.active_branch_head_id()
-                prompt_generation, system_prompt = self._prompt_state()
                 preparation = await _run_preparation_job(
                     self._store.session_id,
                     "account context",
@@ -177,6 +193,7 @@ class ContextPreparation:
                         self._prepare,
                         branch,
                         active_source_seqs=active_source_seqs,
+                        pinned_source_seqs=pinned_source_seqs,
                         force=force,
                         assembly_budget=assembly_budget,
                         system_append=system_append,
@@ -202,6 +219,67 @@ class ContextPreparation:
         except asyncio.CancelledError:
             self.discard()
             raise
+
+    async def notification_history(
+        self, snapshot: TranscriptRows,
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
+        return await _run_preparation_job(
+            self._store.session_id, "load notification sources",
+            partial(self._load_notification_history, snapshot),
+        )
+
+    @staticmethod
+    def _load_notification_history(
+        snapshot: TranscriptRows,
+    ) -> tuple[
+        tuple[RawNotificationSource, ...],
+        tuple[NotificationEvidence, ...],
+        frozenset[tuple[str, str]],
+        bool,
+    ]:
+        sources = []
+        notifications = {}
+        latest = {}
+        inbox_calls = set()
+        inbox_done = set()
+        for ref in snapshot.refs:
+            if ref.type == "notification":
+                notifications[ref.id] = ref
+                if (evidence := NotificationEvidence.from_ref(ref)) is not None:
+                    latest[evidence.child_instance_id] = evidence
+            elif isinstance(facts := ref.facts, MessageFacts):
+                inbox_calls.update(facts.inbox_done_calls)
+                if facts.inbox_done_result is not None:
+                    call, project, message_id = facts.inbox_done_result
+                    if call in inbox_calls:
+                        inbox_done.add((project, message_id))
+                if facts.agent_notification_ids:
+                    joined = tuple(notifications.get(item) for item in facts.agent_notification_ids)
+                    if any(item is None for item in joined):
+                        raise ConversationIntegrityError("notification receipt has no active raw item")
+                    sources.append((ref, joined))
+        selected = {item.id: item for source, items in sources for item in (source, *items)}
+        decoded = {
+            entry.id: entry for entry in TranscriptRows(
+                snapshot.path, tuple(selected.values()), snapshot.source_identity,
+            ).read()
+        }
+        raw_sources = tuple(
+            RawNotificationSource(ref.seq, Message.from_dict(decoded[ref.id].data["message"]),
+                                  tuple(decoded[item.id] for item in joined))
+            for ref, joined in sources
+        )
+        has_question_sources = any(
+            row.data.get("kind") == "child_question"
+            for source in raw_sources
+            for row in source.notifications
+        )
+        return raw_sources, tuple(latest.values()), frozenset(inbox_done), has_question_sources
 
     def _load_rows(
         self, refs: Sequence[object], loaded: dict[int, tuple[object, ConversationEntry]]

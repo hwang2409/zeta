@@ -822,6 +822,10 @@ async def test_display_only_update_prints_once_live_and_recovers_from_history(tm
             assert not app.loop.schedule_notification_turn()
             lost_live = store._append_row("notification", {**data, "text": "recovered progress only"})
             assert not store.is_agent_notification_presented_to_tui(lost_live.id)
+            flow = await app.loop._ensure_step_delivery()
+            prepared = await flow.prepare_request("after_tools", [], include_update_digest=True)
+            assert prepared.notification_ids == (live.id, lost_live.id)
+            assert not (await flow.acknowledge_active()).notifications
             session_id = store.session_id
 
     resumed_output = StringIO()
@@ -831,6 +835,7 @@ async def test_display_only_update_prints_once_live_and_recovers_from_history(tm
             await app._rebuild_transcript_async()
             assert resumed_output.getvalue().count("live progress only") == 1
             assert resumed_output.getvalue().count("recovered progress only") == 1
+            assert "Ordinary child updates" not in resumed_output.getvalue()
 
 
 @pytest.mark.asyncio
@@ -7011,7 +7016,7 @@ def test_agent_cards_remain_in_sequential_order() -> None:
 
     rendered = Text.from_ansi(transcript.render(120)).plain
     assert rendered.index("task 0") < rendered.index("task 1")
-    assert len(transcript._agent_units) == 2
+    assert len(transcript._card_units) == 2
 
 
 def test_non_full_screen_agent_cards_keep_interleaved_child_streams() -> None:
@@ -19754,3 +19759,88 @@ async def test_codex_proxy_process_status_renders_separately_from_viewed_session
         assert "parent subscription proxy" not in rendered
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        (
+            "agent_completion",
+            {
+                "origin": "notification",
+                "kind": "agent_completion",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "completed",
+                "text": "worker finished",
+            },
+        ),
+        (
+            "child_idle",
+            {
+                "origin": "notification",
+                "kind": "child_idle",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "child_idle",
+                "text": "worker idle",
+            },
+        ),
+        (
+            "child_question",
+            {
+                "origin": "notification",
+                "kind": "child_question",
+                "child_instance_id": "root:1:1",
+                "question_id": "q-orphan",
+                "question": "Continue?",
+                "description": "child question",
+                "agent_description": "worker",
+                "status": "pending",
+                "text": "child root:1:1 asks: Continue?",
+            },
+        ),
+        (
+            "child_hold",
+            {
+                "origin": "notification",
+                "kind": "child_hold",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "held",
+                "reason": "rate_limit",
+                "until": "2026-12-12T20:00:00+00:00",
+                "provider": "codex",
+                "account": "acct-1",
+                "retry_after": 60.0,
+                "text": "rate limited",
+            },
+        ),
+        (
+            "child_stall",
+            {
+                "origin": "notification",
+                "kind": "child_stall",
+                "child_instance_id": "root:1:1",
+                "child_session_path": "/tmp/child",
+                "description": "worker",
+                "status": "stalled",
+                "last_progress_at": "2026-12-12T19:00:00+00:00",
+                "stalled_seconds": 600,
+                "current_step": "waiting",
+                "text": "no progress",
+            },
+        ),
+    ],
+    ids=["agent_completion", "child_idle", "child_question", "child_hold", "child_stall"],
+)
+def test_orphaned_notice_label_renders(kind: str, payload: dict[str, object]) -> None:
+    del kind
+    plain_labeled = _assert_readable_notification({**payload, "orphaned_from": "root:1"})
+    assert "orphaned from :1" in plain_labeled
+
+    plain_unlabeled = _assert_readable_notification(payload)
+    assert "orphaned from" not in plain_unlabeled

@@ -33,7 +33,7 @@ from .client import (
     safe_close,
     unavailable_result as _unavailable_result,
 )
-from .config import MCPServerConfig, mcp_log_path, tool_prefix
+from .config import MCPServerConfig, mcp_log_path
 from .envelope import MCPCallLimits, _format_deadline
 from .definition_publisher import MCPDefinitionPublisher
 from .server_status import (
@@ -78,7 +78,6 @@ from .actors.prompt import (
     get_prompt as _get_prompt,
     handle_prompt as _handle_prompt,
     handle_prompt_finished as _handle_prompt_finished,
-    prompt_unavailable,
     resolve_prompt_message,
     set_result as _set_result,
 )

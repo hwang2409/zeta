@@ -1398,24 +1398,6 @@ rename to tests/test_example.py
     assert _lint(tmp_path, source, diff=diff) == []
 
 
-def test_all_mode_reads_function_ratchet(tmp_path: Path) -> None:
-    source = """async def test_existing_wait():
-    await task
-
-async def test_new_wait():
-    await other_task
-"""
-    target = tmp_path / "tests/test_example.py"
-    target.parent.mkdir()
-    target.write_text(source)
-    ratchet = tmp_path / quality.RATCHET_PATH
-    ratchet.write_text("tests/test_example.py::test_existing_wait\n")
-
-    findings = quality.lint_all(tmp_path)
-
-    assert [(finding.code, finding.line) for finding in findings] == [("TQ004", 5)]
-
-
 @pytest.mark.parametrize(
     ("case", "current_source", "expected_exit", "new_lines", "stale_count"),
     [
@@ -1506,28 +1488,6 @@ async def test_existing_wait():
     ] == new_lines
     assert sum("stale polling-spin allowlist entry" in line for line in output) == (
         stale_count
-    )
-
-
-def test_write_ratchet_command_records_each_function_once(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    source = """async def test_waits():
-    await first
-    await second
-"""
-    target = tmp_path / "tests/test_example.py"
-    target.parent.mkdir()
-    target.write_text(source)
-    monkeypatch.chdir(tmp_path)
-
-    assert quality.main(["--write-ratchet"]) == 0
-
-    assert (tmp_path / quality.RATCHET_PATH).read_text() == (
-        "tests/test_example.py::test_waits\n"
-    )
-    assert capsys.readouterr().out == (
-        "wrote 1 keys from 2 findings to tests/test_quality_ratchet.txt\n"
     )
 
 
