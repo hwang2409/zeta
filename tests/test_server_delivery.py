@@ -1432,8 +1432,7 @@ async def test_all_history_fidelity_rows_open_and_replay_with_origin_main_reader
             "-c",
             (
                 "import zeta; from pathlib import Path; "
-                "from zeta.core.store import ConversationStore
-from zeta.core.store._client_delivery import ClientDelivery; "
+                "from zeta.core.store import ConversationStore; "
                 "print(zeta.__file__); "
                 "store = ConversationStore(Path(__import__('sys').argv[1]), "
                 "session_id=__import__('sys').argv[2]); "
