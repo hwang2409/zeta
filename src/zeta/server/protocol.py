@@ -32,6 +32,12 @@ class ErrorDescriptor(Enum):
         None,
         "params have the wrong shape, value, or negotiated capability",
     )
+    SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
+    SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
+        -32004, "session_tree_budget_external_harness",
+        "external harness child refused: session tree usage budget is configured",
+    )
+    SESSION_TREE_BUDGET_ENABLE_BUSY = (-32004, "session_tree_budget_enable_busy", "session tree is not idle")
     INTERNAL_ERROR = (-32000, None, "unexpected server or storage failure")
     CONNECTION_CAPACITY = (
         -32001,
@@ -265,6 +271,7 @@ class FeatureDescriptor(StrEnum):
     MCP_ACTION_REVISION_V1 = "mcp_action_revision_v1"
     OTEL = "otel"
     SESSION_CWD = "session_cwd"
+    SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
     NEW_SESSION_SETTINGS = "new_session_settings"
     USER_MESSAGE_EVENT = "user_message_event"
     USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
@@ -400,6 +407,7 @@ class EventDescriptor(StrEnum):
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
+    SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
     ERROR = "error"
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))

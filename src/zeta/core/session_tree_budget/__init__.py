@@ -50,6 +50,10 @@ class BudgetError(SessionError):
     """The root ledger could not be safely used."""
 
 
+class BudgetEnableBusy(BudgetError):
+    """The existing tree cannot safely begin accounting at zero."""
+
+
 class BudgetConflict(BudgetError):
     def __init__(self, limits: BudgetLimits) -> None:
         super().__init__("session tree budget limits are immutable")
@@ -107,6 +111,10 @@ class BudgetLimits:
     def from_mapping(cls, value: object) -> BudgetLimits:
         return cls(**_object(value, "request_limit", "token_limit", "provider_turn_limit"))
 
+    @classmethod
+    def from_counters(cls, counters: BudgetCounters) -> BudgetLimits:
+        return cls(counters.requests, counters.tokens, counters.provider_turns)
+
     def _counters(self) -> BudgetCounters:
         return BudgetCounters(self.request_limit, self.token_limit, self.provider_turn_limit)
 
@@ -134,6 +142,37 @@ class BudgetSnapshot:
     in_flight: int
     updated_at: str
 
+    def to_wire(self) -> dict[str, Any]:
+        return {**asdict(self), "exhausted": list(self.exhausted)}
+
+    @classmethod
+    def from_wire(cls, value: object) -> BudgetSnapshot:
+        row = _object(value, "root_session_id", "state", "warning_percent", "limits", "used",
+                      "remaining", "exhausted", "in_flight", "updated_at")
+        limits, used, remaining = (_object(row[key], *_METRICS) for key in ("limits", "used", "remaining"))
+        if (not _matches(row["root_session_id"], _ID) or not _timestamp(row["updated_at"])
+                or not _count(row["warning_percent"], _WARNING_PERCENT, _WARNING_PERCENT)
+                or not _count(row["in_flight"], 0, _MAX_LIMIT)
+                or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
+                or not all(_count(v, 0, limits[m] if m != "tokens" else _MAX_LIMIT * _MAX_ATTEMPT_TOKENS)
+                           for m, v in used.items())
+                or row["in_flight"] > used["requests"]
+                or not all(_count(remaining[m], max(0, limits[m] - used[m]), max(0, limits[m] - used[m]))
+                           for m in _METRICS)):
+            raise _invalid()
+        crossed = _crossed(used, limits)
+        exhausted = crossed["exhausted"]
+        state = "exhausted" if exhausted else "warning" if crossed["warning"] else "active"
+        if row["state"] != state or row["exhausted"] != exhausted:
+            raise _invalid()
+        return cls(row["root_session_id"], state, _WARNING_PERCENT, BudgetCounters(**limits),
+                   BudgetCounters(**used), BudgetCounters(**remaining), tuple(exhausted),
+                   row["in_flight"], row["updated_at"])
+
+    @property
+    def percent(self) -> int:
+        return max(getattr(self.used, metric) * 100 // getattr(self.limits, metric) for metric in _METRICS)
+
 
 @dataclass(frozen=True, slots=True)
 class BudgetCrossing:
@@ -146,6 +185,17 @@ class BudgetCrossing:
 class BudgetUpdate:
     snapshot: BudgetSnapshot | None
     crossings: tuple[BudgetCrossing, ...] = ()
+
+
+def parse_crossing(value: object) -> tuple[BudgetCrossing, BudgetSnapshot]:
+    row = _object(value, "transition", "metric", "source_session_id", "source_kind", "session_tree_budget")
+    snapshot = BudgetSnapshot.from_wire(row["session_tree_budget"])
+    transition, metric = row["transition"], row["metric"]
+    if transition not in _CROSSINGS or metric not in _METRICS:
+        raise _invalid()
+    if metric not in _crossed(asdict(snapshot.used), asdict(snapshot.limits))[transition]:
+        raise _invalid()
+    return BudgetCrossing(metric, transition, BudgetSource(row["source_session_id"], row["source_kind"])), snapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +363,8 @@ class SessionTreeBudget:
         self._home = home
         self._root = root_session_id
         self._incarnation = owner_incarnation
+        self.on_update: Callable[[BudgetUpdate], None] | None = None
+        self._updates = asyncio.Lock()
 
     def _read(self, fd: int) -> _Ledger | None:
         try:
@@ -360,11 +412,27 @@ class SessionTreeBudget:
     def _publish(fd: int, ledger: _Ledger) -> None:
         atomic_publish_file(fd, _SIDECAR, ledger.encode())
 
+    async def _update[T](self, operation: Callable[[int, _Ledger | None], T],
+                         projection: Callable[[T], BudgetUpdate]) -> T:
+        # Publish in commit order, even if the caller is canceled after commit.
+        async with self._updates:
+            result: list[T] = []
+
+            def transact() -> None:
+                result.append(self._transact(operation))
+
+            try:
+                await run_must_complete_thread_call(transact)
+            finally:
+                if result and self.on_update is not None:
+                    self.on_update(projection(result[0]))
+            return result[0]
+
     async def create(self, limits: BudgetLimits) -> BudgetSnapshot:
         def create(fd: int, ledger: _Ledger | None) -> BudgetSnapshot:
             requested = asdict(limits._counters())
             if ledger is not None:
-                current = BudgetLimits(*(ledger.limits[m] for m in _METRICS))
+                current = BudgetLimits.from_counters(BudgetCounters(**ledger.limits))
                 if requested != ledger.limits:
                     raise BudgetConflict(current)
             else:
@@ -390,7 +458,7 @@ class SessionTreeBudget:
             self._publish(fd, ledger)
             return TurnLease(self, source, update)
 
-        return await run_must_complete_thread_call(lambda: self._transact(admit))
+        return await self._update(admit, lambda lease: lease.update)
 
     @staticmethod
     def _check(ledger: _Ledger, metric: BudgetMetric) -> None:
@@ -423,7 +491,7 @@ class SessionTreeBudget:
             return result
 
         try:
-            return await run_must_complete_thread_call(lambda: self._transact(admit))
+            return await self._update(admit, lambda lease: lease.update)
         except asyncio.CancelledError:
             if result is not None:
                 # The requester never got the lease; no transport could open.
@@ -457,7 +525,7 @@ class SessionTreeBudget:
                     return update
             return BudgetUpdate(ledger.snapshot())
 
-        return await run_must_complete_thread_call(lambda: self._transact(settle))
+        return await self._update(settle, lambda update: update)
 
     async def recover(self, execution: SessionExecutionLease) -> BudgetSnapshot | None:
         """Recover under the exclusive root execution lease, before dispatch.

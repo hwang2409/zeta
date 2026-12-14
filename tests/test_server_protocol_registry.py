@@ -1221,6 +1221,24 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 STRUCTURED_ERROR_FIXTURES = (
     (
+        ErrorDescriptor.SESSION_TREE_BUDGET_EXTERNAL_HARNESS,
+        "external harness child refused: session tree usage budget is configured",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"external harness child refused: session tree usage budget is configured","data":{"code":"session_tree_budget_external_harness"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT,
+        "session tree budget limits are immutable",
+        {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget limits are immutable","data":{"code":"session_tree_budget_conflict","request_limit":10,"token_limit":20,"provider_turn_limit":30}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY,
+        "session tree is not idle",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session tree is not idle","data":{"code":"session_tree_budget_enable_busy"}}}\n',
+    ),
+    (
         ErrorDescriptor.APPROVAL_MODE_ENFORCED,
         "approval_mode is fixed by enforce_approvals",
         None,

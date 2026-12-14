@@ -798,6 +798,8 @@ async def dispatch(
         raise ProtocolError(
             ErrorDescriptor.METHOD_NOT_FOUND, f"method not found: {method}"
         )
+    if "session_tree_budget" in params and descriptor not in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "session_tree_budget is only valid on new_session and resume")
     policy = RESOLVE[_policy_key(descriptor)]
     handler = descriptor.handler if isinstance(descriptor, ResourceDescriptor) else HANDLERS[descriptor]
     if policy is not Resolve.OWNED_FIRST:

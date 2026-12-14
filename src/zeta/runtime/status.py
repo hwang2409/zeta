@@ -113,6 +113,7 @@ def capture_slash_status(
             otel_receiver=otel_receiver,
             otel_live=otel_live,
             codex_proxy_configured=codex_proxy_configured,
+            session_tree_budget=getattr(loop, "session_tree_budget_snapshot", None),
             parent_status=transcript_session_id is not None and transcript_session_id != session_id,
         ),
         transcript_entries=transcript_store.transcript_rows(transcript_refs),

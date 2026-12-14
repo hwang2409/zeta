@@ -29,6 +29,7 @@ WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
 FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
+    FeatureDescriptor.SESSION_TREE_BUDGET_V1: "Configure and observe an immutable root session-tree usage budget.",
     FeatureDescriptor.MCP_ACTION_REVISION_V1: (
         '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
         '`mcp_server_list` and reject stale revisions before acting'

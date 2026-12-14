@@ -23,6 +23,7 @@ from ..core.permission_grants import (
     revoke_session_grants,
     session_grant_change,
 )
+from ..core.session_tree_budget import BudgetError, BudgetSnapshot, parse_crossing
 from ..core.store import ConversationStore
 from ..protocol.types import (
     ErrorInfo,
@@ -1153,6 +1154,14 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
+        if kind is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+            try:
+                _, snapshot = parse_crossing(event.data)
+            except BudgetError:
+                return
+            if state is not None and session_id == state.session_id == snapshot.root_session_id:
+                await self._notify(EventDescriptor.SESSION_TREE_BUDGET_CHANGED, session_id, data=dict(event.data))
+            return
         if kind is StreamEventType.CONFIG_CHANGED:
             await self._publish_config_changed(event, session_id)
             return
@@ -1278,6 +1287,19 @@ class ServeControl:
             )
             return
         if kind is StreamEventType.ERROR:
+            if event.error is not None and event.error.code == "session_tree_budget_exhausted":
+                try:
+                    snapshot = BudgetSnapshot.from_wire(event.data.get("session_tree_budget"))
+                except BudgetError:
+                    return
+                if state is None or snapshot.root_session_id != state.session_id:
+                    return
+                await self._notify(
+                    wire_event, session_id,
+                    error={"code": event.error.code, "message": "session tree usage budget exhausted"},
+                    feature_fields={"session_tree_budget_v1": {"data": {"session_tree_budget": snapshot.to_wire()}}},
+                )
+                return
             error = (
                 {"code": event.error.code, "message": event.error.message}
                 if event.error

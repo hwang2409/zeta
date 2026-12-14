@@ -31,6 +31,12 @@ from ..core.session import (
     login_home,
     persist_metadata_change,
 )
+from ..core.session_tree_budget import (
+    BudgetConflict,
+    BudgetEnableBusy,
+    BudgetLimits,
+    SessionTreeBudget,
+)
 from ..core.slash import (
     UsageTracker,
     effective_budget_for_model,
@@ -485,6 +491,7 @@ class ServerRuntime:
         provider: str | None = None,
         model: str | None = None,
         cwd: Path | None = None,
+        budget_limits: BudgetLimits | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
         """Create a session in ``cwd``, or in the server launch directory.
@@ -501,7 +508,7 @@ class ServerRuntime:
             model=model,
             home_yolo=home_yolo,
         )
-        await self._replace(composition)
+        await self._replace(composition, budget_limits=budget_limits)
         return self.metadata
 
     async def capture_launch_scope(self) -> None:
@@ -652,7 +659,7 @@ class ServerRuntime:
         return session_cwd
 
     async def resume_session(
-        self, session_id: str, *, force: bool = False
+        self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None
     ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
@@ -664,8 +671,8 @@ class ServerRuntime:
             raise ValueError(REMOVED_PROVIDER_ERROR)
         session_cwd = await self._session_cwd(metadata)
 
-        composition = await self._run_setup(session_cwd, session_id=session_id)
-        await self._replace(composition)
+        composition = await self._run_setup(session_cwd, session_id=session_id, budget_limits=budget_limits)
+        await self._replace(composition, budget_limits=budget_limits)
         return self.metadata
 
     @staticmethod
@@ -677,6 +684,7 @@ class ServerRuntime:
         session_cwd: Path,
         *,
         session_id: str | None = None,
+        budget_limits: BudgetLimits | None = None,
         provider: str | None = None,
         model: str | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
@@ -686,6 +694,17 @@ class ServerRuntime:
             try:
                 if session_id is not None:
                     opened = await asyncio.to_thread(self.manager.open, session_id)
+                    if budget_limits is not None:
+                        # Check the original child markers before composition repairs
+                        # interrupted children or schedules any recovery.
+                        store = opened.store
+                        candidate = SessionTreeBudget(self.home, session_id, store.execution_lease.epoch)
+                        current = await candidate.snapshot()
+                        if current is None:
+                            if await asyncio.to_thread(self._budget_recovery_busy, store):
+                                raise BudgetEnableBusy("session tree is not idle")
+                        elif (stored := BudgetLimits.from_counters(current.limits)) != budget_limits:
+                            raise BudgetConflict(stored)
                     prepared = await asyncio.to_thread(
                         self._prepare_resumed_session, opened, session_cwd
                     )
@@ -748,6 +767,10 @@ class ServerRuntime:
             self._setup_reapers.add(reaper)
             reaper.add_done_callback(self._setup_reapers.discard)
             raise
+
+    @staticmethod
+    def _budget_recovery_busy(store) -> bool:
+        return bool(store.agent_children() or store.pending_approval_page_now(limit=1).items)
 
     async def _reap_setup(self, setup_task: asyncio.Task[RuntimeComposition]) -> None:
         try:
@@ -823,9 +846,15 @@ class ServerRuntime:
                 len(self._setup_reapers),
             )
 
-    async def _replace(self, composition: RuntimeComposition) -> None:
+    async def _replace(
+        self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
+    ) -> None:
         state = SessionState.from_composition(composition)
         try:
+            if budget_limits is not None:
+                await state.loop.configure_session_tree_budget(budget_limits)
+            else:
+                await state.loop.prepare_session_tree_budget()
             await self.close()
             self._set_state(state)
             self.attachment_generation += 1

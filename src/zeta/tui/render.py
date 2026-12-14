@@ -15,6 +15,7 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
+from ..core.session_tree_budget import BudgetError, parse_crossing
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
@@ -512,6 +513,7 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
@@ -586,6 +588,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.MESSAGE_END: _message_end_row,
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
     # the deferred `[zeta] skill refresh` harness row
@@ -832,6 +835,14 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            crossing, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return None
+        if crossing.transition == "warning":
+            return Text(f"root budget warning: {crossing.metric} reached {snapshot.warning_percent}%", style=theme.WARNING)
+        return Text(f"root budget exhausted: {crossing.metric} ({crossing.source.session_id})", style=theme.ERROR)
     if event.type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
         dropped = event.data.get("dropped_tool_calls")
         if type(dropped) is int and dropped:
@@ -994,6 +1005,7 @@ def format_status(
     approval_mode: str | None = None,
     cwd: str | Path | None = None,
     parent_state: str | None = None,
+    budget_label: str = "",
 ) -> Text:
     """Format the compact status bar shown below the composer.
 
@@ -1083,6 +1095,8 @@ def format_status(
             segments.append(cwd_segment)
         if state_segment:
             segments.append(state_segment)
+        if budget_label:
+            segments.append(budget_label)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:

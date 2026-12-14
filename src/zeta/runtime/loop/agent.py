@@ -48,7 +48,7 @@ from ...core.context import BudgetExceeded, ContextAssembler
 from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
-from ...core.session_tree_budget import SessionTreeBudget
+from ...core.session_tree_budget import BudgetRefusal, BudgetSnapshot, SessionTreeBudget
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
 from ...core.tool_dispatch import (
@@ -333,6 +333,7 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
+        self.session_tree_budget_snapshot: BudgetSnapshot | None = None
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
         self.context_assembler.request_admission.source_session_id = self.conversation_id
@@ -1204,6 +1205,17 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
+                if isinstance(source, BudgetRefusal):
+                    self._dispatch_progress.reset()
+                    self._persist_partial_with_cancelled_tools(
+                        partial_blocks, assistant_message, failure=provider_error,
+                    )
+                    yield StreamEvent(StreamEventType.ERROR, error=provider_error,
+                                      data={"session_tree_budget": source.snapshot.to_wire()})
+                    if self.agent_instance_id is None:
+                        await step_delivery.admit_terminal("foreground_end")
+                    yield StreamEvent(StreamEventType.AGENT_END)
+                    return
                 if provider_error.code != "harness_error" and not isinstance(source, PreDispatchTimeout):
                     provider_error, limit_event = await subscription_limit_failure(
                         getattr(self, "account_context", None), provider_error, source
