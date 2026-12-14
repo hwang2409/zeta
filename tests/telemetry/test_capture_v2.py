@@ -2486,8 +2486,75 @@ def test_attempt_output_progress_does_not_take_input_admission(tmp_path: Path) -
         assert second.wait(timeout=hang_guard()).status == "available"
 
 
-def test_attempt_output_process_loss_keeps_only_durable_progress(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("refusal", "reason"), [("active", "output_active_limit"), ("cap", "capacity_refused")])
+def test_attempt_output_refusal_keeps_scalar_receipt(tmp_path: Path, refusal: str, reason: str) -> None:
+    sealed = threading.Event()
+    replies = 0
+
+    def fault(event: str, facts: dict[str, object]) -> None:
+        nonlocal replies
+        if event == "after_commit_before_ack" and facts["attempt_id"] == "refused-receipt":
+            replies += 1
+            if replies == 1:
+                raise OSError("drop first receipt acknowledgement")
+            sealed.set()
+
+    with _capture_env(tmp_path, max_bytes=1 if refusal == "cap" else MAX_BYTES, fault_hook=fault) as env:
+        if refusal == "cap":
+            assert not env.writer.capacity.admits_raw()
+        # Keep the 16 content slots occupied until the independently admitted receipt commits.
+        held = []
+        stale_owner = _make_owner(env.home, "stale")
+        stale_recorder = ObservationRecorder.for_owner(env.home, stale_owner)
+        replacement = _delete_owner(env.home, "stale", replace=True)
+        try:
+            if refusal == "active":
+                for index in range(16):
+                    held.append(env.recorder.begin_attempt_output(f"held-{index}", _facts(0), socket_path=env.socket_path))
+            attempt = env.recorder.begin_attempt_output("refused", _facts(0), socket_path=env.socket_path)
+            assert attempt is not None, "content admission must not erase an actual attempt"
+            attempt.observe("accepted", "must-not-persist-refused-output")
+            attempt.finish("cancelled")
+            attempt.finish("success")
+            assert sealed.wait(hang_guard()), "refused content must still commit and replay a scalar terminal receipt"
+            stale = stale_recorder.begin_attempt_output("stale", _facts(0), socket_path=env.socket_path)
+            assert stale is not None
+            stale.finish("success")
+            # A second receipt through the same worker fences the stale send.
+            sealed.clear()
+            fence = env.recorder.begin_attempt_output("refused", _facts(0), socket_path=env.socket_path)
+            assert fence is not None
+            fence.finish("cancelled")
+            assert sealed.wait(hang_guard())
+            assert reader.attempt_output_state(env.home, env.owner, "refused").content == {
+                "batches": 0, "terminal": "cancelled", "content_incomplete": True, "incomplete_reason": reason,
+            }
+            assert reader.attempt_output_state(env.home, replacement, "stale").status == "unavailable"
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("SELECT group_id,terminal FROM output_attempts WHERE group_id IN ('refused','stale')").fetchall() == [
+                    ("refused", "cancelled"),
+                ]
+                assert db.execute("SELECT blob_hash FROM output_refs WHERE group_id='refused'").fetchall() == []
+            _inspect_no_secret_leak(env.telemetry_dir, None, (b"must-not-persist-refused-output",))
+            assert env.server.health_snapshot["raw_credits_high_water"] == 0
+        finally:
+            for attempt in held:
+                if attempt is not None:
+                    attempt.finish("cancelled")
+
+
+def test_attempt_output_process_loss_keeps_only_durable_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     opened = threading.Event()
+    swept = threading.Event()
+    step = content.Sweep.step
+
+    def signal_sweep(sweep: content.Sweep, db: sqlite3.Connection) -> bool:
+        done = step(sweep, db)
+        if done:
+            swept.set()
+        return done
 
     def fault(event: str, facts: dict[str, object]) -> None:
         if event == "after_commit_before_ack" and facts["attempt_id"] == "lost-o0":
@@ -2514,11 +2581,29 @@ threading.Event().wait(30)
         finally:
             child.kill()
             child.wait(timeout=hang_guard())
-        assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
-            "batches": 1, "terminal": "process_lost", "content_incomplete": True,
-            "incomplete_reason": "process_lost",
-        }
-        assert reader.observation_content(env.home, env.owner, "lost", "attempt_output", 1).status == "unavailable"
+        monkeypatch.setattr(content.Sweep, "step", signal_sweep)
+        env.writer.request_owner_purge()
+        assert swept.wait(hang_guard())
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            rows = db.execute("SELECT terminal FROM output_attempts WHERE group_id='lost'").fetchall()
+        assert rows == [("process_lost",)], "maintenance must repair the stored open marker"
+        env.server.close()
+        env.writer.close()
+        restarted = store.Writer(database_path(env.home))
+        restarted.start()
+        try:
+            for _ in range(2):
+                assert reader.attempt_output_state(env.home, env.owner, "lost").content == {
+                    "batches": 1, "terminal": "process_lost", "content_incomplete": True,
+                    "incomplete_reason": "process_lost",
+                }
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("SELECT terminal,incomplete_reason FROM output_attempts WHERE group_id='lost'").fetchall() == [
+                    ("process_lost", "process_lost"),
+                ]
+            assert reader.observation_content(env.home, env.owner, "lost", "attempt_output", 1).status == "unavailable"
+        finally:
+            restarted.close()
 
 
 @pytest.mark.parametrize("mebibytes", (2, 16))

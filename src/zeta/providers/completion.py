@@ -625,6 +625,13 @@ class ProviderStallError(RuntimeError):
 _ABANDONED = object()
 
 
+def commit_assistant(completion: CompletionRun, entry: ConversationEntry, child_run_id: str | None) -> None:
+    """Commit the completion and offer the append result, never a reconstructed link."""
+    completion.commit()
+    if isinstance(completion, CompletionRun):
+        completion._link_transcript(entry, child_run_id)
+
+
 class CompletionRun(AsyncIterator[StreamEvent]):
     """Public handle for one owner-managed completion."""
 
@@ -673,7 +680,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._committed = True
         self._control.budget.committed = True
 
-    def link_transcript(self, entry: ConversationEntry, child_run_id: str | None) -> None:
+    def _link_transcript(self, entry: ConversationEntry, child_run_id: str | None) -> None:
         if self._logical_call is not None and self._logical_call.output is not None:
             self._logical_call.output.link_transcript(entry, child_run_id)
 

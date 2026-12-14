@@ -94,26 +94,44 @@ MIGRATION_7 = (
     "CREATE INDEX content_attempt_blobs ON content_attempts(blob_hash)",
 )
 
-ATTEMPT_OUTPUT_SCHEMA = """CREATE TABLE output_attempts (
+ATTEMPT_OUTPUT_SCHEMA = ("""CREATE TABLE output_attempts (
     source_session_id TEXT NOT NULL,
     source_incarnation_id TEXT NOT NULL,
     group_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'attempt_output' CHECK(kind='attempt_output'),
     first_ordinal INTEGER NOT NULL DEFAULT 0 CHECK(first_ordinal=0),
-    next_ordinal INTEGER NOT NULL CHECK(next_ordinal>0),
+    next_ordinal INTEGER NOT NULL CHECK(next_ordinal>=0),
     terminal TEXT,
+    incomplete_reason TEXT,
     pid INTEGER NOT NULL,
     birth TEXT NOT NULL,
     transcript_ref TEXT,
     PRIMARY KEY(source_session_id, source_incarnation_id, group_id),
     FOREIGN KEY(source_session_id, source_incarnation_id, group_id, kind, first_ordinal)
         REFERENCES content_observations ON DELETE CASCADE
-) WITHOUT ROWID"""
+) WITHOUT ROWID""",
+    "CREATE INDEX output_open ON output_attempts(source_session_id,source_incarnation_id,group_id) WHERE terminal IS NULL",
+    """CREATE TABLE output_refs (
+        source_session_id TEXT NOT NULL, source_incarnation_id TEXT NOT NULL,
+        group_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind='attempt_output'),
+        ordinal INTEGER NOT NULL, blob_hash TEXT NOT NULL REFERENCES content_blobs(hash),
+        PRIMARY KEY(source_session_id,source_incarnation_id,group_id,kind,ordinal),
+        FOREIGN KEY(source_session_id,source_incarnation_id,group_id,kind,ordinal)
+            REFERENCES content_observations ON DELETE CASCADE
+    ) WITHOUT ROWID""",
+    "CREATE INDEX output_blob_refs ON output_refs(blob_hash)",
+)
 
 _OWNER = "source_session_id,source_incarnation_id"
 _KEY = f"{_OWNER},group_id,kind,ordinal"
 _MATCH = f"({_KEY})=(?,?,?,?,?)"
-_JOIN = f"LEFT JOIN content_refs USING ({_KEY})"
+_JOIN = f"LEFT JOIN content_refs USING ({_KEY}) LEFT JOIN output_refs USING ({_KEY})"
+_BLOB = "coalesce(content_refs.blob_hash,output_refs.blob_hash)"
+_UNREFERENCED = (
+    "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash) "
+    "AND NOT EXISTS(SELECT 1 FROM output_refs WHERE blob_hash=content_blobs.hash) "
+    "AND NOT EXISTS(SELECT 1 FROM content_attempts WHERE blob_hash=content_blobs.hash)"
+)
 
 # Independent maintenance purge work limit (replaces the deleted 8 MiB v1 transform constant).
 PURGE_BYTES_BUDGET = 8 * 1024 * 1024
@@ -472,14 +490,14 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         series = connection.execute(
-            f"SELECT next_ordinal,terminal,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+            f"SELECT next_ordinal,terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
         actor = (item.pid, json.dumps(item.birth))
-        if series is not None and series[2:] != actor:
+        if series is not None and series[3:] != actor:
             raise RedactedConflictError()
         if series is not None and item.ordinal < series[0]:
-            existing = connection.execute(f"SELECT blob_hash FROM content_refs WHERE {_MATCH}", observation).fetchone()
-            old_terminal = series[1] if item.ordinal == series[0] - 1 else None
+            existing = connection.execute(f"SELECT blob_hash FROM output_refs WHERE {_MATCH}", observation).fetchone()
+            old_terminal = series[1] if item.ordinal == series[0] - 1 and series[2] is None else None
             if existing != (digest,) or item.terminal != old_terminal:
                 raise RedactedConflictError()
             return
@@ -488,7 +506,7 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
         chunks = (item.compressed[i:i + _DECOMPRESS_CHUNK] for i in range(0, len(item.compressed), _DECOMPRESS_CHUNK))
         blob_key = _publish_v2_blob(connection, item.canonical.hash, len(item.canonical.data), len(item.compressed), chunks)
         connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*observation, now_ns))
-        connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*observation, blob_key))
+        connection.execute("INSERT INTO output_refs VALUES(?,?,?,?,?,?)", (*observation, blob_key))
         if series is None:
             connection.execute(
                 f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth) VALUES(?,?,?,1,?,?,?)",
@@ -499,6 +517,49 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
                 f"UPDATE output_attempts SET next_ordinal=next_ordinal+1,terminal=? WHERE ({_OWNER},group_id)=(?,?,?)",
                 (item.terminal, *key),
             )
+        state = owner_liveness(item.owner, home)
+        if state != "live":
+            raise ContentRefused(state)
+
+
+@dataclass(frozen=True, slots=True)
+class OutputReceipt:
+    owner: CaptureOwner
+    attempt: str
+    terminal: str
+    pid: int
+    birth: tuple[int, ...]
+    reason: str
+
+
+def _insert_output_receipt(connection: sqlite3.Connection, home: Path, item: OutputReceipt, now_ns: int) -> None:
+    """Seal without a blob, including when no earlier content batch was admitted."""
+    key = (*owner_storage_key(item.owner), item.attempt)
+    receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth))
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        state = owner_liveness(item.owner, home)
+        if state != "live":
+            raise ContentRefused(state)
+        existing = connection.execute(
+            f"SELECT terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+        ).fetchone()
+        if existing == receipt:
+            return
+        if existing is None:
+            # Share the content owner/lifecycle index, but create no payload reference.
+            connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,0,?)", (*key, "attempt_output", now_ns))
+            connection.execute(
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth) "
+                "VALUES(?,?,?,0,?,?,?,?)", (*key, *receipt),
+            )
+        elif existing == (None, None, *receipt[2:]):
+            connection.execute(
+                f"UPDATE output_attempts SET terminal=?,incomplete_reason=? WHERE ({_OWNER},group_id)=(?,?,?)",
+                (*receipt[:2], *key),
+            )
+        else:
+            raise RedactedConflictError()
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
@@ -544,31 +605,64 @@ def read_output_link(connection: sqlite3.Connection, home: Path, owner: SessionO
     return TranscriptRef(owner, *json.loads(row[0])).resolve(home, load)
 
 
+Output = OutputBatch | OutputReceipt | OutputLink
+
+
+def commit(connection: sqlite3.Connection, home: Path, item: Observation | Output, now_ns: int, *, admits_raw: bool) -> None:
+    if isinstance(item, OutputReceipt):
+        _insert_output_receipt(connection, home, item, now_ns)
+    elif not admits_raw:
+        raise ContentRefused("capacity_refused")
+    elif isinstance(item, Observation):
+        insert(connection, home, item, now_ns)
+    elif isinstance(item, OutputBatch):
+        insert_output(connection, home, item, now_ns)
+    else:
+        insert_output_link(connection, home, item)
+
+
 def read_output_state(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, attempt: str) -> Result:
-    """Classify an open attempt without exposing any unresolved scalar."""
     if owner_liveness(owner, home) != "live":
         return Result("deleted")
     row = connection.execute(
-        f"SELECT next_ordinal,terminal,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)",
+        f"SELECT next_ordinal,terminal,incomplete_reason FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)",
         (*owner_storage_key(owner), attempt),
     ).fetchone()
-    if row is None:
-        return Result("unavailable")
-    count, terminal, pid, birth_json = row
-    birth = tuple(json.loads(birth_json))
-    if terminal is None and birth:
-        try:
-            actor = identity(pid)
-            if actor is None or actor.zombie or actor.birth != birth:
-                terminal = "process_lost"
-        except OSError:
-            pass  # Identity unavailable does not prove process death.
     if owner_liveness(owner, home) != "live":
         return Result("deleted")
+    if row is None:
+        return Result("unavailable")
+    count, terminal, reason = row
     state = {"batches": count, "terminal": terminal}
-    if terminal == "process_lost":
-        state.update(content_incomplete=True, incomplete_reason="process_lost")
+    if reason is not None:
+        state.update(content_incomplete=True, incomplete_reason=reason)
     return Result("available", state)
+
+
+def _repair_open_output(connection: sqlite3.Connection, after: tuple[str, str, str]) -> tuple[str, str, str] | None:
+    rows = connection.execute(
+        f"SELECT {_OWNER},group_id,pid,birth FROM output_attempts WHERE terminal IS NULL "
+        f"AND ({_OWNER},group_id)>(?,?,?) ORDER BY {_OWNER},group_id LIMIT 16", after,
+    ).fetchall()
+    dead = []
+    for session, incarnation, attempt, pid, birth_json in rows:
+        birth = tuple(json.loads(birth_json))
+        if not birth:
+            continue
+        try:
+            actor = identity(pid)
+        except OSError:
+            continue  # Lookup failure is not evidence of death.
+        if actor is None or actor.zombie or actor.birth != birth:
+            dead.append((session, incarnation, attempt, pid, birth_json))
+    if dead:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(
+                "UPDATE output_attempts SET terminal='process_lost',incomplete_reason='process_lost' "
+                f"WHERE ({_OWNER},group_id,pid,birth)=(?,?,?,?,?) AND terminal IS NULL", dead,
+            )
+    return tuple(rows[-1][:3]) if rows else None
 
 
 def insert_finalized(
@@ -683,9 +777,10 @@ def read(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, group_
     if owner_liveness(owner, home) != "live":
         return Result("deleted")
     owner_id, owner_inc = owner_storage_key(owner)
+    refs, source_column = ("output_refs", "NULL") if kind == "attempt_output" else ("content_refs", "source_ref")
     row = connection.execute(
-        f"SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version, compressed_bytes "
-        f"FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
+        f"SELECT blob_hash, {source_column}, content, uncompressed_bytes, representation_version, compressed_bytes "
+        f"FROM {refs} LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
         (owner_id, owner_inc, group_id, kind, ordinal),
     ).fetchone()
     if row is None:
@@ -764,12 +859,16 @@ class Sweep:
         self.blob_limit = _MAX_BLOBS
         self.owners_done = False
         self.pending: list[str] = []
+        self.output_key: tuple[str, str, str] | None = ("", "", "")
 
     def step(self, connection: sqlite3.Connection) -> bool:
         if self.pending:
             self._orphans(connection, pending=True)
             return False
         if self.owners_done:
+            if self.output_key is not None:
+                self.output_key = _repair_open_output(connection, self.output_key)
+                return False
             return self._orphans(connection, pending=False)
         # Bound the number of filesystem checks even when all owners are live.
         for _ in range(16):
@@ -795,9 +894,9 @@ class Sweep:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+                f"SELECT {_KEY},{_BLOB},CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
                 f"FROM content_observations {_JOIN} "
-                f"LEFT JOIN content_blobs ON hash=blob_hash WHERE ({_OWNER})=(?,?) ORDER BY {_KEY} LIMIT ?",
+                f"LEFT JOIN content_blobs ON hash={_BLOB} WHERE ({_OWNER})=(?,?) ORDER BY {_KEY} LIMIT ?",
                 (*owner, self.owner_limit),
             )
             batch = list(_budget(rows))
@@ -810,10 +909,7 @@ class Sweep:
         start = self.clock()
         count = 0
         limit = self.blob_limit
-        unreferenced = (
-            "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash) "
-            "AND NOT EXISTS(SELECT 1 FROM content_attempts WHERE blob_hash=content_blobs.hash)"
-        )
+        unreferenced = _UNREFERENCED
         next_key = self.blob_key
         with connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -872,9 +968,10 @@ def delete_oldest_chunk(connection: sqlite3.Connection, *, limit: int = 128) -> 
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         rows = connection.execute(
-            f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+            f"SELECT {_KEY},{_BLOB},CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
             f"FROM content_observations {_JOIN} "
-            f"LEFT JOIN content_blobs ON hash=blob_hash "
+            f"LEFT JOIN content_blobs ON hash={_BLOB} "
+            "WHERE kind<>'attempt_output' OR output_refs.blob_hash IS NOT NULL "
             f"ORDER BY created_ns, {_KEY} LIMIT ?",
             (limit,),
         )
@@ -893,10 +990,7 @@ def purge_orphan_blobs(
     limit: int = _MAX_BLOBS,
 ) -> tuple[int, list[str]]:
     """Delete one bounded chunk of unreferenced content blobs/v2 payload parts."""
-    unreferenced = (
-        "NOT EXISTS(SELECT 1 FROM content_refs WHERE blob_hash=content_blobs.hash) "
-        "AND NOT EXISTS(SELECT 1 FROM content_attempts WHERE blob_hash=content_blobs.hash)"
-    )
+    unreferenced = _UNREFERENCED
     removed_units = 0
     remaining = list(pending) if pending else []
     with connection:
@@ -950,9 +1044,9 @@ def delete_expired_non_session_chunk(
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         rows = connection.execute(
-            f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+            f"SELECT {_KEY},{_BLOB},CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
             f"FROM content_observations {_JOIN} "
-            f"LEFT JOIN content_blobs ON hash=blob_hash "
+            f"LEFT JOIN content_blobs ON hash={_BLOB} "
             f"WHERE instr(source_session_id, '/') > 0 AND created_ns < ? "
             f"ORDER BY created_ns, {_KEY} LIMIT ?",
             (raw_cutoff_ns, limit),

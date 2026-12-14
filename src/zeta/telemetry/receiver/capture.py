@@ -25,6 +25,7 @@ from typing import Any
 from ..capture_client import (
     ATTEMPT_TERMINALS,
     MAX_CHUNK_BYTES,
+    OUTPUT_RECEIPT_REASONS,
     CaptureFacts,
     FrameType,
     ProtocolFrameError,
@@ -95,6 +96,31 @@ class _QueuedCapture:
     finished: threading.Event = field(default_factory=threading.Event)
 
 
+def _output_header(packet: bytes, extra: str) -> tuple:
+    try:
+        raw = fields(decode_json_payload(packet), "owner_scope", "source_session_id", "source_incarnation_id",
+                     "attempt_id", "terminal", "pid", "birth", extra)
+        owner = owner_from_wire(raw)
+        attempt, terminal = raw["attempt_id"], raw["terminal"]
+        if not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
+            raise ValueError("invalid attempt")
+        if terminal is not None and (terminal == "process_lost" or terminal not in ATTEMPT_TERMINALS):
+            raise ValueError("invalid terminal")
+        pid = integer(raw["pid"], 2**31 - 1, 1)
+        birth = raw["birth"]
+        if not isinstance(birth, list) or len(birth) > 2:
+            raise ValueError("invalid process birth")
+        birth = tuple(integer(value, 2**63 - 1) for value in birth)
+        detail = raw[extra]
+        if extra == "ordinal":
+            detail = integer(detail, 2**63 - 2)
+        elif detail not in OUTPUT_RECEIPT_REASONS:
+            raise ValueError("invalid incomplete reason")
+        return owner, attempt, terminal, pid, birth, detail
+    except (ValueError, TypeError, KeyError):
+        raise ControlRefused("content_invalid") from None
+
+
 class CaptureServer:
     """Local AF_UNIX capture-v2 server backed by ``SpoolLedger`` and sole-writer ``Writer``."""
 
@@ -132,6 +158,7 @@ class CaptureServer:
         self._worker = CaptureWorker(self._generation_bytes)
         self._worker_death_counted = False
         self._restart_at = 0.0
+        self._output_receipts = threading.BoundedSemaphore(4)
         self._output_admission = threading.BoundedSemaphore(1)
         self._raw_credits = 0
         self._raw_credits_high_water = 0
@@ -368,23 +395,8 @@ class CaptureServer:
             header, sep, body = packet.partition(b"\n")
             if not sep or len(header) > 4096 or not 0 < len(body) <= 2 * MAX_CHUNK_BYTES + 256:
                 raise ControlRefused("content_invalid")
-            try:
-                raw = fields(decode_json_payload(header), "owner_scope", "source_session_id", "source_incarnation_id",
-                             "attempt_id", "ordinal", "terminal", "pid", "birth")
-                owner = owner_from_wire(raw)
-                attempt, terminal = raw["attempt_id"], raw["terminal"]
-                if not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
-                    raise ValueError("invalid attempt")
-                if terminal is not None and terminal not in ATTEMPT_TERMINALS:
-                    raise ValueError("invalid terminal")
-                ordinal = integer(raw["ordinal"], 2**63 - 2)
-                pid = integer(raw["pid"], 2**31 - 1, 1)
-                birth = raw["birth"]
-                if not isinstance(birth, list) or len(birth) > 2:
-                    raise ValueError("invalid process birth")
-                birth = tuple(integer(value, 2**63 - 1) for value in birth)
-            except (ValueError, TypeError, KeyError):
-                raise ControlRefused("content_invalid") from None
+            raw = _output_header(header, "ordinal")
+            owner, attempt, terminal, pid, birth, ordinal = raw
             state = owner_liveness(owner, self._home)
             if state != "live":
                 raise ControlRefused(state)
@@ -404,6 +416,23 @@ class CaptureServer:
             send_json_frame(conn, FrameType.COMPLETE, {})
         finally:
             self._output_admission.release()
+
+    def _serve_output_receipt(self, conn: socket.socket, packet: bytes) -> None:
+        if not self._output_receipts.acquire(blocking=False):
+            raise ControlRefused("queue_full")
+        try:
+            owner, attempt, terminal, pid, birth, reason = _output_header(packet, "reason")
+            if terminal is None:
+                raise ControlRefused("content_invalid")
+            try:
+                self._writer.commit_output(content.OutputReceipt(owner, attempt, terminal, pid, birth, reason))
+            except content.ContentRefused as exc:
+                raise ControlRefused(str(exc)) from None
+            if self._fault_hook is not None:
+                self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-receipt"})
+            send_json_frame(conn, FrameType.COMPLETE, {})
+        finally:
+            self._output_receipts.release()
 
     def _serve_output_link(self, conn: socket.socket, packet: bytes) -> None:
         if len(packet) > 4096 or not self._output_admission.acquire(blocking=False):
@@ -466,6 +495,9 @@ class CaptureServer:
         kind, packet = recover(conn, generation, self._writer.capture_control, self._fault_hook)
         if kind is FrameType.OUTPUT_BATCH:
             self._serve_output(conn, packet)
+            return
+        if kind is FrameType.OUTPUT_RECEIPT:
+            self._serve_output_receipt(conn, packet)
             return
         if kind is FrameType.OUTPUT_LINK:
             self._serve_output_link(conn, packet)

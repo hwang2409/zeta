@@ -18,7 +18,7 @@ from ..providers.transport import (
     CodexResponsesTransport,
     HTTPClientLease,
 )
-from ..telemetry.attempt_output import AttemptOutput
+from ..telemetry.attempt_output import AttemptOutput, finish_output
 from ..telemetry.final_body import (
     logical_call_scope,
     process_generation,
@@ -98,12 +98,10 @@ class CodexWire:
                         async with asyncio.timeout(5):
                             await writer.drain()
             except InvalidResponses:
-                if observation is not None:
-                    observation.finish("frame_rejected")
+                finish_output(observation, "frame_rejected")
                 raise
             except (ConnectionError, TimeoutError):
-                if observation is not None:
-                    observation.finish("client_disconnected")
+                finish_output(observation, "client_disconnected")
                 raise
 
         req_id = request_id or f"req_{uuid4().hex}"

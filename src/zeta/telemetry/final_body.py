@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from .attempt_output import AttemptOutput
+from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
 from .recorder import ObservationRecorder
 
@@ -163,6 +163,7 @@ def observe_final_body(
     if active is None:
         return None
     try:
+        on_unavailable = outage_counter(active.recorder.home)
         lease = BytesBodyRef(body)
         try:
             attempt_id, ordinal, previous, reset = active.next_attempt()
@@ -178,15 +179,17 @@ def observe_final_body(
             )
             active.recorder.begin_final_body(
                 active.recorder.owner, attempt_id, lease, facts,
-                socket_path=active.socket_path,
+                socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
         except Exception:
             lease.release()
             raise
         if endpoint_class != "websearch":
-            output = active.recorder.begin_attempt_output(attempt_id, facts, socket_path=active.socket_path)
+            output = active.recorder.begin_attempt_output(
+                attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
+            )
             active.output = output
-            if previous is not None and output is not None:
+            if previous is not None:
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
             return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends

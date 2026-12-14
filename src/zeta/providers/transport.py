@@ -35,7 +35,14 @@ from ..runtime._async_close import (
 from ..runtime._async_close import (
     retain_background_closes as _retain_background_closes,
 )
-from ..telemetry.attempt_output import AttemptOutput
+from ..telemetry.attempt_output import (
+    AttemptOutput,
+    bind_transport_output,
+    finish_output,
+    finish_provider_output,
+    observe_record,
+    reject_sse_text,
+)
 from ..telemetry.final_body import observe_final_body
 from .completion import report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
@@ -189,12 +196,10 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         try:
             payload = json.loads(value)
         except (json.JSONDecodeError, TypeError) as exc:
-            if self.observation is not None:
-                self.observation.rejected_text(value, eof=eof)
+            reject_sse_text(self.observation, value, eof=eof)
             raise self.error_type(f"{self.provider} returned invalid SSE JSON") from exc
         if not isinstance(payload, dict):
-            if self.observation is not None:
-                self.observation.observe("rejected", {"event": event, "payload": payload})
+            observe_record(self.observation, "rejected", {"event": event, "payload": payload})
             raise self.error_type(f"{self.provider} SSE payload is not an object")
         return event, payload
 
@@ -493,8 +498,7 @@ class CodexResponsesTransport:
             endpoint_class=endpoint_class,
             serializer_version=serializer_version,
         )
-        if observe_attempt is not None:
-            observe_attempt(observation)
+        observation = bind_transport_output(observation, observe_attempt)
         primary = None
         try:
             async with asyncio.timeout(header_timeout):
@@ -507,8 +511,7 @@ class CodexResponsesTransport:
             primary = exc
             raise
         finally:
-            if observe_attempt is None and observation is not None:
-                observation.finish_provider(primary, completed=primary is None)
+            finish_provider_output(observation, primary, completed=primary is None)
 
     @staticmethod
     async def passthrough(
@@ -567,8 +570,7 @@ class CodexResponsesTransport:
                         continue
                     raise
                 finally:
-                    if observation is not None:
-                        observation.finish(terminal)
+                    finish_output(observation, terminal)
                 if status in _CODEX_AUTH and not closing():
                     attempt = await credentials.refresh_existing_attempt(client, borrow, attempt.generation)
         return None

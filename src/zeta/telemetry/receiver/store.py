@@ -526,7 +526,7 @@ def open_database(path: Path) -> None:
                 for statement in control.SCHEMA:
                     connection.execute(statement)
             if version < 9:
-                connection.execute(content.ATTEMPT_OUTPUT_SCHEMA)
+                for statement in content.ATTEMPT_OUTPUT_SCHEMA: connection.execute(statement)
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -593,7 +593,7 @@ class _LookupAttempt:
 
 _WAKE = object()
 type _FinalizedTask = tuple[content.FinalizedObservation, SpoolFile, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.OutputBatch | content.OutputLink
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.Output
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -605,6 +605,7 @@ class _IngestQueue(queue.Queue[_Work | None]):
         self._bytes = self._high_water = 0
         self._control_entries = 0
         self._controls = deque()
+        self._last_was_output = False
         self._woken = False
 
     def wake(self) -> None:
@@ -616,7 +617,7 @@ class _IngestQueue(queue.Queue[_Work | None]):
         request = item[0]
         if isinstance(request, control.Request):
             cost = max(1, len(request.batch.entries)) if request.batch else 1
-        elif isinstance(request, (_LookupAttempt, content.OutputBatch, content.OutputLink)):
+        elif isinstance(request, (_LookupAttempt, content.Output)):
             cost = 1
         else:
             raise TypeError(f"unexpected control-lane payload {type(request).__name__}")
@@ -646,11 +647,14 @@ class _IngestQueue(queue.Queue[_Work | None]):
         return len(self.queue) + len(self._controls) + int(self._woken)
 
     def _get(self) -> Any:
-        if self._controls:
+        # Limit consecutive output turns when raw input is waiting.
+        if self._controls and not (self.queue and self._last_was_output and isinstance(self._controls[0][0][0], content.Output)):
             item, cost = self._controls.popleft()
+            self._last_was_output = isinstance(item[0], content.Output)
             self._control_entries -= cost
             return item
         if self.queue:
+            self._last_was_output = False
             item = super()._get()
             if item is not None:
                 self._bytes -= item[2]
@@ -835,25 +839,12 @@ class Writer:
         timeout: float = 1.0,
     ) -> tuple[str, str | None, int | None]:
         """Read-only lookup on the sole writer control lane for lost-ack replay during refusal."""
-        if self._stopping.is_set() or not self._thread.is_alive():
-            return "stopping", None, None
-        done = threading.Event()
-        result: list[object] = []
-
-        def reply(value: object) -> None:
-            result.append(value)
-            done.set()
-
         try:
-            self._queue.put_control((_LookupAttempt(owner, attempt_id, facts_json), reply, 0))
-        except queue.Full:
+            return self._request_control(_LookupAttempt(owner, attempt_id, facts_json), timeout=timeout)
+        except control.ControlRefused as exc:
+            return ("stopping" if str(exc) == "stopping" else "absent"), None, None
+        except TimeoutError:
             return "absent", None, None
-        if not done.wait(timeout=timeout):
-            return "absent", None, None
-        outcome = result[0]
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome  # type: ignore[return-value]
 
     def submit_finalized_sync(
         self,
@@ -901,28 +892,14 @@ class Writer:
         if isinstance(outcome, BaseException):
             raise outcome
 
-    def commit_output(self, batch: content.OutputBatch | content.OutputLink) -> None:
-        """Commit a receiver-redacted, independently admitted output batch."""
-        if self._stopping.is_set() or not self._thread.is_alive():
-            raise control.ControlRefused("stopping")
-        done = threading.Event()
-        result: list[object] = []
-
-        def reply(value: object) -> None:
-            result.append(value)
-            done.set()
-
-        try:
-            self._queue.put_control((batch, reply, 0))
-        except queue.Full:
-            raise control.ControlRefused("queue_full") from None
-        if not done.wait(4):
-            raise TimeoutError("output commit acknowledgement timeout")
-        if isinstance(result[0], BaseException):
-            raise result[0]
+    def commit_output(self, item: content.Output) -> None:
+        self._request_control(item, timeout=4)
 
     def capture_control(self, request: control.Request) -> dict:
         """Execute a safe control operation through the same SQLite writer mailbox."""
+        return self._request_control(request, timeout=1)
+
+    def _request_control(self, request: control.Request | content.Output | _LookupAttempt, *, timeout: float) -> Any:
         if self._stopping.is_set() or not self._thread.is_alive():
             raise control.ControlRefused("stopping")
         done = threading.Event()
@@ -936,7 +913,7 @@ class Writer:
             self._queue.put_control((request, reply, 0))
         except queue.Full:
             raise control.ControlRefused("queue_full") from None
-        if not done.wait(1):
+        if not done.wait(timeout):
             raise TimeoutError("capture control acknowledgement timeout")
         if isinstance(result[0], BaseException):
             raise result[0]
@@ -1078,23 +1055,8 @@ class Writer:
                     )
                 elif isinstance(rows, control.Request):
                     outcome = self._control(rows)
-                elif isinstance(rows, (content.OutputBatch, content.OutputLink)):
-                    if not self._capacity.admits_raw():
-                        raise content.ContentRefused("capacity_refused")
-                    if isinstance(rows, content.OutputLink):
-                        outcome = content.insert_output_link(self._connection, self._home, rows)
-                    else:
-                        outcome = content.insert_output(self._connection, self._home, rows, self._clock_ns())
-                    self._observe_layout()
-                    self._update_sql_meta(self._clock_ns())
-                    self._capacity.sample("commit")
-                elif isinstance(rows, content.Observation):
-                    if not self._capacity.admits_raw():
-                        raise content.ContentRefused("capacity_refused")
-                    outcome = content.insert(self._connection, self._home, rows, self._clock_ns())
-                    self._observe_layout()
-                    self._update_sql_meta(self._clock_ns())
-                    self._capacity.sample("commit")
+                elif isinstance(rows, (content.Observation, content.Output)):
+                    outcome = self._commit_content(rows)
                 else:
                     if not self._capacity.admits_raw():
                         self._counts.add(Kind.SPAN, Outcome.DROPPED, Reason.CAPACITY_REFUSED, len(rows))
@@ -1103,6 +1065,13 @@ class Writer:
             except Exception as exc:  # noqa: BLE001 - send failures to the ingest caller
                 outcome = exc
         reply(outcome)
+
+    def _commit_content(self, item: content.Observation | content.Output) -> None:
+        now_ns = self._clock_ns()
+        content.commit(self._connection, self._home, item, now_ns, admits_raw=self._capacity.admits_raw())
+        self._observe_layout()
+        self._update_sql_meta(now_ns)
+        self._capacity.sample("commit")
 
     def _dispatch_finalized(self, task: _FinalizedTask, reply: Callable[[object], None]) -> None:
         finalized, spool, fault_hook, check_active = task
