@@ -28,6 +28,7 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from ..runtime._async_close import is_control_exception, merge_exception
+from ..telemetry.final_body import current_logical_call, use_logical_call
 from .must_complete_close import (
     DeadlineClock,
     MonotonicDeadlineClock,
@@ -660,6 +661,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._retry_usage: dict[str, Any] | None = None
         self._rate_limit_hold = False
         self._rate_limit_state: object | None = None
+        self._logical_call = current_logical_call()
 
     def __aiter__(self) -> CompletionRun:
         return self
@@ -759,9 +761,15 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             return False
         self._rate_limit_hold = False
         self._attempt_salvaged = False
-        self._attempt = self._adapter.create_attempt(
-            self._messages, self._tool_schemas, self._token
-        )
+        if self._logical_call is not None:
+            with use_logical_call(self._logical_call):
+                self._attempt = self._adapter.create_attempt(
+                    self._messages, self._tool_schemas, self._token
+                )
+        else:
+            self._attempt = self._adapter.create_attempt(
+                self._messages, self._tool_schemas, self._token
+            )
         self._transport_deadline = None
         return True
 
@@ -795,6 +803,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 else self._transport_idle
             )
             deadline_error = ProviderStallError(kind, seconds)
+        if self._logical_call is not None:
+            with use_logical_call(self._logical_call):
+                return await self._await_step(
+                    attempt.__anext__(),
+                    deadline=deadline,
+                    deadline_error=deadline_error,
+                    deadline_wins_tie=(
+                        task_deadline is not None and task_deadline == deadline
+                    ),
+                )
         return await self._await_step(
             attempt.__anext__(),
             deadline=deadline,

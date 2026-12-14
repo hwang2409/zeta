@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..session_incarnation import SessionOwner, current_owner
+from ..session_incarnation import current_owner
 from .capture_client import (
     MAX_CHUNK_BYTES,
     CaptureFacts,
@@ -14,14 +14,23 @@ from .capture_client import (
     FinalBodyLease,
     start_capture,
 )
+from .owner import CaptureOwner, owner_liveness, owner_scope
 
 
 @dataclass(frozen=True, slots=True)
 class ObservationRecorder:
-    """A root binding shared unchanged by its child observation adapters."""
+    """An immutable owner binding shared unchanged by its child observation adapters."""
 
     _home: Path
-    _owner: SessionOwner
+    _owner: CaptureOwner
+
+    @property
+    def home(self) -> Path:
+        return self._home
+
+    @property
+    def owner(self) -> CaptureOwner:
+        return self._owner
 
     @classmethod
     def capture(cls, home: Path, root_session_id: str) -> ObservationRecorder | None:
@@ -33,13 +42,19 @@ class ObservationRecorder:
         owner = current_owner(home, root_session_id)
         return None if owner is None else cls(home, owner)
 
-    def submit_on_worker(self, send: Callable[[SessionOwner], None]) -> str:
+    @classmethod
+    def for_owner(cls, home: Path, owner: CaptureOwner) -> ObservationRecorder:
+        """Bind one validated typed owner from the closed owner union."""
+        owner_scope(owner)
+        return cls(home, owner)
+
+    def submit_on_worker(self, send: Callable[[CaptureOwner], None]) -> str:
         """Check before invoking the worker's redaction/submission operation.
 
         Return the drop reason or 'submitted'. The receiver must still check
         the exact owner: deletion can race after worker admission.
         """
-        state = self._owner.liveness(self._home)
+        state = owner_liveness(self._owner, self._home)
         if state != "live":
             return state
         send(self._owner)
@@ -47,7 +62,7 @@ class ObservationRecorder:
 
     def begin_final_body(
         self,
-        owner: SessionOwner,
+        owner: CaptureOwner,
         attempt: str,
         body_ref: FinalBodyLease,
         facts: CaptureFacts,

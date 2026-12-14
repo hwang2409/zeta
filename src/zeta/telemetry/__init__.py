@@ -133,9 +133,22 @@ _NOOP = SpanHandle()
 class Telemetry:
     """A process-owned, optional telemetry provider."""
 
-    def __init__(self, implementation: object | None = None, receiver: object | None = None) -> None:
+    def __init__(
+        self,
+        implementation: object | None = None,
+        receiver: object | None = None,
+        *,
+        capture_home: Path | None = None,
+    ) -> None:
         self._implementation = implementation
         self._receiver = receiver
+        self._capture_home = capture_home
+
+    def capture_home(self) -> Path | None:
+        """Return the home directory for built-in local capture, or None when disabled/external."""
+        if self._capture_home is not None:
+            return self._capture_home
+        return None if self._receiver is None else getattr(self._receiver, "_home", None)
 
     @classmethod
     def disabled(cls) -> Telemetry:

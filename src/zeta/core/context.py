@@ -49,6 +49,7 @@ from ..compaction import (
 )
 from ..protocol.tool_batches import interrupted_tool_result, repair_tool_batches
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.recorder import ObservationRecorder
 from ..protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
     ASSISTANT_RESPONSE_STATE,
@@ -206,6 +207,7 @@ class ContextAssembler(ContextMarkerMixin):
             backend=backend,
             inference_span=self._summary_inference_span,
         )
+        self._capture_recorder: ObservationRecorder | None = None
         self.compaction_policy.backend = (
             self._request_admission if backend is not None else None
         )
@@ -219,6 +221,16 @@ class ContextAssembler(ContextMarkerMixin):
             self._prompt_state,
         )
         self._display_tokens = self._stored_display_tokens()
+
+    @property
+    def capture_recorder(self) -> ObservationRecorder | None:
+        return self._capture_recorder
+
+    @capture_recorder.setter
+    def capture_recorder(self, recorder: ObservationRecorder | None) -> None:
+        self._capture_recorder = recorder
+        self._request_admission.capture_recorder = recorder
+        self.compaction_policy.capture_recorder = recorder
 
     def _stored_display_tokens(self) -> int | None:
         """Return the context size a resume shows before any assembly.

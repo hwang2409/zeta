@@ -1,0 +1,1266 @@
+"""Slice 2e final-body adapter, typed owner union, provenance, and exclusion tests."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import socket
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.support.credentials import named_account_credentials
+from tests.support.owned import hang_guard
+from tests.support.sockets import short_socket_path
+from zeta.accounts.store import AccountStore
+from zeta.accounts.usage import AccountUsage
+from zeta.codex import JWT_AUTH_CLAIM, CodexCredentialDriver
+from zeta.compaction import CompactionPolicy
+from zeta.core.abort import AbortSignal
+from zeta.core.context_parts.admission import SessionRequestAdmission
+from zeta.core.store import ConversationStore
+from zeta.memory.provider import complete_reconciliation
+from zeta.oauth import OAuthTokens
+from zeta.protocol.types import Message, MessageRole, TextContent, ToolCall
+from zeta.providers.anthropic import (
+    AnthropicApiKeyCredential,
+    AnthropicBackend,
+    AnthropicCredentialDriver,
+)
+from zeta.providers.codex import CodexBackend
+from zeta.providers.completion import (
+    CompletionControl,
+    CompletionRetryBudget,
+    ResetPolicy,
+)
+from zeta.providers.ollama import OllamaBackend, model_context_window
+from zeta.providers.recovery_probe import Readiness, probe_owner, probe_readiness
+from zeta.providers.recovery_schedule import (
+    ProviderRecoveryCoordinator,
+    RecoverySchedule,
+)
+from zeta.providers.transport import CodexResponsesTransport
+from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
+from zeta.skills import SkillCatalog
+from zeta.subscription_proxy.codex_wire import CodexWire
+from zeta.subscription_proxy.runtime import ProxyRuntime
+from zeta.telemetry import SpanHandle
+from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts, CaptureHandle
+from zeta.telemetry.final_body import logical_call_scope, process_generation
+from zeta.telemetry.lexical import REDACTED_SECRET
+from zeta.telemetry.owner import (
+    CaptureOwner,
+    ProbeOwner,
+    ProjectOwner,
+    ProxyOwner,
+    owner_from_storage_key,
+    owner_from_wire,
+    owner_liveness,
+    owner_scope,
+    owner_storage_key,
+    owner_to_wire,
+)
+from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver.capture import CaptureServer
+from zeta.telemetry.receiver.paths import MAX_BYTES, RAW_DAYS, database_path
+from zeta.telemetry.recorder import ObservationRecorder
+from zeta.tools._web_clients import SessionWebClients
+from zeta.tools.registry import ToolRegistry
+from zeta.tools.websearch import codex as codex_websearch
+from zeta.tools.websearch import register as register_websearch
+
+pytestmark = pytest.mark.platform
+
+_SAFE_FACT_KEYS = frozenset({
+    "attempt_ordinal",
+    "endpoint_class",
+    "group_id",
+    "kind",
+    "logical_owner_class",
+    "media_type",
+    "method",
+    "serializer_version",
+    "wire_bytes",
+})
+
+
+@dataclass
+class _CapturedCall:
+    owner: CaptureOwner
+    attempt_id: str
+    facts: CaptureFacts
+    body_obj: bytes
+    body_bytes: bytes
+    handle: CaptureHandle
+
+
+class _CaptureSpy:
+    """Wrap ObservationRecorder.begin_final_body to record exact lease identity and handles."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, socket_path: Path | None = None) -> None:
+        self.calls: list[_CapturedCall] = []
+        self._lock = threading.Lock()
+        original = ObservationRecorder.begin_final_body
+
+        def wrapped(
+            recorder: ObservationRecorder,
+            owner: CaptureOwner,
+            attempt: str,
+            body_ref: BytesBodyRef,
+            facts: CaptureFacts,
+            *,
+            socket_path: Path | None = socket_path,
+            **kwargs: Any,
+        ) -> CaptureHandle:
+            view = body_ref._view
+            assert view is not None and isinstance(view.obj, bytes)
+            body_obj = view.obj
+            raw_copy = bytes(body_obj)
+            effective_socket = socket_path if socket_path is not None else kwargs.pop("socket_path", None)
+            handle = original(recorder, owner, attempt, body_ref, facts, socket_path=effective_socket, **kwargs)
+            with self._lock:
+                self.calls.append(_CapturedCall(owner, attempt, facts, body_obj, raw_copy, handle))
+            return handle
+
+        # Use default socket_path only when caller did not supply one.
+        def dispatch(
+            recorder: ObservationRecorder,
+            owner: CaptureOwner,
+            attempt: str,
+            body_ref: BytesBodyRef,
+            facts: CaptureFacts,
+            **kwargs: Any,
+        ) -> CaptureHandle:
+            if kwargs.get("socket_path") is None and socket_path is not None:
+                kwargs["socket_path"] = socket_path
+            return wrapped(recorder, owner, attempt, body_ref, facts, **kwargs)
+
+        monkeypatch.setattr(ObservationRecorder, "begin_final_body", dispatch)
+
+    def wait_all(self, timeout: float = 20.0) -> list[str]:
+        return [call.handle.wait(timeout=hang_guard(timeout)).status for call in self.calls]
+
+
+@dataclass
+class _Env:
+    home: Path
+    socket_path: Path
+    writer: store.Writer
+    server: CaptureServer
+    session_owner: SessionOwner
+    session_recorder: ObservationRecorder
+
+
+@contextmanager
+def _capture_env(
+    root: Path,
+    *,
+    with_session: bool = True,
+    max_bytes: int = MAX_BYTES,
+    fault_hook=None,
+    clock_ns=None,
+) -> Iterator[_Env]:
+    home = root / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    # Initialize storage-format manifest before creating session directories so AccountStore works.
+    AccountStore(home)
+    telemetry_dir = home / "telemetry"
+    telemetry_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(telemetry_dir, 0o700)
+    sock_path = short_socket_path(home, "c2e")
+
+    if with_session:
+        session_dir = home / "sessions" / "sess-root-1"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        create_incarnation(session_dir)
+        owner = current_owner(home, "sess-root-1")
+        assert owner is not None
+        recorder = ObservationRecorder.capture(home, "sess-root-1")
+        assert recorder is not None
+    else:
+        owner = SessionOwner("absent-sess", "0" * 32)
+        recorder = ObservationRecorder.for_owner(home, owner)
+
+    writer = store.Writer(database_path(home), max_bytes=max_bytes, clock_ns=clock_ns or time.time_ns)
+    writer.start()
+    server = CaptureServer(
+        telemetry_dir,
+        writer,
+        home=home,
+        socket_path=sock_path,
+        fault_hook=fault_hook,
+    )
+    server.start()
+    try:
+        yield _Env(home, sock_path, writer, server, owner, recorder)
+    finally:
+        server.close()
+        writer.close()
+
+
+def _codex_jwt(account_id: str) -> str:
+    claims = base64.urlsafe_b64encode(
+        json.dumps({JWT_AUTH_CLAIM: {"chatgpt_account_id": account_id}}).encode()
+    )
+    return f"fake.{claims.decode().rstrip('=')}.fake"
+
+
+class _FakeOAuthAnthropicCredential:
+    def __init__(self, token: str = "sk-ant-oat01-secret-token-value") -> None:
+        self._token = token
+
+    async def access_token(self, client: httpx.AsyncClient) -> str:
+        del client
+        return self._token
+
+    async def refresh_token(self, client: httpx.AsyncClient) -> str:
+        del client
+        return self._token
+
+    def auth_headers(self, token: str) -> dict[str, str]:
+        return {"authorization": f"Bearer {token}"}
+
+    def beta_header(self) -> str:
+        return "oauth-2025-04-20,claude-code-20250219"
+
+
+class _FakeCodexCredential:
+    def __init__(self, tmp_path: Path, token: str = "codex-oauth-secret-token") -> None:
+        self.path = tmp_path / "codex-auth.json"
+        self._token = token
+
+    async def access_token(self, client: httpx.AsyncClient) -> str:
+        del client
+        return self._token
+
+    async def refresh_token(self, client: httpx.AsyncClient) -> str:
+        del client
+        return self._token
+
+    def auth_headers(self, token: str) -> dict[str, str]:
+        return {"authorization": f"Bearer {token}", "chatgpt-account-id": "acct-secret-123"}
+
+
+def _anthropic_sse_response(text: str = "ok") -> httpx.Response:
+    events = [
+        {"type": "message_start", "message": {"id": "msg_1", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 5, "output_tokens": 0}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    ]
+    payload = "".join(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events).encode()
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=payload)
+
+
+def _codex_sse_response(text: str = "ok") -> httpx.Response:
+    events = [
+        {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}},
+        {"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": ""}},
+        {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text},
+        {"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": text},
+        {"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": text}]}},
+        {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}},
+    ]
+    payload = "".join(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events).encode()
+    return httpx.Response(200, headers={"content-type": "text/event-stream", "content-length": str(len(payload))}, content=payload)
+
+
+def _ollama_ndjson_response(text: str = "ok") -> httpx.Response:
+    lines = [
+        {"model": "qwen3:8b", "message": {"role": "assistant", "content": text}, "done": False},
+        {"model": "qwen3:8b", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 4, "eval_count": 2},
+    ]
+    payload = "".join(json.dumps(row) + "\n" for row in lines).encode()
+    return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=payload)
+
+
+def _assert_safe_facts(facts: dict[str, object], *, expected_wire_bytes: int, forbidden_tokens: tuple[str, ...]) -> None:
+    assert set(facts) == _SAFE_FACT_KEYS
+    assert facts["wire_bytes"] == expected_wire_bytes
+    serialized = json.dumps(facts, sort_keys=True)
+    for secret in forbidden_tokens:
+        assert secret not in serialized
+
+
+def _collect_strings(node: object) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            out.extend(_collect_strings(item))
+    elif isinstance(node, dict):
+        for v in node.values():
+            out.extend(_collect_strings(v))
+    return out
+
+
+class _FakeStreamWriter:
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+        self._closing = False
+
+    def write(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+
+def test_typed_owner_union_and_raw_window_lifecycle(tmp_path: Path) -> None:
+    """All four owner scopes are distinct closed types; session deletion affects only session owners,
+    while project/proxy/probe bypass session-dir liveness and age out at the raw window."""
+    # Non-session keys cannot be smuggled into SessionOwner or mismatched on the wire.
+    with pytest.raises(ValueError):
+        SessionOwner("project/" + "a" * 32, "b" * 32)
+    with pytest.raises(ValueError):
+        owner_from_wire({
+            "owner_scope": "session",
+            "source_session_id": "proxy/req_1",
+            "source_incarnation_id": "a" * 32,
+        })
+    with pytest.raises(ValueError):
+        owner_from_wire({
+            "owner_scope": "proxy",
+            "source_session_id": "sess-root-1",
+            "source_incarnation_id": "a" * 32,
+        })
+
+    now_ns = [1_800_000_000 * 10**9]
+    with _capture_env(tmp_path, clock_ns=lambda: now_ns[0]) as env:
+        owners: list[tuple[CaptureOwner, str, str]] = [
+            (env.session_owner, "session", "messages"),
+            (ProjectOwner.for_project("proj-alpha"), "memory", "messages"),
+            (ProxyOwner(process_generation(), "req_proxy_matrix_1"), "proxy_normalized", "messages"),
+            (ProbeOwner.for_account("anthropic", "acct-1", process_generation()), "probe", "probe"),
+        ]
+        # Round-trip storage/wire helpers for every scope.
+        for owner, owner_class, endpoint in owners:
+            assert owner_from_storage_key(*owner_storage_key(owner)) == owner
+            assert owner_from_wire(owner_to_wire(owner)) == owner
+            assert owner_liveness(owner, env.home) == "live"
+            body = json.dumps({"scope": owner_scope(owner), "note": "safe"}).encode()
+            rec = ObservationRecorder.for_owner(env.home, owner)
+            facts = CaptureFacts(
+                method="POST",
+                endpoint_class=endpoint,
+                media_type="application/json",
+                serializer_version="test-v1",
+                wire_bytes=len(body),
+                logical_owner_class=owner_class,
+                attempt_ordinal=0,
+                group_id=f"grp-{owner_scope(owner)}",
+                kind="provider_attempt",
+            )
+            outcome = rec.begin_final_body(
+                owner, f"att-{owner_scope(owner)}", BytesBodyRef(body), facts, socket_path=env.socket_path
+            ).wait(timeout=hang_guard(20))
+            assert outcome.status == "available"
+            status, manifest = reader.attempt_manifest(env.home, owner, f"att-{owner_scope(owner)}")
+            assert status == "available" and manifest is not None
+            assert manifest.safe_facts["logical_owner_class"] == owner_class
+            read_res = reader.observation_content(env.home, owner, f"grp-{owner_scope(owner)}", "provider_attempt", 0)
+            assert read_res.status == "available"
+
+        # Delete the session directory: only SessionOwner becomes deleted and is purged by Sweep.
+        trash = env.home / "trash"
+        trash.mkdir(exist_ok=True)
+        (env.home / "sessions" / "sess-root-1").rename(trash / "sess-root-1")
+        assert owner_liveness(env.session_owner, env.home) == "source_absent"
+        assert reader.attempt_manifest(env.home, env.session_owner, "att-session") == ("deleted", None)
+
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            sweep = content.Sweep(env.home)
+            while not sweep.step(db):
+                pass
+
+        for owner, _, _ in owners[1:]:
+            assert owner_liveness(owner, env.home) == "live"
+            status, manifest = reader.attempt_manifest(env.home, owner, f"att-{owner_scope(owner)}")
+            assert status == "available" and manifest is not None
+
+        # Advance past RAW_DAYS: maintenance prunes expired non-session content and never promotes it to rollups.
+        now_ns[0] += (RAW_DAYS + 1) * 86_400 * 10**9
+        result = env.writer.maintenance_step(now_ns[0])
+        assert result["age_family"] == "raw" and result["age_rows"] >= 3
+        for owner, _, _ in owners[1:]:
+            status, manifest = reader.attempt_manifest(env.home, owner, f"att-{owner_scope(owner)}")
+            assert status == "unavailable" and manifest is None
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            assert db.execute("SELECT count(*) FROM content_blobs").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hourly_series").fetchone() == (0,)
+
+
+async def test_session_admission_all_providers_byte_and_object_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normal session admission covers Anthropic (after OAuth insertion), compact Codex, and Ollama
+    (including configured num_ctx), proving exact byte equality, freeze-once identity, distinct retry
+    attempts, secret redaction, and preserved upstream auth headers."""
+    secret = "sk-ant-api03-1234567890abcdef1234567890abcdef"
+    user_msg = Message(MessageRole.USER, [TextContent(f"check token={secret} hello")])
+
+    with _capture_env(tmp_path) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+
+        # 1. Anthropic after OAuth compat billing header insertion + one retry (distinct attempts).
+        anthropic_requests: list[httpx.Request] = []
+        anthropic_calls = 0
+
+        def anthropic_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal anthropic_calls
+            anthropic_calls += 1
+            anthropic_requests.append(request)
+            if anthropic_calls == 1:
+                return httpx.Response(503, text="temporary outage")
+            return _anthropic_sse_response("anthropic-ok")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_handler)) as client:
+            backend = AnthropicBackend(
+                model="claude-sonnet-4-6",
+                token_store=_FakeOAuthAnthropicCredential(),
+                client=client,
+                diagnostics_path=tmp_path / "anthropic-diag.jsonl",
+                oauth_compat_setting=True,
+            )
+            admission = SessionRequestAdmission(
+                estimate=lambda _m, _t: 100,
+                budget=lambda: 10_000,
+                begin_attempt=lambda _m, _e: None,
+                backend=backend,
+                inference_span=lambda _b: SpanHandle(),
+                capture_recorder=env.session_recorder,
+            )
+            admitted = await admission.admit([user_msg], [])
+            run = admission.dispatch(
+                backend,
+                admitted,
+                control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
+            )
+            events = [ev async for ev in run]
+            assert any(ev.type.name == "MESSAGE_END" for ev in events)
+
+        assert len(anthropic_requests) == 2
+        assert len(spy.calls) == 2
+        for idx, (req, cap) in enumerate(zip(anthropic_requests, spy.calls, strict=True)):
+            # Exact bytes and exact frozen object identity.
+            assert req.content == cap.body_bytes
+            assert req.content is cap.body_obj
+            # OAuth billing header was inserted into final body before freeze.
+            decoded = json.loads(req.content)
+            assert any("x-anthropic-billing-header:" in block.get("text", "") for block in decoded["system"])
+            # Credentials preserved on wire, absent from safe facts.
+            assert req.headers["authorization"] == "Bearer sk-ant-oat01-secret-token-value"
+            assert cap.facts.logical_owner_class == "session"
+            assert cap.facts.endpoint_class == "messages"
+            assert cap.facts.attempt_ordinal == idx
+            _assert_safe_facts(
+                cap.facts.to_safe_dict(),
+                expected_wire_bytes=len(req.content),
+                forbidden_tokens=("sk-ant-oat01-secret-token-value", secret, "authorization"),
+            )
+        assert spy.calls[0].attempt_id != spy.calls[1].attempt_id
+        assert spy.calls[0].facts.group_id == spy.calls[1].facts.group_id
+        assert spy.wait_all() == ["available", "available"]
+
+        # 2. Compact Codex.
+        codex_requests: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (codex_requests.append(req), _codex_sse_response("codex-ok"))[1])
+        ) as client:
+            codex_backend = CodexBackend(
+                model="gpt-5.4",
+                token_store=_FakeCodexCredential(tmp_path),
+                client=client,
+                diagnostics_path=tmp_path / "codex-diag.jsonl",
+            )
+            admission = SessionRequestAdmission(
+                estimate=lambda _m, _t: 100,
+                budget=lambda: 10_000,
+                begin_attempt=lambda _m, _e: None,
+                backend=codex_backend,
+                inference_span=lambda _b: SpanHandle(),
+                capture_recorder=env.session_recorder,
+            )
+            admitted = await admission.admit([user_msg], [])
+            run = admission.dispatch(
+                codex_backend,
+                admitted,
+                control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
+            )
+            _ = [ev async for ev in run]
+
+        assert len(codex_requests) == 1
+        codex_cap = spy.calls[-1]
+        assert codex_requests[0].content == codex_cap.body_bytes
+        assert codex_requests[0].content is codex_cap.body_obj
+        assert codex_requests[0].headers["authorization"] == "Bearer codex-oauth-secret-token"
+        assert codex_cap.facts.logical_owner_class == "session"
+        assert codex_cap.facts.endpoint_class == "responses"
+        assert "prompt_cache_key" in json.loads(codex_requests[0].content)
+        assert codex_cap.handle.wait(timeout=hang_guard(20)).status == "available"
+
+        # 3. Ollama including configured num_ctx.
+        ollama_requests: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (ollama_requests.append(req), _ollama_ndjson_response("ollama-ok"))[1])
+        ) as client:
+            ollama_backend = OllamaBackend(
+                model="qwen3:8b",
+                base_url="http://127.0.0.1:11434",
+                client=client,
+                token_budget=24_576,
+                model_context_window=32_768,
+            )
+            admission = SessionRequestAdmission(
+                estimate=lambda _m, _t: 100,
+                budget=lambda: 24_576,
+                begin_attempt=lambda _m, _e: None,
+                backend=ollama_backend,
+                inference_span=lambda _b: SpanHandle(),
+                capture_recorder=env.session_recorder,
+            )
+            admitted = await admission.admit([user_msg], [])
+            run = admission.dispatch(
+                ollama_backend,
+                admitted,
+                control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
+            )
+            _ = [ev async for ev in run]
+
+        assert len(ollama_requests) == 1
+        ollama_cap = spy.calls[-1]
+        assert ollama_requests[0].content == ollama_cap.body_bytes
+        assert ollama_requests[0].content is ollama_cap.body_obj
+        assert json.loads(ollama_requests[0].content)["options"]["num_ctx"] == 24_576
+        assert ollama_cap.facts.logical_owner_class == "session"
+        assert ollama_cap.facts.endpoint_class == "chat"
+
+        # All captures commit cleanly and redact secrets server-side.
+        assert spy.wait_all() == ["available", "available", "available", "available"]
+        for cap in spy.calls:
+            status, manifest = reader.attempt_manifest(env.home, env.session_owner, cap.attempt_id)
+            assert status == "available" and manifest is not None
+            read_res = reader.observation_content(
+                env.home, env.session_owner, cap.facts.group_id, "provider_attempt", cap.facts.attempt_ordinal
+            )
+            assert read_res.status == "available"
+            strings = _collect_strings(read_res.content)
+            assert not any(secret in s for s in strings)
+            assert any(REDACTED_SECRET in s for s in strings)
+
+
+async def test_compaction_admitted_and_direct_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both admitted compaction (SessionRequestAdmission.complete) and direct compaction fallback
+    (CompactionPolicy with raw backend) classify as logical_owner_class='compaction' with exact identity."""
+    messages = [
+        Message(MessageRole.USER, [TextContent("summarize this work")]),
+        Message(MessageRole.ASSISTANT, [TextContent("done")]),
+    ]
+    with _capture_env(tmp_path) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        sent: list[httpx.Request] = []
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (sent.append(req), _ollama_ndjson_response("compact summary"))[1])
+        ) as client:
+            backend = OllamaBackend(model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=8192)
+            # Admitted compaction path
+            admission = SessionRequestAdmission(
+                estimate=lambda _m, _t: 50,
+                budget=lambda: 8192,
+                begin_attempt=lambda _m, _e: None,
+                backend=backend,
+                inference_span=lambda _b: SpanHandle(),
+                capture_recorder=env.session_recorder,
+            )
+            policy_admitted = CompactionPolicy(admission, capture_recorder=env.session_recorder)
+            summary_1 = await policy_admitted.summarize_chunked(messages)
+            assert summary_1 == "compact summary"
+
+            # Direct compaction fallback path (raw CompletionBackend, not SessionRequestAdmission)
+            policy_direct = CompactionPolicy(backend, capture_recorder=env.session_recorder)
+            summary_2 = await policy_direct.summarize_chunked(messages)
+            assert summary_2 == "compact summary"
+
+        assert len(sent) == 2 and len(spy.calls) == 2
+        assert spy.wait_all() == ["available", "available"]
+        for req, cap in zip(sent, spy.calls, strict=True):
+            assert req.content == cap.body_bytes
+            assert req.content is cap.body_obj
+            assert cap.owner == env.session_owner
+            assert cap.facts.logical_owner_class == "compaction"
+            assert cap.facts.endpoint_class == "chat"
+        assert spy.calls[0].attempt_id != spy.calls[1].attempt_id
+        assert spy.calls[0].facts.group_id != spy.calls[1].facts.group_id
+
+
+async def test_memory_reconciliation_project_owner_without_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Automatic memory reconciliation uses stable pseudonymous ProjectOwner (no session directory
+    needed) and classifies as logical_owner_class='memory'."""
+    with _capture_env(tmp_path, with_session=False) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        sent: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (sent.append(req), _ollama_ndjson_response("memory update"))[1])
+        ) as client:
+            backend = OllamaBackend(model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=4096)
+            resp = await complete_reconciliation(
+                backend,
+                "reconcile facts",
+                CompletionRetryBudget(),
+                project_id="my-secret-project-path",
+                capture_home=env.home,
+                capture_socket_path=env.socket_path,
+            )
+            assert resp.text == "memory update"
+
+        assert len(sent) == 1 and len(spy.calls) == 1
+        cap = spy.calls[0]
+        expected_owner = ProjectOwner.for_project("my-secret-project-path")
+        assert cap.owner == expected_owner
+        assert not isinstance(cap.owner, SessionOwner)
+        assert "my-secret-project-path" not in expected_owner.project_id
+        assert sent[0].content == cap.body_bytes
+        assert sent[0].content is cap.body_obj
+        assert cap.facts.logical_owner_class == "memory"
+        assert spy.wait_all() == ["available"]
+        status, manifest = reader.attempt_manifest(env.home, expected_owner, cap.attempt_id)
+        assert status == "available" and manifest is not None
+        assert manifest.safe_facts["logical_owner_class"] == "memory"
+
+
+async def test_normalized_subscription_proxy_uses_proxy_owner_without_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normalized subscription proxy runs with ProxyOwner(process_generation, request_id) and
+    logical_owner_class='proxy_normalized' without any session directory."""
+    with _capture_env(tmp_path, with_session=False) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        creds = named_account_credentials(env.home, "anthropic", "one")
+        creds.save(
+            OAuthTokens(access_token="sk-ant-oat01-proxy-token", refresh_token="rt-1", expires_at=4_000_000_000)
+        )
+        await asyncio.to_thread(creds.store.set_default, creds.account)
+
+        sent: list[httpx.Request] = []
+        upstream_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (sent.append(req), _anthropic_sse_response("proxy-ok"))[1])
+        )
+
+        def factory(provider: str, model: str, **kwargs: Any):
+            assert provider == "claude"
+            creds = kwargs["account_runtime"].credentials("claude", kwargs["account"])
+            backend = AnthropicBackend(
+                model=model,
+                token_store=creds,
+                client=upstream_client,
+                registered_account_only=True,
+                oauth_compat_setting=False,
+            )
+            return backend, model
+
+        try:
+            async with ProxyRuntime(
+                env.home,
+                factory=factory,
+                capture_enabled=True,
+                capture_socket_path=env.socket_path,
+            ) as descriptor_path:
+                descriptor = json.loads(descriptor_path.read_text())
+                host_port = descriptor["base_url"].removeprefix("http://")
+                host, port_s = host_port.split(":")
+                body = json.dumps({
+                    "model": "claude:one/claude-sonnet-4-6",
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "hi from proxy"}],
+                }).encode("utf-8")
+                reader_io, writer_io = await asyncio.open_connection(host, int(port_s))
+                try:
+                    req_raw = (
+                        f"POST /v1/messages HTTP/1.1\r\n"
+                        f"Host: {host_port}\r\n"
+                        f"Authorization: Bearer {descriptor['bearer']}\r\n"
+                        f"anthropic-version: 2023-06-01\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii") + body
+                    writer_io.write(req_raw)
+                    await writer_io.drain()
+                    raw_resp = await reader_io.read()
+                    assert raw_resp.startswith(b"HTTP/1.1 200 OK\r\n")
+                finally:
+                    writer_io.close()
+                    await writer_io.wait_closed()
+        finally:
+            await upstream_client.aclose()
+
+        assert len(sent) == 1 and len(spy.calls) == 1
+        cap = spy.calls[0]
+        assert isinstance(cap.owner, ProxyOwner)
+        assert cap.owner.process_generation == process_generation()
+        assert cap.owner.request_id == cap.facts.group_id
+        assert sent[0].content == cap.body_bytes
+        assert sent[0].content is cap.body_obj
+        assert cap.facts.logical_owner_class == "proxy_normalized"
+        assert cap.facts.endpoint_class == "messages"
+        assert spy.wait_all() == ["available"]
+        status, manifest = reader.attempt_manifest(env.home, cap.owner, cap.attempt_id)
+        assert status == "available" and manifest is not None
+        assert manifest.safe_facts["logical_owner_class"] == "proxy_normalized"
+
+
+@pytest.mark.parametrize("replay_kind", ["connect", "auth", "transient"])
+async def test_raw_codex_proxy_each_passthrough_iteration_distinct_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay_kind: str
+) -> None:
+    """Raw Codex proxy emits a distinct attempt per passthrough iteration (connect/auth/transient
+    replay), shares group_id, preserves exact byte and object identity, and excludes refresh HTTP."""
+    with _capture_env(tmp_path, with_session=False) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        credentials = named_account_credentials(env.home, "codex", "fixture")
+        credentials.save(
+            OAuthTokens(
+                access_token=_codex_jwt("acct-codex-1"),
+                refresh_token="codex-raw-refresh-token",
+                expires_at=4_000_000_000,
+            ),
+        )
+
+        model_requests: list[httpx.Request] = []
+        refresh_requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "oauth/token" in str(request.url):
+                refresh_requests.append(request)
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": _codex_jwt("acct-codex-1"),
+                        "refresh_token": "codex-raw-refresh-token-2",
+                        "expires_in": 3600,
+                    },
+                )
+            model_requests.append(request)
+            if len(model_requests) == 1:
+                if replay_kind == "connect":
+                    raise httpx.ConnectError("simulated connect failure", request=request)
+                if replay_kind == "auth":
+                    return httpx.Response(401, headers={"content-length": "0"}, content=b"")
+                return httpx.Response(503, headers={"content-length": "0"}, content=b"")
+            return _codex_sse_response("raw-ok")
+
+        raw_payload = json.dumps({
+            "model": "gpt-5.4",
+            "stream": True,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "raw replay"}]}],
+        }).encode("utf-8")
+        writer = _FakeStreamWriter()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            wire = CodexWire(
+                credentials,
+                _client=client,
+                capture_home=env.home,
+                capture_socket_path=env.socket_path,
+            )
+            await wire.exchange(raw_payload, writer, lambda: False, request_id=f"req_raw_{replay_kind}")  # type: ignore[arg-type]
+
+        assert len(model_requests) == 2
+        if replay_kind == "auth":
+            assert len(refresh_requests) == 1
+        assert len(spy.calls) == 2  # OAuth refresh never invokes recorder!
+        assert spy.wait_all() == ["available", "available"]
+
+        for ordinal, (req, cap) in enumerate(zip(model_requests, spy.calls, strict=True)):
+            assert isinstance(cap.owner, ProxyOwner)
+            assert cap.owner.request_id == f"req_raw_{replay_kind}"
+            assert req.content == raw_payload == cap.body_bytes
+            assert req.content is raw_payload is cap.body_obj
+            assert cap.facts.logical_owner_class == "proxy_raw"
+            assert cap.facts.endpoint_class == "raw_proxy"
+            assert cap.facts.attempt_ordinal == ordinal
+            assert cap.facts.group_id == f"req_raw_{replay_kind}"
+            status, manifest = reader.attempt_manifest(env.home, cap.owner, cap.attempt_id)
+            assert status == "available" and manifest is not None
+        assert spy.calls[0].attempt_id != spy.calls[1].attempt_id
+
+
+async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex web search classifies explicitly as logical_owner_class='model_tool',
+    endpoint_class='websearch', kind='provider_attempt' with exact byte/object identity, while
+    DuckDuckGo fallback never invokes the capture recorder."""
+    with _capture_env(tmp_path) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        ws_creds = named_account_credentials(env.home, "codex", "wsacct")
+        account = ws_creds.account
+        ws_creds.save(
+            OAuthTokens(
+                access_token=_codex_jwt("acct-ws-1"),
+                refresh_token="codex-ws-refresh",
+                expires_at=4_000_000_000,
+            ),
+        )
+
+        sent: list[httpx.Request] = []
+
+        def ws_handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            events = [
+                {"type": "response.output_text.delta", "delta": "search answer"},
+                {"type": "response.completed", "response": {"status": "completed", "output": []}},
+            ]
+            body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events).encode()
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+        real_client = httpx.AsyncClient
+
+        def mock_client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = httpx.MockTransport(ws_handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr("zeta.tools._web_clients.httpx.AsyncClient", mock_client_factory)
+
+        class _AcctCtx:
+            def backend_kwargs(self, provider: str) -> dict[str, Any]:
+                assert provider == "codex"
+                return {"home": env.home, "account": account}
+
+        store_dir = env.home / "sessions" / "sess-root-1"
+        conv_store = ConversationStore(store_dir, cwd=str(tmp_path))
+        try:
+            registry = ToolRegistry(
+                tmp_path,
+                session_store=conv_store,
+                register_builtin=False,
+                skill_catalog=SkillCatalog([]),
+                account_context=_AcctCtx(),
+            )
+            registry.capture_recorder = env.session_recorder
+            register_websearch(registry)
+            try:
+                res = await registry.execute(
+                    ToolCall("call_ws_1", "websearch", {"query": "zeta telemetry"}),
+                    abort_signal=AbortSignal(),
+                )
+                assert res["structuredContent"]["backend"] == "codex"
+
+                assert len(sent) == 1 and len(spy.calls) == 1
+                cap = spy.calls[0]
+                assert cap.owner == env.session_owner
+                assert sent[0].content == cap.body_bytes
+                assert sent[0].content is cap.body_obj
+                assert cap.facts.logical_owner_class == "model_tool"
+                assert cap.facts.endpoint_class == "websearch"
+                assert cap.facts.kind == "provider_attempt"
+                assert spy.wait_all() == ["available"]
+                status, manifest = reader.attempt_manifest(env.home, env.session_owner, cap.attempt_id)
+                assert status == "available" and manifest is not None
+                assert manifest.safe_facts["logical_owner_class"] == "model_tool"
+                assert manifest.safe_facts["endpoint_class"] == "websearch"
+
+                # Direct codex.search with explicit scope also classifies as model_tool.
+                with logical_call_scope(
+                    recorder=ObservationRecorder.for_owner(env.home, ProjectOwner.for_project("ws-direct")),
+                    logical_owner_class="session",
+                    socket_path=env.socket_path,
+                ):
+                    web_clients = SessionWebClients()
+                    try:
+                        direct_res = await codex_websearch.search(
+                            "direct query", AbortSignal(), home=env.home, account=account, web_clients=web_clients
+                        )
+                        assert direct_res.answer == "search answer"
+                    finally:
+                        await web_clients.close()
+                assert len(spy.calls) == 2
+                assert spy.calls[1].facts.logical_owner_class == "model_tool"
+                assert spy.calls[1].facts.endpoint_class == "websearch"
+                assert spy.wait_all() == ["available", "available"]
+
+                # DuckDuckGo fallback never invokes capture recorder.
+                calls_before = len(spy.calls)
+
+                def ddg_handler(request: httpx.Request) -> httpx.Response:
+                    html = '<a class="result__a" href="https://example.com/a">Example</a><a class="result__snippet">Snippet</a>'
+                    return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
+
+                monkeypatch.setattr(
+                    "zeta.tools._web_clients.httpx.AsyncClient",
+                    lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(ddg_handler)}),
+                )
+                from zeta.codex import CodexLoginRequiredError
+
+                async def _no_codex(*_args: Any, **_kwargs: Any):
+                    raise CodexLoginRequiredError("no login")
+
+                monkeypatch.setattr(codex_websearch, "search", _no_codex)
+                ddg_res = await registry.execute(
+                    ToolCall("call_ws_2", "websearch", {"query": "ddg fallback"}),
+                    abort_signal=AbortSignal(),
+                )
+                assert ddg_res["structuredContent"]["backend"] == "duckduckgo"
+                assert len(spy.calls) == calls_before
+            finally:
+                await registry.close()
+                registry.background_tasks.release_directory()
+        finally:
+            conv_store.close()
+
+
+async def test_recovery_probes_use_probe_owner_and_exclude_account_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery probes classify as ProbeOwner + logical_owner_class='probe' + endpoint_class='probe'
+    across Anthropic, Codex, and Ollama, while account-usage pre-checks never invoke the recorder."""
+    with _capture_env(tmp_path, with_session=False) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        claude_creds = named_account_credentials(env.home, "anthropic", "probeacct")
+        claude_creds.save(
+            OAuthTokens(access_token="sk-ant-oat01-probe", refresh_token="rt-probe", expires_at=4_000_000_000),
+        )
+
+        usage_hits: list[httpx.Request] = []
+        probe_hits: list[httpx.Request] = []
+
+        def anthropic_probe_handler(request: httpx.Request) -> httpx.Response:
+            if "usage" in str(request.url):
+                usage_hits.append(request)
+                return httpx.Response(200, json={"five_hour": {"utilization": 10.0, "resets_at": "2030-01-01T00:00:00Z"}})
+            probe_hits.append(request)
+            return _anthropic_sse_response("x")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_probe_handler)) as client:
+            anthropic_backend = AnthropicBackend(
+                model="claude-sonnet-4-6",
+                token_store=claude_creds,
+                client=client,
+                diagnostics_path=tmp_path / "p-anth.jsonl",
+                oauth_compat_setting=False,
+            )
+            assert await probe_readiness(
+                anthropic_backend, capture_home=env.home, capture_socket_path=env.socket_path
+            ) is Readiness.READY
+
+        assert len(usage_hits) == 1
+        assert len(probe_hits) == 1
+        assert len(spy.calls) == 1  # usage pre-check excluded!
+        expected_anthropic_owner = probe_owner(anthropic_backend)
+        assert isinstance(expected_anthropic_owner, ProbeOwner)
+        assert spy.calls[0].owner == expected_anthropic_owner
+        assert probe_hits[0].content is spy.calls[0].body_obj
+        assert spy.calls[0].facts.logical_owner_class == "probe"
+        assert spy.calls[0].facts.endpoint_class == "probe"
+        assert spy.calls[0].handle.wait(timeout=hang_guard(20)).status == "available"
+
+        # Codex probe
+        codex_hits: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (codex_hits.append(req), _codex_sse_response("x"))[1])
+        ) as client:
+            codex_backend = CodexBackend(
+                model="gpt-5.4",
+                token_store=_FakeCodexCredential(tmp_path),
+                client=client,
+                diagnostics_path=tmp_path / "p-codex.jsonl",
+            )
+            assert await probe_readiness(
+                codex_backend, capture_home=env.home, capture_socket_path=env.socket_path
+            ) is Readiness.READY
+        assert len(codex_hits) == 1 and len(spy.calls) == 2
+        assert codex_hits[0].content is spy.calls[1].body_obj
+        assert spy.calls[1].facts.logical_owner_class == "probe"
+        assert spy.calls[1].facts.endpoint_class == "probe"
+        assert spy.calls[1].handle.wait(timeout=hang_guard(20)).status == "available"
+
+        # Ollama probe (includes num_ctx and num_predict=1)
+        ollama_hits: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (ollama_hits.append(req), _ollama_ndjson_response("x"))[1])
+        ) as client:
+            ollama_backend = OllamaBackend(
+                model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=16_384
+            )
+            assert await probe_readiness(
+                ollama_backend, capture_home=env.home, capture_socket_path=env.socket_path
+            ) is Readiness.READY
+        assert len(ollama_hits) == 1 and len(spy.calls) == 3
+        assert ollama_hits[0].content is spy.calls[2].body_obj
+        assert json.loads(ollama_hits[0].content)["options"] == {"num_ctx": 16_384, "num_predict": 1}
+        assert spy.calls[2].facts.logical_owner_class == "probe"
+        assert spy.calls[2].facts.endpoint_class == "probe"
+
+        assert spy.wait_all() == ["available", "available", "available"]
+        for cap in spy.calls:
+            status, manifest = reader.attempt_manifest(env.home, cap.owner, cap.attempt_id)
+            assert status == "available" and manifest is not None
+            assert manifest.safe_facts["logical_owner_class"] == "probe"
+            assert manifest.safe_facts["endpoint_class"] == "probe"
+
+
+async def test_codex_transport_stream_direct_and_scheduled_recovery_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct CodexResponsesTransport.stream and ProviderRecoveryCoordinator scheduled probes
+    capture exact frozen bytes with explicit provenance and object identity."""
+    with _capture_env(tmp_path) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+        payload = json.dumps({"model": "gpt-5.4", "stream": True, "input": []}).encode("utf-8")
+        direct_reqs: list[httpx.Request] = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (direct_reqs.append(req), _codex_sse_response("direct"))[1])
+        ) as client:
+            with logical_call_scope(
+                recorder=env.session_recorder,
+                logical_owner_class="session",
+                socket_path=env.socket_path,
+            ):
+                async with CodexResponsesTransport.stream(
+                    client,
+                    "https://chatgpt.com/backend-api/codex/responses",
+                    {"authorization": "Bearer secret-direct-tok"},
+                    "sess-direct-1",
+                    payload,
+                ) as response:
+                    assert response.status_code == 200
+        assert len(direct_reqs) == 1 and len(spy.calls) == 1
+        assert direct_reqs[0].content is payload is spy.calls[0].body_obj
+        assert spy.calls[0].facts.endpoint_class == "responses"
+        assert spy.calls[0].facts.logical_owner_class == "session"
+        assert spy.calls[0].handle.wait(timeout=hang_guard(20)).status == "available"
+
+        # ProviderRecoveryCoordinator scheduled probe captures under ProbeOwner.
+        activated = asyncio.Event()
+        sched_reqs: list[httpx.Request] = []
+        coordinator = ProviderRecoveryCoordinator(
+            capture_home=env.home,
+            capture_socket_path=env.socket_path,
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda req: (sched_reqs.append(req), _ollama_ndjson_response("ok"))[1])
+            ) as client:
+                ollama = OllamaBackend(
+                    model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=8192
+                )
+                now = coordinator.wall()
+                from datetime import timedelta
+
+                coordinator.subscribe(
+                    ("ollama", ollama.base_url),
+                    "run-1",
+                    ollama,
+                    deadline=(now + timedelta(seconds=10)).isoformat(),
+                    schedule=RecoverySchedule(now.isoformat(), 0),
+                    activate=lambda _s: asyncio.sleep(0, result=activated.set()),
+                    update=lambda _s, _expired: asyncio.sleep(0),
+                )
+                await asyncio.wait_for(activated.wait(), timeout=5.0)
+        finally:
+            await coordinator.close()
+
+        assert len(sched_reqs) == 1 and len(spy.calls) == 2
+        sched_cap = spy.calls[1]
+        assert isinstance(sched_cap.owner, ProbeOwner)
+        assert sched_reqs[0].content is sched_cap.body_obj
+        assert sched_cap.facts.logical_owner_class == "probe"
+        assert sched_cap.facts.endpoint_class == "probe"
+        assert sched_cap.handle.wait(timeout=hang_guard(20)).status == "available"
+
+
+async def test_excluded_control_plane_sends_never_invoke_recorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Credential refresh, account usage, and Ollama /api/show never invoke begin_final_body even
+    when a logical_call_scope is active."""
+    with _capture_env(tmp_path) as env:
+        spy = _CaptureSpy(monkeypatch, socket_path=env.socket_path)
+
+        with logical_call_scope(
+            recorder=env.session_recorder,
+            logical_owner_class="session",
+            socket_path=env.socket_path,
+        ):
+            # 1. Anthropic OAuth token refresh
+            anth_driver = AnthropicCredentialDriver()
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(
+                        200,
+                        json={"access_token": "new-a", "refresh_token": "ref-a2", "expires_in": 3600},
+                    )
+                )
+            ) as client:
+                refreshed = await anth_driver.refresh("ref-a", client)
+                assert refreshed.access_token == "new-a"
+
+            # 2. Codex OAuth token refresh
+            codex_driver = CodexCredentialDriver()
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(
+                        200,
+                        json={"access_token": "new-c", "refresh_token": "ref-c2", "expires_in": 3600},
+                    )
+                )
+            ) as client:
+                refreshed = await codex_driver.refresh("ref-c", client)
+                assert refreshed.access_token == "new-c"
+
+            # 3. Account usage request
+            usage_creds = named_account_credentials(env.home, "anthropic", "usageonly")
+            usage_creds.save(
+                OAuthTokens(access_token="tok-u", refresh_token="ref-u", expires_at=4_000_000_000),
+            )
+            usage = AccountUsage(usage_creds.store)
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+            ) as client:
+                resp = await usage._request(usage_creds.account, client)
+                assert resp.status_code == 200
+
+            # 4. Ollama /api/show
+            real_sync_client = httpx.Client
+            monkeypatch.setattr(
+                "zeta.providers.ollama.httpx.Client",
+                lambda *a, **kw: real_sync_client(
+                    *a,
+                    **{
+                        **kw,
+                        "transport": httpx.MockTransport(
+                            lambda _req: httpx.Response(
+                                200, json={"model_info": {"qwen3.context_length": 32768}}
+                            )
+                        ),
+                    },
+                ),
+            )
+            assert model_context_window("qwen3:8b", "http://127.0.0.1:11434") == 32768
+
+        assert spy.calls == []
+
+
+async def test_transport_starts_without_waiting_for_receiver_transform_or_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provider HTTP transport starts and completes immediately even when the capture receiver
+    is stalled before admission or when begin_final_body fails."""
+    home = tmp_path / "home"
+    session_dir = home / "sessions" / "sess-nonblock"
+    session_dir.mkdir(parents=True)
+    create_incarnation(session_dir)
+    recorder = ObservationRecorder.capture(home, "sess-nonblock")
+    assert recorder is not None
+
+    # Create a stalled AF_UNIX listener that accepts connections and never replies.
+    stalled_sock_path = short_socket_path(tmp_path, "stall")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(stalled_sock_path))
+    listener.listen(4)
+    accepted: list[socket.socket] = []
+    stop_accept = threading.Event()
+
+    def _accept_and_hold() -> None:
+        listener.settimeout(0.05)
+        while not stop_accept.is_set():
+            try:
+                conn, _ = listener.accept()
+                accepted.append(conn)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    t = threading.Thread(target=_accept_and_hold, daemon=True)
+    t.start()
+    try:
+        spy = _CaptureSpy(monkeypatch, socket_path=stalled_sock_path)
+        transport_started = time.monotonic()
+        request_seen_at: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            request_seen_at.append(time.monotonic())
+            return _anthropic_sse_response("fast-reply")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            backend = AnthropicBackend(
+                model="claude-sonnet-4-6",
+                token_store=AnthropicApiKeyCredential("sk-ant-api03-test"),
+                client=client,
+                diagnostics_path=tmp_path / "nb-diag.jsonl",
+                oauth_compat_setting=False,
+            )
+            with logical_call_scope(
+                recorder=recorder,
+                logical_owner_class="session",
+                socket_path=stalled_sock_path,
+            ):
+                run = backend.complete(
+                    [Message(MessageRole.USER, [TextContent("nonblocking")])],
+                    [],
+                    control=CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None),
+                )
+                events = [ev async for ev in run]
+                assert any(ev.type.name == "MESSAGE_END" for ev in events)
+
+        assert len(request_seen_at) == 1
+        assert request_seen_at[0] - transport_started < 0.5
+        assert len(spy.calls) == 1
+        # Capture handle is still waiting on the stalled socket while model response already finished!
+        assert not spy.calls[0].handle.done
+        spy.calls[0].handle.cancel()
+        assert spy.calls[0].handle.wait(timeout=hang_guard(5)).status == "cancelled"
+
+        # Also prove capture failure never blocks or alters provider sends.
+        def _boom(*_args: Any, **_kwargs: Any):
+            raise RuntimeError("simulated telemetry failure")
+
+        monkeypatch.setattr(ObservationRecorder, "begin_final_body", _boom)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: _codex_sse_response("isolated-ok"))
+        ) as client:
+            codex_backend = CodexBackend(
+                model="gpt-5.4",
+                token_store=_FakeCodexCredential(tmp_path),
+                client=client,
+                diagnostics_path=tmp_path / "iso-diag.jsonl",
+            )
+            with logical_call_scope(recorder=recorder, logical_owner_class="session"):
+                run = codex_backend.complete(
+                    [Message(MessageRole.USER, [TextContent("still works")])],
+                    [],
+                    control=CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None),
+                )
+                events = [ev async for ev in run]
+                assert any(ev.type.name == "MESSAGE_END" for ev in events)
+    finally:
+        stop_accept.set()
+        listener.close()
+        t.join(timeout=2.0)
+        for conn in accepted:
+            conn.close()
+        if stalled_sock_path.exists():
+            stalled_sock_path.unlink()

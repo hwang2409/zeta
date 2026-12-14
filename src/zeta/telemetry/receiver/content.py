@@ -14,8 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from ...session_incarnation import SessionOwner
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
+from ..owner import (
+    CaptureOwner,
+    SessionOwner,
+    owner_from_storage_key,
+    owner_liveness,
+    owner_storage_key,
+)
 from ..redaction import REPRESENTATION_VERSION, ContentInvalidError, canonicalize
 from ..spool import read_exact
 from ..transform import validate_canonical_v2_bytes
@@ -186,7 +192,7 @@ class SourceValue:
 
 @dataclass(frozen=True, slots=True)
 class Observation:
-    owner: SessionOwner
+    owner: CaptureOwner
     group_id: str
     kind: str
     ordinal: int
@@ -196,15 +202,15 @@ class Observation:
 
     @property
     def key(self) -> tuple[str, str, str, str, int]:
-        return (self.owner.source_session_id, self.owner.source_incarnation_id,
-                self.group_id, self.kind, self.ordinal)
+        owner_id, owner_inc = owner_storage_key(self.owner)
+        return (owner_id, owner_inc, self.group_id, self.kind, self.ordinal)
 
 
 @dataclass(frozen=True, slots=True)
 class FinalizedObservation:
     """Validated canonical v2 capture payload ready for sole-writer SQLite commit."""
 
-    owner: SessionOwner
+    owner: CaptureOwner
     attempt_id: str
     group_id: str
     kind: str
@@ -218,8 +224,8 @@ class FinalizedObservation:
 
     @property
     def key(self) -> tuple[str, str, str, str, int]:
-        return (self.owner.source_session_id, self.owner.source_incarnation_id,
-                self.group_id, self.kind, self.ordinal)
+        owner_id, owner_inc = owner_storage_key(self.owner)
+        return (owner_id, owner_inc, self.group_id, self.kind, self.ordinal)
 
 
 class ContentRefused(ValueError):
@@ -395,7 +401,7 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
     if (item.kind not in KINDS or not item.group_id or len(item.group_id) > 128
             or not 0 <= item.ordinal < 2**63 or (item.source and item.source.owner != owner)):
         raise ContentRefused("invalid observation")
-    state = owner.liveness(home)
+    state = owner_liveness(owner, home)
     if state != "live":
         raise ContentRefused(state)
     if item.source is None:
@@ -416,7 +422,7 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
             location = [ref.root_session_id, ref.entry_seq, ref.entry_id, ref.expected_redacted_hash,
                         ref.child_run_id, ref.block_identity, ref.tool_call_id, ref.representation_version]
             connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,NULL,?)", (*item.key, json.dumps(location)))
-        state = owner.liveness(home)
+        state = owner_liveness(owner, home)
         if state != "live":
             raise ContentRefused(state)
 
@@ -432,6 +438,7 @@ def insert_finalized(
 ) -> None:
     """Writer-thread only. Commits a finalized canonical v2 capture idempotently."""
     owner = item.owner
+    owner_id, owner_inc = owner_storage_key(owner)
     if (
         item.representation_version != REPRESENTATION_VERSION
         or item.kind not in KINDS
@@ -445,7 +452,7 @@ def insert_finalized(
         or item.compressed_bytes < 0
     ):
         raise TransformIntegrityError()
-    state = owner.liveness(home)
+    state = owner_liveness(owner, home)
     if state != "live":
         raise ContentRefused(state)
 
@@ -455,7 +462,7 @@ def insert_finalized(
         connection.execute("BEGIN IMMEDIATE")
         terminal = connection.execute(
             "SELECT status FROM capture_terminals WHERE session=? AND owner=? AND attempt=?",
-            (owner.source_session_id, owner.source_incarnation_id, item.attempt_id),
+            (owner_id, owner_inc, item.attempt_id),
         ).fetchone()
         if terminal is not None and terminal[0] != "available":
             raise ContentRefused(terminal[0])
@@ -466,7 +473,7 @@ def insert_finalized(
         existing = connection.execute(
             "SELECT group_id, kind, ordinal, blob_hash, canonical_bytes, safe_facts, representation_version "
             "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
-            (owner.source_session_id, owner.source_incarnation_id, item.attempt_id),
+            (owner_id, owner_inc, item.attempt_id),
         ).fetchone()
         if existing is not None:
             e_group, e_kind, e_ord, e_hash, e_cbytes, e_facts, e_ver = existing
@@ -480,7 +487,7 @@ def insert_finalized(
                 REPRESENTATION_VERSION,
             ):
                 raise RedactedConflictError()
-            state = owner.liveness(home)
+            state = owner_liveness(owner, home)
             if state != "live":
                 raise ContentRefused(state)
             return
@@ -504,8 +511,8 @@ def insert_finalized(
         connection.execute(
             "INSERT INTO content_attempts VALUES(?,?,?,?,?,?,?,?,?,?, 'available', ?)",
             (
-                owner.source_session_id,
-                owner.source_incarnation_id,
+                owner_id,
+                owner_inc,
                 item.attempt_id,
                 item.group_id,
                 item.kind,
@@ -521,27 +528,28 @@ def insert_finalized(
             fault_hook("before_commit_sql", {"attempt_id": item.attempt_id})
         if check_active is not None:
             check_active()
-        state = owner.liveness(home)
+        state = owner_liveness(owner, home)
         if state != "live":
             raise ContentRefused(state)
 
 
-def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_id: str,
+def read(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, group_id: str,
          kind: str, ordinal: int, load: Callable[[TranscriptRef], SourceValue | None] | None) -> Result:
     """Read v1 (read-only compat) or canonical v2 owned observation with exact liveness checks."""
-    if owner.liveness(home) != "live":
+    if owner_liveness(owner, home) != "live":
         return Result("deleted")
+    owner_id, owner_inc = owner_storage_key(owner)
     row = connection.execute(
         f"SELECT blob_hash, source_ref, content, uncompressed_bytes, representation_version, compressed_bytes "
         f"FROM content_refs LEFT JOIN content_blobs ON hash=blob_hash WHERE {_MATCH}",
-        (owner.source_session_id, owner.source_incarnation_id, group_id, kind, ordinal),
+        (owner_id, owner_inc, group_id, kind, ordinal),
     ).fetchone()
     if row is None:
         return Result("unavailable")
     blob_key, source, payload, uncompressed_bytes, rep_version, compressed_bytes = row
     try:
         if source is not None:
-            if load is None:
+            if load is None or not isinstance(owner, SessionOwner):
                 return Result("unavailable")
             return TranscriptRef(owner, *json.loads(source)).resolve(home, load)
         if payload is None or uncompressed_bytes is None or rep_version not in (1, 2):
@@ -552,7 +560,7 @@ def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_
             parsed = json.loads(raw.decode("utf-8"))
         else:
             parsed = validate_canonical_v2_bytes(_read_v2_blob(connection, blob_key, uncompressed_bytes, compressed_bytes))
-        if owner.liveness(home) != "live":
+        if owner_liveness(owner, home) != "live":
             return Result("deleted")
         return Result("available", parsed)
     except (TypeError, ValueError, UnicodeDecodeError, RecursionError, sqlite3.Error, zlib.error):
@@ -562,21 +570,22 @@ def read(connection: sqlite3.Connection, home: Path, owner: SessionOwner, group_
 def read_attempt_manifest(
     connection: sqlite3.Connection,
     home: Path,
-    owner: SessionOwner,
+    owner: CaptureOwner,
     attempt_id: str,
 ) -> tuple[str, AttemptManifest | None]:
     """Read one safe v2 attempt manifest with exact owner liveness checks."""
-    if owner.liveness(home) != "live":
+    if owner_liveness(owner, home) != "live":
         return "deleted", None
+    owner_id, owner_inc = owner_storage_key(owner)
     row = connection.execute(
         "SELECT attempt_id, group_id, kind, ordinal, blob_hash, representation_version, "
         "canonical_bytes, safe_facts, terminal_status "
         "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
-        (owner.source_session_id, owner.source_incarnation_id, attempt_id),
+        (owner_id, owner_inc, attempt_id),
     ).fetchone()
     if row is None:
         return "unavailable", None
-    if owner.liveness(home) != "live":
+    if owner_liveness(owner, home) != "live":
         return "deleted", None
     manifest = AttemptManifest(
         attempt_id=row[0],
@@ -628,8 +637,8 @@ class Sweep:
                 self.owners_done = True
                 break
             try:
-                live = SessionOwner(*key).liveness(self.home) == "live"
-            except ValueError:
+                live = owner_liveness(owner_from_storage_key(*key), self.home) == "live"
+            except (TypeError, ValueError):
                 live = False
             if not live:
                 self._delete_owner_chunk(connection, key)
@@ -787,25 +796,51 @@ def purge_orphan_blobs(
     return removed_units, remaining
 
 
+def delete_expired_non_session_chunk(
+    connection: sqlite3.Connection,
+    raw_cutoff_ns: int,
+    *,
+    limit: int = 128,
+) -> tuple[int, list[str]]:
+    """Delete up to ``limit`` non-session content observations past the adaptive raw window."""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            f"SELECT {_KEY},blob_hash,CASE WHEN hash GLOB 'v2:*' THEN 0 ELSE coalesce(compressed_bytes,0) END "
+            f"FROM content_observations {_JOIN} "
+            f"LEFT JOIN content_blobs ON hash=blob_hash "
+            f"WHERE instr(source_session_id, '/') > 0 AND created_ns < ? "
+            f"ORDER BY created_ns, {_KEY} LIMIT ?",
+            (raw_cutoff_ns, limit),
+        )
+        batch = list(_budget(rows))
+        if not batch:
+            return 0, []
+        connection.executemany(f"DELETE FROM content_observations WHERE {_MATCH}", (key for key, _ in batch))
+    blobs = list(dict.fromkeys(digest for _, digest in batch if digest is not None))
+    return len(batch), blobs
+
+
 def lookup_committed_attempt(
     connection: sqlite3.Connection,
     home: Path,
-    owner: SessionOwner,
+    owner: CaptureOwner,
     attempt_id: str,
     facts_json: str,
 ) -> tuple[str, str | None, int | None]:
     """Read-only lookup for exact lost-ack replay of an already-committed v2 attempt."""
-    state = owner.liveness(home)
+    state = owner_liveness(owner, home)
     if state != "live":
         return state, None, None
+    owner_id, owner_inc = owner_storage_key(owner)
     row = connection.execute(
         "SELECT blob_hash, canonical_bytes, safe_facts "
         "FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
-        (owner.source_session_id, owner.source_incarnation_id, attempt_id),
+        (owner_id, owner_inc, attempt_id),
     ).fetchone()
     if row is None:
         return "absent", None, None
-    state = owner.liveness(home)
+    state = owner_liveness(owner, home)
     if state != "live":
         return state, None, None
     blob_hash, canonical_bytes, stored_facts = row

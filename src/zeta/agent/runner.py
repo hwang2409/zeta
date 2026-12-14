@@ -549,6 +549,7 @@ async def _build_child_loop(
             freeze_live_config=child_scope is None or preset.harness is not None,
             configured_model=loop.configured_model,
             telemetry=loop.telemetry,
+            capture_recorder=loop.capture_recorder,
         )
 
         if not recovering:

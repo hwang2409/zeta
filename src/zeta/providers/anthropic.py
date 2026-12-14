@@ -33,6 +33,7 @@ from ..oauth import (
     classify_oauth_refresh_failure,
     raise_if_unreadable,
 )
+from ..telemetry.final_body import observe_final_body
 from .anthropic_errors import (
     AnthropicAuthError,
     AnthropicBackendError,
@@ -663,12 +664,21 @@ class AnthropicBackend(CompletionBackend):
                 **({"x-app": "cli"} if oauth_compat else {}),
                 **self.token_store.auth_headers(token),
             }
+            body = serialize_request_payload(payload)
             stream_started_at = time.monotonic()
+            observe_final_body(
+                body,
+                method="POST",
+                endpoint_class="probe" if probe else "messages",
+                media_type="application/json",
+                serializer_version="anthropic-messages-v1",
+                logical_owner_class="probe" if probe else None,
+            )
             stream_context = client.stream(
                 "POST",
                 self.base_url,
                 headers=headers,
-                content=serialize_request_payload(payload),
+                content=body,
             )
             response = await stream_context.__aenter__()
             entered = True

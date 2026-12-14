@@ -25,6 +25,7 @@ from ..protocol.types import (
     ToolSchema,
     ToolUseContent,
 )
+from ..telemetry.final_body import observe_final_body
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
@@ -347,12 +348,27 @@ class OllamaBackend(CompletionBackend):
         tools = _tools(tool_schemas)
         if tools:
             payload["tools"] = tools
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         stream = None
         entered = False
         primary_exception: BaseException | None = None
         try:
+            observe_final_body(
+                body,
+                method="POST",
+                endpoint_class="probe" if probe else "chat",
+                media_type="application/json",
+                serializer_version="ollama-chat-v1",
+                logical_owner_class="probe" if probe else None,
+            )
             stream = client.stream(
-                "POST", f"{self.base_url}/api/chat", json=payload, timeout=self.timeout
+                "POST",
+                f"{self.base_url}/api/chat",
+                headers={"content-type": "application/json"},
+                content=body,
+                timeout=self.timeout,
             )
             response = await stream.__aenter__()
             entered = True

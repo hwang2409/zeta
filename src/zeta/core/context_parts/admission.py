@@ -14,9 +14,12 @@ from ...protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ...telemetry.final_body import current_logical_call, logical_call_scope
+from ...telemetry.owner import SessionOwner
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
+    from ...telemetry.recorder import ObservationRecorder
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -65,12 +68,14 @@ class SessionRequestAdmission:
         begin_attempt: Callable[[Sequence[Message], int], None],
         backend: CompletionBackend,
         inference_span: Callable[[CompletionBackend], SpanHandle],
+        capture_recorder: ObservationRecorder | None = None,
     ) -> None:
         self._estimate = estimate
         self._inference_span = inference_span
         self._budget = budget
         self._begin_attempt = begin_attempt
         self._backend = backend
+        self.capture_recorder = capture_recorder
 
     async def admit(
         self,
@@ -103,13 +108,28 @@ class SessionRequestAdmission:
         request: AdmittedSessionRequest,
         *,
         control: Any,
+        logical_owner_class: str = "session",
     ) -> Any:
         """Dispatch only an admitted request and record its exact estimate."""
 
-        self._begin_attempt(request.messages, request.estimated_tokens)
-        return backend.complete(
-            request.messages, request.tool_schemas, control=control
-        )
+        recorder = self.capture_recorder
+        socket_path = None
+        if (
+            recorder is None
+            and (active := current_logical_call()) is not None
+            and isinstance(active.recorder.owner, SessionOwner)
+        ):
+            recorder = active.recorder
+            socket_path = active.socket_path
+        with logical_call_scope(
+            recorder=recorder,
+            logical_owner_class=logical_owner_class,
+            socket_path=socket_path,
+        ):
+            self._begin_attempt(request.messages, request.estimated_tokens)
+            return backend.complete(
+                request.messages, request.tool_schemas, control=control
+            )
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""
@@ -132,7 +152,12 @@ class SessionRequestAdmission:
         request = await self.admit(messages, tool_schemas)
         with InferenceObservation() as inference:
             inference.start(self._inference_span(self._backend))
-            completion = self.dispatch(self._backend, request, control=control)
+            completion = self.dispatch(
+                self._backend,
+                request,
+                control=control,
+                logical_owner_class="compaction",
+            )
             try:
                 async for event in completion:
                     inference.observe(event)
