@@ -2975,7 +2975,7 @@ async def test_ollama_terminal_retains_accepted_output(
             assert set(records_by_terminal) == {"transport_error" if owner_failure else terminal}
 
 
-def _terminal_output_groups(env, expected, *, exclude_held=False):
+def _terminal_output_groups(env, expected, *, exclude_held=False, collect=None):
     deadline = time.monotonic() + hang_guard()
     while True:
         with closing(sqlite3.connect(database_path(env.home))) as db:
@@ -2984,26 +2984,35 @@ def _terminal_output_groups(env, expected, *, exclude_held=False):
             groups = [row for row in groups if not row[0].startswith("held-")]
         if len(groups) >= expected and all(terminal for _, _, terminal in groups):
             assert len(groups) == expected, groups
-            return groups
+            snapshot = groups if collect is None else collect(groups)
+            if snapshot is not None:
+                return snapshot
         assert time.monotonic() < deadline, groups  # test-contract: latency bounded receiver commit wait
         threading.Event().wait(0.02)  # test-contract: latency receiver commits asynchronously
 
 
-def _activity_rows(env, expected):
-    # Discover opaque groups through the persisted series, then read through the guarded interface.
-    groups = _terminal_output_groups(env, expected)
-    result = {}
-    for group, count, terminal in groups:
-        records = []
-        for ordinal in range(count):
-            tag, batch = reader.observation_content(env.home, env.owner, group, "attempt_output", ordinal).content
-            assert tag == "a"
-            records.extend({key: value for _, key, value in _v2_obj_map(item)} for item in batch)
-        if records:
-            assert sum(r["disposition"] == "open" for r in records) == 1
-            opening = {key: value for _, key, value in _v2_obj_map(records[0]["value"])}
-            result[group] = (opening["activity"], terminal, records)
-    return result
+def _activity_rows(env, expected, *, record_counts=None):
+    def collect(groups):
+        # Discover opaque groups through the persisted series, then read through the guarded interface.
+        result = {}
+        for group, count, terminal in groups:
+            records = []
+            for ordinal in range(count):
+                tag, batch = reader.observation_content(env.home, env.owner, group, "attempt_output", ordinal).content
+                assert tag == "a"
+                records.extend({key: value for _, key, value in _v2_obj_map(item)} for item in batch)
+            if records:
+                assert sum(r["disposition"] == "open" for r in records) == 1
+                opening = {key: value for _, key, value in _v2_obj_map(records[0]["value"])}
+                result[group] = (opening["activity"], terminal, records)
+        # A terminal receipt can be visible before the final transformed batch.
+        if record_counts is not None:
+            actual = sorted((kind, len(records)) for kind, _, records in result.values())
+            if actual != sorted(record_counts.items()):
+                return None
+        return result
+
+    return _terminal_output_groups(env, expected, collect=collect)
 
 
 @pytest.mark.asyncio
@@ -3054,7 +3063,8 @@ async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_sou
             )
         finally:
             await session.close()
-        activities = await asyncio.to_thread(_activity_rows, env, 3 if capture else 0)
+        record_counts = {"acp_process": 3, "acp_prompt": 11, "native_tool": 3} if capture else {}
+        activities = await asyncio.to_thread(_activity_rows, env, len(record_counts), record_counts=record_counts)
         assert sorted((k, t, len(rows)) for k, t, rows in activities.values()) == ([
             ("acp_process", "closing", 3), ("acp_prompt", "success", 11), ("native_tool", "success", 3),
         ] if capture else [])
