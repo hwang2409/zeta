@@ -17,7 +17,6 @@ from ...protocol.types import (
 from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
 
 if TYPE_CHECKING:
-    from ...providers.completion import CompletionControl
     from ...telemetry import SpanHandle
 
 
@@ -107,7 +106,7 @@ class SessionRequestAdmission:
         messages: Sequence[Message],
         tool_schemas: Sequence[Mapping[str, Any]],
         *,
-        control: CompletionControl,
+        control: Any,
         purpose: BudgetPurpose,
         estimated_tokens: int | None = None,
     ) -> Any:

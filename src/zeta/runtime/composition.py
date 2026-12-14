@@ -344,7 +344,7 @@ def compose_runtime(
             skill_catalog=skill_catalog,
             root_project_id=metadata.project_id,
             parent_session_id=metadata.parent_session_id,
-            budget_home=home,
+            budget_home=manager.home,
             project_registry=project_registry,
             max_agent_depth=config.agents_max_depth,
             telemetry=telemetry,

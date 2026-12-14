@@ -19,7 +19,6 @@ from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.session_files import SessionFileIntegrityError
-from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
     _AllocateAgentIndexCommand,
@@ -77,6 +76,7 @@ from .child_context import (
     _child_model_and_budget,
     _compose_child_project_context,
     _prepare_child_project_context,
+    external_spawn_refusal,
     refuse_held_child_backend,
     resolve_child_backend,
     snapshot_child_accounts,
@@ -688,17 +688,8 @@ async def _run_child(
     preset = admission.preset
     effective_model = admission.effective_model
     assert preset is not None and effective_model is not None
-    if preset.harness is not None:
-        try:
-            await loop.check_external_child_budget()
-        except ExternalHarnessBudgetRefusal as exc:
-            if external:
-                raise ChildControlError(exc.code, detail=str(exc)) from exc
-            return {
-                "content": [{"type": "text", "text": str(exc)}],
-                "isError": True,
-                "structuredContent": {"error_code": exc.code},
-            }
+    if preset.harness and (refusal := await external_spawn_refusal(loop, controller=external)) is not None:
+        return refusal
     if (
         loop.plan_mode
         and preset.source == "packaged"
@@ -737,9 +728,7 @@ async def _run_child(
         return failure(
             nesting_error, code="operation_busy",
         )
-    child_backend = None
-    external_child = None
-    child_account_pins = None
+    child_backend = external_child = child_account_pins = None
     account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:
